@@ -316,12 +316,17 @@ class ProviderRoutes:
             (name, value) for name, value in request.headers.multi_items()
             if name.lower() not in _DROPPED_REQUEST_HEADERS
         ]
-        headers.append(("Authorization", f"Bearer {endpoint.api_key}"))
+        if endpoint.api_key:
+            headers.append(("Authorization", f"Bearer {endpoint.api_key}"))
         extensions: Mapping[str, Any] = request.extensions
         if wait is not None and _reasons(payload):
             extensions = _read_wait(extensions, wait, shortened=True)
         elif high and spent is not None and left is not None:
             extensions = _read_wait(extensions, max(1.0, left), shortened=False)
+        elif role == "embedding" and self.embedding.haidass is not None:
+            remaining = _time_left(request, 0)
+            if remaining is not None:
+                extensions = _read_wait(extensions, max(0.0, remaining), shortened=False)
         outgoing = httpx.Request(
             request.method, base + str(request.url)[len(canonical):], headers=headers,
             content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -511,7 +516,8 @@ class ProviderRoutes:
                 item = cast(dict[str, Any], entry)
                 item.setdefault("index", position)
                 vector = item.get("embedding")
-                if isinstance(vector, list) and len(cast(list[Any], vector)) < self.dimensions:
+                if (self.embedding.haidass is None and isinstance(vector, list)
+                        and len(cast(list[Any], vector)) < self.dimensions):
                     # Zero coordinates change neither norms nor dot products.
                     item["embedding"] = [
                         *cast(list[Any], vector),
@@ -692,6 +698,9 @@ class RoutedClient(httpx.Client):
     """A synchronous client that sends canonical provider requests through ``routes``."""
 
     def __init__(self, routes: ProviderRoutes, **kwargs: Any) -> None:
+        if routes.chat.hosted:
+            # A host-issued credential is used on the local connection, outside system proxies.
+            kwargs["trust_env"] = False
         super().__init__(**kwargs)
         self.routes = routes
 
@@ -700,6 +709,8 @@ class RoutedClient(httpx.Client):
         routes = self.routes
         started = time.monotonic()
         role, logical, outgoing, scrubbing = routes.route_scrubbed(request)
+        if role == "chat" and routes.chat.hosted:
+            kwargs["follow_redirects"] = False
         refused = routes.refusal(role, request)
         if refused is not None:
             return refused
@@ -725,6 +736,8 @@ class RoutedClient(httpx.Client):
     def _attempt(self, role: Role, outgoing: httpx.Request,
                  **kwargs: Any) -> httpx.Response | None:
         """Send one attempt; None when it was a reasoning attempt that ran out of its wait."""
+        if role == "embedding" and (local := self.routes.embedding.haidass) is not None:
+            return local.send(outgoing, _time_left(outgoing, 0))
         try:
             response = super().send(outgoing, **kwargs)
             response.read()
@@ -739,6 +752,8 @@ class RoutedAsyncClient(httpx.AsyncClient):
     """The asynchronous counterpart, used for the core's bounded calls."""
 
     def __init__(self, routes: ProviderRoutes, **kwargs: Any) -> None:
+        if routes.chat.hosted:
+            kwargs["trust_env"] = False
         super().__init__(**kwargs)
         self.routes = routes
 
@@ -747,6 +762,8 @@ class RoutedAsyncClient(httpx.AsyncClient):
         routes = self.routes
         started = time.monotonic()
         role, logical, outgoing, scrubbing = routes.route_scrubbed(request)
+        if role == "chat" and routes.chat.hosted:
+            kwargs["follow_redirects"] = False
         refused = routes.refusal(role, request)
         if refused is not None:
             return refused
@@ -776,6 +793,11 @@ class RoutedAsyncClient(httpx.AsyncClient):
     async def _attempt(self, role: Role, outgoing: httpx.Request, unread: _Unread,
                        **kwargs: Any) -> httpx.Response | None:
         """Send one attempt; None when it was a reasoning attempt that ran out of its wait."""
+        if role == "embedding" and (local := self.routes.embedding.haidass) is not None:
+            unread.sent = True
+            response = await local.send_async(outgoing, _time_left(outgoing, 0))
+            unread.sent = False
+            return response
         try:
             return await self._read(outgoing, unread, **kwargs)
         except httpx.ReadTimeout as error:

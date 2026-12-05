@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
+from quotemem.agent.haidass import HAIDASS_BASE_URL, HaidassEmbedding, Precision
 from quotemem.core.bootstrap import WorkspaceConfiguration
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
@@ -50,6 +51,7 @@ ROUTED_ENVIRONMENT: Final[Mapping[str, str]] = {
 }
 """Placeholder credentials for the core: the routing clients replace them on the wire."""
 LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "::1", "localhost"})
+HOST_CHAT_PREFIX: Final = "QUOTEMEM_HOST_CHAT"
 
 type StructuredOutput = Literal["json_schema", "json_object"]
 type ReasoningParameters = Literal["off", "high", "none", "effort", "passthrough"]
@@ -126,6 +128,7 @@ class ChatEndpoint:
     model_pattern: re.Pattern[str] | None = None
     reasoning_room: int = DEFAULT_REASONING_TOKENS
     reasoning_wait: float = DEFAULT_REASONING_SECONDS
+    hosted: bool = False
 
 
 @dataclass(frozen=True)
@@ -146,6 +149,7 @@ class EmbeddingEndpoint:
     api_key: str = field(repr=False)
     send_dimensions: bool = True
     model_pattern: re.Pattern[str] | None = None
+    haidass: HaidassEmbedding | None = None
 
 
 def _value(environment: Mapping[str, str], *names: str) -> tuple[str, str] | None:
@@ -231,27 +235,38 @@ def _pattern(environment: Mapping[str, str], name: str) -> re.Pattern[str] | Non
 def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, EmbeddingEndpoint]:
     """Resolve both provider endpoints from the environment, without network access.
 
-    Chat reads ``QUOTEMEM_CHAT_{BASE_URL,MODEL,API_KEY}`` and falls back to
-    ``OPENAI_BASE_URL``, ``OPENAI_MODEL`` and ``OPENAI_API_KEY``. Embeddings read
-    ``QUOTEMEM_EMBED_{BASE_URL,MODEL,API_KEY}``; the URL falls back to the chat
-    URL and the key to ``DASHSCOPE_API_KEY``, then to the chat key.
+    A host can supply ``QUOTEMEM_HOST_CHAT_{BASE_URL,MODEL,TOKEN}`` at launch.
+    Otherwise chat reads ``QUOTEMEM_CHAT_{BASE_URL,MODEL,API_KEY}`` and the
+    corresponding OpenAI variables. Embeddings use the existing HTTP route or
+    ``QUOTEMEM_EMBED_BACKEND=haidass`` with local files.
 
     Raises:
         QuoteMemError: ``provider_unavailable`` naming a missing variable, or
             ``schema_invalid`` naming a malformed one. Values are never named.
     """
-    chat_url_name, chat_url = _required(environment, "QUOTEMEM_CHAT_BASE_URL", "OPENAI_BASE_URL")
-    _, chat_model = _required(environment, "QUOTEMEM_CHAT_MODEL", "OPENAI_MODEL")
-    _, chat_key = _required(environment, "QUOTEMEM_CHAT_API_KEY", "OPENAI_API_KEY")
+    hosted = _value(environment, *(f"{HOST_CHAT_PREFIX}_{suffix}"
+                                  for suffix in ("BASE_URL", "MODEL", "TOKEN"))) is not None
+    if hosted:
+        variable, value = _required(environment, f"{HOST_CHAT_PREFIX}_BASE_URL")
+        chat_url = endpoint_url(value, variable)
+        if urlsplit(chat_url).hostname not in LOOPBACK_HOSTS:
+            raise QuoteMemError("schema_invalid", f"{variable} must use loopback")
+        _, chat_model = _required(environment, f"{HOST_CHAT_PREFIX}_MODEL")
+        _, chat_key = _value(environment, f"{HOST_CHAT_PREFIX}_TOKEN") or ("", "")
+    else:
+        variable, value = _required(environment, "QUOTEMEM_CHAT_BASE_URL", "OPENAI_BASE_URL")
+        chat_url = endpoint_url(value, variable)
+        _, chat_model = _required(environment, "QUOTEMEM_CHAT_MODEL", "OPENAI_MODEL")
+        _, chat_key = _required(environment, "QUOTEMEM_CHAT_API_KEY", "OPENAI_API_KEY")
     chat = ChatEndpoint(
-        base_url=endpoint_url(chat_url, chat_url_name), model=chat_model, api_key=chat_key,
+        base_url=chat_url, model=chat_model, api_key=chat_key, hosted=hosted,
         structured_output=_choice(
             environment, "QUOTEMEM_CHAT_STRUCTURED_OUTPUT", _STRUCTURED_OUTPUTS,
             cast(StructuredOutput, "json_schema"),
         ),
         reasoning=_choice(
             environment, "QUOTEMEM_CHAT_REASONING", _REASONING,
-            cast(ReasoningParameters, "off"),
+            cast(ReasoningParameters, "none" if hosted else "off"),
         ),
         model_pattern=_pattern(environment, "QUOTEMEM_CHAT_MODEL_PATTERN"),
         reasoning_room=int(_bounded(environment, "QUOTEMEM_CHAT_REASONING_TOKENS",
@@ -259,19 +274,51 @@ def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, Emb
         reasoning_wait=_bounded(environment, "QUOTEMEM_CHAT_REASONING_SECONDS",
                                    _REASONING_SECONDS, DEFAULT_REASONING_SECONDS),
     )
+    backend = _choice(environment, "QUOTEMEM_EMBED_BACKEND", frozenset({"http", "haidass"}),
+                      "http")
+    if backend == "haidass":
+        local = _resolve_haidass(environment)
+        return chat, EmbeddingEndpoint(HAIDASS_BASE_URL, local.model, "", haidass=local)
+    return chat, _resolve_http_embedding(environment, chat)
+
+
+def _resolve_haidass(environment: Mapping[str, str]) -> HaidassEmbedding:
+    _, model_dir = _required(environment, "QUOTEMEM_HAIDASS_MODEL_DIR")
+    _, executable = _value(environment, "QUOTEMEM_HAIDASS_EXECUTABLE") or (
+        "", "haidass-embed.exe" if os.name == "nt" else "haidass-embed",
+    )
+    precision = cast(Precision, _choice(
+        environment, "QUOTEMEM_HAIDASS_PRECISION", frozenset({"bf16", "int8"}), "bf16",
+    ))
+    int8_file = None
+    if precision == "int8":
+        _, filename = _required(environment, "QUOTEMEM_HAIDASS_INT8_FILE")
+        int8_file = Path(filename).expanduser()
+    return HaidassEmbedding(os.path.expanduser(executable), Path(model_dir).expanduser(),
+                            precision, int8_file)
+
+
+def _resolve_http_embedding(
+    environment: Mapping[str, str], chat: ChatEndpoint,
+) -> EmbeddingEndpoint:
     embed_url = _value(environment, "QUOTEMEM_EMBED_BASE_URL")
+    base_url = chat.base_url if embed_url is None else endpoint_url(embed_url[1], embed_url[0])
     _, embed_model = _required(environment, "QUOTEMEM_EMBED_MODEL")
-    embed_key = _value(environment, "QUOTEMEM_EMBED_API_KEY", "DASHSCOPE_API_KEY")
+    if chat.hosted:
+        embed_key = _value(environment, "QUOTEMEM_EMBED_API_KEY")
+        if embed_key is None and base_url != chat.base_url:
+            embed_key = _required(environment, "QUOTEMEM_EMBED_API_KEY")
+    else:
+        embed_key = _value(environment, "QUOTEMEM_EMBED_API_KEY", "DASHSCOPE_API_KEY")
     send = environment.get("QUOTEMEM_EMBED_SEND_DIMENSIONS", "").strip().lower()
     if send not in {"", "true", "false", "1", "0"}:
         raise QuoteMemError("schema_invalid", "QUOTEMEM_EMBED_SEND_DIMENSIONS is true or false")
-    embedding = EmbeddingEndpoint(
-        base_url=chat.base_url if embed_url is None else endpoint_url(embed_url[1], embed_url[0]),
-        model=embed_model, api_key=chat_key if embed_key is None else embed_key[1],
+    return EmbeddingEndpoint(
+        base_url=base_url, model=embed_model,
+        api_key=chat.api_key if embed_key is None else embed_key[1],
         send_dimensions=send not in {"false", "0"},
         model_pattern=_pattern(environment, "QUOTEMEM_EMBED_MODEL_PATTERN"),
     )
-    return chat, embedding
 
 
 def resolve_review(

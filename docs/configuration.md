@@ -48,6 +48,7 @@ non-secret settings only.
 | `QUOTEMEM_CHAT_REASONING_TOKENS` | Under `high`: the reasoning tokens added to every call's output bound (1024 to 131072) | `24576` |
 | `QUOTEMEM_CHAT_REASONING_SECONDS` | Under `high`: the longest wait for one reasoning reply, in seconds (10 to 900) | `120` |
 | `QUOTEMEM_CHAT_MODEL_PATTERN` | A regular expression that the model id of every chat reply must fully match | the model, optionally with a date suffix |
+| `QUOTEMEM_EMBED_BACKEND` | `http` or the local Rust engine `haidass` | `http` |
 | `QUOTEMEM_EMBED_BASE_URL` | Embedding service root; local servers such as Ollama work on loopback `http` | the chat URL |
 | `QUOTEMEM_EMBED_MODEL` | Embedding model name; bound to the store on first start | required |
 | `QUOTEMEM_EMBED_API_KEY` | Embedding key | `DASHSCOPE_API_KEY`, then the chat key |
@@ -60,6 +61,44 @@ non-secret settings only.
 | `QUOTEMEM_SCRUB_PII` | `1` replaces email addresses and phone numbers in every text sent to a provider | off |
 | `QUOTEMEM_AUTO_REPAIR` | `resume` or `skip`: repair quarantined users automatically | off |
 | `QUOTEMEM_REVIEW` | The review of a new store: `fast`, `standard` or `full` ([Review](#review)); fixed per store; `--review` overrides it | `standard` |
+
+### Host chat and local Rust embeddings
+
+A desktop app can launch `quotemem serve` with a chat connection it manages. Set
+`QUOTEMEM_HOST_CHAT_BASE_URL` to the OpenAI-compatible service root on loopback
+(for example, `http://127.0.0.1:9123/v1` if that is the host's gateway port).
+Set `QUOTEMEM_HOST_CHAT_MODEL` to the gateway's model alias and optionally pass
+its scoped bearer token in `QUOTEMEM_HOST_CHAT_TOKEN`. QuoteMem sends the token
+on the gateway connection. The host keeps its upstream account credentials and
+may route a stable alias to the model it selects. `QUOTEMEM_TOKEN` still protects
+the separate QuoteMem memory API.
+
+Host chat takes precedence over the chat provider variables above and uses no
+system proxy or chat redirects. The gateway needs to return structured JSON
+and report the configured model alias, or a model name allowed by
+`QUOTEMEM_CHAT_MODEL_PATTERN`. Set `QUOTEMEM_CHAT_STRUCTURED_OUTPUT=json_object`
+if it supports JSON mode. Host chat defaults to
+`QUOTEMEM_CHAT_REASONING=none`. With HTTP embeddings, the same gateway can
+also serve embeddings. For another embedding URL, provide its own
+`QUOTEMEM_EMBED_API_KEY`.
+
+To run embeddings locally, install the native
+[Haidass_rs `haidass-embed` engine](https://github.com/Haidass/Haidass_rs#text-embeddings)
+and its Qwen3-Embedding-4B model files for your platform.
+
+| Variable | Meaning |
+|---|---|
+| `QUOTEMEM_EMBED_BACKEND=haidass` | Select the local engine |
+| `QUOTEMEM_HAIDASS_EXECUTABLE` | Path to the executable, or `haidass-embed` on PATH (`haidass-embed.exe` on Windows) |
+| `QUOTEMEM_HAIDASS_MODEL_DIR` | Directory with `tokenizer.json` and the official Safetensors files for BF16 |
+| `QUOTEMEM_HAIDASS_PRECISION` | `bf16` (default) or `int8` |
+| `QUOTEMEM_HAIDASS_INT8_FILE` | Converted `.himg` checkpoint required for INT8 |
+
+Use `quotemem check` with the same environment to probe both routes. The local
+engine uses the store's 1024 or 2048 dimensions and runs one process per batch.
+QuoteMem binds the store to the model and precision. Use a separate data
+directory when switching between BF16 and INT8 or from another embedding model.
+Engine binaries and model weights are installed separately from QuoteMem.
 
 Thinking (`QUOTEMEM_CHAT_REASONING`):
 

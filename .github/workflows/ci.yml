@@ -80,7 +80,9 @@ jobs:
         run: uv run --no-sync python -m quotemem.bench.cli --help
 
       - name: Server smoke (stub provider, no network)
-        run: uv run --no-sync python .github/ci/server_smoke.py
+        run: |
+          uv run --no-sync python -m unittest discover -s .github/ci
+          uv run --no-sync python .github/ci/server_smoke.py
 
       # Build from this checkout, list what the sdist ships, and check that every file
       # in it is a tracked file of the repository, byte for byte.

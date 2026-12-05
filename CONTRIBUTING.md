@@ -22,6 +22,7 @@ CI runs these checks on every pull request. Run them before you open one.
 uv run --no-sync ruff check src .github/ci .github/release
 uv run --no-sync pyright
 uv run --no-sync python -m unittest discover -s .github/release
+uv run --no-sync python -m unittest discover -s .github/ci
 uv run --no-sync python .github/ci/server_smoke.py
 
 # Agent plugins: tests, then pack and install the npm package
