@@ -55,6 +55,7 @@ from quotemem.agent.settings import (
     AGENT_JOB_ID,
     LOOPBACK_HOSTS,
     ROUTED_ENVIRONMENT,
+    EmbeddingEndpoint,
     bind_store,
     describe_binding,
     inspect_store,
@@ -84,6 +85,12 @@ DEFAULT_REQUEST_TIMEOUT = 600.0
 MAX_PROBE_BACKOFF_SECONDS = 60.0
 STORE_IN_USE = ("Another QuoteMem process is using this data directory; stop it, or give "
                 "this service another --data-dir")
+
+
+def _embedding_status(endpoint: EmbeddingEndpoint) -> dict[str, object]:
+    if endpoint.haidass is not None:
+        return {"backend": "haidass", "model": endpoint.model}
+    return {"base_url": endpoint.base_url, "model": endpoint.model}
 
 
 @dataclass(frozen=True)
@@ -199,12 +206,13 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
         health=routes.health,
         endpoints={
             "chat": {"base_url": chat.base_url, "model": chat.model,
+                     **({"backend": "host"} if chat.hosted else {}),
                      "structured_output": chat.structured_output,
                      "reasoning": chat.reasoning,
                      **({"reasoning_room": chat.reasoning_room,
                          "reasoning_wait": chat.reasoning_wait}
                         if chat.reasoning == "high" else {})},
-            "embedding": {"base_url": embedding.base_url, "model": embedding.model,
+            "embedding": {**_embedding_status(embedding),
                           "send_dimensions": embedding.send_dimensions},
         },
         controls={"scrub_pii": scrub, "auto_repair": policy,
@@ -261,9 +269,9 @@ def check(
         "controls": {"scrub_pii": routes.scrub, "auto_repair": policy,
                      "spend": limits.describe() if limits.capped else None},
         "providers": {
-            "chat": {"base_url": chat.base_url, "model": chat.model, **providers["chat"]},
-            "embedding": {"base_url": embedding.base_url, "model": embedding.model,
-                          **providers["embedding"]},
+            "chat": {"base_url": chat.base_url, "model": chat.model,
+                     **({"backend": "host"} if chat.hosted else {}), **providers["chat"]},
+            "embedding": {**_embedding_status(embedding), **providers["embedding"]},
         },
     }
 

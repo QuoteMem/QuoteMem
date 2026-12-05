@@ -2,6 +2,12 @@
 
 All notable changes to QuoteMem are listed here. Dates are UTC.
 
+## Unreleased
+
+- A desktop host can supply a loopback chat endpoint, model alias and scoped
+  token at launch. QuoteMem can use a local Haidass Rust executable with
+  Qwen3-Embedding-4B weights for embeddings.
+
 ## 0.3.5 - 2026-12-01
 
 - **QuoteMem moved to github.com/QuoteMem/QuoteMem.** The old address
