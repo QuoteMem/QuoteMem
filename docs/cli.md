@@ -7,9 +7,11 @@ memories with the `quotemem_memories` tool. In a terminal,
 `quotemem memories` (or `npx quotemem memories`) prints each memory's status,
 statement, dates and quotes; `--json` prints the same list as JSON, and
 `--status current|past|possibly_outdated|all` and `--user` choose what to list.
-`npx quotemem memories` lists the plugins' user (`QUOTEMEM_USER_ID`, else your
-OS user name) unless `--user` is given; the service's own command needs
-`--user` for that user.
+`--user` selects an explicit user in either command. Without it, the Python
+CLI uses `QUOTEMEM_USER_ID` from its environment, then your OS user name.
+The npm wrapper can also read `QUOTEMEM_USER_ID` from the plugins' settings
+file (`~/.quotemem/env` by default). If that file sets a different user than
+your shell would select, pass the same `--user` to either command.
 `quotemem memories --html memories.html` writes one local, read-only page
 with a search box: it holds no token, loads nothing from the network and only
 you can read it. These only read the memory, from the running service or,
