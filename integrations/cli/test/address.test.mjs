@@ -3,6 +3,7 @@
 // releases, which names the service on this computer and is kept as written.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -66,6 +67,9 @@ test('doctor: a QUOTEMEM_URL on the earlier default address is noted; the defaul
   assert.deepEqual(await addressLines(nine, resolveSettings({}, nine, {}), auto, { probe: never }), []);
   const plain = resolveSettings({}, box.env, {});
   assert.deepEqual(await addressLines(box.env, plain, auto, { probe: never }), []);
+  // On Windows a recorded address counts only when its listener proves the record's nonce
+  // (autostart.mjs recordProof): the next test checks that, and these lines are checked on POSIX.
+  if (process.platform === 'win32') return;
   const file = path.join(box.dataDir, 'service.json');
   fs.writeFileSync(file, JSON.stringify({ url: 'http://127.0.0.1:8765', pid: process.pid }), { mode: 0o600 });
   const recorded = resolveSettings({}, box.env, {});
@@ -81,6 +85,57 @@ test('doctor: a QUOTEMEM_URL on the earlier default address is noted; the defaul
   fs.writeFileSync(file, JSON.stringify({ url: 'http://127.0.0.1:9000', pid: process.pid }), { mode: 0o600 });
   const other = await addressLines(box.env, resolveSettings({}, box.env, {}), auto, { probe: never });
   assert.match(texts(other).join('\n'), /^note the service of this data folder runs at http:\/\/127\.0\.0\.1:9000 .*the plugins use it only with QUOTEMEM_URL=http:\/\/127\.0\.0\.1:9000/m);
+});
+
+// A listener that answers the address proof for one nonce, as the service does at
+// /agent/listener; it prints its port. It runs in its own process, because the
+// settings lookup waits for the proof synchronously.
+const PROVING = `
+const { createHmac } = require('node:crypto');
+const http = require('node:http');
+const nonce = process.argv[1];
+const server = http.createServer((request, response) => {
+  const challenge = request.headers['x-quotemem-challenge'];
+  if (request.url !== '/agent/listener' || typeof challenge !== 'string') {
+    response.writeHead(404);
+    response.end();
+    return;
+  }
+  const proof = createHmac('sha256', nonce).update('quotemem-address-proof\\0' + challenge).digest('hex');
+  response.writeHead(200, { 'x-quotemem-address-proof': proof });
+  response.end();
+});
+server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+`;
+
+function firstLine(stream) {
+  return new Promise((resolve, reject) => {
+    let text = '';
+    stream.setEncoding('utf8');
+    stream.on('data', (chunk) => {
+      text += chunk;
+      if (text.includes('\n')) resolve(text.split('\n')[0].trim());
+    });
+    stream.on('end', () => reject(new Error(`no line: ${text}`)));
+  });
+}
+
+test('a recorded address counts when its listener proves the record\'s nonce on Windows, and by its process on POSIX', async () => {
+  const box = home();
+  const nonce = randomBytes(16).toString('hex');
+  const listener = spawn(process.execPath, ['-e', PROVING, nonce], { stdio: ['ignore', 'pipe', 'inherit'] });
+  try {
+    const url = `http://127.0.0.1:${Number(await firstLine(listener.stdout))}`;
+    const file = path.join(box.dataDir, 'service.json');
+    fs.writeFileSync(file, JSON.stringify({ url, pid: process.pid, nonce }), { mode: 0o600 });
+    assert.deepEqual(auto.recordedAddress(box.env), { url, pid: process.pid, release: null, file });
+    fs.writeFileSync(file, JSON.stringify({ url, pid: process.pid, nonce: 'f'.repeat(32) }), { mode: 0o600 });
+    const other = auto.recordedAddress(box.env);
+    if (process.platform === 'win32') assert.equal(other, null, 'a nonce the listener does not hold');
+    else assert.equal(other?.url, url, 'POSIX reads the process, not the listener');
+  } finally {
+    listener.kill();
+  }
 });
 
 test('doctor: a service the plugins of an earlier release started on 8765, and a program on 8765, are named', async () => {
