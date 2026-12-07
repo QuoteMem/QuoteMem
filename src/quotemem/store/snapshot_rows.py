@@ -34,6 +34,7 @@ from quotemem.core.recall_snapshot import (
 )
 from quotemem.store.domain import DOMAIN_ADAPTERS
 from quotemem.store.indexed import MAX_PAGE_SIZE, RevisionLinks
+from quotemem.store.withheld_bytes import restored_row
 
 if TYPE_CHECKING:
     from quotemem.store.writer import CommittedRows, Writer
@@ -231,7 +232,8 @@ def commit_delta(writer: Writer, root: RecallSnapshot, commit: CommittedRows) ->
         if (stored is not None) if deleted else (stored != row):
             raise QuoteMemError("parity_mismatch", "Committed rows differ from storage")
         if kind == "evidence":
-            sources.append(SourceDeletion(identity) if deleted else SourceRowV2.from_evidence(row))
+            sources.append(SourceDeletion(identity) if deleted else SourceRowV2.from_evidence(
+                restored_row(writer.withheld_seal(), row)))
         elif kind == "item":
             memory_ids.add(identity)
         elif kind == "revision":

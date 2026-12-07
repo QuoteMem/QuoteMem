@@ -85,7 +85,7 @@ class ProviderCallCensus:
         """Observe client entry without retaining a URL, headers, body or credential.
 
         A runtime structured inference send also names its role as ``purpose``
-        (``extraction``, ``judge`` or ``labels``); no other send carries the tag.
+        (``extraction``, ``judge``, ``labels`` or ``names``); no other send carries the tag.
         """
         current = _CALL.get()
         purpose = current_inference_purpose()

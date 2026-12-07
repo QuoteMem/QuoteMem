@@ -21,8 +21,10 @@ disagrees with their authorities:
   revision it wrote;
 - an entity keeps its identity, and an erased one is terminal;
 - an ``entity_name`` row is one annotation of an active memory's head;
-- Evidence keeps its bytes and bindings, and its withheld spans only grow
-  while it is active;
+- Evidence keeps its bindings and vector, its withheld spans only grow while
+  it is active, and its text changes only by filling every withheld byte while
+  the sealed bytes keep the original text;
+- a tombstone's sealed statement opens to the statement its digest names;
 - a deletion leaves every surviving head with its about links and, while the
   memory is active, its names.
 
@@ -36,8 +38,10 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
-from quotemem.core.entities import USER
+from quotemem.core.entities import USER, is_sealed_statement
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.scrub import scrub_text
+from quotemem.core.statement import canonical_statement, statement_digest
 
 RowLookup = Callable[[str, str], Mapping[str, Any] | None]
 """Return the row of a kind and identity, or None when it does not exist."""
@@ -54,7 +58,6 @@ _CANDIDATE_IDENTITY: Final = (
     "proposal_ref", "statement_digest", "created_commit_seq", "created_at",
 )
 _ENTITY_IDENTITY: Final = ("scope_kind", "scope_id", "mint_key", "created_by_run_id", "created_at")
-_EVIDENCE_BYTES: Final = ("text", "content_hash", "embedding")
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +99,7 @@ def check_row(
     stored: RowLookup,
     batch: Mapping[tuple[str, str], Mapping[str, Any]],
     space: Callable[[], VectorSpace],
+    rekeyed: bool = False,
 ) -> None:
     """Prove one NL row of a write batch against the rows it depends on.
 
@@ -124,7 +128,7 @@ def check_row(
     elif kind == "link":
         _check_link(row, batch=batch)
     elif kind == "candidate":
-        _check_candidate(row, latest=latest, stored=stored)
+        _check_candidate(row, latest=latest, stored=stored, rekeyed=rekeyed)
     elif kind == "entity":
         _check_entity(row, stored=stored)
     elif kind == "entity_name":
@@ -188,21 +192,30 @@ def check_deletion(kind: str, row: Mapping[str, Any], *, latest: RowLookup) -> N
             raise QuoteMemError("parity_mismatch", "A surviving active head keeps its names")
 
 
-def check_evidence_change(old: Mapping[str, Any], row: Mapping[str, Any]) -> None:
+def check_evidence_change(
+    old: Mapping[str, Any], row: Mapping[str, Any], *,
+    original: Callable[[Mapping[str, Any]], str],
+) -> None:
     """Prove a changed Evidence row against its stored row.
 
     Erasure keeps today's placeholders and clears bindings and spans; every
     other change keeps the bindings set at reception, and while the part is
-    active it keeps its bytes and only adds withheld ranges, each stored range
-    staying inside a new one.
+    active it keeps its vector and only adds withheld ranges, each stored range
+    staying inside a new one. Its text stays, or it changes to exactly the
+    received text with every withheld byte filled (``core.scrub.scrub_text``);
+    either way the text with the sealed bytes put back (``original``) stays the
+    received text.
 
     Args:
         old (Mapping[str, Any]): The stored Evidence row.
         row (Mapping[str, Any]): Its post-image in the batch.
+        original: A row's text with its sealed bytes put back
+            (``store.withheld_bytes.restore``); it raises when they fail to open.
 
     Raises:
-        QuoteMemError: ``immutable_field`` when bindings or bytes change, or
-            ``parity_mismatch`` when a withheld range is dropped.
+        QuoteMemError: ``immutable_field`` when bindings, the vector or the text
+            change otherwise, or ``parity_mismatch`` when a withheld range is
+            dropped.
     """
     if row["state"] == "erased":
         return
@@ -210,8 +223,8 @@ def check_evidence_change(old: Mapping[str, Any], row: Mapping[str, Any]) -> Non
         raise QuoteMemError("immutable_field", "Evidence bindings are fixed at reception")
     if old["state"] != "active":
         return
-    if any(row[name] != old[name] for name in _EVIDENCE_BYTES):
-        raise QuoteMemError("immutable_field", "Withholding never changes Evidence bytes")
+    if row["embedding"] != old["embedding"]:
+        raise QuoteMemError("immutable_field", "Withholding never changes an Evidence vector")
     current = [(span["byte_start"], span["byte_end"]) for span in row["withheld_spans"]]
     for span in old["withheld_spans"]:
         if not any(
@@ -219,6 +232,41 @@ def check_evidence_change(old: Mapping[str, Any], row: Mapping[str, Any]) -> Non
         ):
             raise QuoteMemError("parity_mismatch",
                                 "Withheld spans only grow while Evidence is active")
+    if row["text"] == old["text"] and row["content_hash"] == old["content_hash"] and (
+            _sealed(row) == _sealed(old)):
+        return
+    received = original(old)
+    if original(row) != received or row["text"] not in {old["text"], scrub_text(
+            received, row["byte_start"], current)}:
+        raise QuoteMemError("immutable_field",
+                            "Evidence text changes only by filling its withheld bytes")
+
+
+def check_tombstone_statement(
+    row: Mapping[str, Any], *, opened: Callable[[Mapping[str, Any]], str],
+) -> None:
+    """Prove a new tombstone's sealed statement: it opens (``opened``, which raises when it
+    fails authentication) to a canonical statement whose digest is the row's
+    ``statement_digest``. A statement that is not sealed was checked by the row's own rules.
+
+    Raises:
+        QuoteMemError: ``parity_mismatch`` when the opened statement is not canonical or has
+            another digest.
+    """
+    if not is_sealed_statement(row["statement"], row["statement_digest"]):
+        return
+    statement = opened(row)
+    try:
+        canonical = canonical_statement(statement)
+    except ValueError:
+        canonical = None
+    if canonical != statement or statement_digest(statement) != row["statement_digest"]:
+        raise QuoteMemError("parity_mismatch",
+                            "A tombstone's sealed statement differs from its digest")
+
+
+def _sealed(row: Mapping[str, Any]) -> object:
+    return [span.get("sealed") for span in row["withheld_spans"]]
 
 
 def _check_memory(row: Mapping[str, Any], *, latest: RowLookup, stored: RowLookup) -> None:
@@ -325,8 +373,20 @@ def _check_link(
         raise QuoteMemError("parity_mismatch", "A link never targets its own Item")
 
 
-def _check_candidate(row: Mapping[str, Any], *, latest: RowLookup, stored: RowLookup) -> None:
+def _check_candidate(row: Mapping[str, Any], *, latest: RowLookup, stored: RowLookup,
+                     rekeyed: bool = False) -> None:
+    """A settled candidate never changes, except once: the records scrub stores its statement
+    digest keyed with the store's key, in the transaction that writes the position's
+    accounting (``rekeyed``, which the Writer proves: ``Writer._rekeyed_candidates``); every
+    other field stays."""
     old = stored("candidate", row["object_id"])
+    if old is not None and rekeyed:
+        if {**row, "statement_digest": old["statement_digest"]} != dict(old) or (
+            old["status"] == "pending"
+        ):
+            raise QuoteMemError("immutable_field",
+                                "A keyed candidate changes only its statement digest")
+        return
     if old is not None:
         if old["status"] != "pending":
             raise QuoteMemError("immutable_field", "A settled candidate never changes")

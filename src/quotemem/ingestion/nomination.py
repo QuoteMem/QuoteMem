@@ -90,6 +90,7 @@ from quotemem.core.entities import (
     PositionKey,
     QuoteSpanV1,
     ReasonCode,
+    UnresolvedChoiceV1,
     UserChoiceV1,
 )
 from quotemem.core.errors import QuoteMemError
@@ -166,6 +167,13 @@ from quotemem.core.statement import (
     token_seq,
 )
 from quotemem.core.vector_score import UnitRows, UnitVector, cosine, unit_vector
+from quotemem.core.written_names import (
+    as_written_key,
+    checked_name,
+    first_writing,
+    kept_as_written,
+    written_name,
+)
 from quotemem.ingestion.relearn import asserts
 from quotemem.store.metadata import StrictModel
 
@@ -555,6 +563,8 @@ class MemberSlotV1:
         descriptor (str | None): The declared descriptor of a new entity.
         entity_type (str | None): The declared type of a new entity.
         mention (str | None): The text an unresolved referent was written as.
+        written_key (str | None): The key a referent kept as written is minted under
+            (`as_written_slot`); None for any other slot.
     """
 
     slot: int
@@ -566,6 +576,7 @@ class MemberSlotV1:
     descriptor: str | None = None
     entity_type: str | None = None
     mention: str | None = None
+    written_key: str | None = None
 
     def __post_init__(self) -> None:
         """Check that the binding and the identities agree."""
@@ -854,6 +865,7 @@ class MemberV1:
 
 def resolve_slots(
     view: AddReadView, position_key: PositionKey, choices: Sequence[EntityChoiceV1],
+    spellings: Mapping[int, frozenset[str]] | None = None,
 ) -> tuple[MemberSlotV1, ...]:
     """Resolve a position's admitted anchors at a pin.
 
@@ -864,13 +876,18 @@ def resolve_slots(
     mints it, then as that existing entity. An unresolved referent, and any
     anchor whose entity is no longer active, is ``open``: so is a declaration
     whose minted entity was erased (``AddReadView.spent``), which is never
-    minted again.
+    minted again. A referent kept as written (``as_written``) is ``nominated`` like a
+    declaration, under its own ``as_written_key`` (`as_written_slot`): its fact is stored on
+    an entity of its own, never on a stored one with a similar name.
 
     Args:
         view (AddReadView): The round's pin.
         position_key (PositionKey): The position; its owner and unit key the
             position's new declarations.
         choices (Sequence[EntityChoiceV1]): The admitted anchors, primary first.
+        spellings (Mapping[int, frozenset[str]] | None): The spellings each position of
+            the unit writes (``written_names.position_spellings``), which a referent kept as
+            written reads its key's first position from; None reads its own position.
 
     Returns:
         tuple[MemberSlotV1, ...]: One slot per choice, numbered from 0.
@@ -907,10 +924,65 @@ def resolve_slots(
                     None if minted is not None else key, name=choice.name,
                     descriptor=choice.descriptor, entity_type=choice.entity_type,
                 )
+        elif kept_as_written(choice):
+            slot = as_written_slot(view, position_key, number, choice, spellings)
         else:
             slot = MemberSlotV1(number, "open", mention=choice.mention)
         slots.append(slot)
     return tuple(slots)
+
+
+def as_written_slot(view: AddReadView, position_key: PositionKey, number: int,
+                    choice: UnresolvedChoiceV1,
+                    spellings: Mapping[int, frozenset[str]] | None = None) -> MemberSlotV1:
+    """The slot of a referent kept as written: ``nominated`` under its key (``as_written_key``
+    of the position's unit, the stored entities it is held apart from, its candidates, and the
+    first position of the unit that writes its name, read from ``spellings``,
+    ``written_names.first_writing``) until a commit mints it, then as that entity, which every
+    fact of the unit held apart from the same stored ones under that name shares; ``open`` once
+    an erasure ended it. Its type is the one type its candidates share ("pet" for "Maxx" beside
+    the cat Max), else ``entity``; it has no name, so no name row makes later mentions bind to
+    it, and its mention is its description. It records its key (``written_key``)."""
+    owner_run_id, unit_no, position = position_key
+    key = as_written_key(owner_run_id, unit_no, (
+        candidate for candidate in choice.candidates if isinstance(candidate, str)),
+        first_writing(spellings or {}, written_name(choice.mention), position))
+    minted = view.minted(key)
+    if minted is None and view.spent(key):
+        return MemberSlotV1(number, "open", mention=choice.mention)
+    types = {record.entity_type for candidate in choice.candidates
+             if isinstance(candidate, str) and (record := view.entity(candidate)) is not None
+             and record.entity_type != "user"}
+    return MemberSlotV1(
+        number, "nominated", minted.entity_id if minted is not None else None,
+        None if minted is not None else key, descriptor=choice.mention,
+        entity_type=types.pop() if len(types) == 1 else "entity", mention=choice.mention,
+        written_key=key,
+    )
+
+
+def is_as_written(slot: MemberSlotV1, entity: EntityRecord | None) -> bool:
+    """Whether a member slot is a referent kept as written (`as_written_slot`): a
+    ``nominated`` slot that keeps the mention it was written as, nominated under the key it
+    records as its own (``written_key``), its own ``mint_key`` until a commit mints it, then
+    its entity's (``entity``, the slot's entity at the pin). A slot a round-2 pick nominates to
+    another entity is none, whatever it keeps."""
+    if slot.binding != "nominated" or slot.mention is None or slot.written_key is None:
+        return False
+    key = slot.mint_key if slot.mint_key is not None else (
+        None if entity is None else entity.mint_key)
+    return key == slot.written_key
+
+
+def renamed_or_unnamed(naming: Iterable[MemberNamingV1], entity: EntityRecord) -> bool:
+    """Whether a member gives its primary slot's stored ``entity`` no name, or gives it as its
+    name a near spelling of its readable names (``written_names.checked_name``), which an
+    ``agent`` Add keeps only on a rename both votes of the name check certified: such a member
+    may be stored as written when review is unsure whom it means."""
+    named = [found for found in naming if found.slot == 0]
+    readable = [row.name for row in entity.names if row.name_kind in ("name", "alias")]
+    return not named or any(found.name_kind == "name" and checked_name(found.name, readable)
+                            for found in named)
 
 
 def round_members(members: Iterable[MemberV1]) -> tuple[MemberV1, ...]:
@@ -2126,6 +2198,10 @@ class _NominationPass:
             nominee = EntityCandidateV1("nominated", entity, None if entity is not None
                                         else slot.mint_key, None)
             chosen[nominee.key] = nominee
+        if is_as_written(slot, entity):
+            # A referent kept as written is offered no stored entity: the judge confirms it
+            # or finds it ambiguous, and either way the fact keeps its own entity.
+            return tuple(chosen.values())
         limit = len(chosen) + policy.entity_candidates
 
         def room(key: str) -> bool:
@@ -2178,6 +2254,8 @@ class _NominationPass:
         by a positive name BM25, or a text names it as a speaker. An open slot
         has no type, so every live entity could fit it.
         """
+        if is_as_written(slot, entity):
+            return True
         issued = {candidate.key for candidate in candidates if candidate.entity is not None}
         wanted = entity.entity_type if entity is not None else slot.entity_type
         return all(

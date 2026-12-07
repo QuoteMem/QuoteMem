@@ -749,6 +749,7 @@ class WriterOwnerSessions:
         index = TombstoneIndex.load(
             writer.indexed_reader(), scope,
             sequence=partial(writer.get_counter, f"tombstone_seq:{scope.scope_id}"), check=check,
+            seal=writer.withheld_seal(),
         )
         try:
             yield index

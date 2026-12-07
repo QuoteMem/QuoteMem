@@ -100,6 +100,13 @@ from quotemem.core.statement import (
     statement_digest,
     token_seq,
 )
+from quotemem.core.written_names import (
+    fold,
+    kept_as_written,
+    latin_words,
+    near_either,
+    written_name,
+)
 from quotemem.ingestion.extraction_admission import AdmittedFact, SpanKey, span_key
 from quotemem.ingestion.relearn import asserts
 
@@ -259,7 +266,8 @@ def settle(units: Sequence[UnitFacts], view: AddReadView, *, owner_run_id: str,
         owner_run_id (str): The Add owner run.
         relearn (bool): The owner's policy learns again what the user states after a
             forget; the same ``agent`` policy settles a position without
-            a forgotten name first (`_without_forgotten_names`).
+            a forgotten name first (`_without_forgotten_names`), and refuses a fact kept
+            as written under a spelling of a forgotten name (`_written_near_forgotten`).
 
     Returns:
         Settlement: The settled positions, the spans to withhold, the joined
@@ -273,7 +281,18 @@ def settle(units: Sequence[UnitFacts], view: AddReadView, *, owner_run_id: str,
     refused: dict[PositionKey, str] = {}
     cut: dict[PositionKey, tuple[QuoteSpanV1, ...]] = {}
     if relearn:
+        # A fact kept as written under a forgotten name is refused as told, before any cut
+        # around the name changes its statement or its referent's mention.
+        written = _written_near_forgotten(units, view, owner_run_id)
+        told = {(owner_run_id, unit.unit_no, fact.position): fact
+                for unit in units for fact in unit.facts}
         units, changed, refused, cut = _without_forgotten_names(units, view, owner_run_id)
+        units = [UnitFacts(unit.unit_no, tuple(
+            told[key] if (key := (owner_run_id, unit.unit_no, fact.position)) in written
+            else fact for fact in unit.facts)) for unit in units]
+        changed = {key: fact for key, fact in changed.items() if key not in written}
+        cut = {key: spans for key, spans in cut.items() if key not in written}
+        refused = {**refused, **written}
     positions = sorted((
         _Position((owner_run_id, unit.unit_no, fact.position), unit.unit_no, fact,
                   _sigma(fact, view))
@@ -428,6 +447,7 @@ def settle(units: Sequence[UnitFacts], view: AddReadView, *, owner_run_id: str,
         unresolved=tuple(
             position.key for position in positions
             if position.key not in settled and position.fact.anchors[0].kind == "unresolved"
+            and not kept_as_written(position.fact.anchors[0])
         ),
         primaries=primaries,
         lifecycles=lifecycles,
@@ -527,6 +547,37 @@ def _without_forgotten_names(
         return tuple(span for span in found if span.evidence_id in quoted[key])
 
     return settled, changed, refused, {key: bounded(key, spans) for key, spans in cut.items()}
+
+
+def _written_near_forgotten(
+    units: Sequence[UnitFacts], view: AddReadView, owner_run_id: str,
+) -> dict[PositionKey, str]:
+    """The positions with an anchor kept as written (``as_written``) whose written name is, or
+    is a near spelling of, a name a forget took (`forgotten_names`), each with that name's
+    tombstone.
+
+    Settlement refuses them ``denied_by_forget``: a fact kept as written is stored on an entity
+    of its own, which no name rule ties to the one that bore the name, so "Bela had the baby."
+    after a forget took the name Bella would show the name again under another spelling."""
+    names = forgotten_names(
+        ((record.object_id, record.entity_id, record.about_entity_ids, record.statement)
+         for record in view.tombstones()),
+        lambda name: (entity.entity_id for entity in view.entities_by_name(name_norm(name))))
+    found: dict[PositionKey, str] = {}
+    for unit in units if names else ():
+        for fact in unit.facts:
+            for choice in fact.anchors:
+                written = written_name(choice.mention) if isinstance(
+                    choice, UnresolvedChoiceV1) and kept_as_written(choice) else None
+                if written is None:
+                    continue
+                tombstone = next((name.tombstone_id for name in names if any(
+                    fold(word) == fold(written) or near_either(written, word)
+                    for word in latin_words(name.name))), None)
+                if tombstone is not None:
+                    found[(owner_run_id, unit.unit_no, fact.position)] = tombstone
+                    break
+    return found
 
 
 def name_placeholders(

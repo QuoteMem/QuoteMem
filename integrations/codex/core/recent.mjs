@@ -59,7 +59,7 @@ import { sentences } from './gate.mjs';
 import { pinnedUrl } from './listener.mjs';
 import { readJson, writeFileAtomic } from './lock.mjs';
 import { homeDir } from './proc.mjs';
-import { redactText } from './redact.mjs';
+import { keepsSecrets, redactFor } from './secrets.mjs';
 
 /** How long ago a message may have been said to be given. */
 export const RECENT_MAX_AGE_MS = 30 * 60_000;
@@ -514,8 +514,8 @@ function clip(text) {
 
 // What a message gives: what it states, redacted as what is sent (redact.mjs),
 // cut to RECENT_CHARS; '' for a message that is a secret or states nothing.
-function givenText(message) {
-  const redacted = redactText(message.text);
+function givenText(message, settings) {
+  const redacted = redactFor(settings, message.text);
   return redacted.secretOnly ? '' : clip(stated(redacted.text));
 }
 
@@ -577,14 +577,16 @@ function readMessages({ settings, env = process.env, session = null, asked = '',
     for (const dir of folders) forgot = Math.max(forgot, forgetsIn(dir, owners));
     if (forgot > clock - FORGOTTEN_KEEP_MS) return [];
     const blocked = new Set();
+    const kept = keepsSecrets(settings);
     for (const m of messages) {
       if (late()) return [];
       if (m.secret) {
-        blocked.add(m.chat);
+        // A service that keeps secrets gives them back anyway: nothing to hold.
+        if (!kept) blocked.add(m.chat);
         continue;
       }
       if (mayAskToForget(m.text)) return [];
-      if (m.fresh && namesSecret(m.text)) blocked.add(m.chat);
+      if (!kept && m.fresh && namesSecret(m.text)) blocked.add(m.chat);
     }
     const ready = messages
       .filter((m) => m.own && m.mine && m.fresh && !m.secret && Number.isFinite(m.time)
@@ -596,7 +598,7 @@ function readMessages({ settings, env = process.env, session = null, asked = '',
     const seen = new Set();
     for (const m of ready) {
       if (late()) return [];
-      const text = givenText(m);
+      const text = givenText(m, settings);
       const same = text.replace(/\s+/g, ' ');
       if (!same || seen.has(same)) continue;
       seen.add(same);

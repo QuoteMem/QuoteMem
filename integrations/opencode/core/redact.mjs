@@ -92,3 +92,90 @@ export function redactText(input) {
   const secretOnly = kinds.has('private_key') || (kinds.size > 0 && [...rest].length < 8);
   return { text, secretOnly, kinds: [...kinds] };
 }
+
+// The tokens of a text that may be a secret value, as the service finds them
+// (quotemem.agent.secrets.candidate_tokens; a shared fixture checks both): a
+// maximal run of characters other than whitespace, quotes and listed
+// delimiters (brackets among them), or a whole word (WORD: brackets inside);
+// within either each segment without Han, Kana or Hangul; and the part after
+// its last `=` or `:` when 4 or more characters long.
+const RUN = /[^\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"'\uff0c\u3002,;\uff1b\uff1a\u3001\uff08\uff09\u300c\u300d()[\]{}<>\x00\x85\x1c-\x1f]+/gu;
+const WORD = /[^\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"'\uff0c\u3002,;\uff1b\x00\x85\x1c-\x1f]+/gu;
+const HAN_FREE = /[^\u2e80-\u2fdf\u3005\u3007\u3021-\u3029\u3038-\u303b\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\u{20000}-\u{3134f}]+/gu;
+const EDGES = new Set([...'"\'\u201c\u201d\u2018\u2019\u00ab\u00bb()[]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~']);
+const TRAILING = new Set([...'.,;:!?\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u3001\u2026']);
+
+/**
+ * The [start, end) spans of the candidate value tokens of `text`, sorted.
+ * @param {string} text
+ * @returns {Array<[number, number]>}
+ */
+export function candidateTokens(text) {
+  const found = new Map();
+  const add = (start, end) => found.set(`${start}:${end}`, [start, end]);
+  const source = String(text ?? '');
+  for (const run of [...source.matchAll(RUN), ...source.matchAll(WORD)]) {
+    const piece = run[0];
+    add(run.index, run.index + piece.length);
+    for (const segment of piece.matchAll(HAN_FREE)) add(run.index + segment.index, run.index + segment.index + segment[0].length);
+    const cut = Math.max(piece.lastIndexOf('='), piece.lastIndexOf(':'));
+    if (cut >= 0 && [...piece.slice(cut + 1)].length >= 4) add(run.index + cut + 1, run.index + piece.length);
+  }
+  return [...found.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+}
+
+// Where matchTokens cuts a token: a URL's path, query and fragment marks, a
+// backslash (an escape) and a Markdown link's `](`; it takes up to JOINED
+// adjacent pieces together, in tokens up to CUT_UP_TO code points long.
+const SPLIT = /\]\(|[&?\/=\\#]/g;
+const JOINED = 4;
+const CUT_UP_TO = 2048;
+const MIN_VALUE_CHARS = 4;
+
+/**
+ * The [start, end) spans of the tokens of `text` a known value is looked for in
+ * (quotemem.agent.secrets.match_tokens; the shared fixture checks both): each
+ * candidate token, and within it the pieces between the SPLIT marks, alone or
+ * with adjacent ones (`user/hunter22/x`, `?pass=hunter22&user=sam`), each at
+ * least MIN_VALUE_CHARS code points long.
+ * @param {string} text
+ * @returns {Array<[number, number]>}
+ */
+export function matchTokens(text) {
+  const source = String(text ?? '');
+  const tokens = candidateTokens(source);
+  const found = new Map(tokens.map(([start, end]) => [`${start}:${end}`, [start, end]]));
+  for (const [start, end] of tokens) {
+    const piece = source.slice(start, end);
+    if ([...piece].length > CUT_UP_TO) continue;
+    const marks = [...piece.matchAll(SPLIT)];
+    if (!marks.length) continue;
+    const lows = [0, ...marks.map((mark) => mark.index + mark[0].length)];
+    const highs = [...marks.map((mark) => mark.index), piece.length];
+    lows.forEach((low, first) => {
+      for (const high of highs.slice(first, first + JOINED)) {
+        const [a, b] = [start + low, start + high];
+        if ([...source.slice(a, b)].length >= MIN_VALUE_CHARS) found.set(`${a}:${b}`, [a, b]);
+      }
+    });
+  }
+  return [...found.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+}
+
+/**
+ * A value's comparable form: composed, outer quotes, brackets and Markdown
+ * marks (` * _ ~) and trailing sentence punctuation removed ("hunter22.",
+ * "hunter22," and "**hunter22**" are one value).
+ * @param {string} text
+ * @returns {string}
+ */
+export function normalizeValue(text) {
+  let chars = [...String(text ?? '').normalize('NFC').trim()];
+  let previous = -1;
+  while (chars.length !== previous) {
+    previous = chars.length;
+    while (chars.length && EDGES.has(chars[0])) chars.shift();
+    while (chars.length && (EDGES.has(chars[chars.length - 1]) || TRAILING.has(chars[chars.length - 1]))) chars.pop();
+  }
+  return chars.join('');
+}

@@ -40,4 +40,4 @@ saved in the background; you never need to save it yourself.
   not be searched this turn; do not take that for "nothing is remembered".
 - When the user asks to see or list what you remember about them, call
   `quotemem_memories` and show the statements with their quotes in plain words.
-- Never show tokens, tool names or memory ids to the user.
+- Never show the forget token, tool names or memory ids to the user.

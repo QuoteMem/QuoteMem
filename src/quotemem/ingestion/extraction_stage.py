@@ -106,7 +106,7 @@ from quotemem.core.extraction_records import (
     WholeOutputFault,
 )
 from quotemem.core.extraction_supplement import IMPLIED_HEALTH_RULES
-from quotemem.core.identity import ArtifactId, integrity_digest
+from quotemem.core.identity import ArtifactId, ContentBindingDigest, integrity_digest
 from quotemem.core.inference import InferenceBindingV1, StoredInferenceOutput
 from quotemem.core.proposal import (
     CutSpanV1,
@@ -120,6 +120,7 @@ from quotemem.core.provider_budget import ProviderCallBudgetV2, SendsSpent, Unit
 from quotemem.core.quote_location import LocatedQuote, locate_quote
 from quotemem.core.semantic import SecurityLevel
 from quotemem.core.statement import MAX_UNIT_NO, token_seq
+from quotemem.core.written_names import kept_as_written, position_spellings
 from quotemem.ingestion.admission_measurement import observe_admission, observe_refusal
 from quotemem.ingestion.context import (
     ExtractionContext,
@@ -495,6 +496,7 @@ def extract_unit(
     authorize: Callable[[], None],
     accounting: UnitCallAccounting,
     replies: ReplyStore,
+    bind: Callable[[str, object], ContentBindingDigest] | None = None,
 ) -> UnitExtraction | None:
     """Make or replay a unit's extraction call, and its one fresh call when its reply needs it.
 
@@ -517,6 +519,8 @@ def extract_unit(
             privacy validity around every send (`extract`).
         accounting (UnitCallAccounting): The owner's per-unit call accounting.
         replies (ReplyStore): The owner's create-once reply storage.
+        bind (Callable[[str, object], ContentBindingDigest] | None): The workspace's keyed
+            content binding, for the name check's request digests (`extract`).
 
     A fresh call whose sends are spent, or whose reply has a length fault
     (`LENGTH_FAULTS`), leaves the first reply standing, marked ``spent``;
@@ -543,7 +547,7 @@ def extract_unit(
         token = _UNIT_CALL.set(call)
         try:
             result = extract(context, policy, provider, authorize=authorize,
-                             allowance=accounting.allowance(unit_no, call))
+                             allowance=accounting.allowance(unit_no, call), bind=bind)
         except ExtractionRefused as refused:
             observe_refusal(refused.fault)
             # The refusal names the unit it ended, keeping its cause.
@@ -565,7 +569,7 @@ def extract_unit(
             implied_health_rule=policy.parameters.extraction_supplement in IMPLIED_HEALTH_RULES,
             self_identity=policy.parameters.self_identity is not None,
             question_support_rule=policy.parameters.quote_grounding == QUESTION_SUPPORT_RULE,
-            plain_corrections=agent_release(policy),
+            plain_corrections=agent_release(policy), names_rules=agent_release(policy),
         ))
 
     stored = {found.call: found for found in replies.stored(context)}
@@ -1048,7 +1052,7 @@ def _admit_unit(
     try:
         extraction = extract_unit(
             unit.unit_no, context, owner.policy, owner.provider, authorize=owner.authorize,
-            accounting=accounting, replies=owner.replies,
+            accounting=accounting, replies=owner.replies, bind=owner.writer.bind_content,
         )
     except SendsSpent:
         # The unit's facts are lost and its Evidence stays searchable; this is the only trace.
@@ -1633,7 +1637,8 @@ def rebased_outcome(owner: ExtractionOwner) -> ExtractionOutcome | None:
         raise QuoteMemError("binding_mismatch", "A rebased owner's position lost its proposal")
     records = {key: item for key, item in records.items() if key not in erased}
     unresolved = {key for key, (_reference, proposal) in proposals.items()
-                  if key not in records and proposal.anchors[0].kind == "unresolved"}
+                  if key not in records and proposal.anchors[0].kind == "unresolved"
+                  and not kept_as_written(proposal.anchors[0])}
     review = {key for key in proposals if key not in records and key not in unresolved}
     joined = {key for key, item in records.items()
               if item.code == "duplicate_in_add" and item.representative in review}
@@ -1711,11 +1716,16 @@ def rebased_outcome(owner: ExtractionOwner) -> ExtractionOutcome | None:
         if representative is None:
             continue
         reference, proposal = proposals[key]
+        # A referent kept as written reads its key from the spellings of its unit's positions.
+        spellings = {other[2]: position_spellings(found.statement, found.anchors)
+                     for other, (_reference, found) in proposals.items()
+                     if other[:2] == key[:2]} if any(
+                         kept_as_written(choice) for choice in proposal.anchors) else None
         duplicates.append(DuplicatePositionV1(
             position_key=key, representative=representative,
             extraction_ref=proposal.extraction_ref, proposal_ref=reference,
             statement_digest=proposal.statement_digest,
-            entity_id=resolve_slots(view, key, proposal.anchors)[0].entity_id,
+            entity_id=resolve_slots(view, key, proposal.anchors, spellings)[0].entity_id,
             evidence_ids=sorted({span.evidence_id for span in proposal.quote_spans}),
         ))
     refused, spent = _rebased_refusals(owner, stored)

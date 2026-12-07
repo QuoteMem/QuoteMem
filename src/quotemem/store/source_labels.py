@@ -31,7 +31,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from quotemem.core.add_read_view import EvidenceRecord, MessageKey, MessageRecord
 from quotemem.core.admission import CanonicalRunAdmission, admission_identity, source_labels_family
@@ -792,6 +792,9 @@ def _evidence_record(raw: Mapping[str, Any]) -> EvidenceRecord:
         entity_bindings=tuple(
             EntityBindingV1.model_validate(value) for value in raw.get("entity_bindings") or ()
         ),
+        utc_offset_minutes=cast(
+            Mapping[str, int | None], raw.get("source_descriptor") or {},
+        ).get("utc_offset_minutes"),
     )
 
 

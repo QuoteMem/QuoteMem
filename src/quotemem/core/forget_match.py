@@ -17,7 +17,12 @@ different fact than the user's words:
   user is not allergic to peanuts."). A negation elsewhere in the text ("I never drink
   coffee, only green tea.") vetoes nothing, and nor do the words asking not to keep the
   fact ("please don't remember that ...", "别记我 ...", `asked_fact`): they negate the
-  request, not the fact.
+  request, not the fact. Words bundling several facts are read so as a whole, then fact
+  by fact: a text stating one of them again is no opposite claim, even beside the opposite
+  of another ("The user drinks tea." or "I drink tea, and coffee too." of "The user drinks
+  tea and does not drink coffee."); one stating only the opposite of one of them is ("The
+  user drinks coffee."). Reading fact by fact only ever finds no opposite claim where the
+  whole words find one.
 
 The clause carrying the claim (`_claim`) is the clause of the text sharing the most terms with
 the words, at least half of theirs; in a text in another script than the words, which shares
@@ -40,7 +45,7 @@ no other fact about them, and nothing for a request about anything else.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal
@@ -242,10 +247,47 @@ def negated(text: str) -> bool:
 def opposite(words: str, text: str) -> bool:
     """Whether the clauses of the text carrying the words' claim all negate it and the
     words' fact does not, or the other way round. The words asking not to keep the fact
-    ("don't remember", "别记", `asked_fact`) are no negation of it."""
+    ("don't remember", "别记", `asked_fact`) are no negation of it.
+
+    Words bundling several facts (`clauses`) are read so as a whole, and then fact by fact
+    (`_stated`): the text is the opposite claim only when it also negates every fact of
+    theirs it states where the words do not, or the other way round; stating none of them,
+    when its clauses carrying the words' claim are the opposite of every one of them.
+    Reading fact by fact never makes a text the opposite claim. "The user drinks tea." and
+    "I drink tea, and coffee too." state the first fact of "The user drinks tea and does not
+    drink coffee." again, so neither is; "The user drinks coffee." states only the opposite
+    of its second, so it is."""
     fact = asked_fact(words)
     claim = _claim(fact, text)
-    return bool(claim) and all(negated(piece) != negated(fact) for piece in claim)
+    whole = bool(claim) and all(negated(piece) != negated(fact) for piece in claim)
+    parts = clauses(fact)
+    if not whole or len(parts) < 2:
+        return whole
+    if stated := _stated(parts, text):
+        return all(all(negated(piece) != negated(part) for piece in pieces)
+                   for part, pieces in stated)
+    return all(negated(piece) != negated(part) for piece in claim for part in parts)
+
+
+def _stated(parts: Sequence[str], text: str) -> list[tuple[str, list[str]]]:
+    """The facts of bundled words (``parts``, `clauses`) a text states, each with the
+    clauses of the text carrying it: a fact is stated when the text holds at least
+    ``CLAIM_SHARE`` of its own stems, those no other fact has (a verb two facts share places
+    neither), and a clause of the text holds that share of all its stems; the clauses
+    holding the most carry it. Stems (``support_words``) read "drinks" and "drink" alike."""
+    stems = [support_words(part) - _NOT_TERMS for part in parts]
+    pieces = [(piece, support_words(piece) - _NOT_TERMS) for piece in _pieces(text)]
+    held = frozenset[str]().union(*(words for _, words in pieces))
+    found: list[tuple[str, list[str]]] = []
+    for index, part in enumerate(parts):
+        own = stems[index].difference(*(other for at, other in enumerate(stems)
+                                        if at != index))
+        top = max(len(stems[index] & words) for _, words in pieces)
+        if (own and len(own & held) >= CLAIM_SHARE * len(own)
+                and top and top >= CLAIM_SHARE * len(stems[index])):
+            found.append((part, [piece for piece, words in pieces
+                                 if len(stems[index] & words) == top]))
+    return found
 
 
 def exclusion(words: str, text: str) -> Exclusion | None:
@@ -427,6 +469,21 @@ three words, each capitalized but a lone lowercase one ("bob"), or a Han run: "M
 grey" or "The tall man" is no name."""
 _NOT_NAMES: Final = frozenset({"the", "a", "an", "this", "that", "my", "his", "her", "their",
                                "our", "its", "someone", "somebody", "nobody"})
+_TOLD_NAME = (r"(?P<name>(?:(?:(?:Mrs|Mr|Ms|Dr|Prof)\. )?[A-Z][\w'’-]*"
+              r"(?: [A-Z][\w'’-]*){0,2}|[㐀-䶿一-鿿]{1,8})"
+              rf"(?:\s?{_FORM})?)")
+"""A name told after "is" alone: one to three capitalized words, after an optional honorific,
+or a Han run, never a lowercase word ("The user's dog is friendly.")."""
+_TOLD_TIE: Final = re.compile(rf"The user's {_DESCRIPTION}{_GLOSS} is {_TOLD_NAME}\.")
+_NOT_GIVEN: Final = frozenset({
+    "American", "British", "English", "French", "German", "Italian", "Spanish", "Portuguese",
+    "Chinese", "Japanese", "Korean", "Indian", "Mexican", "Canadian", "Australian", "Russian",
+    "Irish", "Scottish", "Welsh", "Dutch", "Swedish", "Norwegian", "Danish", "Finnish",
+    "Polish", "Greek", "Turkish", "Brazilian", "Filipino", "Vietnamese", "Thai", "African",
+    "European", "Asian", "Christian", "Muslim", "Jewish", "Buddhist", "Hindu",
+    "Protestant", "Orthodox", "Vegan", "Vegetarian"})
+"""Capitalized words a statement may say someone of the user's is that name no one ("The
+user's wife is American.")."""
 
 
 @dataclass(frozen=True)
@@ -633,8 +690,9 @@ def tied_name(statement: str) -> tuple[str, str] | None:
     something of the user's (``_NAMING_TIES``), by any description, a tie word or a role:
     ("manager", "Priya") of "Priya is the user's manager.", ("sister's husband", "Gregor") of
     "Gregor is the user's sister's husband." (a possessive chain's links outer first), a
-    gloss after it aside (``_GLOSS``: "older male cousin" of "... cousin (表哥)."); None for any
-    other statement."""
+    gloss after it aside (``_GLOSS``: "older male cousin" of "... cousin (表哥)."); None for
+    any other statement, "The user's wife is Sofia." too: a word told after "is" may be no
+    name ("The user's dog is Labrador."), so `told_tie` reads that shape apart."""
     text = statement.strip()
     for pattern in _NAMING_TIES:
         match = pattern.fullmatch(text)
@@ -650,6 +708,27 @@ def tied_name(statement: str) -> tuple[str, str] | None:
     return None
 
 
+def told_tie(statement: str) -> tuple[str, str] | None:
+    """The description and the name of a statement saying who someone of the user's is by a
+    name alone: ("wife", "Sofia") of "The user's wife is Sofia.", ("brother's girlfriend",
+    "Chloe") of "The user's brother's girlfriend is Chloe.". Only a description naming a
+    person or an animal by a tie (`chain_ties`: never "favorite band") and a capitalized
+    name or a Han run (``_TOLD_NAME``) count, never a tie word, a role or a word such as
+    "American" (``_NOT_GIVEN``); None for any other statement. The word may still be no
+    name ("The user's dog is Labrador."), so only a rewording's tie (`forget_reword`) and
+    a confirmation's check of what a forget left (``service/forget_statement``) read this
+    shape, never what a forget takes or what an Add keeps (`tied_name`)."""
+    match = _TOLD_TIE.fullmatch(statement.strip())
+    if match is None:
+        return None
+    description, name = match["description"], match["name"].strip()
+    first = name.split()[0]
+    if (not chain_ties(description) or first.casefold() in _NOT_NAMES or first in _NOT_GIVEN
+            or name in TIES or name in _ZH_ROLES):
+        return None
+    return description, name
+
+
 def naming_tie(statement: str) -> tuple[frozenset[str], str] | None:
     """The ties and the name of a statement that only ties a name to a person or animal of
     the user's (``_NAMING_TIES``): "The user's younger brother is named 李伟." gives
@@ -662,3 +741,47 @@ def naming_tie(statement: str) -> tuple[frozenset[str], str] | None:
         return None
     ties_ = chain_ties(parts[0])
     return (ties_, parts[1]) if ties_ else None
+
+
+_NOT_TIE_WORDS = r"(?:is|was|called|named|and|or|with|to|told|tell|met|saw|asked|about|of)\b"
+_QUOTED_TIE: Final = re.compile(
+    rf"\b(?:(?i:my|our)|(?i:the user)['\u2019]s)\s+"
+    rf"(?P<tie>(?:(?!{_NOT_TIE_WORDS})[a-z][a-z-]*(?:['\u2019]s)?\s+){{0,2}}"
+    rf"(?!{_NOT_TIE_WORDS})[a-z][a-z-]*)(?:['\u2019]s\s+(?:nick)?name)?,?"
+    r"(?:\s+(?:is|was))?(?:\s+also)?(?:\s+(?:called|named))?,?\s+$")
+"""The words a quote ties a name after to someone of the user's, read up to the name: "My
+coworker" of "My coworker Max", "cat" of "My cat's name is Max", "coworker" of "My coworker
+is also called Max" and of a statement's "The user's coworker Max"; no verb or preposition
+is one of them ("I told my boss Max" is read, "my friend and Max" is not)."""
+_QUOTED_HAN_TIE: Final = re.compile(
+    rf"我们?的?(?P<chain>(?:{_HAN_TIE})(?:的?(?:{_HAN_TIE})){{0,2}})"
+    r"(?:的?(?:名字|小名|昵称))?(?:叫做|名叫|叫|是)?$")
+"""The same in a Chinese quote: "同事" of "我的同事Max", "猫" of "我的猫叫Max"."""
+
+
+def quote_tie_conflict(quotes: Sequence[str], name: str, description: str) -> bool:
+    """Whether a quote ties ``name`` to someone else than the one ``description`` names ("cat"
+    of "the user's cat"): right before the name, the user's words name a tie of their own
+    (`_QUOTED_TIE`, `_QUOTED_HAN_TIE`) none of whose ties is one of the description's
+    (`chain_ties`). "My coworker Max helps me" ties Max to a coworker, never to the user's
+    cat; "My cat is called Max", "My wife Sofia" and "Sofia is a pharmacist" tie no other.
+    A tie word either side does not know tells nothing."""
+    wanted = chain_ties(description)
+    if not wanted:
+        return False
+    for quote in quotes:
+        for form in name_forms(name):
+            if _HAN_CHAR.search(form) is None:
+                found = re.finditer(
+                    rf"(?<![0-9A-Za-z_'\u2019-]){re.escape(form)}(?![0-9A-Za-z_-])", quote)
+            else:
+                found = re.finditer(re.escape(form), quote)
+            for match in found:
+                before = quote[:match.start()]
+                latin = _QUOTED_TIE.search(before)
+                han = _QUOTED_HAN_TIE.search(before.rstrip())
+                told = chain_ties(latin["tie"]) if latin is not None else (
+                    _zh_chain(han["chain"]) if han is not None else frozenset[str]())
+                if told and not told & wanted:
+                    return True
+    return False

@@ -789,7 +789,7 @@ function leftElsewhere(queue, settings, log) {
   if (others.length === 0) return false;
   const mine = others.some((entry) => {
     const data = readJson(entry.file);
-    return validJob(data) && data.body.user_id === settings.userId && typeof data.url === 'string' && data.url !== settings.url;
+    return validJob(data) && data.body.user_id === settings.userId && typeof data.url === 'string' && ownerKey(data.url, settings.userId) !== ownerKey(settings.url, settings.userId);
   });
   if (mine) log.warnOnce('queue-elsewhere', 'saved memory batches for another QUOTEMEM_URL were left in the queue folder');
   return mine;

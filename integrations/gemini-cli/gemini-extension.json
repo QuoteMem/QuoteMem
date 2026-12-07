@@ -1,6 +1,6 @@
 {
   "name": "quotemem",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "description": "QuoteMem long-term memory: saves the conversation, recalls memories with their source quotes, and forgets on request, without any extra step.",
   "contextFileName": "GEMINI.md",
   "mcpServers": {
@@ -13,7 +13,7 @@
   "settings": [
     {
       "name": "QuoteMem URL",
-      "description": "Root URL of the QuoteMem service, e.g. http://127.0.0.1:8765. Leave empty to use ~/.quotemem/env or the default.",
+      "description": "Root URL of the QuoteMem service, for one on another computer. Leave empty to use ~/.quotemem/env or the service on this computer (http://127.0.0.1:28765).",
       "envVar": "QUOTEMEM_URL"
     },
     {

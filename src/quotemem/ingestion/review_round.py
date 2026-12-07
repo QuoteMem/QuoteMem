@@ -31,21 +31,25 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Final, Protocol, get_args
+from typing import Any, Final, Protocol, get_args, runtime_checkable
 
-from quotemem.core.add_read_view import AddReadView, Sigma, span_sigma
+from quotemem.core.add_read_view import AddReadView, EntityRecord, Sigma, span_sigma
 from quotemem.core.descriptor_repair import descriptor_change
 from quotemem.core.entities import (
+    USER,
     EntityChoiceV1,
+    ExistingChoiceV1,
     MemoryKind,
     MemorySnapshotV2,
     NewEntityChoiceV1,
     PositionKey,
     QuoteSpanV1,
     ReasonCode,
+    UnresolvedChoiceV1,
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_context import ExtractContextV2
+from quotemem.core.extraction_output import NameKind
 from quotemem.core.judge_output import JudgeV8
 from quotemem.core.judge_structure import explicit_correction, one_replacement
 from quotemem.core.neighbor_snapshot import NeighborSnapshotV1, RevisesRouteV1
@@ -78,13 +82,25 @@ from quotemem.core.semantic import SourceTimeExpressionV1
 from quotemem.core.semantic_embedding import StatementEmbeddingEntryV1, StatementEmbeddingV1
 from quotemem.core.sensitivity import SensitivityClass
 from quotemem.core.snapshot_memo import snapshot_rows
-from quotemem.core.statement import is_name, name_norm
+from quotemem.core.statement import is_name, mint_key, name_norm, token_contained
 from quotemem.core.vector_score import UnitRows, unit_vector
+from quotemem.core.written_names import (
+    as_written_key,
+    first_writing,
+    fold,
+    kept_as_written,
+    latin_words,
+    name_words,
+    position_spellings,
+    spelled_apart,
+    store_as_written,
+)
 from quotemem.ingestion.extraction_admission import (
     AdmittedFact,
     AdmittedNaming,
     AdmittedTime,
     RevisedMemory,
+    names_only,
     span_key,
 )
 from quotemem.ingestion.forget_requests import is_request
@@ -106,8 +122,10 @@ from quotemem.ingestion.nomination import (
     RevisesRefV1,
     SlotNominationV1,
     assign_handles,
+    is_as_written,
     make_handle_key,
     neighbor_snapshot,
+    renamed_or_unnamed,
     resolve_slots,
     round_members,
     slot_key,
@@ -140,6 +158,17 @@ class LogicalReader(Protocol):
         ...
 
 
+@runtime_checkable
+class ProposalFinder(Protocol):
+    """The listing of one owner's stored proposals that the spellings of a unit read
+    (`unit_spellings`); `Writer.find_logical_candidates` satisfies it."""
+
+    def find_logical_candidates(self, creator: str, kind: str,
+                                ) -> Sequence[tuple[str, StrictModel]]:
+        """Return a run's stored logical artifacts of one kind."""
+        ...
+
+
 # Members from ProposalV2 ------------------------------------------------------------------
 
 
@@ -152,12 +181,16 @@ class LoadedMemberV1:
         proposal_ref: Its ``proposal_snapshot`` artifact.
         proposal: Its ``ProposalV2``.
         statement: Its statement embedding entry (vector and input digest).
+        spellings: The spellings each position of its unit writes, by position
+            (``written_names.position_spellings``, `unit_spellings`), when the unit may hold a
+            fact apart; empty otherwise.
     """
 
     member: MemberV1
     proposal_ref: str
     proposal: ProposalV2
     statement: StatementEmbeddingEntryV1
+    spellings: tuple[tuple[int, frozenset[str]], ...] = ()
 
     @property
     def position_key(self) -> PositionKey:
@@ -242,6 +275,7 @@ def usable_support(
 
 def member_from_proposal(
     proposal: ProposalV2, view: AddReadView, *, reader: LogicalReader, round: Round,
+    spellings: Mapping[int, frozenset[str]] | None = None,
 ) -> tuple[MemberV1, StatementEmbeddingEntryV1]:
     """Rebuild one member from its ``ProposalV2`` at a pin.
 
@@ -258,6 +292,8 @@ def member_from_proposal(
         view (AddReadView): The round's pin.
         reader (LogicalReader): Reads its embedding batch and context.
         round (Round): The review round.
+        spellings (Mapping[int, frozenset[str]] | None): The spellings of its unit's
+            positions (`unit_spellings`), for a referent kept as written.
 
     Returns:
         tuple[MemberV1, StatementEmbeddingEntryV1]: The member and its statement
@@ -300,14 +336,15 @@ def member_from_proposal(
     return member_from_fact(
         fact, view, position_key=key, round=round, vector=statement.vector,
         embedding_space=proposal.embedding_space, spans=proposal.quote_spans,
-        groups=groups, sensitivity=proposal.sensitivity_classes, cue=cue), statement
+        groups=groups, sensitivity=proposal.sensitivity_classes, cue=cue,
+        spellings=spellings), statement
 
 
 def member_from_fact(
     fact: AdmittedFact, view: AddReadView, *, position_key: PositionKey, round: Round,
     vector: Sequence[float], embedding_space: str, spans: Sequence[QuoteSpanV1],
     groups: Sequence[Sequence[QuoteSpanV1]], sensitivity: Sequence[SensitivityClass],
-    cue: CueV1 | None = None,
+    cue: CueV1 | None = None, spellings: Mapping[int, frozenset[str]] | None = None,
 ) -> MemberV1:
     """Build a review member from admitted content, without artifact access.
 
@@ -322,6 +359,7 @@ def member_from_fact(
         groups: Settled support groups, including joined duplicates.
         sensitivity: Settled sensitivity classes.
         cue: Its recorded correction cue and vector, if any.
+        spellings: The spellings of its unit's positions (`resolve_slots`).
 
     Returns:
         The rebuilt member, before round siblings and declarations are attached.
@@ -333,8 +371,8 @@ def member_from_fact(
     return MemberV1(
         position_key=position_key, round=round, statement=fact.statement, kind=fact.kind,
         keywords=fact.keywords, vector=tuple(vector), embedding_space=embedding_space,
-        slots=resolve_slots(view, position_key, fact.anchors), quotes=quotes, groups=numbered,
-        sigma=_sigma(view, quotes),
+        slots=resolve_slots(view, position_key, fact.anchors, spellings), quotes=quotes,
+        groups=numbered, sigma=_sigma(view, quotes),
         time=FactTimeV1(expression.text if isinstance(expression, SourceTimeExpressionV1)
                         else None, fact.time.valid_from, fact.time.valid_to, fact.time.granularity),
         sensitivity_classes=tuple(sensitivity),
@@ -389,15 +427,20 @@ def load_members(
             the pin, which expires or is refused (`prepare_member`), takes no
             part: it is no one's sibling, declares nothing and has no siblings.
     """
-    loaded: dict[PositionKey, tuple[str, ProposalV2, MemberV1, StatementEmbeddingEntryV1]] = {}
+    read: dict[PositionKey, tuple[str, ProposalV2]] = {}
     for reference in proposal_refs:
         proposal = reader.read_logical(reference, "proposal_snapshot")
         if not isinstance(proposal, ProposalV2):
             raise QuoteMemError("binding_mismatch", "A member's proposal is not a ProposalV2")
-        if proposal.position_key in loaded:
+        if proposal.position_key in read:
             raise QuoteMemError("binding_mismatch", "A position is one member of its round")
-        member, statement = member_from_proposal(proposal, view, reader=reader, round=round)
-        loaded[proposal.position_key] = (reference, proposal, member, statement)
+        read[proposal.position_key] = (reference, proposal)
+    units = unit_spellings([proposal for _reference, proposal in read.values()], view, reader)
+    loaded: dict[PositionKey, tuple[str, ProposalV2, MemberV1, StatementEmbeddingEntryV1]] = {}
+    for key, (reference, proposal) in read.items():
+        member, statement = member_from_proposal(
+            proposal, view, reader=reader, round=round, spellings=dict(units.get(key[:2], ())))
+        loaded[key] = (reference, proposal, member, statement)
     taking = {key for key, item in loaded.items() if usable(item[2], view)}
     declarations = member_declarations((item[2].position_key, item[2].sigma, item[1].anchors)
                                        for key, item in loaded.items() if key in taking)
@@ -407,8 +450,54 @@ def load_members(
         *(item[2] for key, item in loaded.items() if key not in taking),
     ), key=lambda member: (member.sigma, member.position_key))
     return tuple(LoadedMemberV1(member, loaded[member.position_key][0],
-                                loaded[member.position_key][1], loaded[member.position_key][3])
+                                loaded[member.position_key][1], loaded[member.position_key][3],
+                                units.get(member.position_key[:2], ()))
                  for member in ordered)
+
+
+def unit_spellings(proposals: Sequence[ProposalV2], view: AddReadView, reader: LogicalReader,
+                   ) -> dict[tuple[str, int], tuple[tuple[int, frozenset[str]], ...]]:
+    """By unit, the spellings each of its positions writes (``written_names.position_spellings``)
+    for the units of ``proposals`` that may hold a fact apart (`_may_hold_apart`), from every
+    proposal of the unit's owner the reader lists (`ProposalFinder`), so every round and every
+    rebuild of one of its members reads the same first position of a spelling
+    (``written_names.first_writing``); a reader that lists none gives those of
+    ``proposals``."""
+    wanted = {proposal.position_key[:2] for proposal in proposals
+              if _may_hold_apart(proposal, view)}
+    if not wanted:
+        return {}
+    found: dict[tuple[str, int], dict[int, frozenset[str]]] = {unit: {} for unit in wanted}
+    listed: list[ProposalV2] = []
+    if isinstance(reader, ProposalFinder):
+        for owner_run_id in sorted({owner_run_id for owner_run_id, _unit in wanted}):
+            listed.extend(body for _reference, body in reader.find_logical_candidates(
+                owner_run_id, "proposal_snapshot") if isinstance(body, ProposalV2))
+    for proposal in (*proposals, *listed):
+        owner_run_id, unit_no, position = proposal.position_key
+        if (owner_run_id, unit_no) in found:
+            found[(owner_run_id, unit_no)][position] = position_spellings(
+                proposal.statement, proposal.anchors)
+    return {unit: tuple(sorted(by.items())) for unit, by in found.items()}
+
+
+def _may_hold_apart(proposal: ProposalV2, view: AddReadView) -> bool:
+    """Whether a position may store a fact apart from a stored one: a referent kept as written,
+    or, under ``written_names.store_as_written``, a primary anchor of a stored entity another
+    spelling of whose names the statement or quotes write (`_apart_spellings`)."""
+    if any(kept_as_written(choice) for choice in proposal.anchors):
+        return True
+    if not store_as_written() or not proposal.anchors:
+        return False
+    primary = proposal.anchors[0]
+    entity = view.entity(primary.entity_id) if isinstance(primary, ExistingChoiceV1) else (
+        view.minted(mint_key(proposal.position_key[0], proposal.position_key[1],
+                             primary.local_key))
+        if isinstance(primary, NewEntityChoiceV1) else None)
+    if entity is None:
+        return False
+    said = (proposal.statement, *(_span_text(view, span) for span in proposal.quote_spans))
+    return bool(spelled_apart(said, (row.name for row in entity.names)))
 
 
 # One round's nominations, inputs and re-entry actions ---------------------------
@@ -1041,6 +1130,244 @@ def _told_with_request(members: Iterable[ResolutionMemberV1],
     return frozenset(found)
 
 
+def _written(members: Iterable[PreparedMemberV1], view: AddReadView,
+             ) -> dict[tuple[PositionKey, int], tuple[str, str, frozenset[str]]]:
+    """By position and slot, the entity key and type a slot is stored under as written when the
+    judge finds its identity ``ambiguous`` (``resolve``'s ``written``), with the type a commit
+    mints it with and the stored entities it is held apart from (``resolve``'s ``held``), under
+    ``written_names.store_as_written``: a referent kept as written (`is_as_written`), under its
+    own key, held apart from its candidates; and the primary slot of a member whose statement
+    or quotes write another spelling of the name of the stored entity it nominates
+    (`_apart_spellings`: "Cristina moved to Lisbon." beside a stored Christina), of the stored
+    entity's type, held apart from it, under the ``as_written_key`` of the position's unit,
+    that entity and the first position of the unit that writes the spelling
+    (``written_names.first_writing`` of the first of them), which the unit's facts held apart
+    from it under that spelling share.
+
+    Either way the fact's position records the stored entity it is held apart from (the
+    referent's candidates, or the entity the extraction bound), and the commit mints the
+    entity under a key of the position's unit and those stored entities, so a forget of
+    everything about that stored entity reaches the fact (``service/forget_statement``'s
+    ``_held_due`` and ``_held_with``)."""
+    found: dict[tuple[PositionKey, int], tuple[str, str, frozenset[str]]] = {}
+    if not store_as_written():
+        return found
+    for prepared in members:
+        member = prepared.loaded.member
+        key = member.position_key
+        anchors = prepared.loaded.proposal.anchors
+        for slot in member.slots:
+            if slot.binding != "nominated":
+                continue
+            entity = view.entity(slot.entity_id) if slot.entity_id is not None else None
+            if is_as_written(slot, entity):
+                anchor = slot.anchor
+                assert anchor is not None
+                choice = anchors[slot.slot] if slot.slot < len(anchors) else None
+                held = frozenset(candidate for candidate in choice.candidates
+                                 if isinstance(candidate, str) and candidate != USER
+                                 ) if isinstance(choice, UnresolvedChoiceV1) else frozenset[str]()
+                found[(key, slot.slot)] = (anchor, entity.entity_type if entity is not None
+                                           else slot.entity_type or "entity", held)
+            elif entity is not None and (apart := _apart_spellings(prepared, view, entity)):
+                first = first_writing(dict(prepared.loaded.spellings), min(apart), key[2])
+                found[(key, slot.slot)] = (
+                    as_written_key(key[0], key[1], (entity.entity_id,), first),
+                    entity.entity_type, frozenset({entity.entity_id}))
+    return found
+
+
+def _apart_spellings(prepared: PreparedMemberV1, view: AddReadView, entity: EntityRecord,
+                     ) -> frozenset[str]:
+    """The other spellings of a stored entity's name that a member of this owner's own Add (not
+    a re-entered one) writes, when its primary slot nominates that entity and gives it no name,
+    or gives it as its name a near spelling of its names that both votes of the name check
+    certified as a rename (``written_names.checked_name``: "Hannah" for a friend Hanna)
+    (``written_names.spelled_apart``: "cristina" for Christina, "maxx" for the cat Max); empty
+    for any other slot or member. A name of someone else the fact writes ("Bella's vet" of a
+    fact about the cat Max) is no such spelling."""
+    member = prepared.loaded.member
+    slot = member.slots[0]
+    if (prepared.pending is not None or slot.binding != "nominated" or slot.mint_key is not None
+            or slot.entity_id != entity.entity_id or entity.participant_key is not None
+            or entity.entity_type == "user" or not renamed_or_unnamed(member.naming, entity)):
+        return frozenset()
+    said = (member.statement, *(_span_text(view, span) for span in member.quotes))
+    return spelled_apart(said, (row.name for row in entity.names))
+
+
+def _span_text(view: AddReadView, span: QuoteSpanV1) -> str:
+    """The text of one quote span at the pin, or "" when its Evidence is gone."""
+    part = view.evidence(span.evidence_id)
+    if part is None:
+        return ""
+    data = part.text.encode("utf-8")
+    return data[span.byte_start - part.byte_start:span.byte_end - part.byte_start].decode(
+        "utf-8", "replace")
+
+
+def _spellings(members: Iterable[PreparedMemberV1], view: AddReadView,
+               ) -> dict[tuple[PositionKey, int], frozenset[str]]:
+    """By written slot (`_written`), the other spellings its member writes: for a stored
+    entity's slot, those of its name (`_apart_spellings`: "Cristina" for a Christina, "Maxx"
+    for the cat Max); for a referent kept as written, the names its statement writes ("Jhon").
+    A judge whose reason names one may doubt only whom it means (`_spelled`)."""
+    found: dict[tuple[PositionKey, int], frozenset[str]] = {}
+    if not store_as_written():
+        return found
+    for prepared in members:
+        member = prepared.loaded.member
+        written = name_words(member.statement)
+        for slot in member.slots:
+            entity = view.entity(slot.entity_id) if slot.entity_id is not None else None
+            if prepared.pending is not None or slot.binding != "nominated":
+                continue
+            if is_as_written(slot, entity):
+                if written:
+                    found[(member.position_key, slot.slot)] = frozenset(
+                        fold(word) for word in written)
+            elif entity is not None and (other := _apart_spellings(prepared, view, entity)):
+                found[(member.position_key, slot.slot)] = other
+    return found
+
+
+def _kept_names(members: Iterable[PreparedMemberV1]) -> tuple[
+        dict[PositionKey, frozenset[str]], dict[PositionKey, frozenset[str]]]:
+    """By position, the issued naming heads (memory ids) whose names a member that gives none of
+    their ones a name or a nickname, and none of the names the head gives them as a former one,
+    never ends: heads that state nothing but the names they give (`names_only`), which the
+    member cannot end or change (``resolve``'s ``kept``), and heads that state more, whose names
+    its change keeps when its statement writes them all (``resolve``'s ``carried``; a head whose
+    names it does not write it changes as any member that names none of the head's ones).
+    "The user's cat Max, not Maxx, had his checkup today." giving the cat "Maxx" as a former
+    name, or giving it no name at all, never ends "The user's cat is named Max."; "The user's
+    sister Anna is a nurse, not a doctor." may end "The user's sister Anna is a doctor." and
+    keeps Anna's name. "The user's cat is no longer called Max." giving "Max" as a former name
+    still may end either, and so may a rename that gives the cat a new name."""
+    kept_found: dict[PositionKey, frozenset[str]] = {}
+    carried_found: dict[PositionKey, frozenset[str]] = {}
+    for prepared in members:
+        member = prepared.nomination.member
+        entity_of = {slot.slot: slot.entity_id for slot in member.slots
+                     if slot.entity_id is not None}
+        named: set[str] = set()
+        formers: dict[str, set[str]] = {}
+        for naming in member.naming:
+            if (entity := entity_of.get(naming.slot)) is None:
+                continue
+            if naming.name_kind == "former":
+                formers.setdefault(entity, set()).add(name_norm(naming.name))
+            else:
+                named.add(entity)
+        said = prepared.loaded.proposal.statement
+        kept: set[str] = set()
+        carried: set[str] = set()
+        for target in prepared.nomination.targets:
+            version = target.version
+            if target.kind != "head" or target.sibling is not None or version is None:
+                continue
+            bears: dict[str, set[str]] = {}
+            for row in version.snapshot.naming:
+                if row.name_kind in ("name", "alias"):
+                    bears.setdefault(row.entity_id, set()).add(name_norm(row.name))
+            if not bears or any(entity in named or names & formers.get(entity, set())
+                                for entity, names in bears.items()):
+                continue
+            statement = version.snapshot.statement
+            if any(names_only(statement, row.name) for row in version.snapshot.naming
+                   if row.name_kind in ("name", "alias")):
+                kept.add(target.object_id)
+            elif all(token_contained(row.name, said) for row in version.snapshot.naming):
+                # The member's statement writes every name the head gives, so its version can
+                # keep them; one that does not changes the head only as any member that names
+                # none of its ones may: never.
+                carried.add(target.object_id)
+        if kept:
+            kept_found[member.position_key] = frozenset(kept)
+        if carried:
+            carried_found[member.position_key] = frozenset(carried)
+    return kept_found, carried_found
+
+
+def carried_names(prepared: PreparedMemberV1, resolution: MemberResolutionV1,
+                  ) -> tuple[tuple[int, str, NameKind], ...]:
+    """The naming rows a member's write adds to its own (``agent`` mode): the names of the
+    naming heads it ends or revises by an update or a correction, for each one the member is
+    about (one of its anchors), that its statement writes and that it does not give itself in
+    any kind. A memory gives only names its statement writes, so a name the member's statement
+    does not write is never added.
+
+    - A one the member gives a new name keeps each name and former name the head gave them as a
+      former name: "The user renamed the cat Max to Maxx." ending "The user's cat is named
+      Max." records "Max" as a name the cat had before, so "Maxx was called Max at the
+      shelter." told later is bound like any former name.
+    - A one the member gives no new name keeps the names the head gave them as they are: "The
+      user's sister Anna is a nurse, not a doctor." ending "The user's sister Anna is a doctor."
+      (``resolve``'s ``carried``) keeps Anna's name.
+
+    Args:
+        prepared (PreparedMemberV1): The member, with its issued heads at the pin.
+        resolution (MemberResolutionV1): Its final disposition in this round.
+
+    Returns:
+        The rows ``(slot, name, kind)`` to add, in head order.
+    """
+    write = resolution.write
+    if write is None:
+        return ()
+    changed = {ended.memory_id for ended in write.ended if ended.relation in ("update", "correct")}
+    if write.form == "revise" and write.reason == "correction" and write.target is not None:
+        changed.add(write.target)
+    if not changed:
+        return ()
+    said = prepared.loaded.proposal.statement
+    slot_of: dict[str, int] = {}
+    for slot, anchor in enumerate(resolution.anchors):
+        if anchor is not None:
+            slot_of.setdefault(anchor, slot)
+    given: set[tuple[str, str]] = set()
+    names: dict[str, set[str]] = {}
+    for item in prepared.loaded.member.naming:
+        if not 0 <= item.slot < len(resolution.anchors):
+            continue
+        if (entity := resolution.anchors[item.slot]) is None:
+            continue
+        given.add((entity, name_norm(item.name)))
+        if item.name_kind == "name":
+            names.setdefault(entity, set()).add(name_norm(item.name))
+    found: list[tuple[int, str, NameKind]] = []
+    for target in prepared.nomination.targets:
+        version = target.version
+        if target.kind != "head" or target.object_id not in changed or version is None:
+            continue
+        rows = version.snapshot.naming
+        for row in rows:
+            slot = slot_of.get(row.entity_id)
+            key = (row.entity_id, name_norm(row.name))
+            if slot is None or key in given or not token_contained(row.name, said):
+                continue
+            renamed = bool(names.get(row.entity_id, set()) - {
+                name_norm(other.name) for other in rows
+                if other.entity_id == row.entity_id and other.name_kind == "name"})
+            if renamed and row.name_kind == "alias":
+                continue
+            given.add(key)
+            found.append((slot, row.name, "former" if renamed else row.name_kind))
+    return tuple(found)
+
+
+def _spelled(members: Iterable[ResolutionMemberV1],
+             spellings: Mapping[tuple[PositionKey, int], frozenset[str]],
+             ) -> frozenset[tuple[PositionKey, int]]:
+    """The slots of `_spellings` whose member's judge reason names one of their other
+    spellings ("The quote names Maxx, not Max."): the judge doubted whom the name means
+    (``resolve``'s ``spelled``)."""
+    reasons = {member.position_key: {fold(word) for word in latin_words(member.verdict.reason)}
+               for member in members if member.verdict is not None}
+    return frozenset(key for key, words in spellings.items()
+                     if words & reasons.get(key[0], set()))
+
+
 def _request_ranges(text: str, offset: int) -> list[tuple[int, int]]:
     """The byte ranges, in message coordinates from ``offset``, of a user part's forget-request
     sentences (`forget_requests.is_request`, the ``agent`` mode's forms)."""
@@ -1088,7 +1415,7 @@ def _final(member: MemberV1, resolution: MemberResolutionV1,
 def component_member(
     prepared: PreparedMemberV1, resolution: MemberResolutionV1, judged: JudgedMemberV1,
     novelty: NoveltyRows, *, bind: ContentBinder, weights: Mapping[str, float],
-    keys: Mapping[str, MintV1], candidate_id: str | None = None,
+    keys: Mapping[str, MintV1], candidate_id: str | None = None, carry: bool = False,
 ) -> ComponentMemberV1:
     """Build one component member's commit input after its verdict.
 
@@ -1101,6 +1428,8 @@ def component_member(
         weights (Mapping[str, float]): The extraction policy's importance weights.
         keys (Mapping[str, MintV1]): The round's `mints`, the same map the commit stage gets.
         candidate_id (str | None): Its stored row, for a re-entered member.
+        carry (bool): The owner's policy is the ``agent`` Add mode's: the write also keeps the
+            names of the naming heads it ends or revises (`carried_names`).
 
     Returns:
         ComponentMemberV1: Its candidate identity, resolution, fence inputs,
@@ -1124,7 +1453,8 @@ def component_member(
     return ComponentMemberV1(
         position=prepared.loaded.position(candidate_id), resolution=resolution, fence=fence,
         content=content(prepared.loaded, novelty, weights=weights) if write is not None else None,
-        naming=tuple((item.slot, item.name, item.name_kind) for item in member.naming),
+        naming=(*((item.slot, item.name, item.name_kind) for item in member.naming),
+                *(carried_names(prepared, resolution) if carry else ())),
         judge_result_ref=None if judgment is None else judgment.result_ref,
         hold_evidence=bool(prepared.nomination.tombstones), touch=prepared.touch,
         correction_requested=prepared.loaded.proposal.corrects_text is not None or bool(
@@ -1241,8 +1571,13 @@ def round_commit_inputs(
             only. They receive no review, disposition, touch or component here.
         kind_bound (bool): The owner's policy is the ``agent`` Add mode's: a state and an
             event sibling are never ``same`` or a ``supplement`` of each other
-            (``resolve``'s ``kinds``), and a member that replaces a head's value with one new
-            value is not refused as compound for that (``resolve``'s ``replaced``).
+            (``resolve``'s ``kinds``), a member that replaces a head's value with one new
+            value is not refused as compound for that (``resolve``'s ``replaced``), a member
+            that gives someone no name, and none of their names as a former one, never ends or
+            changes a naming memory that states nothing but that name (``resolve``'s ``kept``)
+            and changes one that states more only keeping its names (``resolve``'s
+            ``carried``), and a write that ends or revises a naming memory keeps the names it
+            gave, as former names of one it renames (`carried_names`).
 
     Returns:
         RoundCommitInputsV1: The plan, rejection entries, component members and mints.
@@ -1277,10 +1612,18 @@ def round_commit_inputs(
         *(resolution_member(item, outcomes.get(item.position_key), view, bind=bind)
           for item in prepared.members if not item.expire),
     ]
+    written = _written(prepared.members, view) if kind_bound else {}
+    kept, carried = _kept_names(prepared.members) if kind_bound else ({}, {})
     plan = resolve(members, prepared.round,
                    kinds=_kinds((*context, *prepared.members)) if kind_bound else None,
                    replaced=_replaced(prepared.members) if kind_bound else None,
-                   requested=_told_with_request(members, view) if kind_bound else frozenset())
+                   requested=_told_with_request(members, view) if kind_bound else frozenset(),
+                   written={key: entity for key, (entity, _type, _held) in written.items()},
+                   held={key: held for key, (_entity, _type, held) in written.items() if held},
+                   spelled=_spelled(members, _spellings(prepared.members, view))
+                   if kind_bound else frozenset(),
+                   kept=kept if kind_bound else None,
+                   carried=carried if kind_bound else None)
     if any(context_keys & set(component) for component in plan.components) or any(
         request.position_key in context_keys for request in plan.round2
     ):
@@ -1289,12 +1632,17 @@ def round_commit_inputs(
         "members": tuple(item for item in plan.members if item.position_key not in context_keys),
     })
     keys = mints((*context, *prepared.members))
+    used = {anchor for item in plan.members for anchor in item.anchors}
+    keys.update((entity, MintV1(mint_key=entity, entity_type=entity_type))
+                for entity, entity_type, _held in written.values()
+                if entity in used and entity not in keys and view.entity(entity) is None)
     resolutions = {item.position_key: item for item in plan.members}
     in_component = {key for component in plan.components for key in component}
     novelty = NoveltyRows(view)
     members = {
         key: component_member(prepared.member(key), resolutions[key], outcomes[key], novelty,
-                              bind=bind, weights=weights, keys=keys, candidate_id=rows.get(key))
+                              bind=bind, weights=weights, keys=keys, candidate_id=rows.get(key),
+                              carry=kind_bound)
         for key in sorted(in_component)
     }
     rejection: list[RejectionEntryV1] = []

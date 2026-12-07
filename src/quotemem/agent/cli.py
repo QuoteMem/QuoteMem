@@ -12,14 +12,18 @@ running service, authenticated with its token, to repair one user's stopped Add 
 to erase one user's memories; deletion asks for the user id again unless ``--yes`` is
 given. ``quotemem memories`` lists one user's memories with their status and quotes, from
 the running service or, when none on this computer answers, read-only from the stopped
-store (``quotemem.agent.memories``). These three find the service and its token as the plugins
-do (``quotemem.agent.client``): ``--url``, else ``QUOTEMEM_URL``, else
-``http://127.0.0.1:8765``; ``QUOTEMEM_TOKEN``, then ``QUOTEMEM_TOKEN_FILE``, then, for a
-service on this computer, ``<data-dir>/token``. For ``memories`` the user is ``--user``,
-else ``QUOTEMEM_USER_ID``, else the OS user name (at most 128 characters), as the plugins
-store it, else ``default``. ``--json`` prints the list, ``--html FILE`` writes one
-self-contained page. Keys and tokens come only from the environment, the file
-``QUOTEMEM_TOKEN_FILE`` names or the data directory, and are never printed.
+store (``quotemem.agent.memories``). ``quotemem open`` asks the running service on this
+computer for a one-time link to its memory console and opens it in a window
+(``quotemem.agent.tray.command``); it never starts a service. These four find the service
+and its token as the plugins do (``quotemem.agent.client``): ``--url``, else
+``QUOTEMEM_URL``, else the address the running service recorded in
+``<data-dir>/service.json``, else ``http://127.0.0.1:28765``; ``QUOTEMEM_TOKEN``, then
+``QUOTEMEM_TOKEN_FILE``, then, for a service on this computer, ``<data-dir>/token``.
+For ``memories`` the user is ``--user``, else ``QUOTEMEM_USER_ID``, else the OS user name
+(at most 128 characters), as the plugins store it, else ``default``. ``--json`` prints the
+list, ``--html FILE`` writes one self-contained page. Keys and tokens come only from the
+environment, the file ``QUOTEMEM_TOKEN_FILE`` names or the data directory, and are never
+printed.
 """
 
 from __future__ import annotations
@@ -47,7 +51,8 @@ def add_agent_commands(
     """Register the ``quotemem`` subcommands."""
     from quotemem.agent.serve import DEFAULT_PORT, DEFAULT_REQUEST_TIMEOUT
 
-    url_help = f"The service (default: $QUOTEMEM_URL, else http://127.0.0.1:{DEFAULT_PORT})"
+    url_help = (f"The service (default: $QUOTEMEM_URL, else the address the running service "
+                f"recorded in <data-dir>/service.json, else http://127.0.0.1:{DEFAULT_PORT})")
 
     operations = commands
     serve = operations.add_parser(
@@ -73,6 +78,12 @@ def add_agent_commands(
                              default=None, help="Vector dimension of a new store (1024)")
         command.add_argument("--add-mode", choices=get_args(AddMode), default=None,
                              help="Add mode of a new store (default: agent)")
+        command.add_argument(
+            "--keep-secrets", choices=("on", "off"), default=None,
+            help="on: store passwords, keys, tokens, ID and card numbers as written and let "
+                 "Search find them; off: redact them (default: $QUOTEMEM_KEEP_SECRETS, else "
+                 "the setting saved in the data directory, else off)",
+        )
         command.add_argument(
             "--review", choices=get_args(ReviewMode), default=None,
             help="Review of a new agent store: fast (local rules, no judge model call), "
@@ -100,6 +111,14 @@ def add_agent_commands(
         help="Seal forgotten statements with a key derived from the passphrase in this "
              "environment variable (default: the key in <data dir>/journal.key)",
     )
+    compact = operations.add_parser(
+        "compact", help="Rewrite the stopped store without the free pages that may keep "
+                        "deleted words (stop the service first)",
+    )
+    compact.add_argument(
+        "--data-dir", type=Path, default=None,
+        help="The store directory (default: $QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
+    )
     rebuild = operations.add_parser(
         "rebuild", help="Make a new store from an old store or a journal, with this release",
     )
@@ -116,6 +135,9 @@ def add_agent_commands(
                               "(default: $QUOTEMEM_REVIEW, else standard)")
     rebuild.add_argument("--request-timeout-seconds", type=float,
                          default=DEFAULT_REQUEST_TIMEOUT)
+    rebuild.add_argument("--keep-secrets", choices=("on", "off"), default="off",
+                         help="on: the new store keeps the secrets the old one kept; off "
+                              "(default): they are hidden as each Add is replayed")
     rebuild.add_argument("--dry-run", action="store_true",
                          help="Export and print the plan and cost estimate, then stop")
     rebuild.add_argument(
@@ -162,14 +184,27 @@ def add_agent_commands(
     memories.add_argument("--json", action="store_true", help="Print the list response")
     memories.add_argument("--html", type=Path, default=None, metavar="FILE",
                           help="Write one read-only HTML snapshot (mode 0600)")
+    console = operations.add_parser(
+        "open", help="Open the memory console of the running service in a window",
+    )
+    console.add_argument(
+        "--data-dir", type=Path, default=None,
+        help="The service's store directory, for its token file (default: "
+             "$QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
+    )
+    console.add_argument("--url", default=None, help=url_help)
+    console.add_argument("--no-window", action="store_true",
+                         help="Print the one-time console link instead of opening it")
+    console.add_argument("--timeout-seconds", type=float, default=10.0)
     repair.add_argument("--skip", action="store_true",
                         help="Skip the quarantined cycle instead of resuming its owner "
                              "(a forget that needs repair is run again, never skipped)")
     repair.add_argument("--inspect", action="store_true", help="Only report the owner's state")
     delete.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     for name, command in (("serve", serve), ("check", check), ("export", export),
-                          ("rebuild", rebuild), ("repair", repair), ("delete-user", delete),
-                          ("memories", memories)):
+                          ("compact", compact), ("rebuild", rebuild), ("repair", repair),
+                          ("delete-user", delete),
+                          ("memories", memories), ("open", console)):
         command.set_defaults(agent_command=name)
 
 
@@ -185,6 +220,7 @@ def _options(options: argparse.Namespace) -> object:
         request_timeout_seconds=cast(float, options.request_timeout_seconds),
         dimensions=options.embedding_dimensions, add_mode=options.add_mode,
         review=options.review, allow_remote=cast(bool, options.allow_remote),
+        keep_secrets=None if options.keep_secrets is None else options.keep_secrets == "on",
     )
     if options.agent_command != "serve":
         return resolved
@@ -228,7 +264,7 @@ def _operator(options: argparse.Namespace) -> int:
 
     user_id = cast(str, options.user_id)
     data_dir = (cast(Path | None, options.data_dir) or default_data_dir(os.environ)).expanduser()
-    url = service_url(cast(str | None, options.url), os.environ)
+    url = service_url(cast(str | None, options.url), os.environ, data_dir)
     token = service_token(url, data_dir, os.environ)
     if options.agent_command == "delete-user":
         if not options.yes:
@@ -289,11 +325,24 @@ def _memories(options: argparse.Namespace) -> int:
     data_dir = (cast(Path | None, options.data_dir) or default_data_dir(os.environ)).expanduser()
     html = cast(Path | None, options.html)
     return run_memories(
-        data_dir, url=service_url(cast(str | None, options.url), os.environ),
+        data_dir, url=service_url(cast(str | None, options.url), os.environ, data_dir),
         user_id=memories_user(cast(str | None, options.user), os.environ),
         status=cast(str, options.status),
         limit=cast(int | None, options.limit), as_json=cast(bool, options.json),
         html_path=None if html is None else html.expanduser(), environment=os.environ,
+    )
+
+
+def _open(options: argparse.Namespace) -> int:
+    from quotemem.agent.client import service_url
+    from quotemem.agent.settings import default_data_dir
+    from quotemem.agent.tray.command import open_console
+
+    data_dir = (cast(Path | None, options.data_dir) or default_data_dir(os.environ)).expanduser()
+    return open_console(
+        data_dir, url=service_url(cast(str | None, options.url), os.environ, data_dir),
+        environment=os.environ, window=not cast(bool, options.no_window),
+        timeout_seconds=cast(float, options.timeout_seconds),
     )
 
 
@@ -319,6 +368,19 @@ def _export(options: argparse.Namespace) -> int:
     return 0
 
 
+def _compact(options: argparse.Namespace) -> int:
+    from quotemem.agent.compact import compact_store
+    from quotemem.agent.serve import notice
+    from quotemem.agent.settings import default_data_dir
+
+    data_dir = cast(Path | None, options.data_dir) or default_data_dir(os.environ)
+    done = compact_store(data_dir.expanduser(), os.environ)
+    notice({"status": "compacted", "files": [
+        {"file": item.name, "bytes_before": item.before, "bytes_after": item.after}
+        for item in done]})
+    return 0
+
+
 def _rebuild(options: argparse.Namespace) -> int:
     from quotemem.agent.journal_key import KeySource, passphrase_from
     from quotemem.agent.rebuild import RebuildOptions, run_rebuild
@@ -334,6 +396,7 @@ def _rebuild(options: argparse.Namespace) -> int:
         dimensions=options.embedding_dimensions, add_mode=options.add_mode,
         review=options.review, dry_run=cast(bool, options.dry_run),
         request_timeout_seconds=cast(float, options.request_timeout_seconds),
+        keep_secrets=options.keep_secrets == "on",
     ), os.environ, keys=keys)
 
 
@@ -349,10 +412,14 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
             return _export(options)
         if options.agent_command == "rebuild":
             return _rebuild(options)
+        if options.agent_command == "compact":
+            return _compact(options)
         if options.agent_command in {"repair", "delete-user"}:
             return _operator(options)
         if options.agent_command == "memories":
             return _memories(options)
+        if options.agent_command == "open":
+            return _open(options)
         resolved = _options(options)
         assert isinstance(resolved, AgentServeOptions)
         if options.agent_command == "check":

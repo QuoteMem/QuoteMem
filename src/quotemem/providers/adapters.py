@@ -76,8 +76,8 @@ from quotemem.service.resource_observer import ProviderInvocation, ProviderOutco
 
 ErrorClass = ProviderErrorClass
 
-type CallPurpose = Literal["extraction", "judge", "labels"]
-"""The role of a structured inference call (adds ``labels``)."""
+type CallPurpose = Literal["extraction", "judge", "labels", "names"]
+"""The role of a structured inference call (adds ``labels`` and ``names``)."""
 
 _INFERENCE_PURPOSE: ContextVar[CallPurpose | None] = ContextVar(
     "aml_inference_purpose", default=None,
@@ -125,7 +125,7 @@ def current_inference_purpose() -> CallPurpose | None:
     """Name the role of the structured inference request this context is sending.
 
     Content-free attribution for an opted-in HTTP observer such as the benchmark call
-    census: ``extraction``, ``judge`` or ``labels`` inside
+    census: ``extraction``, ``judge``, ``labels`` or ``names`` (the name check) inside
     ``ChatCompletionsInference.infer``, and None for every other send (embeddings,
     answers).
 
@@ -136,9 +136,12 @@ def current_inference_purpose() -> CallPurpose | None:
 
 
 def _call_purpose(request: InferenceRequest) -> CallPurpose:
-    """A source-label request is ``labels``; otherwise extraction or the judge."""
+    """A source-label request is ``labels``, a name check ``names``; otherwise extraction or
+    the judge."""
     if request.schema_id.startswith("source-labels-"):
         return "labels"
+    if request.schema_id.startswith("name-check-"):
+        return "names"
     return "extraction" if request.purpose == "extract" else "judge"
 
 

@@ -18,7 +18,8 @@ order:
 2. ``add`` records, in the order the store committed them. Each is one Add
    request as stored: ``user_id``, ``session_id``, ``request_id``,
    ``ingested_at_ms`` and ``messages`` (``role``, ``content``, and when present
-   ``timestamp`` in Unix milliseconds, ``speaker`` and ``source_participant``).
+   ``timestamp`` in Unix milliseconds, ``utc_offset_minutes`` (the sender's UTC
+   offset), ``speaker`` and ``source_participant``).
    Bytes a forget withheld are not in ``content``: each withheld range, and each
    part a privacy erasure emptied, is replaced by the read path's withheld marker
    (``quotemem.core.readability.WITHHELD_MARKER``). ``withheld``
@@ -108,6 +109,9 @@ class JournalHeaderV1(_Record):
     aml_version: str
     store: JournalStoreV1
     encryption: JournalEncryptionV1
+    kept_secrets: Annotated[bool | None, Field(exclude_if=lambda value: value is None)] = None
+    """True when the exported folder kept secrets (``QUOTEMEM_KEEP_SECRETS``): its Evidence
+    may hold them as written. Absent otherwise."""
 
 
 class JournalMessageV1(_Record):
@@ -116,6 +120,7 @@ class JournalMessageV1(_Record):
     role: Literal["user", "assistant", "system"]
     content: Annotated[str, Field(min_length=1)]
     timestamp: int | None = None
+    utc_offset_minutes: int | None = None
     speaker: str | None = None
     source_participant: dict[str, Any] | None = None
 

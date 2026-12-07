@@ -236,10 +236,11 @@ class SettledPositionV1(StrictModel):
         proposal_ref: Its ``ProposalV2``.
         statement_digest: Its statement's digest.
         entity_id: Its primary's entity at the settlement pin; None when there is
-            none: always for ``identity_unresolved``, and for a duplicate that
+            none: always for ``identity_unresolved``, for a duplicate that
             does not fit (``support_budget_exceeded``) whose primary is
-            unresolved, an unminted declaration or a participant without a row;
-            every other code has one.
+            unresolved, an unminted declaration or a participant without a row, and
+            for a fact kept as written that ``denied_by_forget`` refuses (its entity
+            is never minted); every other code has one.
         evidence_ids: The Evidence its quotes cite, sorted and unique.
         code: ``denied_by_forget`` (also for a duplicate mirroring such a
             representative), ``restatement_satisfied``, ``merged_support``
@@ -289,10 +290,10 @@ class SettledPositionV1(StrictModel):
         if self.code == "identity_unresolved" and self.entity_id is not None:
             raise ValueError("An unresolved primary has no resolved entity")
         if self.entity_id is None and self.code not in (
-            "identity_unresolved", "support_budget_exceeded",
+            "identity_unresolved", "support_budget_exceeded", "denied_by_forget",
         ):
-            raise ValueError("Only an unresolved primary or an unfit duplicate "
-                             "lacks a resolved entity")
+            raise ValueError("Only an unresolved primary, an unfit duplicate or a "
+                             "forgotten restatement lacks a resolved entity")
         if any(span.evidence_id not in self.evidence_ids for span in self.withheld):
             raise ValueError("A withheld span lies in the position's own Evidence")
         return self

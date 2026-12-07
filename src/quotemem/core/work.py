@@ -168,6 +168,12 @@ class FinalizeSourceInventoryBlockV1(StrictModel):
     removed_ids: list[ConditionalEvidenceRef] = Field(
         default_factory=list, exclude_if=lambda value: not value,
     )
+    inventory_headers: Literal["keyed"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    """``"keyed"`` when each member's header holds its message digest keyed with the store's
+    key (``ingestion.finalize_freeze.keyed_header``); None when it holds the plain SHA-256,
+    as earlier versions froze it."""
 
     @model_validator(mode="after")
     def validate_block(self) -> Self:

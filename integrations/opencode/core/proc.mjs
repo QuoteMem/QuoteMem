@@ -591,6 +591,53 @@ export function processIdentity(pid = process.pid) {
   return ticks === null ? { since } : { since, ticks };
 }
 
+// macOS and the BSDs: when the process with `pid` started (ms since the
+// epoch, whole seconds), as ps tells in UTC; null when it cannot be told.
+const PS_START = /^[A-Z][a-z]{2} ([A-Z][a-z]{2}) +(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function psStartedAt(pid) {
+  if (process.platform === 'linux' || process.platform === 'win32') return null;
+  try {
+    const run = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      env: { PATH: process.env.PATH || '/bin:/usr/bin', LC_ALL: 'C', TZ: 'UTC0' }, encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const match = PS_START.exec(String(run.stdout ?? '').trim());
+    const month = match ? MONTHS.indexOf(match[1]) : -1;
+    if (run.status !== 0 || month < 0) return null;
+    return Date.UTC(Number(match[6]), month, Number(match[2]), Number(match[3]), Number(match[4]), Number(match[5]));
+  } catch {
+    return null;
+  }
+}
+
+// A process that started this long after an address record was written is
+// not its writer: the margin covers a clock set back or forward between the
+// two (ps counts start times from the boot time, which moves with the clock).
+const RECORD_START_SLACK_MS = 60_000;
+
+/**
+ * Whether the live process with `pid` is not the service that wrote its
+ * address record (service.json, which the service writes in Python: its
+ * `boot_ms`, `start_ticks` and `started_at_ms`): the record is from an
+ * earlier boot, or a later process got its pid: on Linux its start ticks
+ * differ; on macOS and the BSDs it started after the record was written. On
+ * Windows this checks the boot time and autostart.mjs checks the listener's
+ * proof. False when it cannot be told.
+ */
+export function recordOutlived(record, pid) {
+  if (Number.isFinite(record?.boot_ms) && Math.abs(record.boot_ms - bootTime()) > BOOT_SLACK_MS) return true;
+  if (pid === process.pid) return false;
+  if (Number.isSafeInteger(record?.start_ticks)) {
+    const ticks = linuxStartTicks(pid);
+    if (ticks !== null) return ticks !== record.start_ticks;
+  }
+  if (Number.isFinite(record?.started_at_ms)) {
+    const started = psStartedAt(pid);
+    return started !== null && started > record.started_at_ms + RECORD_START_SLACK_MS;
+  }
+  return false;
+}
+
 /** The owner record a shared file carries: host, boot time, pid and the pid's identity. */
 export function ownerRecord(extra = {}) {
   return { host: hostName(), boot: bootTime(), pid: process.pid, ...processIdentity(), ...extra };
@@ -690,7 +737,7 @@ export function homeDir(env = process.env, platform = process.platform) {
 }
 
 // Two people signed in at once on one computer (fast user switching, RDP, a
-// shared host) share 127.0.0.1:8765: the second one's plugins reach the
+// shared host) share the default port: the second one's plugins reach the
 // first one's service, which refuses their token. A port of this user's
 // own, the same in every tool: 20000-25999, from the user name and home.
 export const USER_PORT_BASE = 20000;

@@ -57,6 +57,9 @@ def evidence_record(row: EvidenceRowV1) -> EvidenceRecord:
         embedding=tuple(row.embedding), embedding_space=row.embedding_space,
         withheld_spans=tuple(row.withheld_spans),
         entity_bindings=tuple(row.entity_bindings or ()),
+        utc_offset_minutes=(
+            None if row.source_descriptor is None else row.source_descriptor.utc_offset_minutes
+        ),
     )
 
 

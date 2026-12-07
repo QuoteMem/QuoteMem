@@ -14,9 +14,10 @@ from pydantic import (
 )
 
 from quotemem.core.add_outcome import CompletedAddOutcomeV1
-from quotemem.core.entities import QuoteSpanV1
+from quotemem.core.entities import MAX_SEALED_STATEMENT_CHARS, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_bounds import ExtractionRefusalDetailV1
+from quotemem.core.extraction_records import ErasedProposalV1, ErasedReplyV1
 from quotemem.core.forget_reword import MAX_REWORDINGS
 from quotemem.core.forget_state import ErasureFenceV1, ForgetIntentV1
 from quotemem.core.identity import (
@@ -34,6 +35,7 @@ from quotemem.core.privacy_persistence import PrivacyEraseProgressV1
 from quotemem.core.provider_budget import ExtractionOwnerBudgetV1
 from quotemem.core.references import ReferenceProjectionV1
 from quotemem.core.request_budget import DEFAULT_COMPLETION_WORK_BUDGET_MS, MAX_OWNER_RESUMES
+from quotemem.core.semantic import EmbeddingVector
 from quotemem.core.source_labels import SourceLabelMessageReservationV1, SourceLabelsBudgetV1
 from quotemem.core.statement import (
     MAX_KEYWORD_CHARS,
@@ -371,7 +373,8 @@ class ForgetHandledEntryV1(StrictModel):
         in_chat: What the in-chat forget of the same request did after it: ``forgotten``
             only when it forgot a memory or withheld a sentence other than the request.
         forgotten: Memories the two paths forgot for it.
-        withheld: Sentences they withheld for it.
+        withheld: Sentences restating the fact they withheld for it besides the forgotten
+            memories' own quotes.
     """
 
     request: ContentDigest
@@ -394,6 +397,9 @@ MAX_FORGET_ADD_REQUESTS: Final = 32
 HANDLED_PURPOSE: Final = "forget-handled-request"
 """The keyed-digest purpose naming a request in ``forget_handled:{s}`` and an Add and its
 requests in ``forget_add:{s}``."""
+STONE_PURPOSE: Final = "forget-stone-digest"
+"""The keyed-digest purpose naming, in a forget by memory id's plan (``ForgetKeptPlanV1``),
+the statements of the versions its forget tombstones."""
 
 
 class ForgetAddRequestV1(StrictModel):
@@ -405,7 +411,8 @@ class ForgetAddRequestV1(StrictModel):
         status: Something was forgotten for it, nothing matched, or the plugin's forget by
             statement holds a plan for it not yet confirmed.
         forgotten: The memories removed for it.
-        withheld: The sentences withheld for it.
+        withheld: The sentences restating the fact withheld for it besides the forgotten
+            memories' own quotes.
         bundled: Its forgotten memories that bundled an unrelated fact.
         earlier: The plugin's forget by statement had forgotten it before the Add read it.
     """
@@ -498,6 +505,26 @@ class ForgetRewordPlanV1(StrictModel):
     tie: Annotated[str | None, Field(max_length=256, exclude_if=lambda value: value is None)] = None
 
 
+class ForgetPlanWordsV1(StrictModel):
+    """The user's words of a forget by statement's fact as its prepare keeps them for the
+    confirmation (``ForgetKeptPlanV1.words``): sealed under the store's key for that plan
+    (``store.withheld_bytes``, `WithheldSeal.seal_words`), and their vector in the
+    workspace's embedding space when the prepare had one."""
+
+    statement: Annotated[str, Field(min_length=1, max_length=MAX_SEALED_STATEMENT_CHARS)]
+    embedding: Annotated[EmbeddingVector | None,
+                         Field(exclude_if=lambda value: value is None)] = None
+    embedding_space: Annotated[str | None, Field(min_length=1, max_length=1024,
+                                                 exclude_if=lambda value: value is None)] = None
+
+    @model_validator(mode="after")
+    def validate_vector(self) -> Self:
+        """Require the vector and its space together."""
+        if (self.embedding is None) != (self.embedding_space is None):
+            raise ValueError("Plan words keep a vector with its space")
+        return self
+
+
 class ForgetKeptPlanV1(StrictModel):
     """A complete prepare's judged-and-kept candidates, until its plan is confirmed.
 
@@ -535,6 +562,19 @@ class ForgetKeptPlanV1(StrictModel):
             what the plan takes and of the verb it gives them (``forget_left.fact_names``,
             ``fact_verbs``), which its confirmation's check reads in the memories it hides
             and in a text still stating that fact.
+        read_seq: The commit a forget by memory id's prepare read before it read the scope:
+            its confirmation checks what was stored after it against its tombstones.
+        stones: The keyed digests of the statements of the versions a forget by memory id
+            tombstones, by which its confirmation finds its tombstones again, those it
+            reuses included.
+        held_due: The entities an ``agent`` Add minted to hold facts apart that the request
+            takes by the link the Add recorded (``StatementForget._held_due``): its
+            confirmation answers ``incomplete`` while a memory about one of them, or about
+            one held apart from them since, is still current.
+        words: The user's words of a forget by statement's fact, sealed for the plan, with
+            their vector: its confirmation tombstones a bundled target by them and checks
+            what was stored after its prepare against them for a target another forget took
+            first.
     """
 
     plan: ContentDigest
@@ -559,6 +599,14 @@ class ForgetKeptPlanV1(StrictModel):
         max_length=MAX_KEYWORDS, exclude_if=lambda value: not value)] = []
     told: Annotated[list[ContentDigest], Field(
         max_length=MAX_KEYWORDS, exclude_if=lambda value: not value)] = []
+    read_seq: Annotated[NonNegativeInt | None,
+                        Field(exclude_if=lambda value: value is None)] = None
+    stones: Annotated[list[ContentDigest], Field(
+        max_length=MAX_FORGET_KEPT_HITS, exclude_if=lambda value: not value)] = []
+    held_due: Annotated[list[_LocalId], Field(max_length=MAX_FORGET_KEPT_HITS,
+                                              exclude_if=lambda value: not value)] = []
+    words: Annotated[ForgetPlanWordsV1 | None,
+                     Field(exclude_if=lambda value: value is None)] = None
 
 
 class ForgetKeptV1(StrictModel):
@@ -784,6 +832,100 @@ class JobValueV1(StrictModel):
     last_platform_traffic_at: Timestamp
 
 
+MAX_SCRUB_OWNERS: Final = 256
+"""The most Add owners one scope's pending scrub names; more are kept as every owner since its
+earliest time (``owners`` None)."""
+MAX_SCRUB_QUEUE: Final = 100_000
+"""The most scopes ``scrub:queue`` lists."""
+SCRUB_QUEUE_KEY: Final = "scrub:queue"
+SCRUB_DONE_KEY: Final = "scrub:v1"
+
+
+class ScrubUpgradeV1(StrictModel):
+    """Where the scrub of a store an earlier version wrote stands in one scope."""
+
+    step: Literal["records"] = "records"
+
+
+class ScrubPendingV1(StrictModel):
+    """One scope's records the background scrub still checks: ``scrub:pending:{s}``
+    (``store.records_scrub``).
+
+    Attributes:
+        generation: Advanced by each trigger; the pass that ends compares it.
+        since_ms: With ``until_ms``, the range a forget or an upgrade asks for: every ended
+            Add owner created from the earliest time the forgotten content existed
+            (``since_ms``) until the last such trigger committed (``until_ms``). None for
+            both when only named owners wait.
+        until_ms: See ``since_ms``; an Add that restates the content later queues its own
+            owner.
+        owners: The Add owners triggers named, read besides the range, in id order.
+        after: The last owner, in id order, the pass finished.
+        upgrade: Set when the first start of this version found the scope's earlier forgets.
+        failures: Passes that failed in a row; the next waits longer.
+        error_code: The last failure's code.
+        retry_at: When the next pass may run after a failure, in epoch milliseconds.
+    """
+
+    generation: PositiveInt
+    since_ms: NonNegativeInt | None = None
+    until_ms: NonNegativeInt | None = None
+    owners: Annotated[list[_LocalId], Field(max_length=MAX_SCRUB_OWNERS)] = []
+    after: _LocalId | None = None
+    upgrade: ScrubUpgradeV1 | None = None
+    failures: NonNegativeInt = 0
+    error_code: LocalId | None = None
+    retry_at: NonNegativeInt = 0
+
+    @model_validator(mode="after")
+    def selects_owners(self) -> Self:
+        """Require a whole range or named owners, each named once in id order."""
+        if (self.since_ms is None) != (self.until_ms is None):
+            raise ValueError("A pending scrub's range has both ends or none")
+        if self.since_ms is None and not self.owners:
+            raise ValueError("A pending scrub has a range or named owners")
+        if self.owners != sorted(set(self.owners)):
+            raise ValueError("Named owners are unique and in id order")
+        return self
+
+
+class ScrubQueueV1(StrictModel):
+    """The scopes with a pending scrub, oldest first: ``scrub:queue``."""
+
+    scopes: Annotated[list[Annotated[ScopeId, OpaqueIdSpec("local")]],
+                      Field(max_length=MAX_SCRUB_QUEUE)]
+
+    @model_validator(mode="after")
+    def unique(self) -> Self:
+        """Require each scope once."""
+        if len(set(self.scopes)) != len(self.scopes):
+            raise ValueError("Queued scopes are unique")
+        return self
+
+
+class ScrubDoneV1(StrictModel):
+    """That this version's first start scrubbed what earlier versions left: ``scrub:v1``.
+
+    ``forgets`` tells whether the store held forgets or privacy erases then; pages an earlier
+    version freed may still hold their words until the store is compacted.
+    """
+
+    forgets: bool
+    upgraded_at: Timestamp
+
+
+class ScrubRecordsV1(StrictModel):
+    """The content-free accounting of the records the scrub deleted for one Add owner:
+    ``scrub:records:{s}:{owner}``. It holds what ``ErasedExtractionV1`` holds for a privacy
+    erase, with each proposal's statement digest keyed, and the candidates whose statement
+    digest the scrub keyed."""
+
+    owner_run_id: _LocalId
+    erased_extraction: list[ErasedReplyV1] = []
+    proposals: list[ErasedProposalV1] = []
+    keyed: list[_LocalId] = []
+
+
 ControlValue = (
     WorkspaceBindingV1
     | CounterV1
@@ -817,6 +959,10 @@ ControlValue = (
     | ForgetHandledV1
     | ForgetAddV1
     | ForgetKeptV1
+    | ScrubPendingV1
+    | ScrubQueueV1
+    | ScrubDoneV1
+    | ScrubRecordsV1
     | PrivacyEraseProgressV1
     | ForgetIntentV1
     | ErasureFenceV1
@@ -889,6 +1035,11 @@ CONTROL_MODELS: dict[str, type[StrictModel]] = {
     "forget_handled": ForgetHandledV1,
     "forget_add": ForgetAddV1,
     "forget_kept": ForgetKeptV1,
+    # The background scrub of records that showed forgotten words (``store.records_scrub``).
+    "scrub:pending": ScrubPendingV1,
+    "scrub:queue": ScrubQueueV1,
+    "scrub:v1": ScrubDoneV1,
+    "scrub:records": ScrubRecordsV1,
 }
 
 
@@ -992,6 +1143,20 @@ def _control_key_parts(key: object) -> tuple[str, str | None]:
         "commit_seq",
     }:
         return key, None
+    if key in {SCRUB_QUEUE_KEY, SCRUB_DONE_KEY}:
+        return key, None
+    if key == "scrub" or key.startswith("scrub:"):
+        parts = key.split(":")
+        size = {"pending": 3, "records": 4}.get(parts[1] if len(parts) > 1 else "")
+        if size is None or len(parts) != size:
+            raise QuoteMemError("schema_invalid", "Scrub key requires its namespace and scope")
+        try:
+            scope = _SCOPE_KEY_ADAPTER.validate_python(parts[2])
+            if size == 4:
+                _EVIDENCE_ID_ADAPTER.validate_python(parts[3])
+        except ValidationError as error:
+            raise QuoteMemError("schema_invalid", "Scrub key has invalid coordinates") from error
+        return f"scrub:{parts[1]}", scope
     if key == "erasure" or key.startswith("erasure:"):
         parts = key.split(":")
         if len(parts) != 3:

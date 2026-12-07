@@ -28,7 +28,7 @@ behaviour is the shared adapter core's; see the
 ## Install
 
 With the service on your computer (`npx quotemem setup`, run once), nothing
-needs to be set: the hooks and the MCP server use `http://127.0.0.1:8765` and
+needs to be set: the hooks and the MCP server use `http://127.0.0.1:28765` and
 read the service's own token.
 
 For a service on another computer, keep its token in a file only you can

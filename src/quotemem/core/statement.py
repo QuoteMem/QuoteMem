@@ -686,3 +686,11 @@ def mint_key(owner_run_id: str, unit_no: int, local_key: str) -> str:
             local_key]))`` in lowercase hex.
     """
     return _sha256(["aml-mint-v1", owner_run_id, unit_no, local_key])
+
+
+@functools.lru_cache(maxsize=4096)
+def declaration_keys(owner_run_id: str, unit_no: int) -> frozenset[str]:
+    """Return the keys one extraction unit mints its declarations under (`mint_key` of
+    ``N1``..``N32``), so a key that is none of them was minted for something else."""
+    return frozenset(mint_key(owner_run_id, unit_no, f"N{number}")
+                     for number in range(1, MAX_NEW_ENTITIES + 1))

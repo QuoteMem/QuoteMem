@@ -41,6 +41,7 @@ from quotemem.core.statement import (
     MAX_MEMORY_SPANS,
     MAX_STATEMENT_CHARS,
     MAX_SUPPORT_GROUPS,
+    MAX_TOMBSTONE_SOURCES,
     HexDigest,
     canonical_statement,
 )
@@ -74,6 +75,10 @@ MAX_FORGET_KEPT_LISTED = 512
 takes with it; a longer chain is ``budget_exceeded`` before writes."""
 MAX_RESTATING_SPANS = 256
 """Restating sentences one intent adds to its S (`ForgetIntentV1.restating_spans`)."""
+MAX_INTENT_REQUESTS = 34
+"""The forget requests one intent names (``ForgetIntentV1.requests``): two for each request
+of an Add (``MAX_CHAT_FORGETS``: its own key and the plugins' reading of it), two for a
+statement confirmation."""
 INTENT_TTL_MS = 10 * 60 * 1000
 """A prepared forget intent's lifetime; confirmation after it is ``intent_expired``."""
 
@@ -234,14 +239,35 @@ class ForgetIntentV1(StrictModel):
     """Whether the user asked to forget a name (``forget_match.asks_name``): of what the
     forget withholds, a rewording then reads only the name's words as forgotten
     (``ForgetOwner._wording_words``). Left out when False."""
+    requests: Annotated[tuple[ContentDigest, ...], Field(
+        max_length=MAX_INTENT_REQUESTS, exclude_if=lambda value: not value),
+        BeforeValidator(_array)] = ()
+    """The keyed digests of the forget requests it is run for
+    (``StatementForget._request_tags``): a statement confirmation's plan and the request the
+    plan was prepared for, or an in-chat forget's requests. Its targets', its sentences' and
+    its cascade's forgets carry them, and the consumed intent keeps them, so a confirmation
+    of the same request finds every forget that request ran. Left out when empty, as for
+    every other forget."""
+
+    seed_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """A forget of no sentence and no memory that writes its seed's tombstone alone (a complete
+    confirmation's tombstone of a fact whose target another forget took first,
+    ``ForgetOwner.prepare_seed``): nothing readable changes. Left out when False."""
+    sources: Annotated[tuple[_Local, ...], Field(
+        max_length=MAX_TOMBSTONE_SOURCES, exclude_if=lambda value: not value),
+        BeforeValidator(_array)] = ()
+    """The Evidence a seed alone's tombstone cites (``seed_only``): where the fact's target was
+    told. Left out when empty, as for every other forget."""
 
     @model_validator(mode="after")
     def consumed_names_controller(self) -> Self:
         if (self.state == "consumed") != (self.controller_run_id is not None):
             raise ValueError("Only a consumed intent names its controller")
         if (self.memory_id is None) != (self.expected_revision_id is None) or (
-                self.memory_id is None and not self.restating_spans) or (
-                self.memory_id is None and self.state == "active" and self.seed is None):
+                self.memory_id is None and bool(self.restating_spans) == self.seed_only) or (
+                self.memory_id is None and self.state == "active" and self.seed is None) or (
+                self.seed_only and self.memory_id is not None) or (
+                bool(self.sources) != self.seed_only):
             raise ValueError("An intent selects an Item at its head, or sentences with a seed")
         if self.state == "expired" and self.seed is not None:
             raise ValueError("An expired intent keeps no seed")
@@ -250,9 +276,12 @@ class ForgetIntentV1(StrictModel):
         return self
 
 
-ErasurePhase = Literal["admitting", "admitted", "deleted", "purged", "scanned", "receipted"]
+ErasurePhase = Literal[
+    "admitting", "admitted", "deleted", "purged", "scanned", "scrubbed", "receipted",
+]
 """Fence installed (step a); admission effects committed; memory deletion committed;
-retention records deleted; final scan bound; receipts written, which releases the fence."""
+retention records deleted; final scan bound; withheld bytes filled and sealed; receipts
+written, which releases the fence."""
 
 
 class ErasureFenceV1(StrictModel):
@@ -309,6 +338,8 @@ class ErasureFenceV1(StrictModel):
             deliveries the batches deleted.
         scan_digest / prepare_ref / final_ref / index_ref: Bound by the scan and release;
             ``index_ref`` is the controller's ``result_ref``.
+        scrub_after: The last Evidence part, in id order, whose withheld bytes the
+            scrub step filled and sealed; the next batch starts after it.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -365,6 +396,7 @@ class ErasureFenceV1(StrictModel):
     prepare_ref: Annotated[str, OpaqueIdSpec("local")] | None = None
     final_ref: Annotated[str, OpaqueIdSpec("local")] | None = None
     index_ref: Annotated[str, OpaqueIdSpec("local")] | None = None
+    scrub_after: Annotated[_Local | None, Field(exclude_if=lambda value: value is None)] = None
     seed: Annotated[ForgetSeedV1 | None, Field(exclude_if=lambda value: value is None)] = None
     """A forget of sentences' tombstone (``ForgetIntentV1.seed``), or a bundled memory's:
     its tombstone stands for the head's statement; None, and left out, otherwise."""
@@ -391,14 +423,27 @@ class ErasureFenceV1(StrictModel):
         BeforeValidator(_array)] = ()
     """``ForgetIntentV1.asked``, which the rewording reads (``ForgetOwner._kept_names``);
     left out when empty."""
+    seed_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """``ForgetIntentV1.seed_only``: a forget writing its seed's tombstone alone, with no
+    sentence and no memory; left out when False."""
+    sources: Annotated[tuple[_Local, ...], Field(
+        max_length=MAX_TOMBSTONE_SOURCES, exclude_if=lambda value: not value),
+        BeforeValidator(_array)] = ()
+    """``ForgetIntentV1.sources``: the Evidence a seed alone's tombstone cites; left out when
+    empty."""
 
     @model_validator(mode="after")
     def coherent(self) -> Self:
         if self.memory_id is None and (
-                self.seed is None or self.chain_ids or self.reworded_ids or not self.spans
-                or not 1 <= len(self.tombstone_ids) <= 1 + len(self.rewordings)):
-            # Its tombstones are the seed and the present wordings of what it rewords.
+                self.seed is None or self.chain_ids or self.reworded_ids
+                or bool(self.spans) == self.seed_only
+                or not 1 <= len(self.tombstone_ids) <= 1 + len(self.rewordings)
+                or (self.seed_only and (self.rewordings or len(self.tombstone_ids) != 1))):
+            # Its tombstones are the seed and the present wordings of what it rewords; a seed
+            # alone withholds nothing and writes its one tombstone.
             raise ValueError("A forget of sentences withholds them under its one seed")
+        if bool(self.sources) != self.seed_only:
+            raise ValueError("Only a seed alone cites its sources apart from its sentences")
         if not set(self.created_tombstone_ids) <= set(self.tombstone_ids):
             raise ValueError("Created tombstones must belong to the plan's tombstone set")
         if list(self.tombstone_ids) != sorted(set(self.tombstone_ids)):
@@ -414,7 +459,8 @@ class ErasureFenceV1(StrictModel):
             raise ValueError("Withholding progress exceeds the frozen span set")
         records = len(self.artifacts) + len(self.controls) + len(self.recalls)
         if self.purged > records or (
-            self.phase in {"purged", "scanned", "receipted"} and self.purged != records
+            self.phase in {"purged", "scanned", "scrubbed", "receipted"}
+            and self.purged != records
         ):
             raise ValueError("Retention-record progress disagrees with the frozen records")
         if any(list(frozen) != sorted(set(frozen))
@@ -423,7 +469,7 @@ class ErasureFenceV1(StrictModel):
         evidence = {span.evidence_id for span in self.spans}
         if len(evidence) > MAX_FORGET_SOURCES:
             raise ValueError("The forgotten span set cites too many Evidence rows")
-        if self.phase in {"scanned", "receipted"} and self.scan_digest is None:
+        if self.phase in {"scanned", "scrubbed", "receipted"} and self.scan_digest is None:
             raise ValueError("A scanned fence binds its final scan digest")
         if (self.phase == "receipted") != (self.index_ref is not None) or (
             (self.final_ref is None) != (self.index_ref is None)

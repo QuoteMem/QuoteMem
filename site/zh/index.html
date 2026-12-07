@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>QuoteMem — 记得住，也说得出出处</title>
+  <meta name="description" content="为 AI 智能体打造的开源本地记忆服务。每条记忆都有原话可查，改动有记录，也能忘掉你不想保留的内容。">
+  <link rel="canonical" href="https://quotemem.github.io/QuoteMem/zh/">
+  <link rel="alternate" hreflang="en" href="https://quotemem.github.io/QuoteMem/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://quotemem.github.io/QuoteMem/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://quotemem.github.io/QuoteMem/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="QuoteMem">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta property="og:title" content="QuoteMem — 记得住，也说得出出处">
+  <meta property="og:description" content="为 AI 智能体打造的开源本地记忆服务，每条记忆都有原话可查。">
+  <meta property="og:url" content="https://quotemem.github.io/QuoteMem/zh/">
+  <meta property="og:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="QuoteMem 标志与英文标语：每条记忆都有出处">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="QuoteMem — 记得住，也说得出出处">
+  <meta name="twitter:description" content="为 AI 智能体打造的开源本地记忆服务，每条记忆都有原话可查。">
+  <meta name="twitter:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
+  <meta name="twitter:image:alt" content="QuoteMem 标志与英文标语：每条记忆都有出处">
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到正文</a>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="index.html">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="../assets/logo-dark.svg">
+          <img src="../assets/logo.svg" alt="QuoteMem" width="164" height="44">
+        </picture>
+      </a>
+      <nav class="nav" aria-label="主导航">
+        <a href="#how-it-works">工作原理</a>
+        <a href="#console">记忆控制台</a>
+        <a href="#quick-start">快速开始</a>
+      </nav>
+      <a class="language" href="../index.html" hreflang="en" lang="en">English</a>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="shell hero" aria-labelledby="tagline">
+      <div class="hero-copy">
+        <p class="eyebrow"><span></span> 给 AI 智能体的开源记忆</p>
+        <h1 id="tagline">记得住，<em>也说得出出处。</em></h1>
+        <p class="lede">让常用的 AI 工具共享一份本地长期记忆，每条记忆都能追溯到你的原话。</p>
+        <div class="command">
+          <code>npm install -g quotemem &amp;&amp;<wbr> quotemem setup</code>
+          <button type="button" data-copy data-done="已复制" data-fallback="已选中命令，请使用设备的复制功能。" hidden>复制</button>
+          <span class="sr-only" role="status"></span>
+        </div>
+        <div class="actions">
+          <a class="button button-primary" href="#quick-start">快速开始</a>
+          <a class="button button-secondary" href="https://github.com/QuoteMem/QuoteMem">GitHub</a>
+        </div>
+      </div>
+      <figure class="hero-art">
+        <div class="hero-mark">
+          <img src="../assets/icon.svg" alt="" width="188" height="188">
+        </div>
+        <figcaption class="source">
+          <span class="source-label">原话</span>
+          <blockquote>我上个月从北京搬到了<mark>上海</mark>。</blockquote>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="section features" aria-labelledby="features-title">
+      <div class="shell">
+        <h2 id="features-title">QuoteMem 有什么不同</h2>
+        <div class="features-grid">
+          <article class="feature">
+            <h3>每条记忆都能找到原话</h3>
+            <p>记忆会指向原话在消息里的确切位置，随时可以打开核对。</p>
+          </article>
+          <article class="feature">
+            <h3>记忆更新，来龙去脉还在</h3>
+            <p>事实变了，旧记忆会标为过去，并关联到新记忆。说错了再更正，也能在历史里看到之前的版本。</p>
+          </article>
+          <article class="feature">
+            <h3>忘掉的事，再提时也会核查</h3>
+            <p>忘掉的事实不再出现在检索结果中，对应的原话会被隐去。每次新增记忆，都会核对遗忘记录。</p>
+          </article>
+          <article class="feature">
+            <h3>不同工具，同一份记忆</h3>
+            <p>在一个工具里说过的事，换另一个也能想起来。接入的工具共用同一个本地服务。</p>
+          </article>
+          <article class="feature">
+            <h3>记忆库留在本机</h3>
+            <p>记忆、原话和历史都保存在自己电脑上的 SQLite 文件里，集中在一个数据目录。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section shell" id="how-it-works" aria-labelledby="story-title">
+      <div class="section-intro split">
+        <h2 id="story-title">工作原理</h2>
+        <p>搬了家、说错了猫的名字，或是不想再记某件事。看看这三次对话会怎样改变记忆。</p>
+      </div>
+      <figure class="flow">
+        <a href="../assets/how-quotemem-works.svg">
+          <img src="../assets/how-quotemem-works.svg" alt="从对话中提取精确到字节的引文，对照已有记忆核查，再写入可检索、更新和遗忘的记忆。" width="970" height="264" loading="lazy">
+          <span>查看完整流程图（英文）</span>
+        </a>
+      </figure>
+      <div class="story-grid">
+        <article class="story">
+          <p class="story-kind">更新</p>
+          <h3>从北京搬到上海</h3>
+          <blockquote>「我上个月从北京搬到了上海。」</blockquote>
+          <p>上海成为现在的住处。关于北京的记忆标为过去，并关联到这次更新。</p>
+          <a href="../assets/quotemem-one-add.svg">看图了解更新过程（英文）</a>
+        </article>
+        <article class="story">
+          <p class="story-kind">更正</p>
+          <h3>猫其实叫 Max</h3>
+          <blockquote>「不好意思，我之前说错了，我的猫叫 Max，不叫 Bob。」</blockquote>
+          <p>猫的名字更正为 Max，之前的版本仍然可以在历史里查到。</p>
+          <a href="../assets/quotemem-message-kinds.svg">看图了解如何更正（英文）</a>
+        </article>
+        <article class="story">
+          <p class="story-kind">遗忘</p>
+          <h3>忘掉看牙预约</h3>
+          <blockquote>「请忘掉我预约了看牙这件事。」</blockquote>
+          <p>搜索记忆时不会再返回这条预约。QuoteMem 会隐去相关原话，并在以后新增记忆时核对遗忘记录。</p>
+          <a href="../assets/quotemem-forgetting.svg">看图了解如何遗忘（英文）</a>
+        </article>
+      </div>
+    </section>
+
+    <section class="section tools" aria-labelledby="tools-title">
+      <div class="shell">
+        <div class="section-intro split">
+          <h2 id="tools-title">接入你常用的工具</h2>
+          <p>继续用习惯的工具，把记忆连起来。<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md">查看接入指南</a>。</p>
+        </div>
+        <ul class="chips">
+          <li>Claude Code</li><li>Codex CLI</li><li>Cursor</li><li>Gemini CLI</li><li>Cline</li>
+          <li>goose</li><li>OpenCode</li><li>OpenClaw</li><li>DSH</li><li>任意 MCP 客户端</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section shell" id="console" aria-labelledby="console-title">
+      <div class="section-intro split">
+        <h2 id="console-title">打开记忆控制台</h2>
+        <p>运行 <code>quotemem open</code>，或在 Windows 上双击任务栏里的图标。在 macOS 和 Linux 上，单击图标即可。</p>
+      </div>
+      <figure class="console-overview">
+        <picture class="screenshot">
+          <source media="(prefers-color-scheme: dark)" srcset="../assets/console-overview-dark.webp">
+          <img src="../assets/console-overview.webp" alt="QuoteMem 控制台总览，显示记忆数量、智能体活动和模型状态。" width="2880" height="1800" loading="lazy">
+        </picture>
+      </figure>
+      <div class="console-grid">
+        <figure>
+          <img class="screenshot" src="../assets/console-agents.webp" alt="智能体页面，显示哪些工具已连接、哪些正在使用记忆。" width="2880" height="1800" loading="lazy">
+          <figcaption><strong>看看谁正在用记忆。</strong> 已连接的智能体和各工具的近期操作一目了然。</figcaption>
+        </figure>
+        <figure>
+          <img class="screenshot" src="../assets/console-memory.webp" alt="记忆列表与已展开的详情面板，展示一条记忆的原话和历史版本。" width="2880" height="1800" loading="lazy">
+          <figcaption><strong>查看和管理每条记忆。</strong> 翻看原话和历史版本，也可以手动添加、更正或忘掉记忆。</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section quick-start" id="quick-start" aria-labelledby="start-title">
+      <div class="shell quick-grid">
+        <div class="quick-intro">
+          <h2 id="start-title">快速开始</h2>
+          <p>请确保 PATH 中有 Node.js 20.3 或以上版本和 <a href="https://docs.astral.sh/uv/">uv</a>。默认预设需要一个<a href="https://bailian.console.aliyun.com/">阿里云百炼 API 密钥</a>。</p>
+          <a href="https://github.com/QuoteMem/QuoteMem#quick-start">查看完整步骤</a>
+        </div>
+        <ol class="steps">
+          <li>
+            <h3>安装并配置</h3>
+            <p>按提示选择预设、审核模式，再输入模型服务的 API 密钥。</p>
+            <div class="command">
+              <code>npm install -g quotemem &amp;&amp;<wbr> quotemem setup</code>
+              <button type="button" data-copy data-done="已复制" data-fallback="已选中命令，请使用设备的复制功能。" hidden>复制</button>
+              <span class="sr-only" role="status"></span>
+            </div>
+          </li>
+          <li>
+            <h3>接入一个工具</h3>
+            <p>以 Cursor 为例，运行 <code>quotemem install cursor --write</code>，把输出的规则复制到项目中。运行 <code>quotemem doctor</code> 检查配置。</p>
+          </li>
+          <li>
+            <h3>试着记一件事</h3>
+            <p>先说「我住在北京」，再开一个新对话问「我住在哪儿？」。用 <code>quotemem memories</code> 查看记下的原话，也可以请智能体忘掉这件事。</p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="section shell faq" aria-labelledby="faq-title">
+      <h2 id="faq-title">常见问题</h2>
+      <div class="questions">
+        <details>
+          <summary>我的数据会发到哪里？</summary>
+          <p>记忆库保存在你的电脑上。提取或查找记忆时，QuoteMem 会把相关文本发送给你配置的对话模型和嵌入模型服务。默认预设使用阿里云百炼（DashScope）。</p>
+        </details>
+        <details>
+          <summary>可以用哪些模型？</summary>
+          <p>默认使用 DeepSeek 提取和审核记忆，用 Qwen 生成嵌入向量。选择自定义预设后，可以接入兼容 OpenAI 接口的对话和嵌入模型服务。<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md">查看配置说明</a>。</p>
+        </details>
+        <details>
+          <summary>开机登录时会自动启动吗？</summary>
+          <p>智能体第一次需要用到记忆时才会启动 QuoteMem，之后服务会在后台继续运行。可以用 <code>quotemem stop</code> 停止服务。</p>
+        </details>
+        <details>
+          <summary>怎么忘掉一件事？</summary>
+          <p>直接在对话里请智能体忘掉它，也可以在控制台选择遗忘。确认之前，控制台会列出这次操作会影响哪些记忆。<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md">了解遗忘机制</a>。</p>
+        </details>
+        <details>
+          <summary>哪些工具能用 QuoteMem？</summary>
+          <p>Claude Code、Codex CLI、Cursor、Gemini CLI、Cline、goose、OpenCode、OpenClaw 和 DSH 都有接入方式。任何 MCP 客户端也可以调用记忆工具。<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md">查看各工具的设置方法</a>。</p>
+        </details>
+        <details>
+          <summary>QuoteMem 免费吗？</summary>
+          <p>QuoteMem 免费开源，采用 MIT 许可证。你所用的模型服务可能会按 API 用量收费。</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <p><img src="../assets/icon.svg" alt="" width="28" height="28"> Quei 制作</p>
+      <nav aria-label="页脚">
+        <a href="https://github.com/QuoteMem/QuoteMem/blob/main/LICENSE">MIT 许可证</a>
+        <a href="https://github.com/QuoteMem/QuoteMem">GitHub</a>
+        <a href="../index.html" hreflang="en" lang="en">English</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

@@ -24,7 +24,14 @@ from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import Final, cast
 
-from quotemem.core.delivery import MemoryMode, QuoteKey, QuoteSource, format_date, rendered_quotes
+from quotemem.core.delivery import (
+    MemoryMode,
+    QuoteKey,
+    QuoteSource,
+    format_date,
+    rendered_quotes,
+    said_time,
+)
 from quotemem.core.entities import MemorySnapshotV2, Origin
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_match import named_ties, without_ties
@@ -115,7 +122,8 @@ from quotemem.core.session_rollup import (
 )
 from quotemem.core.statement import token_seq
 from quotemem.core.time_order import RECALL_POLICY_VERSION, TimeOrderV1, read_time_order
-from quotemem.core.vector_score import UnitRows, UnitVector, cosine, unit_array
+from quotemem.core.time_zone import window_instant, window_label
+from quotemem.core.vector_score import UnitRows, UnitVector, cosine, unit_array, unit_vector
 
 LEXICAL_PIPELINE_VERSION = "memory-statement-keywords-categories-nfkc-casefold-v2"
 EXPLICIT_DATE_WEIGHT = Decimal("0.6")
@@ -792,13 +800,17 @@ def _rerank_candidate(document: _Document) -> RerankCandidate:
         observed = row.source_observed_at
         return RerankCandidate(
             row.text, row.role or "user",
-            None if observed is None else format_date(observed, row.time_granularity),
+            None if observed is None else format_date(said_time(row), row.time_granularity),
         )
     snapshot = value.snapshot
     start = snapshot.valid_from
     return RerankCandidate(
         snapshot.statement, "memory",
-        None if start is None else format_date(start, snapshot.time_granularity),
+        None if start is None else format_date(
+            window_label(start, snapshot.time_granularity,
+                         snapshot.anchored_from.utc_offset_minutes),
+            snapshot.time_granularity,
+        ),
     )
 
 
@@ -1106,12 +1118,21 @@ def _echoes(
     return frozenset(keys)
 
 
-def _time_key(document: _Document, order: TimeOrderV1) -> int | None:
-    occurred = (
-        document.value.snapshot.valid_from
-        if isinstance(document.value, MemoryDocument)
-        else document.value.row.source_observed_at
+def _snapshot_instant(snapshot: MemorySnapshotV2, value: int) -> int:
+    """The instant a bound of a memory's window stands for, to compare with a query time."""
+    return window_instant(
+        value, snapshot.time_granularity, snapshot.anchored_from.utc_offset_minutes,
     )
+
+
+def _time_key(document: _Document, order: TimeOrderV1) -> int | None:
+    value = document.value
+    if isinstance(value, MemoryDocument):
+        snapshot = value.snapshot
+        occurred = None if snapshot.valid_from is None else _snapshot_instant(
+            snapshot, snapshot.valid_from)
+    else:
+        occurred = value.row.source_observed_at
     if occurred is None:
         return None
     return -occurred if order.kind == "latest" else abs(occurred - order.at)
@@ -1420,11 +1441,31 @@ def recall_pure(
 
 
 @dataclass(frozen=True, slots=True)
+class EarlyHit:
+    """A delivered part not stored yet (``ingestion/early_parts.py``).
+
+    Attributes:
+        row: The part as a Search shows it.
+        rank: Its place among all delivered hits, from 1.
+        score: Its score.
+    """
+
+    row: SourceRowV2
+    rank: int
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
 class InteractiveRanking:
-    """The interactive profile's ranking: locators and each delivered memory's status."""
+    """The interactive profile's ranking: locators and each delivered memory's status.
+
+    ``returned`` holds the stored hits in delivery order, ranked from 1 among themselves;
+    ``early`` the delivered parts not stored yet, each with its place among all hits.
+    """
 
     returned: tuple[ReturnedItemV1, ...]
     statuses: Mapping[str, Status]
+    early: tuple[EarlyHit, ...] = ()
 
 
 def _quoted(span: tuple[str, int, int], sources: Mapping[str, SourceRowV2]) -> str:
@@ -1477,7 +1518,7 @@ def _agent_scope(
     memories: Sequence[_Document], evidence: Sequence[_Document],
     sources: Mapping[str, SourceRowV2], context: AgentContext, asks_assistant: bool,
     kept: dict[object, object], now: int, not_holders: Collection[str] = (), *,
-    held: bool = False,
+    held: bool = False, early: frozenset[str] = frozenset(),
 ) -> _AgentScope:
     """The candidates an agent read may show and the scope it reads statuses from.
 
@@ -1491,6 +1532,10 @@ def _agent_scope(
 
     ``now`` is the time statuses are read at; ``held`` says every memory given held at
     that time (a ``world`` read's, `_at`).
+
+    ``early`` names parts not stored yet (``ingestion/early_parts.py``), given as Evidence
+    beside the stored memories: the scope then reads only them. The whole shadow hides
+    such a part, by its vector as a memory too, and nothing lifts or keeps it.
     """
     withheld: list[tuple[str, int, int]] = list(context.marks)
     forgotten = ForgetShadowTerms()
@@ -1622,11 +1667,16 @@ def _agent_scope(
         return judged
 
     def shadowed(document: _Document) -> bool:
+        if document.key[1] in early:
+            return bool(shadow) and forget_shadowed(
+                _terms(document, quotes), document.value.vector, True, shadow)
         used = bare if told_with and told_new(document) else shadow
         return bool(used) and forget_shadowed(
             _terms(document, quotes), document.value.vector, document.key[0] == "memory", used,
             lifted(document), stored(document), judged_kept(document))
 
+    if early:
+        open_documents = [document for document in open_documents if document.key[1] in early]
     allowed = [document for document in open_documents if not shadowed(document)]
     stated = [document for document in allowed if _ordinary(_Scored(document, _ZERO))]
     facts = [document for document in stated
@@ -1666,6 +1716,7 @@ def recall_interactive(
     lexical_only: bool = False,
     hidden: Hidden | None = None,
     knowledge: Mapping[str, MemoryRowV2] | None = None,
+    early: Sequence[SourceRowV2] = (),
 ) -> InteractiveRanking:
     """Rank a frozen query for an agent plugin (the interactive profile, ``agent-v2``).
 
@@ -1704,6 +1755,14 @@ def recall_interactive(
     ``top_k`` are the first hits of a larger one, and a memory's status is the store's.
     Summary rollups never open an interactive read.
 
+    ``early`` parts (what the user's saved Adds say before they are stored,
+    ``ingestion/early_parts.py``; the user's own parts only) are filtered as stored parts
+    are, with the whole forget shadow and nothing lifted (`_agent_scope`), and scored by the
+    same `relevance`, `kind_factor` and floors, as the newest support. The best of them
+    counts toward `delivery_floor`. They take no part in MMR, standing or `collapse`: they
+    join the stored hits by score (a stored hit first on a tie) before the ``top_k`` cut,
+    and one whose id a stored hit has is dropped.
+
     An ``as_of`` read ranks the same way over what it may show at its instant t, with
     statuses read at t. A ``world`` read shows the memories that held at t (each held
     then, so it is ``past`` only when a memory that also held then replaced it) and the
@@ -1725,9 +1784,11 @@ def recall_interactive(
         hidden: What an accepted forget of the scope withholds (`Hidden`), as `recall_pure`
             reads it.
         knowledge: A ``knowledge`` read's selected versions, as `recall_pure` reads them.
+        early: Parts not stored yet, for a ``plain`` or ``current`` read.
 
     Returns:
-        The locators in delivery order and each delivered memory's status.
+        The locators in delivery order, each delivered memory's status and the delivered
+        parts not stored yet.
 
     Raises:
         QuoteMemError: As `recall_pure`.
@@ -1759,6 +1820,23 @@ def recall_interactive(
                   if document.key not in excluded and document.key not in echo
                   and (document.key in reading.ordinary or document.key[1] not in withdrawn)
                   and (asks_user or document.key[0] == "memory" or document.key in factual)]
+    pending: list[_Document] = []
+    if early:
+        shown = tuple(_Document(EvidenceDocument(
+            row, unit_vector(row.embedding), SparseDocument.of(sparse_terms(row.text))))
+            for row in early)
+        with_early = {**sources, **{row.object_id: row for row in early}}
+        found_early = _agent_scope(memories, shown, with_early, context, asks_assistant, {}, now,
+                                   held=held_then, early=frozenset(row.object_id for row in early))
+        stating = {document.key for document in found_early.facts}
+        echoed = _echoes(query.query, shown, with_early, query.carried)
+        # Only the user's own words: an assistant's reply is never shown before it is stored.
+        pending = [document for document in (found_early.allowed if summary
+                                             else found_early.stated)
+                   if document.key not in excluded and document.key not in echoed
+                   and (asks_user or document.key in stating)
+                   and isinstance(document.value, EvidenceDocument)
+                   and document.value.row.role == "user"]
     with localcontext() as decimal_context:
         decimal_context.prec = 40
         scored = {document.key: document for document in (*candidates, *said)}
@@ -1826,7 +1904,15 @@ def recall_interactive(
             return found
 
         relevances = {document.key: relevance_of(document) for document in candidates}
-        floor = delivery_floor(max(relevances.values(), default=_ZERO))
+        meanings = [None] * len(pending) if prepared.vector is None or not pending else [
+            _number(value) for value in UnitRows(
+                [document.vector for document in pending]).cosines(prepared.vector)]
+        pending_relevances = {
+            document.key: relevance(meaning, coverage(
+                weights, frozenset(document.value.sparse.counts), least))
+            for document, meaning in zip(pending, meanings, strict=True)}
+        floor = delivery_floor(max((*relevances.values(), *pending_relevances.values()),
+                                   default=_ZERO))
         pool: list[_Scored] = []
         for document in candidates:
             score = relevances[document.key]
@@ -1916,9 +2002,33 @@ def recall_interactive(
         # No hit is delivered below the floor: not one the query chose whose factors took it
         # there (a past memory, a part), nor one that joined such a hit at its score.
         order = [hit for hit in order if hit.final >= RELEVANCE_FLOOR]
-        delivered = non_increasing(
+        listed = non_increasing(
             collapse(order, depth), lambda hit: hit.final,
-            lambda hit, value: replace(hit, final=value))[:query.top_k]
+            lambda hit, value: replace(hit, final=value))
+        early_hits: list[tuple[Decimal, EvidenceDocument]] = []
+        stored_keys = {hit.key for hit in listed}
+        for document in pending:
+            value = document.value
+            assert isinstance(value, EvidenceDocument)
+            score = pending_relevances[document.key]
+            factor = kind_factor(value.row.role, asks_assistant)
+            if score < floor or factor is None or value.row.object_id in stored_keys:
+                continue
+            final = _quantize(score * factor * freshness(_ONE))
+            if final >= RELEVANCE_FLOOR:
+                early_hits.append((final, value))
+        early_hits.sort(key=lambda item: (-item[0], item[1].row.object_id))
+    delivered: list[AgentHit] = []
+    shown_early: list[EarlyHit] = []
+    position, cursor = 0, 0
+    while position < query.top_k and (listed or cursor < len(early_hits)):
+        position += 1
+        if cursor < len(early_hits) and (not listed or early_hits[cursor][0] > listed[0].final):
+            final, value = early_hits[cursor]
+            cursor += 1
+            shown_early.append(EarlyHit(value.row, position, float(final)))
+        else:
+            delivered.append(listed.pop(0))
     returned: list[ReturnedItemV1] = []
     for position, hit in enumerate(delivered, 1):
         value = members[hit.key].document.value
@@ -1932,7 +2042,8 @@ def recall_interactive(
                 kind="evidence", object_id=value.row.object_id,
                 content_hash=value.row.content_hash, rank=position, score=float(hit.final)))
     return InteractiveRanking(tuple(returned), {
-        hit.key: found.status[hit.key] for hit in delivered if hit.key in found.status})
+        hit.key: found.status[hit.key] for hit in delivered if hit.key in found.status},
+        tuple(shown_early))
 
 
 def _query_cosines(

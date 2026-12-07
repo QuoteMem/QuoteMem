@@ -375,7 +375,9 @@ class ForgetStatementOutcomeV1(StrictModel):
     which names no memory, says the confirmation's own check found something it forgot still
     readable: a sentence the plan listed, the sentence of a memory it removed or hid, a memory
     the plan listed as going, a memory or saved sentence that names a forgotten value as no
-    longer the case, or the value a rewording left out with the words naming it as replaced.
+    longer the case, the value a rewording left out with the words naming it as replaced, or a
+    memory or sentence stored while the plan waited that states a forgotten fact again and
+    that the confirmation did not take.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -406,10 +408,15 @@ class MemoryForgetStatementResponseV1(StrictModel):
                          ] = None
     """Memories this confirmation removed (``agent`` mode): its targets, the memories left
     without readable support that it forgot too, and every other memory that stated the fact
-    and is no longer readable; never one of ``affected``."""
+    and is no longer readable, those stored after the plan was prepared included; never one
+    of ``affected``."""
     withheld_spans: Annotated[NonNegativeInt | None,
                               Field(exclude_if=lambda value: value is None)] = None
-    """Sentences this confirmation withheld (``agent`` mode)."""
+    """Sentences this confirmation withheld besides its forgotten memories' own quotes
+    (``agent`` mode): the plan's sentences restating the fact, and those saved after the plan
+    was prepared that restate it. 0 when it withheld only the
+    targets' quotes; each target's ``receipt.counts.evidence_spans_withheld`` counts every
+    span that memory's forget withheld, its own quotes included."""
     affected: Annotated[list[ForgetStatementAffectedV1],
                         Field(exclude_if=lambda value: not value)] = []
     """Memories the plan kept that this confirmation changed all the same (``agent`` mode)."""

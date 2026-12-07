@@ -443,6 +443,56 @@ class WriterJudgeRecords:
             )
         return EarlierReviewV1(str(selected.member_input_digest), result_ref, picks)
 
+    def admitted_binding(
+        self, member: ReviewMemberV1, bindings: Sequence[InferenceBindingV1],
+    ) -> InferenceBindingV1 | None:
+        """The binding of ``bindings`` the member's review child was admitted under, or None.
+
+        The review child (vote 1) of the member's position and round names its binding in
+        its admission. An owner that stopped after admitting it resumes the member under
+        that binding, whatever stage a later release would route a new member to. Without
+        such a child the caller routes the member.
+
+        Raises:
+            QuoteMemError: ``lease_lost`` without the owner Run; ``binding_mismatch`` for a
+                child of another owner or one admitted under none of ``bindings``.
+        """
+        from quotemem.store.indexed import IndexedReader
+
+        writer = self._writer
+        owner = writer.get_row("run", self._owner.run_id)
+        if owner is None:
+            raise QuoteMemError("lease_lost", "The judge owner no longer exists")
+        round_no = member.snapshot.round
+        family = judgment_family(
+            principal_id=owner["principal_id"],
+            scope=ScopeV1(scope_kind=owner["scope_kind"], scope_id=owner["scope_id"]),
+            owner_run_id=owner["object_id"], position_key=member.position_key,
+            round_no=round_no,
+        )
+        reader = IndexedReader(writer.runtime.workspace, writer.entities,
+                               tenant_id=writer.tenant_id)
+        run = reader.latest_run("evaluate", family)
+        if run is None:
+            return None
+        if run["parent_run_id"] != owner["object_id"]:
+            raise QuoteMemError("binding_mismatch", "A judge child family changed its owner")
+        if run["input_ref"] is not None:
+            recorded = integrity_digest(self._input(run).binding)
+            found = [binding for binding in bindings if integrity_digest(binding) == recorded]
+        else:
+            # Admitted before its input was attached: the admission digest binds the binding.
+            found = [binding for binding in bindings if admission_identity(
+                judgment_admission(owner, JudgmentAdmissionSeedV1(
+                    owner_run_id=self._owner.run_id, position_key=member.position_key,
+                    round=round_no, member_input_digest=ContentBindingDigest(member.input.digest),
+                    binding=binding, vote=1,
+                )), writer.bind_content,
+            )[1] == run["admission_digest"]]
+        if not found:
+            raise QuoteMemError("binding_mismatch", "A judge child family changed its admission")
+        return found[0]
+
     def recorded(self, member: ReviewMemberV1) -> JudgmentV1 | None:
         """Return the child's judgment; an undecided exhaustion is decided first.
 

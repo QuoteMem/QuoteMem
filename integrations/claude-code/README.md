@@ -62,7 +62,7 @@ When the plugin is enabled, Claude Code asks for three optional values:
 
 | Option | Meaning | When empty |
 |---|---|---|
-| QuoteMem URL | Root URL of the service | `QUOTEMEM_URL`, else `http://127.0.0.1:8765` |
+| QuoteMem URL | Root URL of the service | `QUOTEMEM_URL`, else the service on this computer (`http://127.0.0.1:28765`) |
 | QuoteMem token | The service's token; kept in the system credential store and given only to the plugin's hooks and MCP server | The file `QUOTEMEM_TOKEN_FILE` names, else, for the service on this computer, its own token |
 | Memory owner | Whose memory to use | `QUOTEMEM_USER_ID`, else your OS user name |
 
@@ -168,7 +168,8 @@ it in `core/`.
   commands (`/…`), `!` shell escapes, acknowledgements such as "ok", and
   prompts that Claude Code submits itself (background task reports and other
   messages wrapped in one element, such as `<task-notification>`). Secrets in
-  the formats the core lists are redacted before anything is written or sent.
+  the formats the core lists are redacted before anything is written or sent,
+  unless the service keeps secrets (`QUOTEMEM_KEEP_SECRETS=on`).
 - **Subagents.** Hooks that fire inside a subagent (their input has an
   `agent_id`) are ignored unless `QUOTEMEM_INCLUDE_SUBAGENTS=1`.
 - **Interrupted turns.** When you interrupt a turn, `Stop` does not run; the

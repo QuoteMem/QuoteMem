@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const url = (process.env.QUOTEMEM_URL || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+const url = (process.env.QUOTEMEM_URL || 'http://127.0.0.1:28765').replace(/\/+$/, '');
 const dataDir = process.env.QUOTEMEM_DATA_DIR || path.join(
   process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'quotemem');
 const tokenFile = process.env.QUOTEMEM_TOKEN_FILE || path.join(dataDir, 'token');

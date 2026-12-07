@@ -7,7 +7,7 @@
     "url": "https://github.com/QuoteMem/QuoteMem",
     "source": "github"
   },
-  "version": "0.3.5",
+  "version": "0.4.0",
   "websiteUrl": "https://github.com/QuoteMem/QuoteMem#readme",
   "icons": [
     {
@@ -21,7 +21,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "quotemem",
-      "version": "0.3.5",
+      "version": "0.4.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -43,7 +43,7 @@
         {
           "name": "QUOTEMEM_URL",
           "description": "Address of the QuoteMem memory service.",
-          "default": "http://127.0.0.1:8765",
+          "default": "http://127.0.0.1:28765",
           "isRequired": false,
           "isSecret": false
         },

@@ -26,7 +26,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { HookMemory, RecallBreaker, cursorCliVersion, cursorPromptContext, fileSink, fitContext, flag, forgetWaitWithin, homeDir, lastAssistantReply, makeLog, processStartedAt, readJson, resolveSettings, searchRecall, settleLaunches, sha16, turnReply, withLock, writeFileAtomic } from './core/index.mjs';
+import { HookMemory, RecallBreaker, SERVICE_RELEASE, cursorCliVersion, cursorPromptContext, fileSink, fitContext, flag, forgetWaitWithin, homeDir, lastAssistantReply, makeLog, processStartedAt, readJson, resolveSettings, searchRecall, settleLaunches, sha16, turnReply, withLock, writeFileAtomic } from './core/index.mjs';
 import { hostEnv, markNative } from './env.mjs';
 import { HOSTS, fallback, hostOf, normalize, render } from './hosts.mjs';
 
@@ -468,6 +468,8 @@ export async function runHook({ host, event = '', input, env }) {
   const settings = resolveSettings({}, full, {
     defaultStateDir: path.join(homeDir(full), '.quotemem', label),
     configName: `${HOSTS[host].name} hook settings`,
+    client: label,
+    version: SERVICE_RELEASE,
   });
   const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
   for (const note of notes) log.warnOnce(note, note);

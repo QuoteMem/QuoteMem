@@ -32,6 +32,7 @@ from quotemem.ingestion.tombstone_index import TombstoneIndex
 from quotemem.providers.auth import PrincipalGrant
 from quotemem.store.domain import DOMAIN_ADAPTERS
 from quotemem.store.forget_final_scan import privacy_quiescence
+from quotemem.store.privacy_compensation import seal_earlier_versions
 from quotemem.store.privacy_plan import (
     PlanBlockBuilder,
     load_privacy_plan,
@@ -372,6 +373,7 @@ class PrivacyCleanup:
                     writer, self.publisher, scope, barrier=barrier,
                     tombstone_indexes=self.tombstone_indexes,
                 )
+            seal_earlier_versions(writer, ticket, batch=MAX_TX_ROWS)
 
             return writer.finish_privacy_erase(
                 ticket,

@@ -96,6 +96,14 @@ from quotemem.agent.journal import (
 from quotemem.agent.journal_key import JournalKey, KeySource, key_for, write_key_file
 from quotemem.agent.probe import probe_providers
 from quotemem.agent.routing import RoutedAsyncClient, RoutedClient
+from quotemem.agent.secrets import (
+    SecretMatcher,
+    ValueKey,
+    is_short,
+    mask_across,
+    secret_spans_across,
+    span_values,
+)
 from quotemem.agent.serve import AgentServeOptions, AgentService, compose, notice
 from quotemem.agent.settings import (
     AGENT_JOB_ID,
@@ -183,6 +191,10 @@ class RebuildOptions:
             A rebuild is how a store moves to another review.
         dry_run: Print the plan and stop before opening the new store.
         request_timeout_seconds: The budget of one Add or forget.
+        keep_secrets: The new folder keeps secrets (``--keep-secrets on``). Off, the
+            secrets of a journal that kept them are hidden in each replayed Add, across
+            its messages, and in each forgotten statement, before it is sent (`add_body`,
+            `replay`).
     """
 
     source: Path
@@ -192,6 +204,7 @@ class RebuildOptions:
     review: ReviewMode | None = None
     dry_run: bool = False
     request_timeout_seconds: float = 600.0
+    keep_secrets: bool = False
 
 
 def _now_ms() -> int:
@@ -396,14 +409,36 @@ def plan(journal: Journal, state: RebuildStateV1) -> RebuildPlan:
     )
 
 
-def add_body(entry: JournalAddV1) -> dict[str, object]:
-    """The ``/memory/add`` body that replays one journal Add."""
+def kept_values(entries: tuple[ReplayEntry, ...]) -> SecretMatcher:
+    """A matcher of every secret the journal's Adds say with a recognized label (across
+    messages, as the service registers them), under a key made for this rebuild only, so
+    the same value said elsewhere without its label is found too (`add_body`)."""
+    key = ValueKey(os.urandom(32))
+    digests: dict[str, bool] = {}
+    for entry in entries:
+        if not isinstance(entry, JournalAddV1):
+            continue
+        contents = [message.content for message in entry.messages]
+        for text, spans in zip(contents, secret_spans_across(contents), strict=True):
+            for _, value in span_values(text, spans):
+                digests[key.digest(value)] = is_short(value)
+    return SecretMatcher(key, digests)
+
+
+def add_body(entry: JournalAddV1, *, hide: SecretMatcher | None = None) -> dict[str, object]:
+    """The ``/memory/add`` body that replays one journal Add; with ``hide`` (`kept_values`)
+    every secret it finds, across the messages, is ``[redacted credential]``."""
     messages: list[dict[str, object]] = []
     versioned = False
-    for message in entry.messages:
-        fields: dict[str, object] = {"role": message.role, "content": message.content}
+    contents = [message.content for message in entry.messages]
+    if hide is not None:
+        contents = mask_across(contents, hide)
+    for message, content in zip(entry.messages, contents, strict=True):
+        fields: dict[str, object] = {"role": message.role, "content": content}
         if message.timestamp is not None:
             fields["timestamp"] = message.timestamp
+        if message.utc_offset_minutes is not None:
+            fields["utc_offset_minutes"] = message.utc_offset_minutes
         if message.speaker is not None:
             fields["speaker"] = message.speaker
             versioned = True
@@ -606,17 +641,22 @@ async def replay(
     service: AgentService, client: httpx.Client, entries: tuple[ReplayEntry, ...],
     state: RebuildStateV1,
     *, async_transport: httpx.AsyncBaseTransport | None = None,
-    progress: Progress | None = None,
+    progress: Progress | None = None, hide: SecretMatcher | None = None,
 ) -> RebuildStateV1:
     """Send the journal's opened records from ``state.next`` to a runtime over ``service``.
 
     ``entries`` are in replay order (``in_time_order``); ``state.next`` counts in it.
+    ``hide`` hides the secrets of each Add (`add_body`) and of each forgotten statement.
 
     Returns:
         The final state, ``complete`` when every record was sent.
     """
     from quotemem.api.cli import bench_runtime, serving_controller_factory
 
+    if hide is not None:
+        entries = tuple(Forget(entry.user_id, entry.at_ms, tuple(
+            hide.mask(statement) for statement in entry.statements))
+            if isinstance(entry, Forget) else entry for entry in entries)
     ending = retirements(entries)
     rewithholding = late_markers(entries)
     stamps = restamp_times(entries)
@@ -652,7 +692,8 @@ async def replay(
             while state.next < state.total:
                 entry = entries[state.next]
                 if isinstance(entry, JournalAddV1):
-                    await _post(http, "/memory/add", add_body(entry), record=state.next)
+                    await _post(http, "/memory/add", add_body(entry, hide=hide),
+                                record=state.next)
                     if state.next in ending:
                         retired += await asyncio.to_thread(
                             _retire, service, ending[state.next])
@@ -763,12 +804,17 @@ def run_rebuild(
             dimensions=options.dimensions or store.embedding_dimensions,
             add_mode=options.add_mode, review=options.review,
             request_timeout_seconds=options.request_timeout_seconds,
+            keep_secrets=options.keep_secrets,
         ), environment)
     except QuoteMemError as error:
         if error.code != "workspace_locked":
             raise
         # compose names serve's --data-dir; the rebuild's store is its --to directory.
         raise QuoteMemError("workspace_locked", TARGET_IN_USE) from None
+    # The replay is no tool of the user's: it has no console, records no client and no
+    # memory source.
+    service.gateway.console = None
+    service.gateway.sources = None
     with RoutedClient(service.routes, transport=transport) as client:
         probed = probe_providers(client, service.routes)
         service.state.probed(ok=probed.ok, role=probed.role, code=probed.code, hint=probed.hint)
@@ -778,8 +824,11 @@ def run_rebuild(
                 f"The {probed.role} provider is unavailable ({probed.code}): "
                 f"{probed.hint or 'check its configuration'}; run again to resume",
             )
-        final = asyncio.run(replay(service, client, entries, state,
-                                   async_transport=async_transport, progress=progress))
+        final = asyncio.run(replay(
+            service, client, entries, state, async_transport=async_transport,
+            progress=progress,
+            hide=kept_values(entries) if journal.header.kept_secrets
+            and not options.keep_secrets else None))
     for name in ("journal.jsonl", "journal.key"):
         (_rebuild_dir(options.target.expanduser()) / name).unlink(missing_ok=True)
     notice({"status": "rebuilt", "records": final.total,

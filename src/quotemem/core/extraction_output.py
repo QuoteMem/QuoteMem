@@ -32,6 +32,7 @@ from quotemem.core.extraction_template_v50 import (
     WORKFLOW_TEMPLATE_V50_DIGEST,
 )
 from quotemem.core.identity import IntegrityDigest, canonical_json
+from quotemem.core.name_check import RecordedNameChecks
 from quotemem.core.semantic import TimeGranularity
 from quotemem.core.sensitivity import SensitivityClass
 from quotemem.core.statement import (
@@ -556,11 +557,26 @@ class ExtractOutputV12(StrictModel):
     follows the supplement's facts, so admission marks it ``session_rollup``; None when
     the reply holds no rollup. Like ``supplement_from`` it is never advertised and the
     decoder refuses a provider reply that carries it."""
+    name_checks: RecordedNameChecks | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    """The ``agent`` mode's name checks of the reply's facts (``core/name_check.py``), added
+    after the extraction and supplement replies are merged (``ingestion/extract``), so
+    admission and its replay read the same verdicts; None (left out) when no fact of the reply
+    needed one. Checks an earlier prompt recorded decode too and are read as no answer. Like
+    ``supplement_from`` it is never advertised and the decoder refuses a provider reply that
+    carries it. The reply's size bound counts the reply without it: the checks keep their own
+    bound."""
 
     @model_validator(mode="after")
     def bounded_reply(self) -> Self:
         """Refuse an overlarge whole reply instead of keeping a prefix of it."""
-        canonical_limit(self, OUTPUT_CANONICAL_CHARS, "provider output")
+        canonical_limit(self if self.name_checks is None
+                        else self.model_copy(update={"name_checks": None}),
+                        OUTPUT_CANONICAL_CHARS, "provider output")
+        if self.name_checks is not None and any(
+                entry.position >= len(self.facts) for entry in self.name_checks.items):
+            raise ValueError("A name check names a fact of the reply")
         if self.supplement_from is not None and self.supplement_from >= len(self.facts):
             raise ValueError("A supplement boundary must precede at least one fact")
         if self.rollup_from is not None and not (
@@ -619,6 +635,11 @@ def _beyond_output_bound(raw: object) -> bool:
     )
 
 
+_RECORDED: Final = frozenset({"supplement_from", "rollup_from", "name_checks"})
+"""The reply fields the program records after the provider answers; a provider reply that
+carries one is refused."""
+
+
 def decode_extract_reply(content: str) -> ExtractOutputV12:
     """Decode the content of one extract-v12 reply, refusing only whole-output faults.
 
@@ -647,9 +668,7 @@ def decode_extract_reply(content: str) -> ExtractOutputV12:
         ) from error
     if _beyond_output_bound(raw):
         raise ExtractReplyRefused("output_bound", "Extraction reply exceeds its output bound")
-    if isinstance(raw, dict) and not {"supplement_from", "rollup_from"}.isdisjoint(
-        cast(dict[str, object], raw),
-    ):
+    if isinstance(raw, dict) and not _RECORDED.isdisjoint(cast(dict[str, object], raw)):
         raise ExtractReplyRefused(
             "provider_schema_invalid", "Extraction reply has the wrong structure",
         )

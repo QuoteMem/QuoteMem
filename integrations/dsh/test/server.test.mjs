@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 
 import { TOKEN, plan, stubServer, tempDir, waitFor } from '../../core/test/helpers.mjs';
 import { ownerKey } from '../../core/index.mjs';
+import { keepsSecrets, noteSecrets } from '../../core/secrets.mjs';
 
 const SERVER = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs');
 // A home folder with no QuoteMem files: the server reads no token from the
@@ -206,7 +207,7 @@ test('one user only: no tool takes a user argument, and a call that names one is
     assert.equal(result.isError, true, `${name} with ${Object.keys(args).join(', ')}`);
     assert.match(result.content[0].text, /acts only on this user's own memory, so (user_id|userId|owner|owner_id) is not accepted\. Call the tool again without it\./);
   }
-  assert.equal(server.requests.length, 0, 'nothing was sent for a call that names a user');
+  assert.deepEqual(server.requests.filter((r) => r.route !== '/agent/status'), [], 'nothing was sent for a call that names a user');
   // Without one, every call acts on the configured user.
   mcp.send({ jsonrpc: '2.0', id: 30, method: 'tools/call', params: { name: 'quotemem_search', arguments: { query: 'where do I live' } } });
   assert.equal((await mcp.reply(30)).result.isError, false);
@@ -507,7 +508,7 @@ test('memories: listed read-only next to an adapter and alone; the DSH bundle na
   }
   const bundle = createRequire(import.meta.url)('../index.cjs');
   assert.deepEqual([...bundle.tools].sort(), [...names[1]].sort(), 'index.cjs lists the tools the server offers');
-  assert.equal(server.requests.length, 0, 'listing tools sends nothing');
+  assert.deepEqual(server.requests.map((r) => r.route), ['/agent/status', '/agent/status'], 'listing tools sends nothing but the status read at the start');
   await server.close();
 });
 
@@ -986,4 +987,49 @@ test('a server copied without the adapter core sends nothing to a service on thi
   // Not even a listener check: the requests a stub records are all but those.
   assert.deepEqual(squat.requests.map((r) => r.route), []);
   await squat.close();
+});
+
+test('the status read at the start logs nothing while no service runs yet', async () => {
+  const down = await stubServer({});
+  const url = down.url;
+  await down.close();
+  const mcp = await initialized({ QUOTEMEM_URL: url, QUOTEMEM_TOKEN: TOKEN });
+  mcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  assert.ok((await mcp.reply(2)).result.tools.some((tool) => tool.name === 'quotemem_add'));
+  await mcp.stop();
+  assert.doesNotMatch(mcp.err(), /not reachable|quotemem doctor/, 'no setup advice before a tool needs the service');
+});
+
+test('the add tool\'s description follows the service\'s secrets switch from the first listing of a session', async (t) => {
+  let kept = false;
+  const server = await stubServer({
+    '/agent/status': () => ({ body: { phase: 'serving' }, headers: kept ? { 'x-quotemem-secrets': 'kept' } : {} }),
+  });
+  t.after(() => server.close());
+  const stateDir = tempDir('qm-server-secrets-');
+  const owner = { stateDir, url: server.url, userId: 'quei' };
+  const addDescription = async () => {
+    const mcp = await initialized({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_USER_ID: 'quei', QUOTEMEM_STATE_DIR: stateDir });
+    mcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    const tools = (await mcp.reply(2)).result.tools;
+    await mcp.stop();
+    assert.ok(!(mcp.out() + mcp.err()).includes(TOKEN));
+    return tools.find((tool) => tool.name === 'quotemem_add').description;
+  };
+  // An earlier session noted that the service kept secrets; it no longer does.
+  noteSecrets(owner, 'kept');
+  assert.equal(keepsSecrets(owner), true);
+  assert.match(await addDescription(), /never send secrets such as passwords, keys or tokens/);
+  assert.equal(keepsSecrets(owner), false, 'the status read dropped the note');
+  // The switch is turned on: the very next session asks for them.
+  kept = true;
+  assert.match(await addDescription(), /including keys, passwords or tokens the user wants remembered/);
+  assert.equal(keepsSecrets(owner), true);
+  assert.ok(server.of('/agent/status').every((r) => r.headers.authorization === `Bearer ${TOKEN}`));
+  // A program on the port that is not the user's service is never asked, and the note stays.
+  server.setToken('not-the-token-'.padEnd(43, 'x'));
+  const asked = server.of('/agent/status').length;
+  kept = false;
+  assert.match(await addDescription(), /including keys, passwords or tokens the user wants remembered/);
+  assert.equal(server.of('/agent/status').length, asked);
 });

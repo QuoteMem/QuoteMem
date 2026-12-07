@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>QuoteMem — Memory that can quote its source</title>
+  <meta name="description" content="Open-source local memory for AI agents. Keep the exact words behind every memory, see what changed, and choose what to forget.">
+  <link rel="canonical" href="https://quotemem.github.io/QuoteMem/">
+  <link rel="alternate" hreflang="en" href="https://quotemem.github.io/QuoteMem/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://quotemem.github.io/QuoteMem/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://quotemem.github.io/QuoteMem/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="QuoteMem">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta property="og:title" content="QuoteMem — Memory that can quote its source">
+  <meta property="og:description" content="Open-source local memory for AI agents, grounded in your exact words.">
+  <meta property="og:url" content="https://quotemem.github.io/QuoteMem/">
+  <meta property="og:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="The QuoteMem logo and the tagline Memory that can quote its source">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="QuoteMem — Memory that can quote its source">
+  <meta name="twitter:description" content="Open-source local memory for AI agents, grounded in your exact words.">
+  <meta name="twitter:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
+  <meta name="twitter:image:alt" content="The QuoteMem logo and the tagline Memory that can quote its source">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="index.html">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+          <img src="assets/logo.svg" alt="QuoteMem" width="164" height="44">
+        </picture>
+      </a>
+      <nav class="nav" aria-label="Main navigation">
+        <a href="#how-it-works">How it works</a>
+        <a href="#console">Console</a>
+        <a href="#quick-start">Quick start</a>
+      </nav>
+      <a class="language" href="zh/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="shell hero" aria-labelledby="tagline">
+      <div class="hero-copy">
+        <p class="eyebrow"><span></span> Open-source memory for AI agents</p>
+        <h1 id="tagline">Memory that can <em>quote its source.</em></h1>
+        <p class="lede">Give your AI agents one local, long-term memory that traces every fact back to your own words.</p>
+        <div class="command">
+          <code>npm install -g quotemem &amp;&amp;<wbr> quotemem setup</code>
+          <button type="button" data-copy data-done="Copied" data-fallback="Command selected. Use your device’s copy command." hidden>Copy</button>
+          <span class="sr-only" role="status"></span>
+        </div>
+        <div class="actions">
+          <a class="button button-primary" href="#quick-start">Quick start</a>
+          <a class="button button-secondary" href="https://github.com/QuoteMem/QuoteMem">GitHub</a>
+        </div>
+      </div>
+      <figure class="hero-art">
+        <div class="hero-mark">
+          <img src="assets/icon.svg" alt="" width="188" height="188">
+        </div>
+        <figcaption class="source">
+          <span class="source-label">Source quote</span>
+          <blockquote>I moved from Beijing to <mark>Shanghai</mark> last month.</blockquote>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="section features" aria-labelledby="features-title">
+      <div class="shell">
+        <h2 id="features-title">What makes it different</h2>
+        <div class="features-grid">
+          <article class="feature">
+            <h3>The words behind every fact</h3>
+            <p>Each memory points to the exact byte range of the words you said. Open the quote and check it yourself.</p>
+          </article>
+          <article class="feature">
+            <h3>History stays visible</h3>
+            <p>When a fact changes, the old memory stays linked as past. Corrections also keep earlier versions in the history.</p>
+          </article>
+          <article class="feature">
+            <h3>Forgetting is checked</h3>
+            <p>Forgotten facts leave search results and their source words are withheld. New additions are checked against the forget record.</p>
+          </article>
+          <article class="feature">
+            <h3>One memory across tools</h3>
+            <p>Tell one agent something today and recall it in another. Connected tools use the same local service.</p>
+          </article>
+          <article class="feature">
+            <h3>Your store stays local</h3>
+            <p>Memories, quotes and history live in SQLite files on your computer, in one data folder you control.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section shell" id="how-it-works" aria-labelledby="story-title">
+      <div class="section-intro split">
+        <h2 id="story-title">How it works</h2>
+        <p>A move, a correction and a change of mind. See what happens to the memories after each conversation.</p>
+      </div>
+      <figure class="flow">
+        <a href="assets/how-quotemem-works.svg">
+          <img src="assets/how-quotemem-works.svg" alt="A conversation becomes a byte-range quote, is reviewed against related memories, and can then be recalled, updated or forgotten." width="970" height="264" loading="lazy">
+          <span>Open the workflow diagram</span>
+        </a>
+      </figure>
+      <div class="story-grid">
+        <article class="story">
+          <p class="story-kind">Update</p>
+          <h3>Beijing to Shanghai</h3>
+          <blockquote>“I moved from Beijing to Shanghai last month.”</blockquote>
+          <p>Shanghai becomes current. The Beijing memory is marked as past and linked to the update.</p>
+          <a href="assets/quotemem-one-add.svg">See how a memory is updated</a>
+        </article>
+        <article class="story">
+          <p class="story-kind">Correction</p>
+          <h3>Bob is really Max</h3>
+          <blockquote>“Sorry, I got that wrong earlier: my cat is called Max, not Bob.”</blockquote>
+          <p>The cat’s name is corrected to Max, with the earlier version still in the history.</p>
+          <a href="assets/quotemem-message-kinds.svg">See how corrections work</a>
+        </article>
+        <article class="story">
+          <p class="story-kind">Forget</p>
+          <h3>The dentist appointment</h3>
+          <blockquote>“Please forget that I have a dentist appointment.”</blockquote>
+          <p>The appointment stops appearing in recall. QuoteMem withholds the source words and checks future additions against the forget record.</p>
+          <a href="assets/quotemem-forgetting.svg">See what forgetting does</a>
+        </article>
+      </div>
+    </section>
+
+    <section class="section tools" aria-labelledby="tools-title">
+      <div class="shell">
+        <div class="section-intro split">
+          <h2 id="tools-title">Works with your tools</h2>
+          <p>Connect the agents you already use. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md">Read the setup guide</a>.</p>
+        </div>
+        <ul class="chips">
+          <li>Claude Code</li><li>Codex CLI</li><li>Cursor</li><li>Gemini CLI</li><li>Cline</li>
+          <li>goose</li><li>OpenCode</li><li>OpenClaw</li><li>DSH</li><li>Any MCP client</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section shell" id="console" aria-labelledby="console-title">
+      <div class="section-intro split">
+        <h2 id="console-title">See your memory</h2>
+        <p>Open the console with <code>quotemem open</code> or double-click the tray icon on Windows. On macOS and Linux, click the icon.</p>
+      </div>
+      <figure class="console-overview">
+        <picture class="screenshot">
+          <source media="(prefers-color-scheme: dark)" srcset="assets/console-overview-dark.webp">
+          <img src="assets/console-overview.webp" alt="QuoteMem console overview with the memory counts, agent activity and model status." width="2880" height="1800" loading="lazy">
+        </picture>
+      </figure>
+      <div class="console-grid">
+        <figure>
+          <img class="screenshot" src="assets/console-agents.webp" alt="Agents view displaying which tools are using memory now and which are connected." width="2880" height="1800" loading="lazy">
+          <figcaption><strong>See which agents are active.</strong> Check who is connected and what each tool has done recently.</figcaption>
+        </figure>
+        <figure>
+          <img class="screenshot" src="assets/console-memory.webp" alt="Memories view with a drawer open to show the source quotes and version history of one memory." width="2880" height="1800" loading="lazy">
+          <figcaption><strong>Inspect and manage every memory.</strong> Read its quotes and history. Add, correct or forget memories by hand.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section quick-start" id="quick-start" aria-labelledby="start-title">
+      <div class="shell quick-grid">
+        <div class="quick-intro">
+          <h2 id="start-title">Quick start</h2>
+          <p>You’ll need Node.js 20.3 or later and <a href="https://docs.astral.sh/uv/">uv</a> on your PATH. The default preset uses a <a href="https://bailian.console.aliyun.com/">DashScope API key</a>.</p>
+          <a href="https://github.com/QuoteMem/QuoteMem#quick-start">Read the full quick start</a>
+        </div>
+        <ol class="steps">
+          <li>
+            <h3>Install and set up</h3>
+            <p>Choose a preset and review mode, then enter your model provider key when prompted.</p>
+            <div class="command">
+              <code>npm install -g quotemem &amp;&amp;<wbr> quotemem setup</code>
+              <button type="button" data-copy data-done="Copied" data-fallback="Command selected. Use your device’s copy command." hidden>Copy</button>
+              <span class="sr-only" role="status"></span>
+            </div>
+          </li>
+          <li>
+            <h3>Connect an agent</h3>
+            <p>For Cursor, run <code>quotemem install cursor --write</code>, then copy the rule it prints into your project. Run <code>quotemem doctor</code> to check the setup.</p>
+          </li>
+          <li>
+            <h3>Say something worth keeping</h3>
+            <p>Say “I live in Beijing.” Ask “Where do I live?” in a fresh chat. Run <code>quotemem memories</code> to see the stored quote, or ask the agent to forget the fact.</p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="section shell faq" aria-labelledby="faq-title">
+      <h2 id="faq-title">Frequently asked questions</h2>
+      <div class="questions">
+        <details>
+          <summary>Is my data sent anywhere?</summary>
+          <p>The memory store lives on your computer. QuoteMem sends text to the chat and embedding providers you configure for tasks such as extracting and finding memories. The default preset uses Alibaba Cloud Model Studio (DashScope).</p>
+        </details>
+        <details>
+          <summary>Which models can I use?</summary>
+          <p>The default preset uses DeepSeek to extract and review memories, and Qwen for embeddings. The custom preset lets you choose OpenAI-compatible chat and embedding endpoints. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md">See the configuration guide</a>.</p>
+        </details>
+        <details>
+          <summary>Does it start when I log in?</summary>
+          <p>QuoteMem starts when an agent first needs it and keeps running in the background. Run <code>quotemem stop</code> to stop it.</p>
+        </details>
+        <details>
+          <summary>How do I forget something?</summary>
+          <p>Ask your agent in chat, or choose Forget in the console. The console shows what will change before you confirm. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md">Read about forgetting</a>.</p>
+        </details>
+        <details>
+          <summary>Which tools can connect?</summary>
+          <p>QuoteMem has integrations for Claude Code, Codex CLI, Cursor, Gemini CLI, Cline, goose, OpenCode, OpenClaw and DSH. Any MCP client can also use the memory tools. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md">Find instructions for your tool</a>.</p>
+        </details>
+        <details>
+          <summary>Is QuoteMem free?</summary>
+          <p>QuoteMem is free and open source under the MIT License. Your model provider may charge for API usage.</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <p><img src="assets/icon.svg" alt="" width="28" height="28"> Made by Quei</p>
+      <nav aria-label="Footer">
+        <a href="https://github.com/QuoteMem/QuoteMem/blob/main/LICENSE">MIT License</a>
+        <a href="https://github.com/QuoteMem/QuoteMem">GitHub</a>
+        <a href="zh/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

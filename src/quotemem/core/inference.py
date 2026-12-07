@@ -11,6 +11,7 @@ from pydantic import (
 )
 
 from quotemem.core.conflict_judge import ConflictVerdictV1
+from quotemem.core.early_check import EarlyCheckReplyV1, EarlyWordReplyV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import EXTRACT_V12_SCHEMA_ID, ExtractOutputV12
 from quotemem.core.extraction_records import ExtractionAdmissionV2
@@ -30,6 +31,7 @@ from quotemem.core.judge_timeout import (
     JUDGE_FIRST_TIMEOUT_MS,
     JUDGE_TIMEOUT_POLICY_ID,
 )
+from quotemem.core.name_check import NameCheckOutputV3
 from quotemem.core.pool_rerank import RerankOrderV1
 from quotemem.core.premise_judge import PremiseVerdictV1
 from quotemem.core.provider_budget import (
@@ -273,7 +275,8 @@ ProviderUsage = ProviderUsageV1
 InferenceOutput = (SourceLabelsOutputV1 | ExtractOutputV12 | JudgeBatchOutputV8 | JudgeV8
                    | ForgetPickClassifyV1 | ForgetPickRemaindersV1 | ForgetPickTellsV1
                    | PremiseVerdictV1 | RerankOrderV1 | ConflictVerdictV1 | ReaderNoteV1
-                   | SessionRollupV1)
+                   | SessionRollupV1 | EarlyCheckReplyV1 | EarlyWordReplyV1
+                   | NameCheckOutputV3)
 """Every model registered with `quotemem.providers.contracts.register_output`."""
 
 InferenceRecord = ExtractionAdmissionV2

@@ -395,7 +395,7 @@ test('the service starts through spawnDetached: its log, its lock with the pid, 
     assert.equal(result.state, 'started', mode);
     const paths = auto.servicePaths(env);
     assert.equal(JSON.parse(fs.readFileSync(paths.lock, 'utf8')).pid, result.pid, `${mode}: the lock records the pid`);
-    await readSoon(paths.log, /stub service --from quotemem==\S+ quotemem serve --port \d+/);
+    await readSoon(paths.log, /stub service --from quotemem(?:\[tray\])?==\S+ quotemem serve --port \d+/);
     await waitFor(async () => (await fetch(`${settings.url}/health`).catch(() => null))?.ok, 10_000, `${mode}: the stub to answer`);
     const state = auto.serviceState(env);
     assert.equal(state.running, true, `${mode}: the recorded pid is the service's (its command line says so)`);

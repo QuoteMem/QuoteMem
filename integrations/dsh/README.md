@@ -60,7 +60,7 @@ Or install it from a packed tarball of a clone (`npm pack` in the clone's root
 writes `quotemem-<version>.tgz`):
 
 ```console
-dsh plugin --profile quotemem add file:/path/to/quotemem-0.3.5.tgz
+dsh plugin --profile quotemem add file:/path/to/quotemem-0.4.0.tgz
 ```
 
 ### 1. Set up the memory service, once
@@ -97,7 +97,7 @@ and point `QUOTEMEM_DATA_DIR` in `~/.quotemem/service.env` at the new
 directory (with `npx quotemem setup --review full`).
 
 From then on the plugin starts the service by itself
-(`uvx --from quotemem==0.3.5 quotemem serve`, on 127.0.0.1:8765) when DSH
+(`uvx --from quotemem==0.4.0 quotemem serve`, on 127.0.0.1:28765) when DSH
 first needs memory, so [uv](https://docs.astral.sh/uv/) must be installed.
 The service keeps its data in `~/.local/share/quotemem` (a
 `QUOTEMEM_DATA_DIR` line in `~/.quotemem/service.env` moves it), and creates
@@ -201,6 +201,9 @@ does not search; `QUOTEMEM_RECALL_GATE=broad` makes it search too.
   labels.
 - A quoted conversation line (an Evidence hit) is marked as what was said
   on that date, not a checked memory; a memory that says otherwise wins.
+  One the service saved but has not read into memory yet is also marked
+  `status="not_reviewed"`: it is the user's newest word, and it holds where
+  it says otherwise than an older memory.
 - A memory already inserted in a session is not inserted again for
   `QUOTEMEM_RECALL_REPEAT_TURNS` user turns (default 10). After that it may
   be inserted again, since DSH compaction may have removed the earlier block.
@@ -316,7 +319,7 @@ and the MCP tools always act on the same memory; the row config ignores them.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `QUOTEMEM_URL` | `http://127.0.0.1:8765` | Root URL of the QuoteMem service (`quotemem serve`) |
+| `QUOTEMEM_URL` | the service on this computer, `http://127.0.0.1:28765` | Root URL of the QuoteMem service (`quotemem serve`) |
 | `QUOTEMEM_TOKEN_FILE` | for a service on this computer, its own token | A file holding only the service's token. `QUOTEMEM_TOKEN` (then `QUOTEMEM_HTTP_AUTH_SECRET`) still wins when set; do not export it where DSH starts |
 | `QUOTEMEM_AUTOSTART` | on | `0` keeps the plugins from starting the service on this computer (`npx quotemem setup` turns starting on) |
 | `QUOTEMEM_HTTP_AUTH_MODE` | `bearer` | `bearer`, `token` or `x-api-key`; must match the service |
@@ -410,7 +413,7 @@ To keep DSH's state out of your home directory, set `DSH_HOME` and
 `DSH_AGENTS_HOME` to private folders and disable telemetry with
 `DSH_TELEMETRY_DISABLED=1` before these commands. On the day a version is
 published, DSH's pnpm may refuse it as too new; pin it, for example
-`dsh plugin --profile quotemem add quotemem@0.3.5`.
+`dsh plugin --profile quotemem add quotemem@0.4.0`.
 
 ## Other MCP clients
 

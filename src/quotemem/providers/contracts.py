@@ -22,6 +22,14 @@ from typing import Annotated, Any, Literal, NoReturn, Protocol, cast
 from pydantic import Field, ValidationError, model_validator
 
 from quotemem.core.conflict_judge import CONFLICT_SCHEMA_ID, ConflictVerdictV1, advertise_conflict
+from quotemem.core.early_check import (
+    EARLY_CHECK_SCHEMA_ID,
+    EARLY_WORD_SCHEMA_ID,
+    EarlyCheckReplyV1,
+    EarlyWordReplyV1,
+    advertise_early_check,
+    advertise_early_word,
+)
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import (
     EXTRACT_V12_SCHEMA_ID,
@@ -66,6 +74,7 @@ from quotemem.core.judge_output import (
     advertise_judge_batch_v8,
 )
 from quotemem.core.judge_timeout import JUDGE_FIRST_TIMEOUT_MS, JUDGE_SECOND_TIMEOUT_MS
+from quotemem.core.name_check import NAME_CHECK_SCHEMA_ID, NameCheckOutputV3, advertise_name_check
 from quotemem.core.pool_rerank import RERANK_SCHEMA_ID, RerankOrderV1, advertise_rerank
 from quotemem.core.premise_judge import PREMISE_SCHEMA_ID, PremiseVerdictV1, advertise_premise
 from quotemem.core.provider_budget import (
@@ -138,8 +147,10 @@ class InferenceRequest(StrictModel):
     (Search's premise judge, ``core/premise_judge.py``, its pool re-rank,
     ``core/pool_rerank.py``, its conflict check, ``core/conflict_judge.py``, its reader
     note, ``core/reader_note.py``, the ``agent`` mode's forget picks,
-    ``service/forget_statement.py``, the extraction supplement,
-    ``core/extraction_supplement.py``, and the session rollup, ``core/session_rollup.py``)."""
+    ``service/forget_statement.py``, the name check, ``core/name_check.py``, the early check,
+    ``core/early_check.py``, the extraction
+    supplement, ``core/extraction_supplement.py``, and the session rollup,
+    ``core/session_rollup.py``)."""
 
     @model_validator(mode="after")
     def current_variant(self) -> InferenceRequest:
@@ -162,15 +173,16 @@ class InferenceRequest(StrictModel):
              and self.schema_id in {PREMISE_SCHEMA_ID, RERANK_SCHEMA_ID, CONFLICT_SCHEMA_ID,
                                     READER_SCHEMA_ID, FORGET_PICK_CLASSIFY_SCHEMA_ID,
                                     FORGET_PICK_REMAINDERS_SCHEMA_ID,
-                                    FORGET_PICK_TELLS_SCHEMA_ID})
+                                    FORGET_PICK_TELLS_SCHEMA_ID, EARLY_CHECK_SCHEMA_ID,
+                                    EARLY_WORD_SCHEMA_ID, NAME_CHECK_SCHEMA_ID})
             or (self.purpose == "extract"
                 and self.schema_id in {EXTRACT_V12_SCHEMA_ID, ROLLUP_SCHEMA_ID})
         ):
             raise QuoteMemError(
                 "binding_mismatch",
                 "Only Search's premise, re-rank and conflict checks, its reader note, the"
-                " agent mode's forget picks, the extraction supplement and the session rollup"
-                " go without reasoning",
+                " agent mode's forget picks and name check, the early check, the extraction"
+                " supplement and the session rollup go without reasoning",
             )
         if (self.judge_attempt is None) != (self.judge_timeout_policy_digest is None):
             raise QuoteMemError("binding_mismatch",
@@ -688,6 +700,12 @@ register_output(
     json_decoder(ForgetPickTellsV1, distinct_keys=True),
 )
 
+# The agent mode's name check (core/name_check): one strict answer per check of a call.
+register_output(
+    "judge", NAME_CHECK_SCHEMA_ID, NameCheckOutputV3, advertise_name_check,
+    json_decoder(NameCheckOutputV3, distinct_keys=True),
+)
+
 # Search's premise judge (core/premise_judge): one strict verdict per vote.
 register_output(
     "judge", PREMISE_SCHEMA_ID, PremiseVerdictV1, advertise_premise,
@@ -710,6 +728,17 @@ register_output(
 register_output(
     "judge", READER_SCHEMA_ID, ReaderNoteV1, advertise_reader,
     json_decoder(ReaderNoteV1, distinct_keys=True),
+)
+
+# The early check of a recent message of a user who forgot something (core/early_check): one
+# strict reply of numbers and true or false values per call, of either reader.
+register_output(
+    "judge", EARLY_CHECK_SCHEMA_ID, EarlyCheckReplyV1, advertise_early_check,
+    json_decoder(EarlyCheckReplyV1, distinct_keys=True),
+)
+register_output(
+    "judge", EARLY_WORD_SCHEMA_ID, EarlyWordReplyV1, advertise_early_word,
+    json_decoder(EarlyWordReplyV1, distinct_keys=True),
 )
 
 # The lean Add's session rollup (core/session_rollup): one strict rollup text per call.

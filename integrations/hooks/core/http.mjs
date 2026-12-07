@@ -6,13 +6,24 @@ import http from 'node:http';
 import https from 'node:https';
 
 import { ensureService, refused, replaceOlder } from './autostart.mjs';
+import { CLIENT_HEADER } from './config.mjs';
 import { checkListener, listenerConnection, onThisComputer, pinnedUrl, requestOn } from './listener.mjs';
+import { declaredHeaders, noteSecrets, SECRETS_HEADER } from './secrets.mjs';
 import { serviceToken } from './token.mjs';
 
 export { checkListener, listenerConnection, listenerProof, onThisComputer, pinnedUrl, requestOn } from './listener.mjs';
 
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 export const MAX_RETRY_AFTER_MS = 600_000;
+
+/**
+ * The header that names the tool a request comes from (`settings.client`,
+ * resolveSettings), or none. Sent with every request that carries the token,
+ * never with the listener check or /health.
+ */
+export function clientHeaders(settings) {
+  return typeof settings?.client === 'string' && settings.client ? { [CLIENT_HEADER]: settings.client } : {};
+}
 
 /** The auth header for the configured mode; the token is never logged. */
 export function authHeaders(settings) {
@@ -83,9 +94,10 @@ export async function postJson(settings, route, body, signal, headers = {}) {
  * GET `route` with the token, as `quotemem doctor` and `status` read
  * /agent/status: from a service on this computer only once the program on
  * its port proved it holds the token, on the connection the check went on.
- * @returns {Promise<{verdict: object, status?: number, error?: string}>}
+ * @returns {Promise<{verdict: object, status?: number, body?: Buffer, data?: object, error?: string}>}
  *   `verdict`: checkListener's; `status` (0 with `error` on a transport
- *   failure) only when it passed.
+ *   failure) and the answer's `body` only when it passed; `data`, a 200
+ *   answer's JSON.
  */
 export async function checkedGet(settings, route, { timeoutMs = 3000 } = {}) {
   const connection = onThisComputer(settings.url) ? listenerConnection(settings.url) : null;
@@ -95,10 +107,17 @@ export async function checkedGet(settings, route, { timeoutMs = 3000 } = {}) {
     try {
       const answer = await requestOn(connection, verdict.url + route, {
         method: 'GET',
-        headers: { accept: 'application/json', ...authHeaders(settings) },
+        headers: { accept: 'application/json', ...clientHeaders(settings), ...authHeaders(settings) },
         signal: AbortSignal.timeout(timeoutMs),
       });
-      return { verdict, status: answer.status };
+      if (route === '/agent/status' && answer.status === 200) noteSecrets(settings, answer.headers[SECRETS_HEADER]);
+      let data;
+      try {
+        data = answer.status === 200 ? JSON.parse(answer.body.toString('utf8')) : undefined;
+      } catch {
+        data = undefined;
+      }
+      return { verdict, status: answer.status, body: answer.body, data };
     } catch (error) {
       return { verdict, status: 0, error: error?.code ?? error?.name ?? 'error' };
     }
@@ -106,6 +125,9 @@ export async function checkedGet(settings, route, { timeoutMs = 3000 } = {}) {
     connection?.close();
   }
 }
+
+// The routes whose successful answers say whether the service keeps secrets.
+const NOTED_ROUTES = new Set(['/memory/add', '/memory/search', '/memory/forget/prepare', '/memory/forget/confirm']);
 
 async function postOnce(settings, route, body, signal, headers) {
   let base = settings.url;
@@ -129,7 +151,7 @@ async function postOnce(settings, route, body, signal, headers) {
         method: 'POST',
         signal,
         body: JSON.stringify(body),
-        headers: { accept: 'application/json', 'content-type': 'application/json', ...headers, ...authHeaders(settings) },
+        headers: { accept: 'application/json', 'content-type': 'application/json', ...clientHeaders(settings), ...declaredHeaders(settings), ...headers, ...authHeaders(settings) },
         maxBytes: MAX_RESPONSE_BYTES,
       });
     } catch (error) {
@@ -141,6 +163,10 @@ async function postOnce(settings, route, body, signal, headers) {
       data = text ? JSON.parse(text) : null;
     } catch {
       data = null;
+    }
+    // Only a service that passed the listener check says whether it keeps secrets.
+    if (connection && answer.status >= 200 && answer.status < 300 && NOTED_ROUTES.has(route)) {
+      noteSecrets(settings, answer.headers[SECRETS_HEADER]);
     }
     return {
       status: answer.status, data, retryAfter: answer.headers['retry-after'],

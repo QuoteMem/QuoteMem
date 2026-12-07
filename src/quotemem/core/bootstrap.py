@@ -697,6 +697,7 @@ RecoveryStepName = Literal[
     "owner_settlement",
     "privacy_recovery",
     "inputless_add_recovery",
+    "store_scrub",
     "entity_name_audit",
     "tombstone_index_cold_build",
     "recall_snapshot_cold_build",
@@ -707,7 +708,8 @@ RECOVERY_STEPS: Final[tuple[RecoveryStepName, ...]] = get_args(RecoveryStepName)
 Each step adds its implementation to ``_RECOVERY``:
 forget recovery (13), owner settlement and cold
 adoption (14), privacy recovery and admission (15), inputless Add
-recovery (16), the ``entity_name`` audit, the TombstoneIndex cold
+recovery (16) and, once per store, the scrub of what an earlier version's forgets
+left (``store_scrub``, with step 16), the ``entity_name`` audit, the TombstoneIndex cold
 build, and the RecallSnapshot cold build.
 """
 
@@ -811,6 +813,17 @@ def _recover_inputless_adds(context: BootRecovery) -> None:
     context.writer.recover_inputless_adds(context.now)
 
 
+def _scrub_store(context: BootRecovery) -> None:
+    """Step 16, once per store: bring what an earlier version's forgets and privacy erases left
+    to this version's form before the cold builds read it (``records_scrub.upgrade_store``),
+    and queue their records for the background scrub; ``scrub:v1`` marks it done."""
+    from quotemem.store.records_scrub import upgrade_store
+
+    upgrade_store(context.writer, now=context.now)
+    if context.hook is not None:
+        context.hook("store_scrub", "store_scrubbed", context.writer)
+
+
 def _cold_build_recall_snapshot(context: BootRecovery) -> None:
     """Step 17: build the RecallSnapshot cold and every open scope's corpora.
 
@@ -859,7 +872,7 @@ def _cold_build_tombstone_index(context: BootRecovery) -> None:
         counter = f"tombstone_seq:{scope.scope_id}"
         index = TombstoneIndex.load(
             writer.indexed_reader(), scope, sequence=partial(writer.get_counter, counter),
-            check=check,
+            check=check, seal=writer.withheld_seal(),
         )
         index.close()
     if context.hook is not None:
@@ -884,6 +897,7 @@ _RECOVERY: Mapping[RecoveryStepName, RecoveryStep] = MappingProxyType({
     "owner_settlement": _settle_released_owners,
     "privacy_recovery": _recover_privacy,
     "inputless_add_recovery": _recover_inputless_adds,
+    "store_scrub": _scrub_store,
     "entity_name_audit": _audit_entity_names,
     "tombstone_index_cold_build": _cold_build_tombstone_index,
     "recall_snapshot_cold_build": _cold_build_recall_snapshot,
@@ -977,6 +991,7 @@ def open_initialized_workspace(
     from quotemem.core.platform_files import validate_private_path
     from quotemem.ingestion.nomination import NominationPolicyV1
     from quotemem.store.offline import probe_workspace_layout
+    from quotemem.store.records_scrub import remove_compaction_leftovers
     from quotemem.store.schemas import schema_fingerprint
 
     # Boot steps 1-12 in order (`BOOT_STEPS`), then the recovery steps 13-17.
@@ -999,6 +1014,9 @@ def open_initialized_workspace(
             ensure_private_directory(root)
             if stack.enter_context(owner) is not owner or owner.root != root:
                 raise QuoteMemError("workspace_binding_mismatch", "Storage owner root differs")
+        # Under the owner, before any database opens: a stopped `quotemem compact` may have
+        # left a new copy of a database file, which no later forget reaches.
+        remove_compaction_leftovers(root)
         # 3. Load workspace.json and the keyring.
         stored, keyring = _configuration(root, config)
         # The previous lifetime's Catalog proof and Catalog ledger are taken and

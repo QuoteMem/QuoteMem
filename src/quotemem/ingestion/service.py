@@ -26,18 +26,21 @@ from quotemem.core.controls import (
     RequestLedgerValueV1,
     ScopeRegistrationV1,
 )
+from quotemem.core.early_check import MAX_CHECK_FACTS, MAX_CONTEXT_CHARS, MAX_FACT_CHARS
 from quotemem.core.embedding import embedding_state_token
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget_remainder import FORGET_REASONS
 from quotemem.core.identity import control_id, new_ulid, scope_id, vector_encodings
 from quotemem.core.inference import DEFAULT_PROVIDER_TIMEOUT_MS, default_retry_policy
 from quotemem.core.privacy_persistence import SPLIT_SECRET_INPUT, SplitSecretInputV1
 from quotemem.core.query import ScopeV1
+from quotemem.core.readability import WITHHELD_MARKER
 from quotemem.core.request_budget import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     check_request_budget,
     current_budget,
 )
-from quotemem.core.run_inputs import SessionDurableRunInputV1
+from quotemem.core.run_inputs import SessionAdmissionRunInputV1, SessionDurableRunInputV1
 from quotemem.core.semantic import SecurityLevel
 from quotemem.core.technical_types import RequestProgressV1
 from quotemem.core.timing import measure
@@ -54,10 +57,14 @@ from quotemem.ingestion.boundary import (
     secret_preflight,
     split_evidence,
 )
+from quotemem.ingestion.early_check import SESSION_HOLD_MS, CheckContext, ForgottenSet
+from quotemem.ingestion.early_parts import SavedAdd, asks_forget, known_early
 from quotemem.ingestion.privacy_cleanup import PrivacyCleanup
 from quotemem.ingestion.receipts import LedgerHead, inspect_ledger
 from quotemem.ingestion.recovery import verify_durable_replay
+from quotemem.ingestion.segment import message_chunk_index
 from quotemem.ingestion.source_security import classify_source_security
+from quotemem.ingestion.tombstone_index import TombstoneIndex
 from quotemem.providers.auth import AuthProvider, AuthRequest, PrincipalGrant
 from quotemem.providers.contracts import EmbeddingProvider, EmbeddingRequest, EmbeddingResult
 from quotemem.store.domain import EvidenceRowV1, SessionTargetRunRowV1
@@ -143,6 +150,9 @@ def reconcile_add_admission(writer: Writer, scope: str) -> None:
             run, rejected = obsolete(run_id)
             if rejected and run["input_ref"] is None:
                 writer.discard_rejected_add_input(run_id)
+                if (early := known_early(writer)) is not None:
+                    # An Add a forget alone overtook is admitted again with the same texts.
+                    early.dropped(run_id, readmitted=run["admitted_consent_epoch"] == epochs[1])
                 # As `adopt_add_run`'s caller names it: a deletion withdraws consent
                 # before it forgets, so a consent change is final; a forget alone is
                 # an overtaken Add, which the agent service admits again.
@@ -628,6 +638,7 @@ class AddService:
         except QuoteMemError as error:
             if error.code in _REJECTED_RECEPTION:
                 self.writer.discard_rejected_add_input(run_id)
+                self._early_dropped(run_id)
             raise
 
     def _cleanup_selection(
@@ -639,6 +650,7 @@ class AddService:
             # source holds part of the recognized secret: delete it before the
             # cleanup child exists, whose rejection proof requires its absence.
             self.writer.discard_rejected_add_input(parent_run_id)
+            self._early_dropped(parent_run_id)
         return selection
 
     def _select_cleanup(
@@ -721,6 +733,10 @@ class AddService:
                     "speaker_entity": part.speaker,
                     **({"source_participant": part.source_participant.model_dump(mode="json")}
                        if part.source_participant is not None else {}),
+                    # The sender's stated offset; a message without one has no descriptor.
+                    **({"source_descriptor": {"utc_offset_minutes": offset}}
+                       if (offset := request.messages[part.ordinal].utc_offset_minutes)
+                       is not None else {}),
                     # The SDK's anchors inside this part; null when it has none.
                     "entity_bindings": [
                         binding.model_dump(mode="json") for binding in part.entity_bindings
@@ -751,6 +767,7 @@ class AddService:
     def _require_unexpired(self, run_id: str) -> None:
         """Expire only an unsaved root; accepted input survives receiver deadlines."""
         if self.writer.abandon_add_run(run_id, self.clock()):
+            self._early_dropped(run_id)
             raise QuoteMemError(
                 "operation_conflict",
                 "Accepted Add expired before ordering; a new request identity is required",
@@ -797,6 +814,221 @@ class AddService:
         finally:
             del embedding_request
         return dict(zip(texts, result.vectors, strict=True))
+
+    def _early_dropped(self, run_id: str) -> None:
+        """A saved Add will never be ordered: its early parts go (``early_parts``)."""
+        if (early := known_early(self.writer)) is not None:
+            early.dropped(run_id)
+
+    def early_listed(self, scope_id: str, limit: int) -> list[str]:
+        """The scope's saved, unordered Adds, at most ``limit`` (``early_parts``)."""
+        return self.reader.inputless_adds_of("user", scope_id, limit=limit)
+
+    def early_saved(self, run_id: str) -> SavedAdd | None:
+        """A saved Add as its early parts are prepared from it; None once it is ordered.
+
+        Its user messages are read by the request finder as this service's in-chat forget
+        reads them (``early_parts.asks_forget``).
+        """
+        saved = self._early_input(run_id)
+        if saved is None:
+            return None
+        run = self.writer.get_row("run", run_id)
+        raw = None if run is None else self.writer.get_control(f"scope:{run['scope_id']}")
+        registration = None if raw is None else ControlRowV1.model_validate(raw).value
+        if run is None or not isinstance(registration, ScopeRegistrationV1) or (
+            registration.scope_kind != "user" or saved.request_payload.profile != self.profile
+            or scope_id("user", registration.raw_external_id) != run["scope_id"]
+        ):
+            return None
+        request = parse_add_request({
+            "user_id": registration.raw_external_id,
+            **saved.request_payload.model_dump(mode="json", exclude={"profile"}),
+        })
+        received = saved.received_at or run["created_at"]
+        times = [message.timestamp for message in request.messages]
+        known = [value for value in times if value is not None]
+        source = min(known) if known and len(known) == len(times) else None
+        chunk = message_chunk_index(request.request_id)
+        order = (int(chunk is None), chunk if chunk is not None else (
+            source if source is not None else 2**63), received, saved.reception_sequence or 0,
+            run_id)
+        return SavedAdd(request, request.session_id, received, order,
+                        asks_forget(request.messages, self.early_forget_rule()))
+
+    def _early_input(self, run_id: str) -> SessionAdmissionRunInputV1 | None:
+        """A saved Add's input, read under its session lock while its Run is queued with no
+        input yet. Unlike ``Writer.read_received_add_input`` (which ordering after a restart
+        uses), no proof that nothing else was written meanwhile is asked for, so writes for
+        other users never refuse it: the preparation checks the Run again under the Writer
+        mutex before and after it builds the rows (``early_parts``)."""
+        run = self.writer.get_row("run", run_id)
+        if run is None or (run["run_kind"], run["commit_mode"], run["scope_kind"],
+                           run["target_kind"]) != ("session_ingestion", "orchestrator",
+                                                   "user", "session"):
+            return None
+        with self.writer.session_mutex(run["scope_id"], run["target_id"]):
+            current = self.writer.get_row("run", run_id)
+            if current is None or current["input_ref"] is not None or (
+                    current["status"] != "queued"):
+                return None
+            saved = [body for _, body in self.writer.find_logical_candidates(run_id, "run_input")
+                     if isinstance(body, SessionAdmissionRunInputV1)]
+        if len(saved) > 1:
+            raise QuoteMemError("binding_mismatch", "Received Add has ambiguous source inputs")
+        return saved[0] if saved else None
+
+    def early_forget_rule(self) -> str | None:
+        """The in-chat forget rule that carries out a saved Add's forget requests; None when
+        this service carries out none (``early_parts.asks_forget``)."""
+        return None
+
+    def early_embedding(self) -> tuple[dict[str, Any], str] | None:
+        """The store's embedding Control and its state token (``early_parts``)."""
+        embedding = self.writer.get_control("policy:embedding_space")
+        if embedding is None:
+            return None
+        return embedding, str(embedding_state_token(ControlRowV1.model_validate(embedding)))
+
+    def early_rows(
+        self, saved: SavedAdd, prior: Sequence[PriorEvidenceSpan], embedding: dict[str, Any],
+        token: str,
+    ) -> list[EvidenceRowV1] | None:
+        """The rows the next ordering of a saved Add writes, built as ordering builds them;
+        None when the secret check ordering runs would refuse it after the earlier unordered
+        Adds of its session (``prior``). Its embedding is a preparation's
+        (``EarlyParts.vectors``): after a failed one, the provider is not called again until
+        a pause is over."""
+        request = cast(AddRequestV1, saved.request)
+        scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", request.user_id))
+        secret = secret_preflight(request, profile=self.profile, prior_evidence=[
+            *self._tail(scope, request.session_id), *prior])
+        if secret.disposition != "allowed":
+            return None
+        early = known_early(self.writer)
+        texts = [part.text for part in split_evidence(request)]
+        unique = list(dict.fromkeys(texts))
+        baseline = cast(EmbeddingCanaryConfigV1, self.writer.read_logical(
+            embedding["value"]["canary_baseline_ref"], "policy_config",
+        ))
+        model = baseline.parameters.model
+        vectors = self._source_vectors(unique, model) if early is None else early.vectors(
+            scope.scope_id, token, model, unique, partial(self._source_vectors, model=model),
+            preparing=True)
+        return self._evidence(request, [vectors[text] for text in texts],
+                              embedding["value"]["embedding_space"], self._security(request))
+
+    def early_scopes(self, limit: int, *, pages: int = 64) -> list[str]:
+        """The user scopes that have saved, unordered Adds, in the order of their oldest one,
+        at most ``limit`` (at most ``pages`` pages of 512 Adds are read)."""
+        found: dict[str, None] = {}
+        after: str | None = None
+        for _ in range(pages):
+            page = self.reader.inputless_adds(after=after, limit=512)
+            for run in page:
+                if run["scope_kind"] == "user":
+                    found.setdefault(str(run["scope_id"]), None)
+            if len(found) >= limit or len(page) < 512:
+                break
+            after = str(page[-1]["object_id"])
+        return list(found)[:limit]
+
+    def early_forgotten(self, scope_id: str, tombstone_seq: int) -> ForgottenSet | None:
+        """The scope's forgotten statements for the early check (``early_parts``).
+
+        The tombstones are counted first, reading their ids only; past `MAX_CHECK_FACTS`
+        nothing is opened. Otherwise the statements are opened as the Add owner opens them
+        for its review (``TombstoneIndex.load`` with the store's seal), de-duplicated by
+        statement digest, and the index is closed at once.
+
+        Returns:
+            The statements in the order they were forgotten; ``over`` past the bounds; None
+            when they cannot be read or the counter is no longer ``tombstone_seq``.
+        """
+        if self.reader.tombstone_count("user", scope_id, limit=MAX_CHECK_FACTS + 1) > (
+                MAX_CHECK_FACTS):
+            return ForgottenSet(over=True)
+        writer = self.writer
+
+        def check() -> None:
+            with writer.mutex:
+                writer.validate_storage_owner()
+
+        try:
+            index = TombstoneIndex.load(
+                writer.indexed_reader(), ScopeV1(scope_kind="user", scope_id=scope_id),
+                sequence=partial(writer.get_counter, f"tombstone_seq:{scope_id}"), check=check,
+                seal=writer.withheld_seal(),
+            )
+        except Exception:  # noqa: BLE001 - unreadable statements hold the scope
+            return None
+        try:
+            if index.tombstone_seq != tombstone_seq:
+                return None
+            rows = sorted(index.tombstones(), key=lambda row: (row.tombstone_seq, row.object_id))
+            opened: dict[str, str] = {}
+            for row in rows:
+                opened.setdefault(row.statement_digest, row.statement)
+        except Exception:  # noqa: BLE001
+            return None
+        finally:
+            index.close()
+        statements = tuple(opened.values())
+        if len(statements) > MAX_CHECK_FACTS or sum(map(len, statements)) > MAX_FACT_CHARS:
+            return ForgottenSet(over=True)
+        return ForgottenSet(statements, tombstone_seq, str(writer.bind_content(
+            "early-check-forgotten", sorted(opened))))
+
+    def early_context(self, saved: SavedAdd, *, now_ms: int) -> CheckContext:
+        """The session's previous batch as the early check reads it (``early_parts``).
+
+        The session's newest stored request, read by its parts' commit order, with each
+        withheld range replaced by the withheld marker, as extraction shows it. It is
+        ``order`` when the check cannot prove that this is the batch extraction reads before
+        the saved Add: a source conversation, a chunked request, a request with only some
+        messages timed, or a source time that puts it after the saved Add or before another
+        stored request of the session. It is ``over`` past 64 parts or 6,000 characters, or
+        when a part is not active.
+        """
+        request = cast(AddRequestV1, saved.request)
+        scope = scope_id("user", request.user_id)
+        rows, latest = self.reader.session_request_rows(
+            "user", scope, saved.session_id, now_ms=now_ms, max_parts=64)
+        times = [message.timestamp for message in request.messages]
+        timed = [value for value in times if value is not None]
+        conversation = any(message.source_participant is not None
+                           for message in request.messages)
+        mine = None if not timed else min(timed)
+        uneven = bool(timed) and len(timed) != len(times)
+        chunked = message_chunk_index(request.request_id) is not None
+        if not rows:
+            return CheckContext(order=conversation or uneven or chunked)
+        stored = [row["source_observed_at"] for row in rows]
+        known = [value for value in stored if value is not None]
+        before = None if not known else min(known)
+        order = (conversation or uneven or chunked
+                 or message_chunk_index(str(rows[0]["request_id"])) is not None
+                 or (bool(known) and len(known) != len(stored))
+                 or (before is not None and (latest is None or max(known) < latest))
+                 or (before is not None and mine is not None and before >= mine))
+        participant = any(row["source_participant"] is not None for row in rows)
+        over = len(rows) > 64 or any(row["state"] != "active" or (
+            row["expires_at"] is not None and row["expires_at"] <= now_ms) for row in rows)
+        recent = any(
+            span["reason"] in FORGET_REASONS and _ulid_ms(str(span["run_id"])) is not None
+            and now_ms - cast(int, _ulid_ms(str(span["run_id"]))) < SESSION_HOLD_MS
+            for row in rows for span in row["withheld_spans"] or ())
+        messages: dict[int, list[dict[str, Any]]] = {}
+        for row in rows:
+            messages.setdefault(int(row["ordinal"]), []).append(row)
+        rendered = tuple((_role(parts[0]["kind"]), "".join(
+            _masked(part) for part in sorted(parts, key=lambda part: int(part["part_no"]))))
+            for _, parts in sorted(messages.items()))
+        over = over or sum(len(text) for _, text in rendered) > MAX_CONTEXT_CHARS
+        key = str(self.writer.bind_content("early-check-context", {
+            "request_id": rows[0]["request_id"], "messages": [list(item) for item in rendered]}))
+        return CheckContext(rendered, key, order=order, over=over, participant=participant,
+                            withheld_recent=recent)
 
     def add(self, raw: object) -> AddReceipt:
         """Accept one complete boundary, including idempotent durable replay.
@@ -954,8 +1186,13 @@ class AddService:
         ticket = self._reception_ticket(request)
         attempt = object() if ticket is None else ticket.attempt
 
+        early = known_early(self.writer)
+
         def received(run_id: str) -> None:
             registered.add(run_id)
+            if early is not None:
+                # Before the 202: a Search after it knows this Add is pending.
+                early.noted(scope, run_id)
             self.writer.add_admission.activate(scope, run_id, attempt)
 
         try:
@@ -984,11 +1221,15 @@ class AddService:
             if error.code in _REJECTED_RECEPTION:
                 for run_id in registered:
                     self.writer.discard_rejected_add_input(run_id)
+                    self._early_dropped(run_id)
             raise
         finally:
             if block_admission and not prepare_only:
                 for run_id in registered:
                     self.writer.add_admission.withdraw(scope, run_id, attempt=attempt)
+            if early is not None and registered:
+                # Outside every lock: the workers prepare what this reception saved.
+                early.submit(scope)
 
     def _wait_admission(
         self, request: AddRequestV1, run_id: str, deadline: float, *, wait: bool = True,
@@ -1358,69 +1599,132 @@ class AddService:
                 self._require_unexpired(run_id)
                 self.writer.issue_ticket(run_id)
                 check_add_grant(grant, scope, self.clock(), binding.admission.principal_id)
-            source_texts = [part.text for part in split_evidence(request)]
-            unique_texts = list(dict.fromkeys(source_texts))
-            baseline = cast(EmbeddingCanaryConfigV1, self.writer.read_logical(
-                embedding["value"]["canary_baseline_ref"], "policy_config",
-            ))
-            vectors = self._source_vectors(unique_texts, baseline.parameters.model)
-            source_rows = self._evidence(
-                request, [vectors[text] for text in source_texts],
-                embedding["value"]["embedding_space"], security(),
-            )
-            grant = self._grant(scope, binding.admission.principal_id)
-            with _session_admission(session_lock):
-                self._scope_gate(scope, request.user_id)
-                ledger, hit, head = self._ledger(scope, session_hash, binding)
-                if hit is not None:
-                    return self._replay_receipt(request, scope, binding, hit, grant)
-                # An unsaved root or scope epoch may change while this attempt
-                # embeds outside the session lock; re-prove it before ordering.
-                self._require_unexpired(run_id)
-                secret = secret_preflight(
-                    request, profile=self.profile,
-                    prior_evidence=self._tail(scope, request.session_id),
+            early = known_early(self.writer)
+            # The rows a Search already shows as early parts, with their ids, are written
+            # once; an attempt that fails after taking them has new ones prepared.
+            prepared = None if early is None else early.rows_for(run_id, str(embedding_token))
+            if prepared is not None:
+                source_rows = list(prepared)
+            else:
+                source_texts = [part.text for part in split_evidence(request)]
+                unique_texts = list(dict.fromkeys(source_texts))
+                baseline = cast(EmbeddingCanaryConfigV1, self.writer.read_logical(
+                    embedding["value"]["canary_baseline_ref"], "policy_config",
+                ))
+                model = baseline.parameters.model
+                vectors = self._source_vectors(unique_texts, model) if early is None else (
+                    early.vectors(scope.scope_id, str(embedding_token), model, unique_texts,
+                                  partial(self._source_vectors, model=model)))
+                source_rows = self._evidence(
+                    request, [vectors[text] for text in source_texts],
+                    embedding["value"]["embedding_space"], security(),
                 )
-                if secret.disposition == "cleanup_required":
-                    return self._cleanup_selection(scope, secret, run_id)
-                if secret.disposition == "reject_current":
-                    raise QuoteMemError("secret_rejected",
-                                        "Session source changed during reception")
-                # Writer revokes publication only after a write attempt can have
-                # changed persistent state. A pre-write fence rejection leaves the
-                # current root intact and must remain an ordinary bounded wait.
-                try:
-                    reference = self.writer.commit_add(
-                        ticket,
-                        request,
-                        binding,
-                        source_rows,
-                        grant,
-                        profile=self.profile,
-                        ledger=ledger,
-                        ledger_head=head,
-                        embedding_token=embedding_token,
-                        clock=self.clock,
-                        publish=lambda receipt, evidence: self.publisher.publish_reception(
-                            self.writer, receipt, evidence
-                        ),
-                        checkpoint=self.checkpoint,
-                        completion_required=self.requires_completion,
+            published = False
+
+            def publish(receipt: Any, evidence: Any) -> None:
+                nonlocal published
+                self.publisher.publish_reception(self.writer, receipt, evidence)
+                published = True
+                if early is not None:
+                    early.ordered(scope.scope_id, run_id)
+
+            try:
+                grant = self._grant(scope, binding.admission.principal_id)
+                with _session_admission(session_lock):
+                    self._scope_gate(scope, request.user_id)
+                    ledger, hit, head = self._ledger(scope, session_hash, binding)
+                    if hit is not None:
+                        return self._replay_receipt(request, scope, binding, hit, grant)
+                    # An unsaved root or scope epoch may change while this attempt
+                    # embeds outside the session lock; re-prove it before ordering.
+                    self._require_unexpired(run_id)
+                    secret = secret_preflight(
+                        request, profile=self.profile,
+                        prior_evidence=self._tail(scope, request.session_id),
                     )
-                except QuoteMemError as error:
-                    if error.code == "delivery_busy":
-                        # Re-prove whether an unsaved root was independently voided.
-                        self._require_unexpired(run_id)
-                    raise
-                witness = cast(
-                    SessionDurableRunInputV1, self.writer.read_logical(reference, "run_input")
-                )
-                self.publisher.check_reception(self.writer, witness)
-                self.writer.discard_received_add_input(run_id)
-                return AddReceipt(
-                    run_id,
-                    witness.visibility_commit_seq,
-                    len(request.messages),
-                    False,
-                    effective_receipt_deadline(witness),
-                )
+                    if secret.disposition == "cleanup_required":
+                        return self._cleanup_selection(scope, secret, run_id)
+                    if secret.disposition == "reject_current":
+                        raise QuoteMemError("secret_rejected",
+                                            "Session source changed during reception")
+                    # Writer revokes publication only after a write attempt can have
+                    # changed persistent state. A pre-write fence rejection leaves the
+                    # current root intact and must remain an ordinary bounded wait.
+                    try:
+                        reference = self.writer.commit_add(
+                            ticket,
+                            request,
+                            binding,
+                            source_rows,
+                            grant,
+                            profile=self.profile,
+                            ledger=ledger,
+                            ledger_head=head,
+                            embedding_token=embedding_token,
+                            clock=self.clock,
+                            publish=publish,
+                            checkpoint=self.checkpoint,
+                            completion_required=self.requires_completion,
+                        )
+                    except QuoteMemError as error:
+                        if error.code == "delivery_busy":
+                            # Re-prove whether an unsaved root was independently voided.
+                            self._require_unexpired(run_id)
+                        raise
+                    witness = cast(
+                        SessionDurableRunInputV1, self.writer.read_logical(reference, "run_input")
+                    )
+                    self.publisher.check_reception(self.writer, witness)
+                    self.writer.discard_received_add_input(run_id)
+                    return AddReceipt(
+                        run_id,
+                        witness.visibility_commit_seq,
+                        len(request.messages),
+                        False,
+                        effective_receipt_deadline(witness),
+                    )
+            except BaseException:
+                if prepared is not None and not published and early is not None:
+                    early.attempt_failed(run_id)
+                raise
+
+
+_ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def _ulid_ms(value: str) -> int | None:
+    """The millisecond time of a ULID, or None for another string."""
+    if len(value) != 26:
+        return None
+    try:
+        return sum(_ULID_ALPHABET.index(character) << (5 * (9 - index))
+                   for index, character in enumerate(value[:10].upper()))
+    except ValueError:
+        return None
+
+
+def _role(kind: object) -> str:
+    """A stored part's message role from its kind (``user_message`` and so on)."""
+    return str(kind).removesuffix("_message")
+
+
+def _masked(part: dict[str, Any]) -> str:
+    """A stored part's text with each withheld range (message coordinates) replaced by the
+    withheld marker, adjacent ranges as one."""
+    data = str(part["text"]).encode("utf-8")
+    start = int(part["byte_start"])
+    ranges = sorted((max(0, int(span["byte_start"]) - start),
+                     min(len(data), int(span["byte_end"]) - start))
+                    for span in part["withheld_spans"] or ())
+    out: list[str] = []
+    copied = 0
+    for low, high in ranges:
+        if high <= copied or high <= low:
+            continue
+        if low > copied:
+            out.append(data[copied:low].decode("utf-8", errors="replace"))
+        if not out or out[-1] != WITHHELD_MARKER:
+            out.append(WITHHELD_MARKER)
+        copied = high
+    out.append(data[copied:].decode("utf-8", errors="replace"))
+    return "".join(out)

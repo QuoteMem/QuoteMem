@@ -1,0 +1,312 @@
+#!/usr/bin/env node
+// `quotemem open` (cli/open.mjs) against a stub QuoteMem service. No browser
+// is started: the tests record what would be launched, and give the browser
+// lookup a made-up PATH, program folders and app bundles. Every run uses a
+// temp HOME.
+//
+//   node --test integrations/cli/test/open.test.mjs
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { TOKEN, stubServer, tempDir } from '../../core/test/helpers.mjs';
+
+const INTEGRATIONS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const CLI = path.join(INTEGRATIONS, 'cli', 'quotemem.mjs');
+const VERSION = JSON.parse(fs.readFileSync(path.join(INTEGRATIONS, '..', 'package.json'), 'utf8')).version;
+const open = await import(pathToFileURL(path.join(INTEGRATIONS, 'cli', 'open.mjs')).href);
+
+const CODE = 'ab'.repeat(32);
+const URL_ = 'http://127.0.0.1:8765/console/#code=00';
+const APP_ARGS = (url) => [`--app=${url}`, '--window-size=1240,820'];
+
+const root = tempDir('qm-open-');
+const servers = new Set();
+after(async () => { await Promise.all([...servers].map((s) => s.close())); });
+
+let seq = 0;
+/** A temp HOME, set up (service.env) unless `setUp` is false. */
+function freshHome({ setUp = true } = {}) {
+  seq += 1;
+  const home = path.join(root, `home-${seq}`);
+  fs.mkdirSync(path.join(home, '.quotemem'), { recursive: true, mode: 0o700 });
+  if (setUp) fs.writeFileSync(path.join(home, '.quotemem', 'service.env'), 'QUOTEMEM_CHAT_MODEL=stub-model\n', { mode: 0o600 });
+  return home;
+}
+
+function sink() {
+  const lines = [];
+  return { lines, write: (text) => { lines.push(String(text)); return true; }, text: () => lines.join('') };
+}
+
+/** A stub service with a console: /agent/ready answers `ready()`, the code route `code()`. */
+async function service({ ready = () => true, code = () => ({ body: { code: CODE, url: 'ignored', expires_in_s: 60 } }) } = {}, port = 0) {
+  const server = await stubServer({
+    '/agent/ready': () => (ready() ? { body: { ready: true, phase: 'serving' } } : { status: 503, body: { ready: false, phase: 'opening' } }),
+    '/agent/console/code': () => code(),
+  }, port);
+  servers.add(server);
+  return server;
+}
+
+/** cmdOpen with a recorded launcher and a Linux desktop whose PATH holds `programs`. */
+async function openWith(env, { programs = ['/opt/bin/chromium'], launchOk = true, ...options } = {}) {
+  const out = sink();
+  const err = sink();
+  const launched = [];
+  const known = new Set(programs);
+  const code = await open.cmdOpen({ DISPLAY: ':0', PATH: '/opt/bin:/usr/bin', ...env }, {
+    release: VERSION, out, err, platform: 'linux', pollMs: 20,
+    launch: async (argv) => { launched.push(argv); return launchOk; },
+    browser: { isFile: (file) => known.has(file) },
+    ...options,
+  });
+  return { code, out: out.text(), err: err.text(), launched };
+}
+
+const envFor = (server, home, extra = {}) => ({ HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_USER_ID: 'quei', ...extra });
+
+// ------------------------------------------------------------ browser choice
+
+test('app window: Edge, then Chrome, then Chromium, then Brave, from PATH on Linux', () => {
+  const lookup = (files) => open.appWindowCommand(URL_, { platform: 'linux', env: { PATH: '/a:/b' }, isFile: (file) => files.includes(file) });
+  assert.deepEqual(lookup(['/b/brave-browser', '/b/chromium', '/a/google-chrome-stable']), { name: 'Google Chrome', argv: ['/a/google-chrome-stable', ...APP_ARGS(URL_)] });
+  assert.deepEqual(lookup(['/b/brave-browser', '/b/chromium', '/b/microsoft-edge']).name, 'Microsoft Edge');
+  assert.deepEqual(lookup(['/b/brave-browser', '/a/chromium-browser']), { name: 'Chromium', argv: ['/a/chromium-browser', ...APP_ARGS(URL_)] });
+  assert.deepEqual(lookup(['/b/brave']).name, 'Brave');
+  assert.equal(lookup(['/b/firefox']), null);
+  assert.equal(open.appWindowCommand(URL_, { platform: 'linux', env: {}, isFile: () => true }), null, 'no PATH: nothing');
+});
+
+test('app window on macOS: an app bundle in /Applications or ~/Applications, opened as a new instance', () => {
+  const lookup = (dirs) => open.appWindowCommand(URL_, { platform: 'darwin', env: { HOME: '/home/q' }, isDir: (dir) => dirs.includes(dir), isFile: () => false });
+  assert.deepEqual(lookup(['/Applications/Brave Browser.app', '/home/q/Applications/Google Chrome.app']), {
+    name: 'Google Chrome', argv: ['open', '-na', '/home/q/Applications/Google Chrome.app', '--args', ...APP_ARGS(URL_)],
+  });
+  assert.deepEqual(lookup(['/Applications/Microsoft Edge.app']).argv.slice(0, 3), ['open', '-na', '/Applications/Microsoft Edge.app']);
+  assert.equal(lookup(['/Applications/Safari.app']), null);
+});
+
+test('app window on Windows: the App Paths record, then the program folders; variable names without case', () => {
+  const edge = 'C:\\PF86\\Microsoft\\Edge\\Application\\msedge.exe';
+  const lookup = (files, records = {}, env = { 'ProgramFiles(x86)': 'C:\\PF86', ProgramFiles: 'C:\\PF', LOCALAPPDATA: 'C:\\Users\\q\\AppData\\Local' }) => open.appWindowCommand(URL_, {
+    platform: 'win32', env, isFile: (file) => files.includes(file), appPaths: (name) => records[name] ?? [],
+  });
+  assert.deepEqual(lookup([edge]), { name: 'Microsoft Edge', argv: [edge, ...APP_ARGS(URL_)] });
+  // Chrome installed where its App Paths record says, Edge absent.
+  assert.deepEqual(lookup(['D:\\Apps\\Chrome\\chrome.exe'], { 'chrome.exe': ['D:\\Apps\\Chrome\\chrome.exe'] }).argv[0], 'D:\\Apps\\Chrome\\chrome.exe');
+  // A record that names another program is not taken.
+  assert.equal(lookup(['D:\\Apps\\other.exe'], { 'msedge.exe': ['D:\\Apps\\other.exe'] }), null);
+  assert.deepEqual(lookup(['C:\\Users\\q\\AppData\\Local\\Chromium\\Application\\chrome.exe']).name, 'Chromium');
+  assert.deepEqual(lookup(['C:\\PF\\BraveSoftware\\Brave-Browser\\Application\\brave.exe']).name, 'Brave');
+  assert.equal(lookup([edge], {}, { PROGRAMFILES: 'C:\\PF', 'PROGRAMFILES(X86)': 'C:\\PF86' }).name, 'Microsoft Edge', 'PROGRAMFILES(X86) is ProgramFiles(x86)');
+  assert.equal(lookup([]), null);
+});
+
+test('the default browser, and whether a window can be shown', () => {
+  assert.deepEqual(open.openerCommand(URL_, { platform: 'darwin' }), ['open', URL_]);
+  assert.deepEqual(open.openerCommand(URL_, { platform: 'win32' }), ['explorer.exe', URL_]);
+  assert.deepEqual(open.openerCommand(URL_, { platform: 'linux', env: { PATH: '/usr/bin' }, isFile: (f) => f === '/usr/bin/xdg-open' }), ['/usr/bin/xdg-open', URL_]);
+  assert.equal(open.openerCommand(URL_, { platform: 'linux', env: { PATH: '/usr/bin' }, isFile: () => false }), null);
+  assert.equal(open.canShowWindow('linux', {}), false, 'an SSH session without a display');
+  assert.equal(open.canShowWindow('linux', { WAYLAND_DISPLAY: 'wayland-0' }), true);
+  assert.equal(open.canShowWindow('win32', {}), true);
+  assert.equal(open.canShowWindow('darwin', {}), true);
+});
+
+// ------------------------------------------------------------ cmdOpen
+
+test('a running service: one code request (token, tool, show_tray), then the console in an app window', async () => {
+  const server = await service();
+  const run = await openWith(envFor(server, freshHome()));
+  assert.equal(run.code, 0, run.err);
+  const [request] = server.of('/agent/console/code');
+  assert.deepEqual(request.body, { show_tray: true });
+  assert.equal(request.headers.authorization, `Bearer ${TOKEN}`);
+  assert.equal(request.headers['x-quotemem-client'], `quotemem-cli/${VERSION}`);
+  assert.equal(server.of('/agent/console/code').length, 1);
+  const url = `${server.url}/console/#code=${CODE}`;
+  assert.deepEqual(run.launched, [['/opt/bin/chromium', ...APP_ARGS(url)]], 'the link is built on the checked address, not taken from the answer');
+  assert.match(run.out, /Opened the QuoteMem console in Chromium\./);
+  assert.ok(!run.out.includes(CODE) && !run.err.includes(CODE), 'the link is not printed when a window opened');
+  assert.ok(!(run.out + run.err).includes(TOKEN));
+  assert.doesNotMatch(run.out, /Starting the memory service/, 'no wait line for a service that serves');
+});
+
+test('a service that is starting: one progress line, then the console once it serves', async () => {
+  let asked = 0;
+  const server = await service({ ready: () => { asked += 1; return asked > 3; } });
+  const run = await openWith(envFor(server, freshHome()));
+  assert.equal(run.code, 0, run.err);
+  assert.equal(run.out.match(/Starting the memory service/g)?.length, 1, run.out);
+  assert.ok(asked >= 4);
+  assert.equal(run.launched.length, 1);
+});
+
+test('a service that does not serve within the wait: no code is asked, nothing is opened', async () => {
+  const server = await service({ ready: () => false });
+  const run = await openWith(envFor(server, freshHome()), { readyWaitMs: 150 });
+  assert.equal(run.code, 1);
+  assert.match(run.err, /not serving yet after 0 s|not serving yet after \d+ s/);
+  assert.match(run.err, /service\.log/);
+  assert.equal(server.of('/agent/console/code').length, 0);
+  assert.deepEqual(run.launched, []);
+});
+
+/** A free loopback port (nothing listens there afterwards). */
+async function freePort() {
+  const probe = net.createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
+
+test('nothing listening and automatic start allowed: the service is started once, then waited for', async () => {
+  const port = await freePort();
+  const home = freshHome();
+  let started = 0;
+  let server = null;
+  const run = await openWith({ HOME: home, USERPROFILE: home, QUOTEMEM_URL: `http://127.0.0.1:${port}`, QUOTEMEM_TOKEN: TOKEN }, {
+    autostart: (settings) => {
+      started += 1;
+      assert.equal(settings.localService.autostart, true);
+      // The service comes up a little later, as a real start does.
+      setTimeout(() => { service({}, port).then((s) => { server = s; }); }, 60);
+      return { state: 'started', pid: 1 };
+    },
+  });
+  assert.equal(run.code, 0, run.err);
+  assert.equal(started, 1);
+  assert.equal(run.out.match(/Starting the memory service/g)?.length, 1);
+  assert.equal(server.of('/agent/console/code').length, 1);
+  assert.equal(run.launched.length, 1);
+});
+
+test('nothing listening, automatic start not allowed or not possible: a plain reason, nothing started', async () => {
+  const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
+  const never = () => { throw new Error('must not start'); };
+  const off = freshHome();
+  const a = await openWith({ HOME: off, USERPROFILE: off, QUOTEMEM_URL: url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTOSTART: '0' }, { autostart: never });
+  assert.equal(a.code, 1);
+  assert.match(a.err, /automatic start is off \(QUOTEMEM_AUTOSTART=0\)/);
+  const bare = freshHome({ setUp: false });
+  const b = await openWith({ HOME: bare, USERPROFILE: bare, QUOTEMEM_URL: url, QUOTEMEM_TOKEN: TOKEN }, { autostart: never });
+  assert.equal(b.code, 1);
+  assert.match(b.err, /quotemem setup/);
+  const noUvx = freshHome();
+  const c = await openWith({ HOME: noUvx, USERPROFILE: noUvx, QUOTEMEM_URL: url, QUOTEMEM_TOKEN: TOKEN }, { autostart: () => ({ state: 'no-uvx' }) });
+  assert.equal(c.code, 1);
+  assert.match(c.err, /uvx is not on PATH/);
+  for (const run of [a, b, c]) assert.deepEqual(run.launched, []);
+});
+
+test('a service on another computer: the console is not opened from here', async () => {
+  const home = freshHome();
+  const run = await openWith({ HOME: home, USERPROFILE: home, QUOTEMEM_URL: 'http://memory.example.net:8765', QUOTEMEM_TOKEN: TOKEN }, { autostart: () => { throw new Error('no'); } });
+  assert.equal(run.code, 1);
+  assert.match(run.err, /only on the computer that runs the memory service/);
+  assert.deepEqual(run.launched, []);
+});
+
+test('a service without a console, a refused token or a bad answer: the reason, nothing opened', async () => {
+  for (const [answer, pattern] of [
+    [{ status: 404, body: { code: 'not_found' } }, /has no console/],
+    [{ status: 401, body: { code: 'authentication_failed' } }, /refused the token/],
+    [{ body: { code: 'not-hex' } }, /answered 200/],
+    [{ status: 500, body: { code: 'internal_error' } }, /answered 500 internal_error/],
+  ]) {
+    const server = await service({ code: () => answer });
+    const run = await openWith(envFor(server, freshHome()));
+    assert.equal(run.code, 1, JSON.stringify(answer));
+    assert.match(run.err, pattern);
+    assert.deepEqual(run.launched, []);
+  }
+});
+
+test('no app window: the default browser; nothing at all: the link is printed, once', async () => {
+  const server = await service();
+  const opener = await openWith(envFor(server, freshHome()), { programs: ['/usr/bin/xdg-open'] });
+  assert.equal(opener.code, 0, opener.err);
+  assert.equal(opener.launched.length, 1);
+  assert.equal(opener.launched[0][0], '/usr/bin/xdg-open');
+  assert.match(opener.out, /in your browser/);
+  assert.ok(!opener.out.includes(CODE));
+
+  const failing = await openWith(envFor(server, freshHome()), { programs: ['/opt/bin/chromium', '/usr/bin/xdg-open'], launchOk: false });
+  assert.equal(failing.code, 0);
+  assert.equal(failing.launched.length, 2, 'the app window, then the default browser');
+  assert.equal(failing.out.split(`${server.url}/console/#code=${CODE}`).length - 1, 1, 'the link, printed once');
+
+  const headless = await openWith({ ...envFor(server, freshHome()), DISPLAY: '' });
+  assert.deepEqual(headless.launched, [], 'no display: nothing launched');
+  assert.match(headless.out, /works once/);
+});
+
+test('macOS and Windows: the default browser is given the link itself, as on Linux', async () => {
+  // On Linux another user may read the code in the browser's arguments; the
+  // service trades it only over a connection of its own user.
+  const server = await service();
+  for (const platform of ['darwin', 'win32']) {
+    const run = await openWith(envFor(server, freshHome()), { platform, browser: { isFile: () => false, isDir: () => false, appPaths: () => [] } });
+    assert.equal(run.code, 0, run.err);
+    assert.equal(run.launched.length, 1);
+    assert.equal(run.launched[0].at(-1), `${server.url}/console/#code=${CODE}`);
+  }
+});
+
+test('another program on the port: says so at once, starts nothing and opens nothing', async () => {
+  // A development server that answers every request with a page.
+  const squatter = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<!doctype html><title>dev server</title>');
+  });
+  await new Promise((resolve) => squatter.listen(0, '127.0.0.1', resolve));
+  try {
+    const home = freshHome();
+    const started = Date.now();
+    const run = await openWith({ HOME: home, USERPROFILE: home, QUOTEMEM_URL: `http://127.0.0.1:${squatter.address().port}`, QUOTEMEM_TOKEN: TOKEN }, {
+      readyWaitMs: 20_000, autostart: () => { throw new Error('must not start'); },
+    });
+    assert.equal(run.code, 1);
+    assert.ok(Date.now() - started < 10_000, 'no wait for a start nobody began');
+    assert.doesNotMatch(run.out, /Starting the memory service/);
+    assert.match(run.err, /is not shown to be this user's QuoteMem service|does not answer the check/);
+    assert.deepEqual(run.launched, []);
+  } finally {
+    await new Promise((resolve) => squatter.close(resolve));
+  }
+});
+
+// ------------------------------------------------------------ the command
+
+function cli(args, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', reject);
+    child.on('exit', (code) => resolve({ code, out, err }));
+  });
+}
+
+test('quotemem open is listed, has its help, and takes no arguments', async () => {
+  const home = freshHome();
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home };
+  const help = await cli(['--help'], env);
+  assert.match(help.out, /quotemem open {2,}see and manage your memories/);
+  const own = await cli(['open', '--help'], env);
+  assert.equal(own.code, 0);
+  assert.match(own.out, /^usage: quotemem open/);
+  const extra = await cli(['open', 'now'], env);
+  assert.equal(extra.code, 2);
+  assert.match(extra.err, /usage: quotemem open/);
+});

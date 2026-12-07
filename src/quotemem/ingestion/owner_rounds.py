@@ -88,6 +88,7 @@ from quotemem.core.extraction_policy import (
     ExtractionPolicyConfigV2,
     agent_release,
 )
+from quotemem.core.identity import integrity_digest
 from quotemem.core.inference import InferenceBindingV1
 from quotemem.core.proposal import ProposalV2
 from quotemem.core.query import ScopeV1
@@ -355,6 +356,32 @@ def targeted_gate(policy: ExtractionPolicyConfigV2) -> Callable[[ReviewMemberV1]
         if digest not in found:
             found[digest] = gated(member, gate)
         return found[digest]
+
+    return selects
+
+
+def recorded_gate(
+    gate: Callable[[ReviewMemberV1], bool], records: WriterJudgeRecords,
+    model: InferenceBindingV1, lean: InferenceBindingV1,
+) -> Callable[[ReviewMemberV1], bool]:
+    """The targeted gate of one owner round, which keeps a review already admitted on its stage.
+
+    A member whose review child is admitted (`WriterJudgeRecords.admitted_binding`) goes to
+    the model judge exactly when that child's binding is ``model``. Its stage is part of
+    its admission, so an owner resumed by a release whose gate routes the member
+    otherwise finishes it under its recorded binding. Any other member is routed by
+    ``gate``. Once per position and member input.
+    """
+    found: dict[tuple[PositionKey, str], bool] = {}
+    model_digest = integrity_digest(model)
+
+    def selects(member: ReviewMemberV1) -> bool:
+        key = (member.position_key, member.input.digest)
+        if key not in found:
+            admitted = records.admitted_binding(member, (model, lean))
+            found[key] = gate(member) if admitted is None else (
+                integrity_digest(admitted) == model_digest)
+        return found[key]
 
     return selects
 
@@ -805,6 +832,8 @@ class OwnerRounds:
         gate = targeted_gate(owner.policy)
         lean = None if gate is None else lean_judge_binding(owner.policy)
         lean_records = None if lean is None else WriterJudgeRecords(cast(Any, owner), binding=lean)
+        if gate is not None and lean is not None:
+            gate = recorded_gate(gate, records, binding, lean)
 
         def records_of(member: ReviewMemberV1) -> WriterJudgeRecords:
             if gate is None or lean_records is None or gate(member):
@@ -870,7 +899,7 @@ class OwnerRounds:
                 bind=writer.bind_content, packing=judge_packing(owner.policy),
                 owner_run_id=owner.run_id,
                 output_bound=AGENT_OUTPUT_TOKENS if agent_release(owner.policy)
-                else BATCHED_OUTPUT_TOKENS)
+                else BATCHED_OUTPUT_TOKENS, written=agent_release(owner.policy))
             if gate is not None and lean is not None and lean_records is not None:
                 stage = TargetedJudgeStage(stage, JudgeStage(
                     lean_records, LeanLocalJudge(), binding=lean, bind=writer.bind_content,

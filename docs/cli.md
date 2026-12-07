@@ -15,6 +15,36 @@ with a search box: it holds no token, loads nothing from the network and only
 you can read it. These only read the memory, from the running service or,
 when it is stopped, from its data folder. Forgotten memories never appear.
 
+## Open the memory console
+
+`quotemem open` opens the memory console of the service on this computer: the
+memories, the agents using them and what each one did, with buttons to add,
+correct and forget memories. It opens in a window without browser bars when
+Microsoft Edge, Google Chrome, Chromium or Brave is installed, else in the
+default browser. Only when neither can be opened does it print the link: it
+works once, for one minute, and is never written to a file.
+
+```bash
+quotemem open                 # the service at QUOTEMEM_URL, else the one on this computer
+quotemem open --no-window     # Python command only: print the one-time link instead
+```
+
+- The npm command (`quotemem open` or `npx quotemem open`) starts the service
+  when it is not running and automatic start is allowed (after
+  `quotemem setup`, unless `QUOTEMEM_AUTOSTART=0`), the way the plugins do,
+  then waits up to 90 seconds until it serves. The first start downloads the
+  service and can take longer; run `quotemem open` again once it is up.
+- The Python command (`uvx quotemem open`, or `quotemem open` from a `pip`
+  install) does not start a service. It finds the service and its token as
+  `quotemem memories` does ([Reaching the service](#reaching-the-service)).
+- Both ask the service for a one-time sign-in code (`POST
+  /agent/console/code`, with the token, after the same listener check as
+  every plugin request), and show the [tray icon](configuration.md#tray-icon)
+  again if it was hidden.
+- The console answers only on this computer's loopback address, so the URL
+  must name `localhost`, `127.0.0.1` or `[::1]`. With a `QUOTEMEM_URL` on
+  another computer, run `quotemem open` there.
+
 ## List the memories
 
 `POST /memory/list` returns one page of a user's memories. It takes the same
@@ -22,7 +52,7 @@ bearer token as `/memory/search` (`TOKEN_FILE` is set as in the
 [quickstart](service.md#quickstart-quotemem-serve)).
 
 ```bash
-curl -s http://127.0.0.1:8765/memory/list \
+curl -s http://127.0.0.1:28765/memory/list \
   -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
   -H "Content-Type: application/json" \
   -d '{"user_id": "u1", "status": "current", "limit": 50}'
@@ -37,7 +67,10 @@ curl -s http://127.0.0.1:8765/memory/list \
   whatever the filter.
 - Each memory has `memory_id`, `statement`, `status`, `kind`,
   `created_at_ms`, `updated_at_ms`, `quotes` (each with `role`, `speaker`,
-  `said_at_ms` and `text`), `supersedes` and `superseded_by`.
+  `said_at_ms` and `text`), `supersedes`, `superseded_by` and `source`: the
+  tool whose Add saved it, as that tool named itself (`client`, `version`,
+  `at_ms`, `action`), or `null` when the service kept no record
+  ([Which tool saved a memory](service.md#which-tool-saved-a-memory)).
 - The status is the one Search's `Status:` line gives. The newest change
   comes first (`updated_at_ms`, then `memory_id`), so a page boundary stays
   stable while memories are added.
@@ -52,7 +85,9 @@ quotemem memories --user u1 --json                # the /memory/list answer, pag
 quotemem memories --user u1 --html memories.html  # one read-only HTML page
 ```
 
-- The text shows each memory's status, statement, dates and up to three
+- The text shows each memory's status, statement, dates, the tool that saved
+  it as that tool named itself (for example `saved by claude-code 0.4.0`, or
+  `saved by an unknown tool` for an Add that named none) and up to three
   quotes, then the counts.
 - `--user` (default: `QUOTEMEM_USER_ID`, else your OS user name, else `default`;
   pass `--user default` to see what `quotemem serve` stored for requests that
@@ -72,7 +107,10 @@ quotemem memories --user u1 --html memories.html  # one read-only HTML page
 `quotemem memories`, `quotemem repair` and `quotemem delete-user` find the
 service as the plugins do.
 
-- The URL is `--url`, else `QUOTEMEM_URL`, else `http://127.0.0.1:8765`.
+- The URL is `--url`, else `QUOTEMEM_URL`, else the address the running
+  service recorded in `<data-dir>/service.json` when its port is 28765 or
+  8765, else `http://127.0.0.1:28765`. `QUOTEMEM_URL=http://127.0.0.1:8765`,
+  the earlier default address, gives way to that recorded address.
 - The token is `QUOTEMEM_TOKEN` (`QUOTEMEM_HTTP_AUTH_SECRET` also works),
   then the file that `QUOTEMEM_TOKEN_FILE` names. For a service on this
   computer only, it is then `<data-dir>/token` (`--data-dir`, else

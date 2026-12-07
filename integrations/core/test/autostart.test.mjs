@@ -79,7 +79,7 @@ const http = require('node:http');
 const path = require('node:path');
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.STUB_RECORD, JSON.stringify({ pid: process.pid, args }) + '\\n');
-const port = args.includes('--port') ? Number(args[args.indexOf('--port') + 1]) : 8765;
+const port = args.includes('--port') ? Number(args[args.indexOf('--port') + 1]) : 28765;
 setTimeout(() => {
   if (process.env.STUB_MODE === 'hang') { setInterval(() => {}, 1000); return; }
   const dataDir = process.env.QUOTEMEM_DATA_DIR;
@@ -1279,4 +1279,20 @@ test('setup refuses a model URL whose host is not plain, before writing anything
   assert.match(run.stderr, /QUOTEMEM_CHAT_BASE_URL must be an https URL \(or http on this computer\) without credentials/);
   assert.ok(!fs.existsSync(path.join(box.home, '.quotemem', 'service.env')));
   assert.doesNotMatch(run.stdout + run.stderr, /sk-plain/);
+});
+
+test('a start asks for the tray extra from the environment the service runs with', async () => {
+  const cases = [['linux', { DISPLAY: ':0' }, 'quotemem[tray]'], ['linux', {}, 'quotemem'],
+    ['linux', { DISPLAY: 'localhost:10.0', SSH_CONNECTION: 'client 50000 server 22' }, 'quotemem'], ['darwin', { DISPLAY: ':0' }, 'quotemem']];
+  for (const [platform, extra, from] of cases) {
+    const box = sandbox();
+    const env = envOf(box, await freePort(), extra);
+    const settings = resolveSettings({}, env, {});
+    const calls = [];
+    const spawnFn = (_command, args) => { calls.push(args); return { pid: undefined, started: true, on() {}, unref() {} }; };
+    auto.resetAutostartMemo();
+    assert.equal(auto.ensureService(settings, { env, spawnFn, platform }).state, 'started', `${platform} ${JSON.stringify(extra)}`);
+    assert.deepEqual(calls.map((args) => args[1]), [`${from}==${auto.SERVICE_RELEASE}`], `${platform} ${JSON.stringify(extra)}`);
+  }
+  auto.resetAutostartMemo();
 });

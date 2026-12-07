@@ -72,8 +72,8 @@ Claude Code, Codex and OpenCode have their own adapters in
    ```bash
    mkdir -p ~/.quotemem && chmod 700 ~/.quotemem
    cat > ~/.quotemem/env <<'EOF'
-   QUOTEMEM_URL=http://127.0.0.1:8765
-   QUOTEMEM_TOKEN_FILE=~/.local/share/quotemem/token
+   QUOTEMEM_URL=https://memory.example.com
+   QUOTEMEM_TOKEN_FILE=~/.quotemem/remote-token
    EOF
    chmod 600 ~/.quotemem/env
    ```
@@ -82,9 +82,9 @@ Claude Code, Codex and OpenCode have their own adapters in
    - A variable set in the environment always wins over the file.
    - `QUOTEMEM_ENV_FILE` moves the file.
    - `QUOTEMEM_TOKEN_FILE` names a file holding only the token; here it is
-     the token file `quotemem serve` creates in its data directory. For a
-     service on this computer that file is read even without the line; for
-     one elsewhere, point the line at a file holding its token (chmod 600).
+     a copy of the token of the service elsewhere (chmod 600). For a service
+     on this computer, leave both lines out: the plugins find it and read
+     the token file `quotemem serve` creates in its data directory.
    - Never export the token itself (`QUOTEMEM_TOKEN`) where an agent
      starts: the agent's shell tool inherits that environment, so the model
      could print it.

@@ -17,13 +17,15 @@ frozen binding and the call number, and a stored reply reads back exactly what w
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import logging
 import re
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from pydantic import ValidationError
 
@@ -37,8 +39,43 @@ from quotemem.core.extraction_policy import (
 )
 from quotemem.core.extraction_records import ExtractionRefused, WholeOutputFault
 from quotemem.core.extraction_supplement import IMPLIED_HEALTH_RULES, SUPPLEMENTS
-from quotemem.core.identity import ArtifactId, canonical_json, integrity_digest
-from quotemem.core.inference import InferenceBindingV1, ProviderUsageV1, StoredInferenceOutput
+from quotemem.core.identity import (
+    ArtifactId,
+    ContentBindingDigest,
+    canonical_json,
+    integrity_digest,
+)
+from quotemem.core.inference import (
+    MAX_JUDGE_CONCURRENCY,
+    InferenceBindingV1,
+    ProviderUsageV1,
+    RetryPolicyV1,
+    StoredInferenceOutput,
+)
+from quotemem.core.name_check import (
+    MAX_CALL_CHECKS,
+    MAX_UNIT_CHECKS,
+    NAME_CHECK_ATTEMPTS,
+    NAME_CHECK_MAX_OUTPUT_TOKENS,
+    NAME_CHECK_PROMPT,
+    NAME_CHECK_PROMPT_DIGEST,
+    NAME_CHECK_PROMPT_VERSION,
+    NAME_CHECK_READ_TIMEOUTS,
+    NAME_CHECK_SCHEMA_ID,
+    NAME_CHECK_TIMEOUT_MS,
+    NAME_CHECK_VOTES,
+    NO_VOTE,
+    CheckItem,
+    NameCheckEntryV3,
+    NameChecksV3,
+    NameCheckUsageV1,
+    NameCheckVoteV3,
+    Vote,
+    accept_checks,
+    check_message,
+    combine,
+    directed,
+)
 from quotemem.core.provider_diagnostics import regenerable_refusal
 from quotemem.core.session_rollup import (
     ROLLUP_MAX_TOKENS,
@@ -60,12 +97,13 @@ from quotemem.providers.attempts import (
     provider_attempts,
     provider_attempts_from,
 )
-from quotemem.providers.bindings import inference_binding_for_policy
+from quotemem.providers.bindings import inference_binding_for_policy, memory_judge_binding
 from quotemem.providers.contracts import (
     InferenceRequest,
     InferenceResult,
     Message,
     OutputIdentity,
+    ProviderName,
     StructuredInferenceProvider,
     validate_binding,
 )
@@ -78,6 +116,9 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 _DECLARED = re.compile(r"[NR][0-9]+")
 """A handle that a reply declares itself (new entities, unresolved referents)."""
+
+_CHECK_ERRORS = frozenset({"provider_unavailable", "schema_invalid"})
+"""Call failures that leave a name check's items unanswered; any other error propagates."""
 
 ExtractionAllowance = Callable[[InferenceBindingV1], AbstractContextManager[None]]
 """Enter the unit call's durable send/deadline allowance for its frozen binding.
@@ -355,6 +396,216 @@ def _rollup(
     return result if isinstance(result.output, SessionRollupV1) else None
 
 
+def name_check_request(
+    context: ExtractionContext, policy: ExtractionPolicyConfigV2, message: str,
+    bind: Callable[[str, object], ContentBindingDigest] | None = None,
+) -> InferenceRequest:
+    """Build one ``name-check-v3`` request of a unit (``core/name_check.py``).
+
+    It goes to the owner's memory judge (its provider, model and reasoning effort, sent
+    without reasoning where the provider takes that), with the pinned prompt, a 60 s
+    timeout, two attempts that stop on the first read timeout and a 2,048-token completion
+    bound. Its input digest is the unit's; its context digest binds the message (``bind``),
+    or is the unit's without a binder. Each vote sends this same request (`ask_checks`).
+
+    Args:
+        context: The unit's frozen context.
+        policy: The owner's frozen extraction config.
+        message: The call's user message (``core/name_check.check_message``).
+        bind: The keyed content binding, or None.
+
+    Returns:
+        The request.
+
+    Raises:
+        QuoteMemError: binding_mismatch if the prompt is not the pinned one.
+    """
+    pipeline = extraction_pipeline(policy.parameters.pipeline_version)
+    judge = memory_judge_binding(
+        inference_binding_for_policy(policy), concurrency=MAX_JUDGE_CONCURRENCY,
+        read_timeout_ms=pipeline.judge_read_timeout_ms)
+    retry = RetryPolicyV1.model_validate({
+        **judge.retry_policy.model_dump(mode="json"), "max_attempts": NAME_CHECK_ATTEMPTS,
+        "max_read_timeouts": NAME_CHECK_READ_TIMEOUTS})
+    request = InferenceRequest(
+        purpose="judge", provider=cast(ProviderName, judge.provider),
+        requested_model=judge.requested_model,
+        schema_id=NAME_CHECK_SCHEMA_ID, prompt_version=NAME_CHECK_PROMPT_VERSION,
+        input_digest=context.record.input_digest,
+        context_digest=context.record.context_digest if bind is None
+        else bind("name-check", message),
+        messages=[Message(role="system", content=NAME_CHECK_PROMPT),
+                  Message(role="user", content=message)],
+        timeout_ms=NAME_CHECK_TIMEOUT_MS, retry_policy=retry,
+        reasoning_effort=judge.reasoning_effort,
+        thinking="disabled" if judge.provider == "openai" else None,
+        max_output_tokens=NAME_CHECK_MAX_OUTPUT_TOKENS,
+    )
+    if hashlib.sha256(request.messages[0].content.encode("utf-8")).hexdigest() != (
+            NAME_CHECK_PROMPT_DIGEST):
+        raise QuoteMemError("binding_mismatch", "The name check changed its pinned prompt")
+    return request
+
+
+@dataclass(frozen=True, slots=True)
+class CheckVotes:
+    """One call of checks, sent once per vote (`ask_checks`).
+
+    Attributes:
+        votes: For each check of the call, in order, each vote in sending order: its verdict,
+            the name it says that one has now and its confidence.
+        usage: The tokens every answered vote reported.
+        resolved_model: The model the first answered vote resolved to; None without one.
+        calls: The calls sent, one a vote.
+    """
+
+    votes: tuple[tuple[Vote, ...], ...]
+    usage: NameCheckUsageV1
+    resolved_model: str | None
+    calls: int
+
+
+def _vote(provider: StructuredInferenceProvider, request: InferenceRequest,
+          check: Callable[[], None] | None) -> tuple[InferenceResult | None, str, int]:
+    """Send one vote of a call: its result or None, its outcome and its milliseconds."""
+    began = time.monotonic()
+    try:
+        with provider_attempts_from(check):
+            result = provider.infer(request)
+    except ProviderError as error:
+        return None, f"failed:{error.error_class}", round((time.monotonic() - began) * 1000)
+    except QuoteMemError as error:
+        if error.code not in _CHECK_ERRORS:
+            raise
+        return None, f"failed:{error.code}", round((time.monotonic() - began) * 1000)
+    return result, "ok", round((time.monotonic() - began) * 1000)
+
+
+def ask_checks(provider: StructuredInferenceProvider, request: InferenceRequest, count: int,
+               check: Callable[[], None] | None, *, unit: str = "") -> CheckVotes:
+    """Send one call of ``count`` checks once per vote and read every vote.
+
+    The votes are `NAME_CHECK_VOTES` separate calls of the same request (same prompt and
+    message, without reasoning where the provider takes that), sent at the same time, each in a
+    copy of the caller's context under exactly the attempt check ``check``. A vote that fails
+    (any provider failure, a timeout or a refusal) or whose reply is not valid for its checks
+    leaves its answers ``unavailable``; any other error, a revoked authorization among them,
+    propagates. One content-free log line a vote.
+
+    Args:
+        provider: The structured provider.
+        request: The call's request (`name_check_request`).
+        count: The checks the request lists.
+        check: The attempt check bound before the extraction call's allowance.
+        unit: The unit's input digest prefix, for the log.
+
+    Returns:
+        Each check's votes, the tokens, the model and the calls sent.
+    """
+    with ThreadPoolExecutor(max_workers=NAME_CHECK_VOTES,
+                            thread_name_prefix="quotemem-name-check") as pool:
+        futures = [pool.submit(contextvars.copy_context().run, _vote, provider, request, check)
+                   for _number in range(NAME_CHECK_VOTES)]
+        sent = [future.result() for future in futures]
+    usage = NameCheckUsageV1()
+    resolved: str | None = None
+    found: list[list[Vote]] = []
+    for number, (result, outcome, ms) in enumerate(sent, start=1):
+        answers = accept_checks(None if result is None else result.output, count)
+        if result is not None:
+            usage = NameCheckUsageV1(input_tokens=usage.input_tokens + result.usage.input_tokens,
+                                     output_tokens=usage.output_tokens
+                                     + result.usage.output_tokens)
+            resolved = resolved or result.resolved_model
+        found.append(answers)
+        counts = {verdict: sum(1 for answer in answers if answer[0] == verdict) for verdict in (
+            "renames", "also_called", "past_name", "other", "mention", "unsure", "unavailable")}
+        _LOG.info("Name check: unit=%s vote=%d items=%d verdicts=%s high=%d turned=%d ms=%d "
+                  "outcome=%s", unit, number, count,
+                  ",".join(f"{verdict}:{amount}" for verdict, amount in counts.items()),
+                  sum(1 for answer in answers if answer[2] == "high"),
+                  sum(1 for answer in answers if directed(answer)[0] != answer[0]), ms, outcome)
+    votes = tuple(tuple(answers[index] for answers in found) for index in range(count))
+    _LOG.info("Name check votes: unit=%s items=%d certain=%d", unit, count,
+              sum(1 for pair in votes if combine([directed(vote) for vote in pair])[1] == "high"))
+    return CheckVotes(votes, usage, resolved, len(sent))
+
+
+def name_checks(
+    context: ExtractionContext, policy: ExtractionPolicyConfigV2,
+    provider: StructuredInferenceProvider, items: Sequence[CheckItem],
+    check: Callable[[], None] | None,
+    bind: Callable[[str, object], ContentBindingDigest] | None = None,
+) -> NameChecksV3:
+    """Ask a unit's name checks and record their votes (``core/name_check.py``).
+
+    One call carries at most `MAX_CALL_CHECKS` items, in item order, up to `MAX_UNIT_CHECKS`
+    items in all; later items are ``unavailable`` by rule (``beyond``), and so is an item that
+    quotes no sentence of the user's, without a call. Each call is sent once per vote
+    (`ask_checks`: `NAME_CHECK_VOTES` separate calls of one request), so a unit sends at most
+    three calls of checks times two votes, each with at most two attempts. Every vote runs
+    under exactly the attempt check bound before the extraction call's allowance, so every send
+    still checks grant, lease, cancellation and privacy and none spends the extraction call's
+    own sends. A vote that fails or whose reply is not valid for its items leaves its answers
+    ``unavailable``: a check never fails, pauses or retries the extraction. Any other error, a
+    revoked authorization among them, propagates.
+
+    Args:
+        context: The unit's frozen context.
+        policy: The owner's frozen extraction config.
+        provider: The structured provider.
+        items: The reply's check items (``Admission.check_items``).
+        check: The attempt check bound before the extraction call's allowance.
+        bind: The keyed content binding of the requests, or None.
+
+    Returns:
+        The checks to record with the reply, their votes, the calls sent, their tokens and the
+        model that answered.
+    """
+    asked = list(items[:MAX_UNIT_CHECKS])
+    votes: list[tuple[Vote, ...]] = [(NO_VOTE,) * NAME_CHECK_VOTES] * len(asked)
+    sendable = [number for number, item in enumerate(asked) if item.sentences]
+    usage = NameCheckUsageV1()
+    resolved: str | None = None
+    calls = 0
+    for start in range(0, len(sendable), MAX_CALL_CHECKS):
+        numbers = sendable[start:start + MAX_CALL_CHECKS]
+        chunk = [asked[number] for number in numbers]
+        request = name_check_request(context, policy, check_message(chunk), bind)
+        found = ask_checks(provider, request, len(chunk), check,
+                           unit=context.record.input_digest[:16])
+        for number, pair in zip(numbers, found.votes, strict=True):
+            votes[number] = pair
+        usage = NameCheckUsageV1(input_tokens=usage.input_tokens + found.usage.input_tokens,
+                                 output_tokens=usage.output_tokens + found.usage.output_tokens)
+        resolved = resolved or found.resolved_model
+        calls += found.calls
+    return NameChecksV3(
+        prompt_version=NAME_CHECK_PROMPT_VERSION,
+        items=[NameCheckEntryV3(position=item.position, slot=item.slot, source=item.source,
+                                index=item.index, votes=[
+                                    NameCheckVoteV3(verdict=verdict, current=current,
+                                                    confidence=confidence)
+                                    for verdict, current, confidence in pair])
+               for item, pair in zip(asked, votes, strict=True)],
+        beyond=max(0, len(items) - MAX_UNIT_CHECKS), calls=calls, usage=usage,
+        resolved_model=resolved)
+
+
+def with_name_checks(reply: ExtractOutputV12, checks: NameChecksV3) -> ExtractOutputV12:
+    """The reply with its name checks recorded (``ExtractOutputV12.name_checks``).
+
+    Raises:
+        QuoteMemError: binding_mismatch if the checks name no fact of the reply.
+    """
+    try:
+        return ExtractOutputV12.model_validate({**reply.model_dump(mode="json"),
+                                                "name_checks": checks.model_dump(mode="json")})
+    except ValidationError:
+        raise QuoteMemError("binding_mismatch", "A reply's name checks name no fact of it") \
+            from None
+
+
 @dataclass(frozen=True, slots=True)
 class _Supplemented:
     """The supplement call's result and the rollup call's result after it."""
@@ -399,6 +650,7 @@ def extract(
     *,
     authorize: Callable[[], None],
     allowance: ExtractionAllowance,
+    bind: Callable[[str, object], ContentBindingDigest] | None = None,
 ) -> ExtractionResult | None:
     """Send one logical extraction call for a frozen unit and admit its reply.
 
@@ -412,6 +664,8 @@ def extract(
         allowance: Bind the durable reservation and deadline for this unit and
             logical call, using the supplied frozen binding. Authorization wraps
             the allowance so a revoked send fails before its reservation.
+        bind: The workspace's keyed content binding, for the name check's request
+            digests; None keeps the unit's.
 
     Returns:
         The verbatim result and pure admission, or None without allocating an
@@ -437,6 +691,14 @@ def extract(
     answers, the session rollup request follows it (`rollup_request`), still beside the
     extraction call; its fact follows the supplement's (`with_rollup`) and its tokens join
     the usage too. A rollup that fails, or whose fact cannot stand, is left out.
+
+    In an ``agent`` release, when the merged reply's admission needs name checks
+    (``Admission.check_items``: a fact gives a stored one a name a letter or two off one of
+    its names, or writes their name that way), they are asked next (`name_checks`: each call
+    of checks sent twice, as two votes), outside the call's send allowance, and recorded with
+    the reply (`with_name_checks`), whose admission then reads their votes; their tokens stay
+    apart from the reply's usage. The second admission needs exactly the checks the first did,
+    else ``binding_mismatch``.
     """
     authorize()
     if not any(source.fresh and source.readable_texts() for source in context.sources):
@@ -445,6 +707,7 @@ def extract(
     binding, request = extraction_request(context, policy)
     extra = supplement_request(context, policy)
     supplemented = _Supplemented(None, None)
+    check: Callable[[], None] | None = None
     try:
         with provider_attempts(authorize):
             check = current_provider_attempt()
@@ -480,14 +743,26 @@ def extract(
             fact = session_rollup(context, supplement.output, rollup.output.entries)
             if fact is not None:
                 output = with_rollup(output, fact)
-    admission = admit(
-        output, context, pipeline.profile,
-        pipeline_version=policy.parameters.pipeline_version,
-        implied_health_rule=policy.parameters.extraction_supplement in IMPLIED_HEALTH_RULES,
-        self_identity=policy.parameters.self_identity is not None,
-        question_support_rule=policy.parameters.quote_grounding == QUESTION_SUPPORT_RULE,
-        plain_corrections=agent_release(policy),
-    )
+
+    def admitted_reply(reply: ExtractOutputV12) -> Admission:
+        return admit(
+            reply, context, pipeline.profile,
+            pipeline_version=policy.parameters.pipeline_version,
+            implied_health_rule=policy.parameters.extraction_supplement in IMPLIED_HEALTH_RULES,
+            self_identity=policy.parameters.self_identity is not None,
+            question_support_rule=policy.parameters.quote_grounding == QUESTION_SUPPORT_RULE,
+            plain_corrections=agent_release(policy), names_rules=agent_release(policy),
+        )
+
+    admission = admitted_reply(output)
+    if admission.check_items:
+        items = admission.check_items
+        output = with_name_checks(output, name_checks(context, policy, provider, items, check,
+                                                      bind))
+        admission = admitted_reply(output)
+        if admission.check_mismatch or admission.check_items != items:
+            raise QuoteMemError("binding_mismatch",
+                                "A reply's name checks are not the checks it needs")
     if agent_release(policy):
         log_refusals(context.record.input_digest, admission)
     authorize()

@@ -15,7 +15,7 @@
 // the manifest (openclaw.plugin.json `mcpServers`).
 import path from 'node:path';
 
-import { FORGET_WAIT_MS, HookMemory, fileSink, homeDir, makeLog, resolveSettings, sha16 } from './core/index.mjs';
+import { FORGET_WAIT_MS, HookMemory, SERVICE_RELEASE, fileSink, homeDir, makeLog, resolveSettings, sha16 } from './core/index.mjs';
 import { hostEnv } from './env.mjs';
 
 const HOST = 'openclaw';
@@ -68,6 +68,8 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
   const settings = resolveSettings(config, full, {
     defaultStateDir: path.join(homeDir(full), '.quotemem', HOST),
     configName: 'OpenClaw plugin config (plugins.entries.quotemem.config)',
+    client: HOST,
+    version: SERVICE_RELEASE,
   });
   const warn = (message) => {
     try { api?.logger?.warn?.(`quotemem: ${message}`); } catch { /* never fail the host */ }

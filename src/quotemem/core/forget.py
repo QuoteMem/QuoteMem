@@ -25,7 +25,12 @@ def _array(value: object) -> object:
 
 
 class ForgetCountsV1(StrictModel):
-    """Physical deletions and separate NL (natural-language) compensation/withholding effects."""
+    """Physical deletions and separate NL (natural-language) compensation/withholding effects.
+
+    ``evidence_spans_withheld`` counts every span this one forget withheld: the memory's own
+    quotes and any sentence restating the fact withheld with them. ``evidence_rows_withheld``
+    counts the messages holding them.
+    """
 
     model_config = ConfigDict(frozen=True)
     item: NonNegativeInt = 0

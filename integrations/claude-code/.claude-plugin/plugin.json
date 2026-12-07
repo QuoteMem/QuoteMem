@@ -1,7 +1,7 @@
 {
   "name": "quotemem",
   "displayName": "QuoteMem",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "description": "Auditable long-term memory: saves the conversation every few turns, recalls memories with their source quotes when you ask about the past, and forgets on request, all without extra steps.",
   "author": {
     "name": "Quei"
@@ -14,7 +14,7 @@
     "url": {
       "type": "string",
       "title": "QuoteMem URL",
-      "description": "Root URL of your QuoteMem service. Leave empty to use QUOTEMEM_URL, or http://127.0.0.1:8765."
+      "description": "Root URL of your QuoteMem service. Leave empty to use QUOTEMEM_URL, or the service on this computer (http://127.0.0.1:28765)."
     },
     "token": {
       "type": "string",

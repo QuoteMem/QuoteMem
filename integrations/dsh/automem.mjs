@@ -38,6 +38,7 @@ import {
   FORGET_TOOL_WAIT_MS,
   HookMemory,
   RECALL_HEADER,
+  SERVICE_RELEASE,
   buildJobs as coreBuildJobs,
   errKind,
   formatRecall,
@@ -128,6 +129,8 @@ const PENDING_CAPTURE = 'The latest conversation is still being saved to memory,
 export function resolveSettings(config = {}, env = process.env, host = {}) {
   return coreResolveSettings(config, env, {
     configName: 'row config',
+    client: HOST,
+    version: SERVICE_RELEASE,
     defaultStateDir: host.profileDir ? path.join(host.profileDir, 'quotemem') : path.join(homeDir(), '.quotemem', 'dsh'),
   });
 }

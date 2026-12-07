@@ -164,9 +164,10 @@ class ChatForget:
             One entry per request, in message order: ``request`` (its words), ``status``
             (``forgotten``, ``nothing_matched``, or ``pending`` while no outcome is recorded
             or the plugin's forget by statement holds a plan for it not yet confirmed),
-            ``forgotten``, ``withheld_spans``, ``bundled`` and ``earlier`` (the plugin's
-            forget by statement of the same request had forgotten it before the Add read
-            it). Empty when the Add holds no request or the rule is not the complete one.
+            ``forgotten``, ``withheld_spans`` (the sentences restating the fact withheld
+            besides the forgotten memories' own quotes), ``bundled`` and ``earlier`` (the
+            plugin's forget by statement of the same request had forgotten it before the Add
+            read it). Empty when the Add holds no request or the rule is not the complete one.
         """
         if self.rule != CHAT_FORGET_COMPLETE:
             return []

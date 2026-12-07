@@ -1,0 +1,396 @@
+/* QuoteMem console: boot, session, routing, polling and the shell. */
+(function () {
+  "use strict";
+  var QM = window.QM;
+  var el = QM.el, icon = QM.icon, t = QM.t;
+  var SECTIONS = ["overview", "agents", "memories", "activity", "settings"];
+
+  var state = QM.state = {
+    section: null,
+    overview: null,
+    overviewError: null,
+    clients: null,
+    users: null,
+    user: null,
+    events: [],
+    lastSeq: 0,
+    activityLoaded: false,
+    ended: false,
+    linkRefused: false,
+    starting: false,
+  };
+
+  /* Preferences ------------------------------------------------------------- */
+  function pref(key, value) {
+    try {
+      if (value === undefined) { return window.localStorage.getItem("quotemem.console." + key); }
+      if (value === null) { window.localStorage.removeItem("quotemem.console." + key); }
+      else { window.localStorage.setItem("quotemem.console." + key, value); }
+    } catch (e) { /* storage may be unavailable */ }
+    return null;
+  }
+  QM.pref = pref;
+
+  /* Theme -------------------------------------------------------------------- */
+  var THEMES = ["auto", "light", "dark"];
+  function applyTheme(theme) {
+    if (THEMES.indexOf(theme) < 0) { theme = "auto"; }
+    QM.theme = theme;
+    if (theme === "auto") { document.documentElement.removeAttribute("data-theme"); }
+    else { document.documentElement.setAttribute("data-theme", theme); }
+    var use = document.getElementById("theme-icon");
+    if (use) { use.setAttribute("href", theme === "light" ? "#i-sun" : theme === "dark" ? "#i-moon" : "#i-monitor"); }
+    var btn = document.getElementById("theme-toggle");
+    if (btn) {
+      var label = t("theme.toggle") + " · " + t("theme." + theme);
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("title", label);
+    }
+  }
+  QM.setTheme = function (theme) {
+    pref("theme", theme === "auto" ? null : theme);
+    applyTheme(theme);
+    QM.emit("prefs");
+  };
+
+  /* A tiny event bus for views ----------------------------------------------- */
+  var bus = {};
+  QM.on = function (name, fn) { (bus[name] = bus[name] || []).push(fn); };
+  QM.emit = function (name, detail) { (bus[name] || []).forEach(function (fn) { fn(detail); }); };
+
+  /* Session ----------------------------------------------------------------- */
+  function codeFromHash() {
+    var match = /(?:^#|&)code=([0-9a-fA-F]{16,128})(?:&|$)/.exec(location.hash || "");
+    return match ? match[1] : null;
+  }
+
+  function showScreen(build) {
+    var screen = document.getElementById("screen");
+    var card = QM.clear(screen.querySelector(".screen-card"));
+    build(card);
+    screen.hidden = false;
+    document.getElementById("app").hidden = true;
+  }
+
+  function sessionEnded() {
+    if (state.ended) { return; }
+    state.ended = true;
+    QM.closeAllOverlays();
+    stopPolling();
+    showScreen(function (card) {
+      card.appendChild(el("img.screen-mark", { src: "logo.svg", alt: "", width: 64, height: 64 }));
+      /* A link used before, or opened after its minute, says so rather than "ended". */
+      var link = state.linkRefused;
+      card.appendChild(el("h1.screen-title", { text: t(link ? "ended.link_title" : "ended.title") }));
+      card.appendChild(el("p.screen-line", { text: t(link ? "ended.link_line" : "ended.line") }));
+      card.appendChild(el("div.screen-cmd", el("span", { text: "quotemem open" }), QM.copyButton("quotemem open")));
+      card.appendChild(el("p.screen-tray", icon("tray", "icon-sm"), el("span", { text: t("ended.tray") })));
+    });
+  }
+  QM.sessionEnded = sessionEnded;
+
+  /* Shell ------------------------------------------------------------------- */
+  function showApp() {
+    document.getElementById("screen").hidden = true;
+    document.getElementById("app").hidden = false;
+  }
+
+  function route() {
+    var name = (location.hash || "").replace(/^#/, "").split(/[?&/]/)[0];
+    if (SECTIONS.indexOf(name) < 0) { name = "overview"; }
+    if (state.section === name) { return; }
+    var previous = state.section;
+    state.section = name;
+    Array.prototype.forEach.call(document.querySelectorAll(".nav-item"), function (a) {
+      var active = a.getAttribute("data-section") === name;
+      a.classList.toggle("active", active);
+      if (active) { a.setAttribute("aria-current", "page"); } else { a.removeAttribute("aria-current"); }
+    });
+    SECTIONS.forEach(function (s) {
+      document.getElementById("view-" + s).hidden = s !== name;
+    });
+    updateTitle();
+    if (previous && QM.views[previous] && QM.views[previous].hide) { QM.views[previous].hide(); }
+    var view = QM.views[name];
+    if (view) {
+      if (!view.mounted) { view.mount(document.getElementById("view-" + name)); view.mounted = true; }
+      if (view.show) { view.show(); }
+    }
+    document.getElementById("user-pick").hidden = name === "agents" || name === "activity" || name === "settings";
+    if (previous) { document.getElementById("main").focus({ preventScroll: true }); window.scrollTo(0, 0); }
+    tick(true);
+  }
+
+  function updateTitle() {
+    var name = state.section || "overview";
+    document.getElementById("page-title").textContent = t("nav." + name);
+    document.getElementById("page-sub").textContent = t("sub." + name);
+    document.title = t("nav." + name) + " · QuoteMem";
+  }
+
+  function renderUsers() {
+    var select = document.getElementById("user-select");
+    QM.clear(select);
+    var users = state.users || [];
+    users.forEach(function (u) {
+      var label = u.user_id + (u["default"] && u.user_id !== "default" ? " · " + t("user.default") : "");
+      select.appendChild(el("option", { value: u.user_id, text: label }));
+    });
+    if (state.user) { select.value = state.user; }
+  }
+
+  function setUser(id) {
+    if (!id || id === state.user) { return; }
+    state.user = id;
+    pref("user", id);
+    var select = document.getElementById("user-select");
+    if (select.value !== id) { select.value = id; }
+    QM.emit("user", id);
+  }
+  QM.setUser = setUser;
+
+  var lastUsers = 0;
+  function loadUsers() {
+    lastUsers = Date.now();
+    return QM.api.users().then(function (data) {
+      /* The store's users; the default user is listed too, first, before it has memories. */
+      var stored = Array.isArray(data.users) ? data.users.filter(function (u) {
+        return u && typeof u.user_id === "string";
+      }) : [];
+      var def = typeof data.default_user_id === "string" ? data.default_user_id : null;
+      var users = stored.slice();
+      if (def && !users.some(function (u) { return u.user_id === def; })) {
+        users.unshift({ user_id: def, "default": true });
+      }
+      state.users = users;
+      state.defaultUser = def;
+      function has(list, id) { return !!id && list.some(function (u) { return u.user_id === id; }); }
+      /* Without a choice of the viewer's, open on a user who has memories: the default user when
+         it has some, else the first user that does. */
+      var saved = has(users, pref("user")) ? pref("user") : null;
+      var first = has(stored, def) ? def : (stored[0] && stored[0].user_id) || def;
+      var pick = state.user;
+      if (!has(users, pick) || (!saved && !has(stored, pick) && stored.length)) {
+        pick = saved || first || null;
+      }
+      var changed = pick !== state.user;
+      state.user = pick;
+      renderUsers();
+      QM.emit("users");
+      if (changed && pick) { QM.emit("user", pick); }
+      return users;
+    });
+  }
+  QM.loadUsers = loadUsers;
+
+  /* Service state, shared by the banner, the rail and the overview */
+  QM.serviceState = function (doc) {
+    if (!doc) { return { kind: "unknown" }; }
+    var phase = doc.phase;
+    if (phase === "probing" || phase === "opening") {
+      var why = null;
+      var probe = doc.probe || {};
+      if (probe.ok === false && probe.code) {
+        why = t("state.probe_failed", { role: t("provider." + (probe.role === "embedding" ? "embedding" : "chat")), code: probe.code });
+        if (probe.hint) { why += " " + probe.hint; }
+      } else { why = t(phase === "probing" ? "state.probing" : "state.opening"); }
+      return { kind: "starting", reasons: [why] };
+    }
+    if (phase === "stopping") { return { kind: "stopping", reasons: [t("state.stopping_line")] }; }
+    var reasons = [];
+    var providers = doc.providers || {};
+    ["chat", "embedding"].forEach(function (role) {
+      var p = providers[role];
+      if (p && p.consecutive_failures > 0) {
+        reasons.push(t("state.provider_failing", { role: t("provider." + role), code: p.last_failure || "?" }));
+      }
+    });
+    var spend = doc.spend;
+    if (spend && spend.exhausted) { reasons.push(t("state.spend_reached")); }
+    var store = doc.store || {};
+    if (store.unavailable) { reasons.push(t("state.store_unavailable", { code: store.unavailable })); }
+    if (Array.isArray(store.quarantined_users) && store.quarantined_users.length) {
+      reasons.push(QM.tn("state.quarantined", store.quarantined_users.length));
+    }
+    if (Array.isArray(store.forget_attention_users) && store.forget_attention_users.length) {
+      reasons.push(QM.tn("state.forget_attention", store.forget_attention_users.length));
+    }
+    return { kind: reasons.length ? "attention" : "running", reasons: reasons };
+  };
+
+  function renderRail() {
+    var foot = QM.clear(document.getElementById("rail-status"));
+    var doc = state.overview;
+    var s = QM.serviceState(doc);
+    var dot = s.kind === "running" ? "dot-ok" : s.kind === "attention" ? "dot-warn" : "";
+    foot.appendChild(el("div.rail-state", { title: t("state." + s.kind) },
+      el("span.dot" + (dot ? "." + dot : "")), el("span.rail-state-label", { text: t("state." + s.kind) })));
+    if (doc && doc.version) {
+      foot.appendChild(el("div.rail-meta", { text: "v" + doc.version + (doc.console && doc.console.url ? " · " + QM.hostOf(doc.console.url) : "") }));
+    }
+    var badge = document.getElementById("nav-active");
+    var active = doc && doc.clients ? doc.clients.active : 0;
+    badge.hidden = !(active > 0);
+    badge.textContent = String(active || "");
+    badge.setAttribute("aria-label", QM.tn("agents.active_count", active || 0));
+  }
+
+  function renderBanner() {
+    var slot = QM.clear(document.getElementById("banner-slot"));
+    if (state.overviewError && state.overviewError.status !== 401) {
+      slot.appendChild(el("div.banner.banner-danger", { role: "status" },
+        el("div.banner-icon", icon("alert")),
+        el("div.banner-body", el("div.banner-title", { text: t("state.unreachable") }),
+          el("div.banner-line", { text: QM.describeError(state.overviewError) }))));
+      return;
+    }
+    if (state.section === "overview") { return; }
+    var s = QM.serviceState(state.overview);
+    if (s.kind === "starting" || state.starting) {
+      slot.appendChild(el("div.banner.banner-starting", { role: "status" },
+        el("div.banner-icon", el("span.spinner")),
+        el("div.banner-body", el("div.banner-title", { text: t("state.starting") }),
+          el("div.banner-line", { text: (s.reasons && s.reasons[0]) || t("state.starting_line") }))));
+    }
+  }
+  QM.renderBanner = renderBanner;
+
+  /* Polling ------------------------------------------------------------------- */
+  var timer = null;
+  var lastOverview = 0, lastActivity = 0, lastTimes = 0;
+  var inflight = { overview: false, activity: false };
+
+  function refreshOverview() {
+    if (inflight.overview) { return Promise.resolve(); }
+    inflight.overview = true;
+    return Promise.all([
+      QM.api.overview().then(function (doc) {
+        if (typeof doc.now_ms === "number") { QM.clockSkew = doc.now_ms - Date.now(); }
+        var wasStarting = state.starting || QM.serviceState(state.overview).kind === "starting";
+        state.overview = doc;
+        state.overviewError = null;
+        var kind = QM.serviceState(doc).kind;
+        if (kind !== "starting") { state.starting = false; }
+        if (wasStarting && kind !== "starting") { QM.emit("serving"); }
+        /* Users the store could not list while it opened, and users that agents add later. */
+        if (kind !== "starting" && (!state.user || Date.now() - lastUsers >= 30000)) {
+          loadUsers().then(null, function () { return null; });
+        }
+      }, function (error) { state.overviewError = error; }),
+      QM.api.clients().then(function (data) { state.clients = data; }, function () { /* kept */ }),
+    ]).then(function () {
+      inflight.overview = false;
+      renderRail();
+      renderBanner();
+      QM.emit("overview");
+    });
+  }
+  QM.refreshOverview = refreshOverview;
+
+  function refreshActivity() {
+    if (inflight.activity) { return Promise.resolve(); }
+    inflight.activity = true;
+    var after = state.lastSeq;
+    return QM.api.activity(after, 500).then(function (data) {
+      var events = Array.isArray(data.events) ? data.events : [];
+      var fresh = events.filter(function (e) { return e && typeof e.seq === "number" && e.seq > after; });
+      if (typeof data.last_seq === "number" && data.last_seq < after) {
+        state.events = [];  /* the service restarted: its feed starts again */
+        fresh = events;
+      }
+      state.events = state.events.concat(fresh).slice(-1000);
+      if (typeof data.last_seq === "number") { state.lastSeq = data.last_seq; }
+      else if (fresh.length) { state.lastSeq = fresh[fresh.length - 1].seq; }
+      state.activityLoaded = true;
+      inflight.activity = false;
+      QM.emit("activity", fresh);
+      if (events.length >= 500) { refreshActivity(); }
+    }, function () { inflight.activity = false; });
+  }
+  QM.refreshActivity = refreshActivity;
+
+  function tick(force) {
+    if (state.ended) { return; }
+    if (document.visibilityState !== "visible" && !force) { return; }
+    var now = Date.now();
+    if (force || now - lastOverview >= 5000) { lastOverview = now; refreshOverview(); }
+    if ((state.section === "activity" || state.section === "overview") && (force || now - lastActivity >= 3000)) {
+      lastActivity = now; refreshActivity();
+    }
+    if (now - lastTimes >= 15000) { lastTimes = now; QM.refreshTimes(); }
+  }
+  function startPolling() { if (!timer) { timer = setInterval(function () { tick(false); }, 1000); } }
+  function stopPolling() { if (timer) { clearInterval(timer); timer = null; } }
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") { tick(true); }
+  });
+
+  /* Boot ---------------------------------------------------------------------- */
+  function boot() {
+    QM.i18n.init(pref("lang"));
+    applyTheme(pref("theme") || "auto");
+    QM.loadIcons();
+    QM.api.on("session", sessionEnded);
+    QM.api.on("starting", function () {
+      if (!state.starting) { state.starting = true; renderBanner(); }
+    });
+    if (window.matchMedia) {
+      var mq = window.matchMedia("(prefers-color-scheme: dark)");
+      var onChange = function () { QM.emit("prefs"); };
+      if (mq.addEventListener) { mq.addEventListener("change", onChange); }
+    }
+
+    var code = codeFromHash();
+    var redeem = code ? QM.api.session(code).then(null, function (error) {
+      state.linkRefused = !!(error && error.code === "console_code_invalid");
+      return null;
+    }) : Promise.resolve(null);
+    redeem.then(function () {
+      if (code) {
+        var keep = (location.hash || "").replace(/(^#|&)code=[0-9a-fA-F]+/, "").replace(/^#&?/, "");
+        history.replaceState(null, "", location.pathname + location.search + "#" + (keep || "overview"));
+      }
+      return QM.api.overview();
+    }).then(function (doc) {
+      state.linkRefused = false;
+      state.overview = doc;
+      if (typeof doc.now_ms === "number") { QM.clockSkew = doc.now_ms - Date.now(); }
+      return Promise.all([
+        QM.api.clients().then(function (c) { state.clients = c; }, function () { return null; }),
+        loadUsers().then(null, function () { state.users = []; return null; }),
+      ]);
+    }).then(function () {
+      if (state.ended) { return; }
+      showApp();
+      renderRail();
+      document.getElementById("user-select").addEventListener("change", function (e) { setUser(e.target.value); });
+      document.getElementById("theme-toggle").addEventListener("click", function () {
+        QM.setTheme(THEMES[(THEMES.indexOf(QM.theme) + 1) % THEMES.length]);
+      });
+      window.addEventListener("hashchange", route);
+      route();
+      startPolling();
+    }, function (error) {
+      if (state.ended) { return; }
+      if (error && error.status === 401) { sessionEnded(); return; }
+      showScreen(function (card) {
+        card.appendChild(el("img.screen-mark", { src: "logo.svg", alt: "", width: 64, height: 64 }));
+        card.appendChild(el("h1.screen-title", { text: t("state.unreachable") }));
+        card.appendChild(el("p.screen-line", { text: QM.describeError(error) }));
+        card.appendChild(el("button.btn.btn-primary", { type: "button", on: { click: function () { location.reload(); } } },
+          icon("refresh"), el("span", { text: t("common.retry") })));
+      });
+    });
+  }
+
+  QM.on("lang", function () {
+    updateTitle();
+    renderUsers();
+    renderRail();
+    renderBanner();
+    applyTheme(QM.theme);
+  });
+
+  if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", boot); }
+  else { boot(); }
+})();

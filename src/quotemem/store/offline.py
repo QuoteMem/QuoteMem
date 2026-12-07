@@ -16,7 +16,7 @@ from contextlib import ExitStack
 from importlib import resources
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 from sqlalchemy import CheckConstraint, Column, MetaData, Table, event, func, inspect, select, true
@@ -35,6 +35,9 @@ from quotemem.store.hb_runtime import StorageOwner, force_privacy, packaged_boot
 from quotemem.store.layout import StorageLayout, layout_for_binding
 from quotemem.store.metadata import StrictModel
 from quotemem.store.normalization import NORMALIZED_SCHEMA_SPECS
+
+if TYPE_CHECKING:
+    from quotemem.store.withheld_bytes import WithheldSeal
 
 
 def _file_identity(value: os.stat_result) -> tuple[int, ...]:
@@ -929,15 +932,19 @@ class ExistingStore:
             self._catalog_row("control", row["object_id"])
             yield _decode(cast(Any, self._entities["control"]).schema(), row)
 
-    def domain_rows(self, kind: str) -> Iterator[dict[str, Any]]:
+    def domain_rows(
+        self, kind: str, seal: WithheldSeal | None = None,
+    ) -> Iterator[dict[str, Any]]:
         """Read every row of one memory-read entity as its restored logical image.
 
         For an offline listing of memories (``quotemem memories`` with no running
         service): the memories, revisions, links, entities, names, candidates and Evidence a
-        cold read root projects. Rows are decoded with HB's own dtype codecs and restored
-        exactly as the Writer restores them (``restore_row_image``); nothing is written.
+        cold read root projects. Rows are decoded with HB's own dtype codecs, a sealed version
+        opened with ``seal`` (``store.sealed_rows``), and restored exactly as the Writer
+        restores them (``restore_row_image``); nothing is written.
         """
         from quotemem.store.normalized_row_codec import restore_row_image
+        from quotemem.store.sealed_rows import open_row
 
         if kind not in {"item", "revision", "link", "entity", "entity_name", "candidate",
                         "evidence"}:
@@ -946,7 +953,8 @@ class ExistingStore:
         table = self._tables[kind]
         schema: Any = cast(Any, self._entities[kind]).schema()
         for row in self._select(self._main, select(table).order_by(table.c.object_id)):
-            yield restore_row_image(kind, _decode(schema, row), tenant_id=self.tenant_id)
+            yield restore_row_image(kind, open_row(seal, kind, _decode(schema, row)),
+                                    tenant_id=self.tenant_id)
 
     def controls(self, prefix: str) -> list[dict[str, Any]]:
         """Read every Control whose key starts with ``prefix`` (one namespace, by key)."""

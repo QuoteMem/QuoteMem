@@ -798,12 +798,21 @@ class JudgeMemberAcceptanceV8:
         fault: None when accepted, else the rule broken or ``missing``.
         reason_readable: False when the reason is over 400 characters or failed the
             copy check; the verdict is kept and only its reason is never shown.
+        fallback: For a member refused only for its ``entities`` (`_entities_fallback`),
+            the same verdict with its slips, or else every judged slot, ``ambiguous``; held in
+            memory only, for the member's last reply
+            (``ingestion/judge_batch.prepare_member_outputs``).
+        shape: For a member refused for its ``entities``, each entry's slot, verdict and
+            what its choice names (`_entities_shape`), for the service log: handles and closed
+            words only.
     """
 
     member_id: str
     verdict: JudgeV8 | None
     fault: JudgeFault | None
     reason_readable: bool
+    fallback: JudgeV8 | None = None
+    shape: str | None = None
 
 
 def _refused(member_id: str, fault: JudgeFault) -> JudgeMemberAcceptanceV8:
@@ -828,6 +837,71 @@ def _entities_fault(member: JudgeMemberV8, entries: Sequence[JudgeEntityVerdictV
         if not allowed:
             return True
     return False
+
+
+def _unjudged_dropped(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8:
+    """Drop a ``confirm`` of a slot that is not judged, naming nothing or its own entity, or
+    return the verdict unchanged: it says nothing the member asked."""
+    anchors = {anchor.slot: anchor for anchor in member.anchors}
+    entries = [entry for entry in verdict.entities if not (
+        (anchor := anchors.get(entry.slot)) is not None
+        and anchor.binding not in ("nominated", "open") and entry.verdict == "confirm"
+        and entry.choice in (None, anchor.entity))]
+    if entries == list(verdict.entities):
+        return verdict
+    return verdict.model_copy(update={"entities": entries})
+
+
+def _entities_slipped(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8:
+    """The verdict with its entity slips read as unsure: an ``ambiguous`` that names a
+    candidate, and a ``repick`` of the slot's own nominee, are ``ambiguous`` with no choice (an
+    unclear reply never binds a slot, so a slot stored as written stays apart). Read so only
+    for a member's last reply (`_entities_fallback`); an earlier one is resent."""
+    anchors = {anchor.slot: anchor for anchor in member.anchors}
+    entries: list[JudgeEntityVerdictV8] = []
+    for entry in verdict.entities:
+        anchor = anchors.get(entry.slot)
+        if (entry.verdict == "ambiguous" and entry.choice is not None) or (
+                entry.verdict == "repick" and anchor is not None
+                and anchor.binding == "nominated" and entry.choice == anchor.entity):
+            entry = JudgeEntityVerdictV8(slot=entry.slot, verdict="ambiguous", choice=None)
+        entries.append(entry)
+    if entries == list(verdict.entities):
+        return verdict
+    return verdict.model_copy(update={"entities": entries})
+
+
+def _entities_shape(member: JudgeMemberV8, verdict: JudgeV8) -> str:
+    """Each entity entry as ``slot:verdict:choice``, the choice read as ``null``, ``nominee``,
+    ``candidate`` or ``other``, and an entry of a slot that is not judged marked
+    ``unjudged``: which slip a refused reply made, without any of its text."""
+    anchors = {anchor.slot: anchor for anchor in member.anchors}
+    found: list[str] = []
+    for entry in verdict.entities:
+        anchor = anchors.get(entry.slot)
+        choice = ("null" if entry.choice is None
+                  else "nominee" if anchor is not None and entry.choice == anchor.entity
+                  else "candidate" if anchor is not None and entry.choice in anchor.candidates
+                  else "other")
+        judged = anchor is not None and anchor.binding in ("nominated", "open")
+        found.append(f"{entry.slot}:{entry.verdict}:{choice}" + ("" if judged else ":unjudged"))
+    return ",".join(found) or "none"
+
+
+def _entities_fallback(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8 | None:
+    """The verdict a member's last reply is read as when its only fault is its ``entities``:
+    its slips read as unsure (`_entities_slipped`) when that leaves no fault, else every judged
+    slot ``ambiguous``. The member keeps the rest of the reply, and its identity is decided as
+    an ``ambiguous`` one (resolution stores a fact kept as written on its own entity, and
+    leaves any other ``identity_unresolved``)."""
+    slipped = _entities_slipped(member, verdict)
+    if _member_fault(member, slipped) is None:
+        return slipped
+    entries = [JudgeEntityVerdictV8(slot=anchor.slot, verdict="ambiguous", choice=None)
+               for anchor in sorted(member.anchors, key=lambda anchor: anchor.slot)
+               if anchor.binding in ("nominated", "open")]
+    fallback = verdict.model_copy(update={"entities": entries})
+    return fallback if _member_fault(member, fallback) is None else None
 
 
 def _confirmed(verdict: JudgeV8) -> JudgeV8:
@@ -1039,9 +1113,11 @@ def accept_judge_batch(
             ``envelope``; an absent member is ``missing``; a result outside the
             closed vocabularies, or using a value its member's constraints exclude,
             is ``result_schema``; otherwise the first broken
-            acceptance rule is named. An accepted ``confirm`` that named its
-            nominee has its choice null, an unasked ``external_only`` false is
-            null, a relation the member's form settles is stored settled;
+            acceptance rule is named. A ``confirm`` of a slot that is not judged is dropped
+            first (`_unjudged_dropped`); a member refused only for its ``entities`` carries
+            its ``fallback`` (`_entities_fallback`), read only for its last reply. An
+            accepted ``confirm`` that named its nominee has its choice null, an unasked
+            ``external_only`` false is null, a relation the member's form settles is stored settled;
             a compound whose subject descriptor only identifies it is atomic;
             an accepted verdict whose reason is
             over the bound or fails the copy check is kept with ``reason_readable``
@@ -1066,7 +1142,15 @@ def accept_judge_batch(
         if _excluded(verdict, constraints.get(item.member_id, NO_CONSTRAINTS)):
             outcomes.append(_refused(item.member_id, "result_schema"))
             continue
+        verdict = _unjudged_dropped(item.member, verdict)
         fault = _member_fault(item.member, verdict)
+        if fault == "entities":
+            fallback = _entities_fallback(item.member, verdict)
+            outcomes.append(JudgeMemberAcceptanceV8(
+                item.member_id, None, fault, False, None if fallback is None else _settled(
+                    item.member, request.catalog, _unasked_false_dropped(item.member, fallback)),
+                _entities_shape(item.member, verdict)))
+            continue
         outcomes.append(_refused(item.member_id, fault) if fault is not None else (
             JudgeMemberAcceptanceV8(
                 item.member_id,

@@ -45,7 +45,8 @@ store, and each route reads and writes only the part of the user it names.
 
 1. An Add saves the chat's messages in parts of at most 1,000 bytes, each
    with its byte offsets, time and a vector. Recognised credentials are
-   redacted first, and tool output is not saved ([Saving](#saving)).
+   redacted first, unless `QUOTEMEM_KEEP_SECRETS` is on, and tool output is
+   not saved ([Saving](#saving)).
 2. A model reads the new messages, writes short statements and copies the
    words each one rests on. The program, not the model, finds those words in
    the message and records their byte range ([Extraction](#extraction)).
@@ -122,11 +123,14 @@ flowchart TB
   agent.json               the embedding model and dimension of the store's vectors
   spend.json               the day's spending, when a daily cap is set
   journal.key              the journal key, after the first export without a passphrase
+  console/
+    clients.json           the tools that used the service: ids, versions, counts, times
+    sources.sqlite3        each memory's source: ids, tools, versions, times and actions; no words
   workspace/
     memory.db              QuoteMem's tables (SQLite)
     hb-system.db           HeavenBase's registry (SQLite)
     workspace.json         the store's identity and its fixed settings
-    tenant.key             the key of the store's keyed digests
+    tenant.key             the key of the store's keyed digests and encrypted forgotten words
     memory.db.lock         held by the process that has the store open
     artifacts/             HeavenBase's module files
     catalog-ledger.bin     start-up records of HeavenBase's catalog
@@ -157,12 +161,14 @@ other settings ([Rebuild](#export-rebuild-and-deleting-a-user)).
 
 - `evidence`, one row per message part: the text, role, speaker, session and
   request ids, byte offsets, the message's own time, the time it was
-  received, a vector, and the ranges a forget withheld.
+  received, a vector, and the ranges a forget withheld, with their original
+  bytes encrypted once the forget has overwritten them in the text.
 - `item`, one row per memory: its state (for example current, replaced or
   corrected; reads show an ended memory as `past`) and its current version.
 - `revision`, one row per version: the statement, its quotes (message part and
   byte range), kind (state or event), time, keywords, vector, and, when a
-  review admitted it, a pointer to its verdict.
+  review admitted it, a pointer to its verdict. An earlier version a forget
+  or a privacy erase changed is stored encrypted, its vector as numbers.
 - `link`, one row per relation: `supersedes` (an update, correction or
   retraction, with the time an update took effect), `contradicts`,
   `corrects_history` (a memory that corrects one earlier version), and the
@@ -173,16 +179,17 @@ other settings ([Rebuild](#export-rebuild-and-deleting-a-user)).
   state, and no name.
 - `entity_name`, one row per name of an entity: made from the memories that
   give the name.
-- `tombstone`, one row per forgotten fact: the forgotten statement, its
-  vector, kind, time, and the ids of its source messages.
+- `tombstone`, one row per forgotten fact: the forgotten statement,
+  encrypted, its digest, keyed with the store's key, its vector, kind, time,
+  and the ids of its source messages.
 - `control`, one row per setting or counter: the store binding, counters, the
   user id of each user's part, and per-user forget state.
 - `artifact`, one row per record, keyed by its content hash: model replies,
   review calls and verdicts, neighbour records, forget receipts.
 - `evolution_run`, one row per run: each Add, forget and start-up task, with
   its status.
-- `recall`, one row per Search answer: which memories and message parts one
-  Search returned.
+- `recall`, one row per Search answer: which stored memories and message parts
+  one Search returned (a part shown before it is stored is not recorded).
 
 The other tables in `memory.db` (such as `sys_catalog` and `sys_metaschema`)
 and the table in `hb-system.db` belong to HeavenBase.
@@ -258,9 +265,12 @@ flowchart LR
 - A missing `request_id` is made from a hash of the user, the session and the
   messages, so a resent capture gets the same id.
 - `tool` and `function` messages are dropped.
-- Recognised credentials are replaced with `[redacted credential]`.
+- Recognised credentials are replaced with `[redacted credential]`, unless
+  `QUOTEMEM_KEEP_SECRETS` is on ([Secrets](configuration.md#secrets)).
 - Timestamps in seconds or ISO 8601 become milliseconds. A missing timestamp
-  stays missing, and such a message is never dated after a forget.
+  stays missing, and such a message is never dated after a forget. The nonzero
+  offset of an ISO 8601 timestamp becomes the message's `utc_offset_minutes`,
+  unless the message gives one.
 - In the `agent` Add mode, a `user` message is the user's own words. Its
   `speaker` and `source_participant` are dropped.
 
@@ -268,8 +278,8 @@ flowchart LR
 
 Each message is split into parts of at most 1,000 bytes, cut at character
 boundaries. Offsets always count bytes in the whole message. Each part is
-saved with its role, speaker, the message's time, the time it was received,
-and a vector.
+saved with its role, speaker, the message's time and UTC offset, the time it
+was received, and a vector.
 
 With `Prefer: respond-async`, the Add answers `202` once the parts are saved.
 Sending the same request again returns the stored answer (`202` while the Add
@@ -297,6 +307,111 @@ Each fact is then checked on its own:
 - In the `agent` Add mode, a quote that is only a question does not support a
   fact, and neither does a quote of the assistant alone.
 - A fact that breaks a rule costs only that fact. The rest of the Add goes on.
+
+In the `agent` Add mode, names are read as the user writes them:
+
+- A statement keeps the names the extraction wrote. Where the rules below read
+  a written name as another spelling of a stored one, it starts with the same
+  letter, is not a common given name itself ("Sara" is no spelling of
+  "Sarah"), is not the name's form for a man or a woman ("Daniela" is no
+  spelling of "Daniel"; nor are two names that end in "o" and "a", or in "a"
+  and "e", such as "Antonio" and "Antonia") and differs by a doubled letter in
+  a three-letter name ("Maxx"), by one letter added, dropped, changed or
+  swapped in a name of four to seven letters ("Jhon", "Bela"), or by up to two
+  letters in a longer one ("Cristina"). A name in Latin letters written right
+  next to Chinese, Japanese or Korean characters is read as a word of its own.
+- A name can differ from one of a stored person's or animal's names by a
+  letter or two: they start with the same letter, or with C and K, or Ph and
+  F, and differ by one letter added, dropped, changed or swapped in a name of
+  up to four letters, two in a longer one. A pet form ("Tommy" for Tom) and
+  two common given names ("Alec" and "Alex") differ so too.
+- When the model gives a stored person, animal or thing such a name, or its
+  statement writes one of their names as another spelling (as the first rule
+  reads it), a model check (`name-check-v3`) reads it, 24 checks a call and at
+  most 64 in one extraction. A name the store keeps as one they had before
+  is not checked when the statement writes it or the model gives it to them as
+  a former name again. Nor is a word the statement writes that is a name or a
+  former name of another one the fact is about, a name the extraction gives
+  another one the fact is about anywhere in the same Add (as a new one's name
+  or in a naming), or the name the extraction wrote for someone else the fact
+  mentions. A name the extraction gives only someone the fact is not about is
+  checked like any other spelling ("Hannah is visiting next week." about a
+  friend Hanna alone, when the Add names her sister Hannah). The check
+  reads only the user's own sentences the fact quotes, up to two sentences of
+  the same message before them and one after, the stored names and the new
+  spelling, never the model's statement. Each call is sent twice, as two
+  separate calls with the same request and without reasoning, so at most six
+  calls in one extraction. Each answers which name that one has now
+  (`current`: the stored one, the new spelling, both, or unsure) and then
+  `renames`, `also_called`, `past_name`, `other`, `mention` or `unsure`,
+  certain or not. A `renames` answer whose current name is not the new
+  spelling, and a `past_name` answer whose current name is not the stored
+  one, read as `unsure`. An answer counts as certain only when both calls give
+  it and both are certain; any other pair reads as `unsure`, and a check
+  neither call answered as failed. A `renames` of a spelling the model gave
+  as a former name, and a `past_name` of a spelling the model gave as their
+  name or a nickname, or beside a stored name the model gave as a former one,
+  read as `unsure` too:
+  - On a certain `renames`, the name is given as the model gave it, and the
+    review still decides whether it replaces the old name.
+  - On a certain `also_called`, a nickname the model gave is added; a name it
+    gave as their name or a former name is dropped.
+  - On a certain `past_name`, a former name the model gave is kept; a name it
+    gave as their name or a nickname is dropped.
+  - The fact stays with the one who bears the stored name on a certain
+    `renames`, on a certain `also_called` of a nickname the model gave, on a
+    certain `past_name` of a former name the model gave, and on a certain
+    `also_called` or `past_name` of a name the fact only writes, and in the
+    case of the next rule. Otherwise the name is dropped, never kept as a
+    former name, and an entry of its own takes their place in the fact, held
+    apart from them (below), a failed call included, whichever of the people
+    or things the fact is about they are. A certain `other` keeps the checked
+    name off them: it reads a name the user calls a mistake, one in a record,
+    one they almost had, and the name of someone else.
+  - A fact that states more than the name and writes one of their names as
+    the store holds it stays with them, without the checked name, when both
+    calls answer `other`, or both answer `mention`, certain or not, unless the
+    model gave them the checked name as their name or a nickname ("The vet's
+    form records the user's dog Max's name as Maxx because of a typo.").
+  - When a fact stays with them although a name it was checked for is dropped
+    or binds nothing, a former name the model gave them that is a name they
+    bear now is dropped too.
+  - On a certain `mention` or `other`, a fact that states nothing but the name
+    as theirs is refused. It is not refused when its naming gives that name
+    to another one it is about, when the extraction gives that name to anyone
+    else in the same Add, or when the statement gives it to someone tied to
+    them by a possessive of one of their current names ("Hanna's sister is named
+    Hannah.", "the cat Max's littermate is called Maxx"), not to them; a
+    possessive of anyone else ("the user's family's dog") ties the name to no
+    one else, except on a certain `other`: then a possessive of anyone but
+    the user ties the name to someone else too ("The user's neighbor's kitten
+    is named Maxx." beside the cat Max), and such a fact is kept apart, never
+    refused. A certain `past_name` never refuses a fact.
+
+  The votes are stored with the extraction reply, so a resumed or replayed
+  Add reads them and never asks again; votes an earlier check stored are read
+  as no answer. The calls' tokens are counted apart, under the review model.
+- A fact about someone the model could not place, when the model wrote their
+  name ("Jhon", also in lower case) and one of the people or animals it said
+  the fact could be about goes by that name or one a letter or two different
+  ("John", as a name of theirs or as the facts stored about them write it), is
+  stored on an entry of its own under that name as written, never on them,
+  and it ends, repeats and adds to no memory mainly about them or giving them a
+  name, whatever review answers. The Add records the name as written and whom
+  the fact was held apart from, so a forget of everything about them reaches
+  it ([forgetting.md](forgetting.md)). With no such person or animal, the fact is
+  refused `identity_unresolved`, as in the other modes. A pronoun, a
+  description ("my friend", "Joe's wife", "Uber driver") or a name in Chinese
+  is not such a name, and a title or role ("Dr. Lee", "Coach Bela") is not
+  part of it; a name set beside a description ("Bela, my coworker") is. When
+  the name is, or is a letter or two off, a name a forget took, the fact is
+  refused as forgotten.
+- The facts one extraction of an Add holds apart from the same people,
+  animals or things under one name as written, by the name check or by review
+  (below), share one entry of their own ("Jhon called me yesterday. Jhon got a
+  new job." beside a brother John). A fact under another spelling has an entry
+  of its own ("Jonh got a new job."), so a forget that writes one spelling
+  takes the entry of that spelling, not the entries of another spelling.
 
 ### Checks before review
 
@@ -362,6 +477,37 @@ confirmed. The fact is sent alone again, up to two more times, and the
 verdict that two answers share decides. Without a majority, a denial stands
 and no memory is ended.
 
+When the model's answer names a fact's person or thing in a way that does not
+fit what it was asked, the fact is sent again. An answer that only confirms
+a person or thing it was not asked about is read without that part. In the
+`agent` Add mode, for a fact that could be stored on an entry of its own (one
+stored under a name as written, or one about a stored person or thing whose
+name its statement or quotes write a letter or two differently), when the
+second answer of its first review is faulty only in how it names them, an
+"unsure" that names someone and a pick of the one it was asked about are read
+as unsure, and any other such answer as unsure of every person or thing
+asked. Any other fact with such an answer is left for a later Add to review
+again. A confirmation vote does not count such an answer.
+
+In the `agent` Add mode, when review is unsure of whom a fact means and the
+fact is one stored under a name as written, or the fact is about the stored
+person or thing its extraction named and its statement or quotes write a name
+the store holds for that one a letter or two differently (a quote "Cristina
+moved to Lisbon" beside a friend named Christina), the fact is stored on an
+entry of its own and changes no stored memory. The latter holds when the fact
+gives them no name, and when it gives them that other spelling as their name
+on a rename both calls of the name check certified. The Add records the one it was
+held apart from, so a forget that takes them as a whole or takes their name
+reaches it ([forgetting.md](forgetting.md)). Its quotes must still support it
+and state it faithfully, as for any fact, with one exception: when review's
+reason names the other spelling ("the quote says Maxx" for the cat Max), a
+doubt that the statement is faithful to its quotes does not refuse it. Such a
+fact is stored on its own entry too when review confirms whom it means but
+finds the statement not faithful to its quotes for that reason. Any other fact
+whose person or thing review cannot tell, such as one that writes only
+someone else's name ("The user's cat has diabetes, according to Bella's
+vet."), is left unresolved, as in the other modes.
+
 ### Writing
 
 | Verdict | What is written | Reason code |
@@ -376,6 +522,30 @@ and no memory is ended.
 `redundant` is the code when the new quote adds nothing. A correction or a
 retraction writes a new memory, with a `supersedes` link, when the subject
 changes.
+
+A memory that gives someone a name keeps their names when a fact changes it.
+In the `agent` Add mode, when review reads a fact as an `update` or a
+`correct` of a memory that gives someone a name or a nickname, and the fact
+gives them no name or nickname and none of that memory's names as a former
+one:
+
+- A memory that states nothing but the names stays, and the fact is written
+  as a new memory beside it: "The user's cat Max was called Rex at the
+  shelter." keeps "The user's cat is named Max." and adds Rex as a former
+  name.
+- A memory that states more is changed only when the fact is about every one
+  it names and its statement writes every name the memory gives; the new
+  version or memory then gives those names as the old one did: "The user's
+  sister Anna is a nurse, not a doctor." ends "The user's sister Anna is a
+  doctor." and Anna keeps her name. Otherwise the fact is unresolved
+  `relation_unclear`, as any fact that would change a memory naming someone
+  without naming them.
+
+When review reads a fact that gives someone a new name as an `update` or a
+`correct` of a memory that named them, each name and former name that memory
+gave them and the fact's statement writes is written as a former name with the
+fact: "The user renamed the cat Max to Maxx." keeps Max as a former name of
+the cat.
 
 An ended memory stays in the store, with its versions, and reads show it as
 `past`. A message older than the memory it would end does not end it. A
@@ -426,7 +596,9 @@ route returns a tombstone.
 **Search** (`POST /memory/search`):
 
 - makes one model call: the embedding of the query;
-- searches the memories and the message parts of the user;
+- searches the memories and the message parts of the user, including the
+  parts of messages it has saved but not yet read for memories (marked
+  `Status: not_reviewed`, below);
 - leaves out what a forget removed or withheld, the assistant's messages
   unless the query asks about them, and user messages that only ask or
   instruct;
@@ -442,6 +614,61 @@ The status is read from the whole store:
 - `past`: it was replaced, corrected or retracted;
 - `possibly_outdated`: a newer memory contradicts it, or a newer user message
   may change it, and no review has settled it.
+
+**Messages not stored yet.** An Add is saved at once and stored (its parts
+written and made searchable) when the user's earlier Add has been read into
+memory, which can take half a minute. Meanwhile the service keeps, in RAM
+only, the parts the next storing of each saved message will write, with the
+same ids (a forget of the user, or a failed attempt to prepare or store
+them, before they are stored gives the stored parts new ids). Search shows
+the user's own parts as message hits ending with `Status: not_reviewed`,
+ranked like stored parts. Once a part is stored, the stored part replaces
+it. None is shown:
+
+- while a forget of the user is running, or planned and neither carried out
+  nor expired, or the user is being deleted;
+- while one of the user's saved messages asks to forget something and its
+  forget has not run;
+- when a forget happened since the part was prepared (it is prepared again);
+- when its message was saved more than 30 minutes earlier;
+- once the user has forgotten something, until a short check by the chat
+  model has cleared the message's batch:
+  - for each user message, three calls, each with the user's forgotten
+    statements (at most 16), the message, the session's batch before it
+    (withheld text masked) and the batch's other messages, all find that the
+    model knows every word and that the message touches no forgotten
+    statement;
+  - one call with the batch's unusual words, out of their sentences, finds
+    that none could stand for one;
+  - every call also carries a made-up statement and a message or word
+    restating it; an answer that misses them, or one that cannot be read,
+    holds the batch as a finding does;
+  - checks run only for a batch still waiting 1.5 seconds after it was
+    saved, while an earlier batch of the user's is still being read, and not
+    in the half hour after the service starts;
+  - a batch held for what it says also holds the batches of its session from
+    half an hour before and after it;
+  - the user's stored messages wait for their reading too, unless their
+    batch passed this check; the assistant's parts are not shown;
+  - a user for whom the reading withheld a shown part as a restatement is
+    shown no early part for a day, also across restarts (`early-fuse.json`
+    in the data folder keeps such users' ids and times);
+- while one of the user's saved messages is not prepared yet: after a
+  failed embedding, the service prepares them again when the user saves a
+  message, or when any message is stored or dropped or an embedding
+  succeeds, at least 5 seconds after the last failed embedding (a wait that
+  doubles with each failure in a row, up to 5 minutes, but not for an
+  embedding that started during it), never on a timer; a message another
+  user saves during that wait is held back the same way: it is prepared
+  again only when, after the wait, that user saves another message or any
+  message is stored or dropped, or when an embedding succeeds.
+
+When the service starts, it prepares the saved messages of up to 512 users,
+a few at a time, found among the 32,768 oldest messages waiting to be
+stored; another user's are prepared when that user saves a message.
+The early parts and the check's answers are kept in memory only; on disk,
+`early-fuse.json` keeps only the ids of the users held back for a day and when
+that ends. `QUOTEMEM_EARLY_SEARCH=0` turns it off.
 
 **List** (`POST /memory/list`) gives one page of a user's memories with the
 same status and their quotes, newest change first.
@@ -529,7 +756,9 @@ changes (`affected`: reworded, unreadable or forgotten), and the notice
 
 - writes the tombstones;
 - withholds the words that state the fact in the saved messages. The
-  messages stay, and every read shows those bytes as `[withheld]`;
+  messages stay, and every read shows those bytes as `[withheld]`. Once its
+  checks pass, the forget overwrites those bytes in the stored text and
+  keeps them only encrypted (see [Forgetting](forgetting.md));
 - deletes each memory that states the fact, with its versions, links, names
   and candidate records, and the search receipts that returned it;
 - or rewords such a memory without the forgotten detail, when the rest still
@@ -540,6 +769,10 @@ changes (`affected`: reworded, unreadable or forgotten), and the notice
   shows its earlier versions redacted;
 - checks that the forgotten memories and sentences are no longer readable,
   and writes a receipt;
+- checks the memories stored and the messages saved after the prepare read
+  the scope against the tombstones it enforces, as the check after every Add
+  does, and forgets what states the fact again; it answers only once that
+  check is done;
 - for a forget by statement, checks what it left, and answers `incomplete`,
   with a last `left_readable` outcome that names no memory, when one of these
   checks finds something: a sentence the prepare listed is still wholly
@@ -566,8 +799,17 @@ changes (`affected`: reworded, unreadable or forgotten), and the notice
   the fact of the user again with the request's verb and that name
   ([Forgetting](forgetting.md) lists the values).
 
+After the confirm, a background cleanup deletes the model records of finished
+Adds that showed the forgotten words (`artifact` rows: replies, proposals,
+review records and embedding records), keeping their content-free accounting
+in a `control` row ([Forgetting](forgetting.md)).
+
 Each forgotten target's outcome in the confirm answer carries a receipt. Its
-`counts` include `tombstones_written` and `evidence_spans_withheld`. Its
+`counts` include `tombstones_written` and `evidence_spans_withheld`: every
+sentence that memory's forget withheld, its own quotes included. The
+answer's own `withheld_spans` (in the `agent` mode) counts something
+narrower: only the sentences the plan listed besides the targets' quotes,
+so it is 0 when the confirm withheld nothing but those quotes. A receipt's
 `readable_residual_count` is 0: a receipt is written only when that target's
 own scan found nothing readable. Its `internal_retention` says what is kept:
 `purpose` `block_relearning`, `readable` `false`, `content`
@@ -614,7 +856,8 @@ withheld.
 
 **Inside a chat.** A plugin turns "forget ..." into the two steps. A forget
 request inside an Add's messages is also carried out with that Add, and the
-`agent` object's `forgets` says what it did. When another forget of the same
+`agent` object's `forgets` says what it did. What is stored while that forget
+runs is checked against its tombstones before the Add answers. When another forget of the same
 user is running, it waits for its turn, up to 60 seconds. Once it has started
 erasing, it runs to the end even if its Add has already answered and asked to
 be retried; the retry then finds nothing left to do.
@@ -641,7 +884,7 @@ in their original order with their original ids and times, and each forget at
 its place in time. Every memory, vector, verdict and index is made again by
 the current code, so rebuild calls the configured chat and embedding models.
 
-A store is never changed in place. Rebuild is how a store takes other fixed
+Rebuild never changes the old store. It is how a store takes other fixed
 settings (the Add mode, the review, the vector dimension or the embedding
 model), or is made again by a newer release. Then start the service on the
 new folder: `quotemem serve --data-dir <new data dir>`, or put
@@ -658,20 +901,27 @@ file of the service the plugins start ([Configuration](configuration.md)).
 4. removes the tombstones whose sources are all erased;
 5. ends with a checkpoint that empties the write-ahead log.
 
-The store zeroes deleted space (SQLite `secure_delete`).
+The store zeroes deleted space (SQLite `secure_delete`), and every forget
+ends with a checkpoint that empties the write-ahead log
+([What stays in the store's files](forgetting.md)).
 
 ## What the Add mode and the review change
 
 | Add mode | Review | `speaker` of a user message | Who reviews | Extra calls |
 |---|---|---|---|---|
-| `agent` | `fast` | dropped | local rules | none |
-| `agent` | `standard` (default) | dropped | the model for some facts | none |
-| `agent` | `full` | dropped | the model for every fact | none |
+| `agent` | `fast` | dropped | local rules | name check, some Adds |
+| `agent` | `standard` (default) | dropped | the model for some facts | name check, some Adds |
+| `agent` | `full` | dropped | the model for every fact | name check, some Adds |
 | `lean-local` | `fast`, fixed | kept | local rules | supplement, summary |
 | `full` | `full`, fixed | kept | the model for every fact | supplement, summary |
 
 - Extra calls are the calls of an Add besides extraction and review: the
-  benchmark modes add a supplement call and a session summary.
+  benchmark modes add a supplement call and a session summary; the `agent`
+  mode adds the name check (`name-check-v3`, [Extraction](#extraction)), two
+  calls for every 24 names checked, at most 64 checks and six calls for each
+  extraction unit, only to an Add whose extraction gives a stored one a name
+  close to one of theirs, or writes one of their names another way, as
+  [Extraction](#extraction) reads them.
 - In the `agent` mode, a forgotten fact that the user states again in a
   message dated after the forget, and that shows no name a forget took, is
   not refused by its tombstone; review judges it as a new fact. The benchmark

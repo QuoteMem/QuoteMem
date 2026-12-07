@@ -25,6 +25,11 @@ When the budget or a call cap is reached the day is *exhausted*:
 - Search keeps working on stored data: its optional model judges are skipped
   (they fail soft) and only the query embedding is sent. The embedding call cap,
   when set, also stops that embedding; Search then answers 429 until the reset.
+
+The early check of a recent message of a user who forgot something (``ingestion/early_check.py``)
+has a share of the day of its own (`CheckSpend`): its calls count toward the caps like any
+chat call, it uses at most `CHECK_SHARE` of the chat call cap and of the budget, and it stops
+while less than `CHECK_RESERVE` of either is left (`SpendGuard.admit_check`).
 """
 
 from __future__ import annotations
@@ -47,6 +52,10 @@ type Role = Literal["chat", "embedding"]
 DAY_MS = 86_400_000
 SPEND_FILE = "spend.json"
 REFUSAL_CODE = "spend_cap_reached"
+CHECK_SHARE = 0.10
+"""The most of a day's chat call cap or budget the early check may use."""
+CHECK_RESERVE = 0.25
+"""The early check stops while less than this share of the chat call cap or budget is left."""
 
 
 def _number(environment: Mapping[str, str], name: str) -> float | None:
@@ -149,6 +158,9 @@ class _Day:
     })
     refused: dict[str, int] = field(default_factory=lambda: {"chat": 0, "embedding": 0})
     deferred_adds: int = 0
+    check_calls: int = 0
+    check_spent_usd: float = 0.0
+    check_refused: int = 0
 
 
 def _token_count(value: object) -> int:
@@ -202,6 +214,12 @@ class SpendGuard:
                 for key in target:
                     target[key] = _token_count(cast(dict[str, object], stored).get(key))
         day.deferred_adds = _token_count(raw.get("deferred_adds"))
+        day.check_calls = _token_count(raw.get("check_calls"))
+        day.check_refused = _token_count(raw.get("check_refused"))
+        check_spent = raw.get("check_spent_usd")
+        if isinstance(check_spent, int | float) and math.isfinite(check_spent) and (
+                check_spent >= 0):
+            day.check_spent_usd = float(check_spent)
         return day
 
     def _save(self) -> None:
@@ -212,7 +230,8 @@ class SpendGuard:
         document = {
             "format_version": 1, "day": day.day, "spent_usd": day.spent_usd,
             "calls": day.calls, "tokens": day.tokens, "refused": day.refused,
-            "deferred_adds": day.deferred_adds,
+            "deferred_adds": day.deferred_adds, "check_calls": day.check_calls,
+            "check_spent_usd": day.check_spent_usd, "check_refused": day.check_refused,
         }
         staged = path.with_name(path.name + ".tmp")
         try:
@@ -268,8 +287,32 @@ class SpendGuard:
                 self._save()
             return allowed
 
-    def charge(self, role: Role, usage: object) -> None:
-        """Count one sent call and price the usage its reply reported."""
+    def admit_check(self) -> bool:
+        """Whether one early check call may be sent now; a refusal is counted.
+
+        It is refused once the day is exhausted, and, under a chat call cap or a budget,
+        once the checks used `CHECK_SHARE` of it or less than `CHECK_RESERVE` of it is left.
+        """
+        limits = self.limits
+        with self._lock:
+            day = self._roll()
+            calls, budget = limits.chat_calls, limits.budget_usd
+            over_calls = calls is not None and (
+                day.check_calls >= CHECK_SHARE * calls
+                or calls - day.calls["chat"] < CHECK_RESERVE * calls)
+            over_budget = budget is not None and (
+                day.check_spent_usd >= CHECK_SHARE * budget
+                or budget - day.spent_usd < CHECK_RESERVE * budget)
+            refused = (self._exhausted(day) or self._embeddings_spent(day) or over_calls
+                       or over_budget)
+            if refused:
+                day.check_refused += 1
+                self._save()
+            return not refused
+
+    def charge(self, role: Role, usage: object, *, check: bool = False) -> None:
+        """Count one sent call and price the usage its reply reported; ``check`` counts it
+        toward the early check's share as well."""
         values = cast(dict[str, object], usage) if isinstance(usage, dict) else {}
         limits = self.limits
         with self._lock:
@@ -280,13 +323,17 @@ class SpendGuard:
                 completion = _token_count(values.get("completion_tokens"))
                 day.tokens["chat_input"] += prompt
                 day.tokens["chat_output"] += completion
-                day.spent_usd += (prompt * limits.chat_input_per_mtok
-                                  + completion * limits.chat_output_per_mtok) / 1_000_000
+                cost = (prompt * limits.chat_input_per_mtok
+                        + completion * limits.chat_output_per_mtok) / 1_000_000
             else:
                 tokens = _token_count(values.get("prompt_tokens")) or _token_count(
                     values.get("total_tokens"))
                 day.tokens["embedding"] += tokens
-                day.spent_usd += tokens * limits.embed_per_mtok / 1_000_000
+                cost = tokens * limits.embed_per_mtok / 1_000_000
+            day.spent_usd += cost
+            if check:
+                day.check_calls += 1
+                day.check_spent_usd += cost
             self._save()
 
     def deferred(self) -> None:
@@ -307,4 +354,31 @@ class SpendGuard:
                 "refused_calls": dict(day.refused), "deferred_adds": day.deferred_adds,
                 "exhausted": self._exhausted(day) or self._embeddings_spent(day),
                 "resets_at_ms": (day.day + 1) * DAY_MS,
+                "check": {"calls": day.check_calls,
+                          "spent_usd": round(day.check_spent_usd, 6),
+                          "refused_calls": day.check_refused},
             }
+
+
+class CheckSpend:
+    """The early check's view of a spend guard, its route view's ``spend``: its chat calls
+    are admitted by `SpendGuard.admit_check` and counted toward its share.
+
+    Args:
+        guard: The service's spend guard.
+    """
+
+    def __init__(self, guard: SpendGuard) -> None:
+        self.guard = guard
+
+    def admit(self, role: Role) -> bool:
+        """Whether one call of ``role`` may be sent now."""
+        return self.guard.admit_check() if role == "chat" else self.guard.admit(role)
+
+    def charge(self, role: Role, usage: object) -> None:
+        """Count one sent call toward the day and, for chat, toward the check's share."""
+        self.guard.charge(role, usage, check=role == "chat")
+
+    def retry_after_seconds(self) -> int:
+        """Seconds until the next UTC midnight, at least one."""
+        return self.guard.retry_after_seconds()

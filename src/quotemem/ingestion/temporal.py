@@ -1,20 +1,28 @@
 """Deterministic source-time interpretation (validity and time rules).
 
-Calendar expressions without an explicit zone use UTC. Calendar windows describe
-the source's precision, not an invented state expiry. Unsupported or ambiguous
-expressions remain unanchored; neither ingestion time nor the system clock is an
-input to this module. An expression in another language gets the window its
-English equivalent gets when it is one of the closed phrases or forms of
-`temporal_lexicon`; a year of 2400 or more is never read as Gregorian. A day
-with a time of day ("next Tuesday at 3 pm") gets that day's window: a source
-time carries no zone, so the hour is not anchored.
+A DAY, MONTH or YEAR window is written on a calendar coded as UTC: a written
+day runs from its 00:00 to 24:00 UTC. A relative expression ("tomorrow", "last
+month") is read on the sender's clock: the source time plus the message's UTC
+offset when it states one, else the source time in UTC. So "tomorrow" said at
+07:30 on a Saturday in UTC+8 is Sunday, written on that calendar as a Sunday
+written in the text would be, and the anchor records the offset the window was
+read in (`quotemem.core.time_zone`). An HOUR window is an instant: "3 hours
+ago" is the sender's hour three hours back, at its true UTC time, and a
+timestamp written without a zone is a time on the sender's clock. Calendar
+windows describe the source's precision, not an invented state expiry.
+Unsupported or ambiguous expressions remain unanchored; neither ingestion time
+nor the system clock is an input to this module. An expression in another
+language gets the window its English equivalent gets when it is one of the
+closed phrases or forms of `temporal_lexicon`; a year of 2400 or more is never
+read as Gregorian. A day with a time of day ("next Tuesday at 3 pm") gets that
+day's window on the sender's calendar; the hour is not anchored.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Final, Literal
 
 from quotemem.core.extraction_output import MemoryKind
@@ -24,6 +32,7 @@ from quotemem.core.semantic import (
     TimeExpressionV1,
     TimeGranularity,
 )
+from quotemem.core.time_zone import MINUTE_MS, valid_utc_offset, wall_clock
 from quotemem.ingestion.temporal_lexicon import (
     AGO,
     BUDDHIST_ERA_OFFSET,
@@ -108,7 +117,7 @@ def _window(
 
 
 def _absolute(
-    text: str,
+    text: str, zone: timezone = UTC,
 ) -> tuple[int, int | None, TimeGranularity] | None:
     # ISO calendar forms do not borrow a missing year from any unrelated clock.
     match = re.fullmatch(r"(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?", text)
@@ -137,7 +146,8 @@ def _absolute(
         r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:[Zz]|[+-]\d{2}:\d{2})?", text
     ):
         value = datetime.fromisoformat(text.upper().replace("Z", "+00:00"))
-        value = value.replace(tzinfo=UTC) if value.tzinfo is None else value
+        # A timestamp written without a zone is a time on the sender's clock.
+        value = value.replace(tzinfo=zone) if value.tzinfo is None else value
         if value.year >= GREGORIAN_LIMIT:
             return None
         # A timestamp identifies an instant, not a one-hour event duration.
@@ -337,11 +347,13 @@ def _lexicon_month(folded: str, source_time: int) -> tuple[int, int, TimeGranula
     return None
 
 
-def _introduced_absolute(text: str) -> tuple[int, int | None, TimeGranularity] | None:
+def _introduced_absolute(
+    text: str, zone: timezone = UTC,
+) -> tuple[int, int | None, TimeGranularity] | None:
     """An absolute window, a leading 'on'/'in' naming the date's own window and 'since'
     opening a boundary with no invented end (as in locate_calendar_adjunct)."""
     introduced = re.fullmatch(r"(since|on|in)\s+(.+)", text, re.IGNORECASE)
-    window = _absolute(introduced[2] if introduced is not None else text)
+    window = _absolute(introduced[2] if introduced is not None else text, zone)
     if window is not None and introduced is not None and introduced[1].casefold() == "since":
         return window[0], None, window[2]
     return window
@@ -351,11 +363,15 @@ _Window = tuple[int, int | None, TimeGranularity]
 
 
 def _readings(
-    text: str, source_observed_at: int | None,
+    text: str, source_observed_at: int | None, zone: timezone = UTC,
 ) -> tuple[_Window | None, _Window | None]:
-    """The absolute and the relative window of an expression, each None when unread."""
+    """The absolute and the relative window of an expression, each None when unread.
+
+    ``source_observed_at`` is the sender's clock and ``zone`` the sender's offset,
+    which a timestamp written without a zone is read in.
+    """
     try:
-        absolute = _introduced_absolute(text.strip())
+        absolute = _introduced_absolute(text.strip(), zone)
     except (ValueError, OverflowError):
         absolute = None
     try:
@@ -366,7 +382,7 @@ def _readings(
 
 
 def _day_readings(
-    text: str, source_observed_at: int | None,
+    text: str, source_observed_at: int | None, zone: timezone = UTC,
 ) -> tuple[_Window | None, _Window | None]:
     """The readings of a day with a time of day (`time_of_day_days`), at DAY precision.
 
@@ -379,7 +395,7 @@ def _day_readings(
         absolute, relative = (
             None if window is None or window[1] is None or window[2] != "DAY"
             or window[1] - window[0] != DAY_MS else window
-            for window in _readings(day, source_observed_at)
+            for window in _readings(day, source_observed_at, zone)
         )
         if absolute is not None or relative is not None:
             found.add((absolute, relative))
@@ -388,6 +404,7 @@ def _day_readings(
 
 def resolve_time(
     expression: TimeExpressionV1, *, source_observed_at: int | None, pipeline_version: str,
+    utc_offset_minutes: int | None = None,
 ) -> TemporalResolution:
     """Interpret a source expression with no ingestion/system-clock fallback.
 
@@ -405,14 +422,23 @@ def resolve_time(
             leading ``on`` or ``in`` names the same window as the bare date. Relative
             expressions read week, month and year counts as calendar units (`_relative`).
             A day with a time of day names the day's window (`_day_readings`).
+        utc_offset_minutes: The sender's UTC offset when the source states one.
+            Relative expressions are read on the sender's clock, the source time
+            plus this offset (the module docstring); None or 0 reads them in UTC.
+            A relative HOUR window is that clock's hour at its true UTC instant. A
+            date written in the text keeps its window; a timestamp written without
+            a zone is read in this offset.
 
     Returns:
-        A source-time window and anchoring provenance. Unsupported calendar ranges,
-        incomplete dates, and unknown expressions remain explicitly unanchored.
+        A source-time window and anchoring provenance; the anchor of a window read
+        with a nonzero offset records it, and a relative window's anchor records
+        the source time. Unsupported calendar ranges, incomplete dates, and
+        unknown expressions remain explicitly unanchored.
 
     Raises:
-        ValueError: If the pipeline is not current, or the supplied source timestamp
-            is not a signed 64-bit integer.
+        ValueError: If the pipeline is not current, the supplied source timestamp
+            is not a signed 64-bit integer, or the offset is not a whole number of
+            minutes within 18 hours of UTC.
     """
     if pipeline_version not in CURRENT_EXTRACTION_PIPELINES:
         raise ValueError("Time resolution requires a current extraction pipeline")
@@ -420,13 +446,18 @@ def resolve_time(
         type(source_observed_at) is not int or not -(2**63) <= source_observed_at < 2**63
     ):
         raise ValueError("Source timestamp must be signed integer epoch milliseconds")
+    if utc_offset_minutes is not None and not valid_utc_offset(utc_offset_minutes):
+        raise ValueError("A UTC offset is whole minutes within 18 hours of UTC")
+    offset = utc_offset_minutes or None
+    wall = None if source_observed_at is None else wall_clock(source_observed_at, offset)
     if expression.kind == "none":
         return TemporalResolution(
             None, None, "unanchored", AnchorV1(kind="not_applicable"), "not_applicable"
         )
-    absolute, relative = _readings(expression.text, source_observed_at)
+    zone = UTC if offset is None else timezone(timedelta(minutes=offset))
+    absolute, relative = _readings(expression.text, wall, zone)
     if absolute is None and relative is None:
-        absolute, relative = _day_readings(expression.text, source_observed_at)
+        absolute, relative = _day_readings(expression.text, wall, zone)
     # The model's kind picks the reading tried first. An expression only the other
     # reading anchors keeps that reading's window and provenance: sources in
     # other languages often label "this September" ("Ce septembre") absolute.
@@ -434,13 +465,22 @@ def resolve_time(
     if expression.kind == "relative":
         readings.reverse()
     for window, observed in readings:
+        if window is not None and observed and window[2] == "HOUR" and offset is not None:
+            # The sender's hour, counted on its clock, back at its true UTC instant.
+            window = (
+                window[0] - offset * MINUTE_MS,
+                None if window[1] is None else window[1] - offset * MINUTE_MS, window[2],
+            )
         if window is None or any(
             value is not None and not -(2**63) <= value < 2**63 for value in window[:2]
         ):
             continue
         anchor = (
-            AnchorV1(kind="source_observed_at", source_time=source_observed_at) if observed
-            else AnchorV1(kind="absolute_source_text")
+            AnchorV1(
+                kind="source_observed_at", source_time=source_observed_at,
+                utc_offset_minutes=offset,
+            ) if observed
+            else AnchorV1(kind="absolute_source_text", utc_offset_minutes=offset)
         )
         return TemporalResolution(window[0], window[1], window[2], anchor, "resolved")
     return TemporalResolution(
@@ -467,9 +507,10 @@ def calendar_windows(text: str) -> tuple[tuple[int, int], ...]:
     Search reads these as the dates a query asks about. Only a written day or
     month of a written year counts, in the forms `resolve_time` reads as absolute:
     ISO dates, English month dates and the `temporal_lexicon` forms. A bare year,
-    a relative phrase and a timestamp name no window. Calendar windows use UTC,
-    as every source time does. The text is scanned left to right and the longest
-    date wins, so "25 May, 2022" names its day and not its month.
+    a relative phrase and a timestamp name no window. Windows are written on the
+    calendar coded as UTC of the module docstring, as memory windows are. The text
+    is scanned left to right and the longest date wins, so "25 May, 2022" names
+    its day and not its month.
 
     Args:
         text (str): Free text such as a Search query.

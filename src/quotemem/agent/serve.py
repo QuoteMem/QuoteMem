@@ -13,7 +13,11 @@ Order of a start:
    thread, while the same listener keeps answering 503; then the opened runtime
    takes that listener over. The port is never closed between the phases, so a
    client never sees a refused connection (closing the probing listener before the
-   open would refuse connections for as long as the store takes to open).
+   open would refuse connections for as long as the store takes to open). Once the
+   store is open the service records its address in ``<data-dir>/service.json``
+   (``quotemem.agent.address``), where its clients on this computer find it; it removes
+   the record when it stops. A port it cannot bind stops the start with ``port_in_use``,
+   naming the program that holds it when the operating system tells.
 
 A provider that fails after startup is handled by the core: Adds wait durably and
 resume, and ``/agent/status`` shows each role's latest failure.
@@ -23,6 +27,15 @@ PII scrubbing (``QUOTEMEM_SCRUB_PII``, ``quotemem.agent.pii``), the operator rou
 store details (``quotemem.agent.admin``) and the opt-in automatic quarantine repair
 (``QUOTEMEM_AUTO_REPAIR=resume|skip``), which logs one line per action.
 
+So is the memory console (``quotemem.agent.console``): its sign-in, the client records in
+``<data-dir>/console/clients.json`` (written once more when the service stops) and its
+routes, which the gateway serves from the first phase on. ``overview`` reports the
+service's nonsecret facts (`compose`): its data directory, process id, default user, Add
+mode, review, and the models and host names of both providers, never a key. The tray icon
+is attached once the port is bound (`start_tray`): in a desktop session it shows the
+icon, its "Stop memory service" item stops the service as a signal would (`request_stop`),
+and it closes when the service stops. Without one the console says it is unavailable.
+
 ``check`` resolves the same configuration read-only: it creates, binds and writes
 nothing, and probes the providers once.
 """
@@ -30,27 +43,49 @@ nothing, and probes the providers once.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import ipaddress
 import json
 import math
 import os
 import signal
+import sqlite3
 import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
+from urllib.parse import urlsplit
 
 import httpx
 from starlette.types import ASGIApp
 
 from quotemem.adapters.http.auth import HTTPCredentials
+from quotemem.agent.address import (
+    DEFAULT_PORT,
+    address_url,
+    bind_problem,
+    record_address,
+    remove_address,
+)
 from quotemem.agent.admin import AgentStore, RepairPolicy, repair_policy
-from quotemem.agent.gateway import AgentGateway, AgentState
-from quotemem.agent.pii import scrub_enabled
+from quotemem.agent.console.app import STATIC_DIR, ConsoleApp, console_link
+from quotemem.agent.console.auth import ConsoleAuth
+from quotemem.agent.console.clients import CLIENTS_FILE, ClientTracker
+from quotemem.agent.gateway import AgentGateway, AgentState, is_loopback, plain_address
+from quotemem.agent.pii import has_pii, scrub_enabled
 from quotemem.agent.probe import ProbeResult, probe_providers
-from quotemem.agent.routing import ProviderRoutes, RoutedAsyncClient, RoutedClient
+from quotemem.agent.routing import (
+    ProviderHealth,
+    ProviderRoutes,
+    RoutedAsyncClient,
+    RoutedClient,
+    admits_model,
+)
+from quotemem.agent.secret_registry import KeptSecrets
+from quotemem.agent.secrets import resolve_setting
 from quotemem.agent.settings import (
     AGENT_JOB_ID,
     LOOPBACK_HOSTS,
@@ -65,19 +100,24 @@ from quotemem.agent.settings import (
     store_provider_config,
     token_source,
 )
-from quotemem.agent.spend import SPEND_FILE, SpendGuard, SpendLimits
+from quotemem.agent.sources import SOURCES_FILE, MemorySources
+from quotemem.agent.spend import SPEND_FILE, CheckSpend, SpendGuard, SpendLimits
+from quotemem.agent.tray.controller import TrayController
 from quotemem.api.bench import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from quotemem.api.interactive_search import InteractiveSearch, SearchProfile
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
+from quotemem.core.model_identity import DEEPSEEK_FLASH_MODEL
 from quotemem.core.platform_files import exclusive_owner, own_new_files
 from quotemem.core.request_budget import DEFAULT_REQUEST_CONTRACT_VERSION
-from quotemem.providers.config import DEFAULT_ADD_MODE, ProviderConfig
+from quotemem.ingestion.early_check import EarlyCheckSettings
+from quotemem.ingestion.early_parts import FUSE_FILE, early_search_enabled
+from quotemem.providers.config import DEFAULT_ADD_MODE, ProviderConfig, load_credentials
+from quotemem.providers.factory import create_providers
 from quotemem.service.heap_policy import limit_malloc_arenas
 from quotemem.service.listener import UvicornListener
 from quotemem.service.runtime import BenchRuntime, Concurrency
 
-DEFAULT_PORT = 8765
 AUTO_REPAIR_INTERVAL_SECONDS = 30.0
 DEFAULT_REQUEST_TIMEOUT = 600.0
 """Seconds one Add or Search may take end to end; a plugin applies shorter deadlines."""
@@ -109,6 +149,9 @@ class AgentServeOptions:
         search_deadline_seconds: The interactive profile's Search deadline.
         concurrency: ``interactive`` (the default: Search never waits for an Add, per-user
             delivery queues, recall rows written after the response) or ``bench``.
+        keep_secrets: ``--keep-secrets`` (True on, False off); None reads
+            ``QUOTEMEM_KEEP_SECRETS``, then the data folder's saved setting
+            (``quotemem.agent.secrets``).
     """
 
     data_dir: Path
@@ -124,6 +167,7 @@ class AgentServeOptions:
     search_profile: SearchProfile = "interactive"
     search_deadline_seconds: float = 2.5
     concurrency: Concurrency = "interactive"
+    keep_secrets: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +183,15 @@ class AgentService:
     gateway: AgentGateway
     store: AgentStore
     repair_policy: RepairPolicy = "off"
+    early_search: bool = True
+    """Whether Search shows what was just said before it is stored (``QUOTEMEM_EARLY_SEARCH``)."""
+    secrets: KeptSecrets | None = None
+    """The secrets setting (``QUOTEMEM_KEEP_SECRETS``); None in a folder that never kept
+    secrets and does not now."""
+    check_routes: ProviderRoutes | None = None
+    """The early check's route view (`check_routes`): the same endpoints, PII scrubbing and
+    secret placeholders, always without extended thinking, its own health record and its
+    share of the spend guard."""
 
 
 def notice(value: dict[str, object], *, error: bool = False) -> None:
@@ -179,6 +232,7 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
     workspace = prepare_data_dir(options.data_dir)
     # Before the binding or the token is written: a refused start writes nothing.
     require_store_free(workspace)
+    setting = resolve_setting(options.keep_secrets, environment, options.data_dir, write=True)
     config = store_provider_config(
         workspace, dimensions=options.dimensions, add_mode=options.add_mode, review=review,
     )
@@ -189,7 +243,12 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
     token, token_source = load_token(options.data_dir, environment)
     credentials = HTTPCredentials("bearer", token)
     spend = SpendGuard(limits, options.data_dir / SPEND_FILE) if limits.capped else None
-    routes = ProviderRoutes(chat, embedding, config.embedding_dimensions, spend=spend, scrub=scrub)
+    kept = (KeptSecrets(setting, options.data_dir.expanduser(), workspace)
+            if setting.kept_store else None)
+    routes = ProviderRoutes(chat, embedding, config.embedding_dimensions, spend=spend, scrub=scrub,
+                            secrets=None if kept is None else kept.wire_matcher)
+    routes.health.kept = kept is not None
+    check = check_routes(routes)
     state = AgentState(
         store={
             **describe_binding(binding), "data_dir": str(options.data_dir),
@@ -208,16 +267,71 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
                           "send_dimensions": embedding.send_dimensions},
         },
         controls={"scrub_pii": scrub, "auto_repair": policy,
-                  "spend_capped": limits.capped},
+                  "spend_capped": limits.capped, "keep_secrets": setting.keep,
+                  "secrets_hidden": setting.hidden},
     )
     store = AgentStore()
     gateway = AgentGateway(
         credentials, state, default_user_id=options.default_user_id,
         default_top_k=options.default_top_k, store=store, spend=spend,
-        self_identity=config.self_identity,
+        self_identity=config.self_identity, secrets=kept,
+    )
+    data_dir = options.data_dir.expanduser().resolve()
+    gateway.sources = MemorySources(data_dir / SOURCES_FILE)
+    facts: dict[str, object] = {
+        "url": None, "data_dir": str(data_dir), "pid": os.getpid(),
+        "default_user_id": options.default_user_id,
+        "add_mode": config.add_mode or DEFAULT_ADD_MODE, "review": config.review_mode,
+        "chat_model": chat.model, "embedding_model": embedding.model,
+        "chat_host": urlsplit(chat.base_url).hostname,
+        "embedding_host": urlsplit(embedding.base_url).hostname,
+    }
+    gateway.console = ConsoleApp(
+        gateway, ConsoleAuth(), ClientTracker(data_dir / CLIENTS_FILE), STATIC_DIR,
+        info=lambda: dict(facts), tray=None,
     )
     return AgentService(options, workspace, config, routes, credentials, state, gateway,
-                        store, policy)
+                        store, policy, early_search_enabled(environment), kept, check)
+
+
+def check_routes(routes: ProviderRoutes) -> ProviderRoutes:
+    """The early check's view of ``routes``: the same endpoints, PII scrubbing and secret
+    placeholders (``ProviderRoutes.secrets``), every chat call without extended thinking and
+    failed (never sent again without it) when the provider refuses the parameter, its own
+    health record (reporting the secret counters as the store's does), and its own share of
+    the spend guard (`CheckSpend`)."""
+    spend = routes.spend
+    return ProviderRoutes(
+        replace(routes.chat, reasoning="off"), routes.embedding, routes.dimensions,
+        health=ProviderHealth(kept=routes.health.kept),
+        spend=CheckSpend(spend) if isinstance(spend, SpendGuard) else None,
+        scrub=routes.scrub, secrets=routes.secrets, strict_thinking=True,
+    )
+
+
+def early_check_settings(
+    service: AgentService, client: httpx.Client | None,
+) -> EarlyCheckSettings | None:
+    """The early check of a served agent, or None when none may run: no client for its
+    route view, early search off, a Search profile other than the interactive one, a chat
+    model other than DeepSeek v4.1 flash (the model it was measured with), or a provider
+    that refused the ``thinking`` parameter."""
+    view = service.check_routes
+    if client is None or view is None or not service.early_search or (
+            service.options.search_profile != "interactive") or not admits_model(
+            DEEPSEEK_FLASH_MODEL, None, service.routes.chat.model) or (
+            service.routes.thinking_refused() or view.thinking_refused()):
+        return None
+    inference = create_providers(
+        service.config, load_credentials(service.config, ROUTED_ENVIRONMENT), client).inference
+    spend = service.gateway.spend
+    routes = service.routes
+    return EarlyCheckSettings(
+        scrub=routes.scrub, pii=has_pii, inference=inference,
+        thinking_refused=lambda: routes.thinking_refused() or view.thinking_refused(),
+        admit=spend.admit_check if spend is not None else lambda: True,
+        fuse_path=service.options.data_dir.expanduser().resolve() / FUSE_FILE,
+    )
 
 
 def check(
@@ -245,6 +359,7 @@ def check(
     )
     store["token_source"] = token_source(options.data_dir, environment)
     routes = ProviderRoutes(chat, embedding, dimensions, scrub=scrub_enabled(environment))
+    setting = resolve_setting(options.keep_secrets, environment, options.data_dir, write=False)
     with RoutedClient(routes, transport=transport) as client:
         result = probe_providers(client, routes)
     providers = routes.health.snapshot()
@@ -259,7 +374,9 @@ def check(
         "status": "checked", "ok": ok, "role": role, "code": code,
         "hint": hint, "provider_code": result.provider_code, "store": store,
         "controls": {"scrub_pii": routes.scrub, "auto_repair": policy,
-                     "spend": limits.describe() if limits.capped else None},
+                     "spend": limits.describe() if limits.capped else None,
+                     "keep_secrets": setting.keep, "secrets_hidden": setting.hidden,
+                     "keep_secrets_source": setting.source},
         "providers": {
             "chat": {"base_url": chat.base_url, "model": chat.model, **providers["chat"]},
             "embedding": {"base_url": embedding.base_url, "model": embedding.model,
@@ -271,17 +388,22 @@ def check(
 class _AutoRepair(threading.Thread):
     """Every interval: sweep the forget intents that expired unconfirmed, keeping only their
     binding (``AgentStore.expire_forget_intents``), and apply the opt-in quarantine policy;
-    one log line per repair action."""
+    one log line per repair action. With ``sources``, it also settles every user's
+    memory sources (``MemorySources.sweep``) every interval, so a forget that completed in
+    the background or before a restart drops their rows."""
 
-    def __init__(self, store: AgentStore, policy: RepairPolicy, interval: float) -> None:
+    def __init__(self, store: AgentStore, policy: RepairPolicy, interval: float,
+                 sources: MemorySources | None = None) -> None:
         super().__init__(name="quotemem-auto-repair", daemon=True)
         self._store = store
+        self._sources = sources
         self._policy: RepairPolicy = policy
         self._interval = interval
         self.stopped = threading.Event()
 
     def run(self) -> None:
         while not self.stopped.wait(self._interval):
+            self._sweep()
             try:
                 self._store.expire_forget_intents()
             except (QuoteMemError, RuntimeError) as error:
@@ -296,6 +418,20 @@ class _AutoRepair(threading.Thread):
                     key: value for key, value in action.items() if key != "user_id"
                 }, "scope": "user"}, error=not action.get("ok"))
 
+    def _sweep(self) -> None:
+        sources = self._sources
+        if sources is None:
+            return
+        try:
+            dropped, failed = sources.sweep(self._store)
+        except (OSError, RuntimeError, sqlite3.Error, QuoteMemError) as error:
+            notice({"status": "memory_sources_sweep", "ok": False,
+                    "error": type(error).__name__}, error=True)
+            return
+        if dropped or failed:
+            notice({"status": "memory_sources_sweep", "ok": not failed, "dropped": dropped,
+                    "users_unread": failed}, error=bool(failed))
+
 
 async def bind_gateway(service: AgentService) -> UvicornListener:
     """Bind the port with only the gateway behind it; every memory route answers 503.
@@ -304,14 +440,20 @@ async def bind_gateway(service: AgentService) -> UvicornListener:
     taken over by the opened runtime, so the port never refuses a connection.
 
     Raises:
-        QuoteMemError: When the port cannot be bound within 30 seconds.
+        QuoteMemError: ``port_in_use`` when the port is held or refused (`bind_problem`
+            names the holder and the fix); ``service_unhealthy`` when it cannot be bound
+            within 30 seconds for another reason.
     """
     options = service.options
     listener = UvicornListener(service.gateway, host=options.host, port=options.port)
     try:
         await listener.start(time.monotonic() + 30)
-    except BaseException:
+    except BaseException as error:
         await drain_listener(listener)
+        if isinstance(error, QuoteMemError):
+            problem = await asyncio.to_thread(bind_problem, options.host, options.port)
+            if problem is not None:
+                raise QuoteMemError("port_in_use", problem) from None
         raise
     return listener
 
@@ -376,6 +518,7 @@ async def wait_for_providers(
 def agent_runtime(
     service: AgentService, client: httpx.Client, *,
     async_transport: httpx.AsyncBaseTransport | None = None,
+    check_client: httpx.Client | None = None,
 ) -> BenchRuntime:
     """The bench runtime over the routing clients, its controller captured by the store.
 
@@ -383,7 +526,8 @@ def agent_runtime(
     the interactive Search profile and interactive concurrency. Its background Add
     completions are counted in the status (``adds.completing``), held while the daily
     spend cap is reached and read the store's deletions, results and erase epochs
-    (``service/add_followup.py``).
+    (``service/add_followup.py``). ``check_client`` routes through the early check's view
+    (`check_routes`); without it no early check runs (`early_check_settings`).
     """
     from quotemem.api.cli import bench_runtime, serving_controller_factory
 
@@ -396,7 +540,8 @@ def agent_runtime(
         async_client_factory=lambda: RoutedAsyncClient(service.routes, transport=async_transport),
         measurement=None, inspection=None,
         controller_factory=service.store.capturing(serving_controller_factory()),
-        interactive=InteractiveSearch.within(options.search_deadline_seconds)
+        interactive=InteractiveSearch.within(options.search_deadline_seconds,
+                                             early_parts=service.early_search)
         if options.search_profile == "interactive" else None,
         concurrency=options.concurrency,
     )
@@ -404,6 +549,18 @@ def agent_runtime(
     service.state.add_forgets = runtime.add_forgets
     if service.gateway.spend is not None:
         runtime.followup_hold = service.gateway.spend.exhausted
+    runtime.early_check = early_check_settings(service, check_client)
+    view = service.check_routes
+
+    def early_check() -> dict[str, object] | None:
+        status = runtime.early_check_status()
+        if status is None or view is None:
+            return status
+        spend = service.gateway.spend
+        return {**status, "provider": view.health.snapshot()["chat"],
+                **({"spend": spend.snapshot()["check"]} if spend is not None else {})}
+
+    service.state.early_check = early_check
 
     runtime.followup_store = service.store
 
@@ -431,7 +588,8 @@ def agent_front(
         automatic repair unless that is off). The caller sets the thread's ``stopped`` once
         the runtime stops.
     """
-    repair = _AutoRepair(service.store, service.repair_policy, repair_interval_seconds)
+    repair = _AutoRepair(service.store, service.repair_policy, repair_interval_seconds,
+                         service.gateway.sources)
 
     def front(app: ASGIApp) -> ASGIApp:
         service.store.attach(runtime.lifetime)
@@ -439,6 +597,79 @@ def agent_front(
         return service.gateway.serving(app)
 
     return front, repair
+
+
+def request_stop() -> None:
+    """Stop this service as SIGTERM (POSIX) or Ctrl+C (Windows) would, from any thread.
+
+    The tray's "Stop memory service" item calls it: the handler of the current phase (the
+    provider wait's, then the server's) runs the same graceful shutdown as ``quotemem stop``.
+    """
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+def tray_snapshot(service: AgentService) -> dict[str, object]:
+    """The status document the tray reads every few seconds, without the event loop.
+
+    The state's snapshot, plus the day's spend and the store details (cached by the store)
+    once the store is open, so the icon shows a reached spend cap, a quarantined user or a
+    forget that needs attention as ``/agent/status`` does.
+    """
+    document = service.state.snapshot()
+    gateway = service.gateway
+    if gateway.spend is not None:
+        document["spend"] = gateway.spend.snapshot()
+    store = gateway.store
+    if store is not None and gateway.inner is not None and store.open:
+        try:
+            details = store.details()
+        except QuoteMemError as error:
+            details = {"unavailable": error.code}
+        document["store"] = {**cast(dict[str, object], document["store"]), **details}
+    return document
+
+
+def _reaches_loopback(host: str) -> bool:
+    """Whether a service listening on ``host`` answers on this computer's loopback address:
+    a loopback address, ``localhost``, or every address (``0.0.0.0``, ``::``)."""
+    if host.strip().lower() == "localhost" or is_loopback(host):
+        return True
+    try:
+        return ipaddress.ip_address(plain_address(host)).is_unspecified
+    except ValueError:
+        return False
+
+
+def start_tray(service: AgentService, port: int,
+               environ: Mapping[str, str] | None = None) -> TrayController | None:
+    """Start the tray icon of a service bound to ``port``; None when it has no console, or
+    listens on an address that is neither this computer's loopback nor every address
+    (the console answers only on loopback, so the icon could open nothing).
+
+    The controller decides by itself whether to show an icon (``QUOTEMEM_TRAY``, a desktop
+    session, a host for this platform) and never raises; the console's ``tray`` is set
+    either way, so the console can say why there is no icon.
+    """
+    console = service.gateway.console
+    host = service.options.host
+    if console is None or not _reaches_loopback(host):
+        return None
+    auth, tracker = console.auth, console.tracker
+    tray = TrayController(
+        snapshot=lambda: tray_snapshot(service),
+        clients=lambda: {"clients": tracker.clients()},
+        link=lambda: console_link(port, auth.mint_code(),
+                                  host=host if is_loopback(host) else "127.0.0.1"),
+        stop=request_stop,
+        data_dir=service.options.data_dir.expanduser().resolve(),
+        environ=os.environ if environ is None else environ,
+    )
+    console.tray = tray
+    tray.start()
+    return tray
 
 
 async def serve_agent(
@@ -458,12 +689,47 @@ async def serve_agent(
         open_runtime: Builds the (unstarted) runtime once the providers answer.
         probe: The provider probe (tests replace it).
         first_backoff_seconds: The first wait after a failed probe.
-    """
-    from quotemem.api.cli import serve_bench
 
+    However it ends, the console's client records are written once more and the memory
+    sources' file is closed.
+    """
+    try:
+        return await _serve_agent(service, client, open_runtime, probe=probe,
+                                  first_backoff_seconds=first_backoff_seconds)
+    finally:
+        tracker = service.gateway.tracker
+        if tracker is not None:
+            await asyncio.to_thread(tracker.flush)
+        sources = service.gateway.sources
+        if sources is not None:
+            await asyncio.to_thread(sources.close)
+
+
+async def _serve_agent(
+    service: AgentService, client: httpx.Client, open_runtime: Callable[[], BenchRuntime], *,
+    probe: Callable[[httpx.Client, ProviderRoutes], ProbeResult],
+    first_backoff_seconds: float,
+) -> int:
     listener = await bind_gateway(service)
     port = listener.port
     notice({"status": "probing", "port": port})
+    tray = start_tray(service, port)
+    try:
+        return await _serve_bound(service, client, open_runtime, listener, port, probe=probe,
+                                  first_backoff_seconds=first_backoff_seconds)
+    finally:
+        if tray is not None:
+            await asyncio.to_thread(tray.close)
+
+
+async def _serve_bound(
+    service: AgentService, client: httpx.Client, open_runtime: Callable[[], BenchRuntime],
+    listener: UvicornListener, port: int, *,
+    probe: Callable[[httpx.Client, ProviderRoutes], ProbeResult],
+    first_backoff_seconds: float,
+) -> int:
+    from quotemem.api.cli import serve_bench
+
     try:
         ready = await wait_for_providers(
             service, client, probe=probe, first_backoff_seconds=first_backoff_seconds,
@@ -477,14 +743,50 @@ async def serve_agent(
     service.state.enter("opening")
     notice({"status": "opening", "port": port})
     front, repair = agent_front(service, runtime)
+    recorded: list[str] = []
+
+    def opened(app: ASGIApp) -> ASGIApp:
+        # serve_bench wraps the runtime once it started, so the store is open and its
+        # lock held: no other service of this data directory runs when it is recorded.
+        wrapped = front(app)
+        if (nonce := record_service_address(service, port)) is not None:
+            recorded.append(nonce)
+        return wrapped
+
     try:
         return await serve_bench(
-            runtime, host=service.options.host, port=port, wrap_app=front,
+            runtime, host=service.options.host, port=port, wrap_app=opened,
             listener=listener, on_failure=explain_failure,
         )
     finally:
         if repair is not None:
             repair.stopped.set()
+        for nonce in recorded:
+            with contextlib.suppress(OSError):
+                remove_address(service.options.data_dir.expanduser().resolve(), nonce)
+
+
+def record_service_address(service: AgentService, port: int) -> str | None:
+    """Record where the service listens in ``<data-dir>/service.json`` (`record_address`).
+
+    Returns:
+        The record's nonce; None when the host is not reached through loopback or the
+        file cannot be written (the clients then use QUOTEMEM_URL or the default address).
+    """
+    url = address_url(service.options.host, port)
+    if url is None:
+        return None
+    from quotemem import __version__
+
+    try:
+        nonce = record_address(service.options.data_dir.expanduser().resolve(), url,
+                               release=__version__)
+    except (OSError, QuoteMemError) as error:
+        notice({"status": "address_not_recorded", "error": type(error).__name__}, error=True)
+        return None
+    service.gateway.address_nonce = nonce
+    notice({"status": "address_recorded", "url": url})
+    return nonce
 
 
 def run_agent(
@@ -507,11 +809,16 @@ def run_agent(
             "chat_model": service.routes.chat.model,
             "embedding_model": service.routes.embedding.model,
             "dimensions": service.config.embedding_dimensions,
-            "review": service.config.review_mode})
-    with RoutedClient(service.routes, transport=transport) as client:
+            "review": service.config.review_mode,
+            **({"keep_secrets": True} if service.secrets is not None
+               and service.secrets.keep else {})})
+    view = service.check_routes or check_routes(service.routes)
+    with RoutedClient(service.routes, transport=transport) as client, RoutedClient(
+            view, transport=transport) as check_client:
         return asyncio.run(serve_agent(
             service, client,
-            lambda: agent_runtime(service, client, async_transport=async_transport),
+            lambda: agent_runtime(service, client, async_transport=async_transport,
+                                  check_client=check_client),
         ))
 
 

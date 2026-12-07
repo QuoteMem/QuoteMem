@@ -9,7 +9,7 @@
 import os from 'node:os';
 import path from 'node:path';
 
-import { localService, plainHttpUrl } from './autostart.mjs';
+import { SERVICE_RELEASE, localService, plainHttpUrl, serviceUrl, setAddress } from './autostart.mjs';
 import { homeDir } from './proc.mjs';
 import { resolveToken } from './token.mjs';
 
@@ -31,6 +31,23 @@ const ALWAYS_MIN_SCORE = 0.3;
 // status notes and the room it keeps) takes about 2,000 characters, so a
 // smaller budget could leave no room for a hit and turn recall off.
 export const MIN_INJECT_CHARS = 2500;
+
+// The header that names the tool a request comes from (the memory console
+// shows which agents use the memory): `<tool>[/<version>]`.
+export const CLIENT_HEADER = 'x-quotemem-client';
+const CLIENT_TOOL = /^[a-z0-9][a-z0-9._:-]{0,47}$/;
+const CLIENT_VERSION = /^[0-9A-Za-z._+-]{1,32}$/;
+
+/**
+ * The client id a tool sends in CLIENT_HEADER: `tool/version`, `tool` when
+ * the version is not a plain version string, null when the tool id is not a
+ * plain id (lower-case letters, digits and `._:-`, at most 48 characters).
+ */
+export function clientId(tool, version) {
+  const name = typeof tool === 'string' ? tool : '';
+  if (!CLIENT_TOOL.test(name)) return null;
+  return typeof version === 'string' && CLIENT_VERSION.test(version) ? `${name}/${version}` : name;
+}
 
 export function present(value) {
   return value !== undefined && value !== null && value !== '';
@@ -80,9 +97,12 @@ function thisComputerByName(hostname) {
  * Resolve the adapter settings.
  * @param {object} config - the host's plugin config (all fields optional).
  * @param {object} env - the process environment.
- * @param {{defaultStateDir?: string, configName?: string}} host - the folder
- *   used when QUOTEMEM_STATE_DIR is unset (default `~/.quotemem/default`),
- *   and how warnings name the host config (default "plugin config").
+ * @param {{defaultStateDir?: string, configName?: string, client?: string, version?: string}} host -
+ *   the folder used when QUOTEMEM_STATE_DIR is unset (default
+ *   `~/.quotemem/default`), how warnings name the host config (default
+ *   "plugin config"), and the tool id (`claude-code`, `codex`, ...) and
+ *   version every request names in CLIENT_HEADER (`settings.client`, see
+ *   clientId; the version defaults to this package's, SERVICE_RELEASE).
  * @returns {object} settings; `problem` is set when automatic memory must stay off.
  */
 export function resolveSettings(config = {}, env = process.env, host = {}) {
@@ -95,7 +115,12 @@ export function resolveSettings(config = {}, env = process.env, host = {}) {
     out.warnings.push(`${configName} ${envOnly.join(', ')} ignored; set QUOTEMEM_URL, QUOTEMEM_USER_ID and QUOTEMEM_HTTP_AUTH_MODE in the environment, and QUOTEMEM_TOKEN_FILE for a token file, so the memory tools use the same values`);
   }
 
-  const rawUrl = String(present(env.QUOTEMEM_URL) ? env.QUOTEMEM_URL : 'http://127.0.0.1:8765').trim();
+  // QUOTEMEM_URL (on the earlier default address it follows the service on
+  // this computer: autostart.mjs setAddress), else where the running service
+  // on this computer is (serviceUrl), else the default address.
+  const found = present(env.QUOTEMEM_URL) ? setAddress(env.QUOTEMEM_URL, env) : serviceUrl(env);
+  out.urlSource = found.source;
+  const rawUrl = String(found.url).trim();
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -124,11 +149,11 @@ export function resolveSettings(config = {}, env = process.env, host = {}) {
   // up with `quotemem setup`, a token that does not exist yet is read after
   // the service, started on demand, creates it (`localService`, autostart.mjs).
   out.localService = out.problem ? null : localService(env, out.url);
-  const found = resolveToken(env, out.url ?? null, out.localService);
-  out.token = found.token;
-  out.tokenSource = found.source;
-  if (!out.problem && found.problem) {
-    out.problem = found.problem;
+  const token = resolveToken(env, out.url ?? null, out.localService);
+  out.token = token.token;
+  out.tokenSource = token.source;
+  if (!out.problem && token.problem) {
+    out.problem = token.problem;
   } else if (!out.problem && !out.token && !out.localService?.autostart) {
     out.problem = out.localService?.configured
       ? 'no token: the memory service has not created its token yet, and QUOTEMEM_AUTOSTART is off; start it once with `quotemem serve`'
@@ -215,6 +240,7 @@ export function resolveSettings(config = {}, env = process.env, host = {}) {
   out.stateDir = present(stateDir)
     ? path.resolve(String(stateDir))
     : host.defaultStateDir || path.join(homeDir(env), '.quotemem', 'default');
+  out.client = clientId(host.client, host.version ?? SERVICE_RELEASE);
   return out;
 }
 

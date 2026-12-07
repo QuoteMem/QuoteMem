@@ -4,13 +4,14 @@
 // This folder is the source of truth. Each adapter ships a byte-identical
 // copy (`node integrations/core/sync.mjs` writes them, `--check` verifies),
 // because an installed plugin cannot reach files outside its own folder.
-export { MAX_ID_CHARS, MIN_INJECT_CHARS, OFF, ON, flag, integer, osUser, present, publicSettings, resolveSettings } from './config.mjs';
-export { REDACT_MARGIN, redactText } from './redact.mjs';
+export { CLIENT_HEADER, MAX_ID_CHARS, MIN_INJECT_CHARS, OFF, ON, clientId, flag, integer, osUser, present, publicSettings, resolveSettings } from './config.mjs';
+export { REDACT_MARGIN, candidateTokens, matchTokens, normalizeValue, redactText } from './redact.mjs';
+export { FORGOTTEN_MARK, SALT_HEADER, SECRETS_HEADER, declaredHeaders, keepsSecrets, maskForgotten, maskValues, noteSecrets, redactFor, secretsFile, valueDigest, valueSalt } from './secrets.mjs';
 export { endsWithQuestion, isCommand, isMemoryRelated, isQuestion, isTrivial, sentences } from './gate.mjs';
 export { FORGET_HEADER, MEMORY_OFF_HEADER, RECALL_HEADER, RESTARTING_HEADER, SETUP_HEADER, UNAVAILABLE_HEADER, setupHeader, chatForgetNote, fitContext, forgetNote, formatRecall, hitMemory, isEvidenceHit, plainForgetDone, unavailableNote } from './format.mjs';
-export { authHeaders, callJson, checkedGet, codeOf, errKind, healthOk, postJson, retryAfterMs, retryable } from './http.mjs';
+export { authHeaders, callJson, checkedGet, clientHeaders, codeOf, errKind, healthOk, postJson, retryAfterMs, retryable } from './http.mjs';
 export { OWNER_LOOKUP_MS, checkListener, describeRefusal, listenerAddress, listenerConnection, listenerProof, onThisComputer, pinnedUrl, plainAddress, requestOn, thisComputerHost } from './listener.mjs';
-export { buildJobs, cutBatch, newCaptureState, recordTurn, sha16, textOf, timeOf, wireMessage } from './capture.mjs';
+export { buildJobs, cutBatch, localOffset, newCaptureState, recordTurn, sha16, textOf, timeOf, wireMessage } from './capture.mjs';
 export { ADD_HEADERS, AUTH_PAUSE_MS, backoffMs, chatForgetsOf, deferMs, pollDelayMs, rotateJob, sendAdd, validJob } from './send.mjs';
 export { DIRECT_START_FILE, FOREIGN_STALE_MS, STARTED_DIRECTLY_VAR, alive, bootTime, homeDir, hostName, launcherCheck, ownerGone, ownerRecord, portOwner, portOwnerAsync, processStartedAt, settleLaunches, spawnDetached, spawnDetachedAsync, userPort } from './proc.mjs';
 export { adoptLock, handLock, lockHeld, readJson, releaseLock, stateKey, touchLock, tryLock, withLock, writeFileAtomic } from './lock.mjs';

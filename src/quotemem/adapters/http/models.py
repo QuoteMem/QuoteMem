@@ -154,7 +154,8 @@ class _EmptyAddRequestV1(AddRequestV1):
 def parse_add_body(body: bytes) -> AddRequestV1:
     """Normalize one HTTP Add payload before any application side effect.
 
-    Messages retain only role, content and timestamp, plus explicitly versioned
+    Messages retain only role, content, timestamp and ``utc_offset_minutes`` (the
+    sender's UTC offset, which needs a timestamp), plus explicitly versioned
     speaker metadata for user/assistant messages. All other message fields
     (including ``name``, unversioned ``speaker`` and SDK-only entity bindings)
     are ignored before admission: they neither affect digests nor grant speaker
@@ -163,8 +164,9 @@ def parse_add_body(body: bytes) -> AddRequestV1:
     whitespace-only content is dropped; retained content is never trimmed.
     An all-empty request is acknowledged as a no-op by the HTTP endpoint.
     An AMLB envelope message whose content ends in a strict date trailer takes
-    that date as its timestamp (``envelope_source_time``); its content is kept
-    exactly, and messages sharing a date keep their synthetic-clock order.
+    that date as its timestamp (``envelope_source_time``), read in UTC with no
+    offset; its content is kept exactly, and messages sharing a date keep their
+    synthetic-clock order.
     Top-level fields remain strict. Duplicate JSON keys, even in discarded
     metadata, are rejected.
 
@@ -177,7 +179,8 @@ def parse_add_body(body: bytes) -> AddRequestV1:
 
     Returns:
         The immutable Add request, retaining normalized content and message order.
-        Null timestamps mean absence; exactly integral floats become integers.
+        Null timestamps and offsets mean absence; exactly integral floats become
+        integers.
         Text-part arrays concatenate in order, null content becomes empty, and
         lone surrogates become U+FFFD. Other source text stays exact.
 
@@ -211,17 +214,19 @@ def parse_add_body(body: bytes) -> AddRequestV1:
             continue
         if role not in ("user", "assistant", "system"):
             role = "system"
-        allowed = {"role", "content", "timestamp"}
+        allowed = {"role", "content", "timestamp", "utc_offset_minutes"}
         if source_version == 1 and role in ("user", "assistant"):
             allowed |= {"speaker", "source_participant"}
         fields = {key: value for key, value in supplied.items() if key in allowed}
         fields["role"] = role
-        if "timestamp" in fields:
-            fields["timestamp"] = _integer(fields["timestamp"])
+        for name in ("timestamp", "utc_offset_minutes"):
+            if name in fields:
+                fields[name] = _integer(fields[name])
         if isinstance(content, str):
             stated = envelope_source_time(content, fields.get("timestamp"))
             if stated is not None:
                 fields["timestamp"] = stated
+                fields.pop("utc_offset_minutes", None)
         normalized.append(fields)
     raw["messages"] = normalized
     if not normalized:

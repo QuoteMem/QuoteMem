@@ -7,8 +7,11 @@ second owner of anything. Every operation runs on a worker thread inside the
 runtime's request lifetime, as an HTTP request does, so a shutdown drains it.
 
 - ``details``: the store section of ``/agent/status`` (registered users,
-  quarantined users, active Add owners, the embedding canary state); cached for a
+  quarantined users, active Add owners, the embedding canary state, the scopes whose
+  records the background scrub still deletes); cached for a
   few seconds, from bounded control pages, never content.
+- ``user_ids``: the user ids of the registered user scopes, for the console's user
+  picker; read fresh each time, from the same control pages.
 - ``repair``: the existing explicit recovery of a quarantined user:
   ``resume`` re-runs the owner its receipt names (``CompletionResumeRequestV3``),
   which helps once the fault's cause is cleared; ``skip`` skips the quarantined
@@ -36,22 +39,22 @@ runtime's request lifetime, as an HTTP request does, so a shutdown drains it.
   sources are all erased). The report counts what remains, which should be
   nothing readable.
 
-SQLite keeps deleted bytes in free space and in the write-ahead log until they
-are overwritten. An agent store therefore runs every connection of its database
-with ``secure_delete`` on (deleted content is zeroed), and ``delete_user`` ends
-with a truncating checkpoint, so the log no longer holds pages from before the
-erase. The bench profile does neither.
+Every connection of the store's database runs with ``secure_delete`` on (deleted
+content is zeroed; ``store.hb_runtime``), each forget ends with a checkpoint that
+empties the write-ahead log (``store.log_checkpoint``), and ``delete_user`` ends
+with a truncating checkpoint that waits for readers, so the log no longer holds
+pages from before the erase. ``details`` reports whether a checkpoint is pending.
 """
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence, Set
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal, cast
-
-from sqlalchemy import event
 
 from quotemem.api.bench_recovery import BenchRecoveryService
 from quotemem.api.completion_recovery import (
@@ -73,8 +76,10 @@ from quotemem.core.query import ScopeV1
 from quotemem.core.readability import WITHHELD_MARKER
 from quotemem.core.statement import MAX_TOMBSTONE_SOURCES
 from quotemem.ingestion.authorization import check_add_grant
+from quotemem.ingestion.early_parts import known_early
 from quotemem.ingestion.privacy_cleanup import PrivacyCleanup
 from quotemem.providers.auth import AuthRequest
+from quotemem.publication.history import MemoryReads, MemoryRows
 from quotemem.service.auth import BenchExactUserAuth
 from quotemem.service.lifecycle import ServiceLifetime, ServiceUnavailable
 from quotemem.service.runtime import BenchController, ControllerFactory
@@ -90,6 +95,7 @@ from quotemem.store.indexed import (
     TombstoneRows,
 )
 from quotemem.store.read_model import StoreReadModel
+from quotemem.store.withheld_bytes import original_rows
 
 type RepairAction = Literal["inspect", "resume", "skip"]
 type RepairPolicy = Literal["off", "resume", "skip"]
@@ -109,18 +115,6 @@ def _engine(ready: InitializedWorkspace) -> Any:
     """The SQLAlchemy engine of the store's ``memory.db``."""
     workspace: Any = ready.writer.runtime.workspace
     return workspace.backends.get("main").db.engine
-
-
-def secure_delete(ready: InitializedWorkspace) -> None:
-    """Zero deleted content on every connection of the store's database from now on."""
-    def checkout(connection: Any, _record: Any, _proxy: Any) -> None:
-        cursor = connection.cursor()
-        try:
-            cursor.execute("PRAGMA secure_delete = ON")
-        finally:
-            cursor.close()
-
-    event.listen(_engine(ready), "checkout", checkout)
 
 
 @dataclass
@@ -172,7 +166,6 @@ class AgentStore:
             /, **kwargs: Any,
         ) -> BenchController:
             controller = factory(ready, publisher, auth, **kwargs)
-            secure_delete(ready)
             self._captured = _Captured(ready, publisher, auth, controller)
             return controller
 
@@ -258,6 +251,7 @@ class AgentStore:
                 "error_code": value.get("error_code"), "since_ms": row.get("updated_at"),
             })
         from quotemem.store.forget_run import attended_forgets
+        from quotemem.store.records_scrub import scrub_status
 
         attention: list[dict[str, object]] = []
         for scope, user_id in sorted(users.items()):
@@ -274,6 +268,8 @@ class AgentStore:
                 break
             after = cast(str, page[-1]["key"]).removeprefix("lease:finalize:")
         ready = captured.ready
+        log = writer.runtime.log
+        checkpoint = None if log is None else log.state()
         return {
             "registered_scopes": scopes, "users": len(users),
             "active_add_owners": owners, "quarantined_users": quarantined,
@@ -282,8 +278,26 @@ class AgentStore:
                 "canary_state": ready.drift_state,
                 "mean_cosine_deviation": round(ready.mean_cosine_deviation, 6),
             },
+            "log_checkpoint": None if checkpoint is None else {
+                "pending": checkpoint.pending, "truncations": checkpoint.truncations},
+            "records_scrub": scrub_status(writer),
             "measured_at_ms": self._clock_ms(),
         }
+
+    def user_ids(self) -> list[str]:
+        """The user ids of the store's registered user scopes, sorted; never content.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` while the store is not open or stopping.
+        """
+        def read(captured: _Captured) -> list[str]:
+            return sorted({
+                cast(str, value["raw_external_id"])
+                for row in self._controls(captured, "scope")
+                if (value := cast(dict[str, Any], row["value"])).get("scope_kind") == "user"
+                and isinstance(value.get("raw_external_id"), str)})
+
+        return self._admitted(read)
 
     # Listing ---------------------------------------------------------------------
     def list_memories(self, request: MemoryListRequestV1) -> bytes:
@@ -461,6 +475,58 @@ class AgentStore:
         except QuoteMemError:
             return None
 
+    def forget_mark(self, user_id: str) -> tuple[int, int, int] | None:
+        """The user's erase epoch, tombstone sequence and consent epoch: every committed
+        forget or erasure of the user advances one of them (``agent.sources`` reads it).
+
+        Returns:
+            The three counters; None when the store holds no scope for the user.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` while the store is not open or stopping.
+        """
+        def read(captured: _Captured) -> tuple[int, int, int] | None:
+            writer = captured.ready.writer
+            scope = self._scope(captured, user_id)
+            if writer.get_control(f"scope:{scope.scope_id}") is None:
+                return None
+            erase, tombstones, consent = (
+                writer.get_counter(f"{name}:{scope.scope_id}")
+                for name in ("erase_epoch", "tombstone_seq", "consent_epoch"))
+            return erase, tombstones, consent
+
+        return self._admitted(read)
+
+    def existing_memories(self, user_id: str, memory_ids: Sequence[str]) -> frozenset[str]:
+        """Which of ``memory_ids`` are memories of the user that no forget took: the memory
+        exists and no accepted forget withholds it (``publication.history.MemoryRows``), read
+        in one pinned memory read as add-items reads its memories. Ids only; a user the store
+        holds no scope for has none.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` while the store is not open or stopping;
+                the read's refusals (``index_rebuilding`` while a forget is unfinished).
+        """
+        def read(captured: _Captured) -> frozenset[str]:
+            writer = captured.ready.writer
+            scope = self._scope(captured, user_id)
+            if writer.get_control(f"scope:{scope.scope_id}") is None:
+                return frozenset()
+
+            def kept(rows: MemoryRows) -> frozenset[str]:
+                rows.authorize()
+                found = frozenset(memory for memory in memory_ids if (
+                    item := rows.memory(memory)) is not None and not rows.withheld(item))
+                rows.finish()
+                return found
+
+            delivered: list[frozenset[str]] = []
+            MemoryReads(writer, captured.auth, captured.publisher, clock=self._clock_ms).consume(
+                scope, kept, delivered.append, completions=True)
+            return delivered[0]
+
+        return self._admitted(read)
+
     def forgets_on_record(self, user_id: str) -> bool | None:
         """Whether the user has any forget on record, of any age and from any route; None
         while the store is closed or cannot be read.
@@ -629,12 +695,220 @@ class AgentStore:
 
 
 
-    def _markers(self, captured: _Captured, scope: ScopeV1) -> list[QuoteSpanV1]:
-        """Each withheld marker in the active Evidence of ``scope``, in message bytes."""
-        marker = WITHHELD_MARKER.encode("utf-8")
-        found: list[QuoteSpanV1] = []
+    # Kept secrets ------------------------------------------------------------------
+    def _memory_texts(self, captured: _Captured, revision_id: str) -> list[str]:
+        """The statement, keywords, naming and quoted text of one memory revision."""
+        writer = captured.ready.writer
+        head = writer.get_row("revision", revision_id)
+        if head is None:
+            return []
+        snapshot = cast(dict[str, Any], head["snapshot"])
+        texts: list[str] = [cast(str, snapshot.get("statement", ""))]
+        texts.extend(cast(list[str], snapshot.get("keywords", [])))
+        for naming in cast(list[dict[str, Any]], snapshot.get("naming", [])):
+            texts.extend(value for key, value in naming.items()
+                         if isinstance(value, str) and not key.endswith("_id"))
+        for span in cast(list[dict[str, Any]], snapshot.get("quote_spans", [])):
+            texts.extend(self._span_texts(captured, [QuoteSpanV1.model_validate(span)]))
+        return texts
+
+    def _span_texts(self, captured: _Captured, spans: Sequence[QuoteSpanV1]) -> list[str]:
+        """The current text of each span (withheld bytes read as their filler)."""
+        writer = captured.ready.writer
+        texts: list[str] = []
+        for span in spans:
+            row = writer.get_row("evidence", span.evidence_id)
+            if row is None or row["state"] != "active":
+                continue
+            data = cast(str, row["text"]).encode("utf-8", errors="surrogatepass")
+            start = span.byte_start - cast(int, row["byte_start"])
+            end = span.byte_end - cast(int, row["byte_start"])
+            texts.append(data[max(0, start):max(0, end)].decode("utf-8", errors="replace"))
+        return texts
+
+    def secret_texts(self, user_id: str, revisions: Sequence[str],
+                     spans: Sequence[QuoteSpanV1]) -> list[str]:
+        """The texts a forget is about to remove: each named memory revision's statement,
+        keywords, naming and quotes, and the text of each span. Read only, never logged."""
+        def read(captured: _Captured) -> list[str]:
+            texts: list[str] = []
+            for revision in revisions:
+                texts.extend(self._memory_texts(captured, revision))
+            texts.extend(self._span_texts(captured, spans))
+            return texts
+
+        return self._admitted(read)
+
+    def _value_holders(self, captured: _Captured, scope: ScopeV1,
+                       find: Callable[[str], list[tuple[int, int]]],
+                       skip: Set[str] = frozenset()) -> list[tuple[str, str, str]]:
+        """Each current memory of ``scope`` whose statement, keywords, naming or quotes hold
+        a value ``find`` finds, as (memory id, revision id, statement); revisions in
+        ``skip`` are left out."""
+        writer = captured.ready.writer
+        holders: list[tuple[str, str, str]] = []
+        for item in list(self._pages(
+                captured, MemoryTableRows(scope_kind="user", scope_id=scope.scope_id))):
+            if item.get("lifecycle_state") != "active":
+                continue
+            memory_id = cast(str, item["object_id"])
+            current = writer.get_row("item", memory_id)
+            if current is None:
+                continue
+            revision = cast(str, current["current_revision_id"])
+            if revision in skip:
+                continue
+            texts = self._memory_texts(captured, revision)
+            if any(find(text) for text in texts):
+                holders.append((memory_id, revision, texts[0] if texts else ""))
+        return holders
+
+    def secret_holders(self, user_id: str, find: Callable[[str], list[tuple[int, int]]],
+                       skip: Set[str]) -> list[tuple[str, str]]:
+        """The current memories of the user, other than the revisions in ``skip``, that
+        hold a value ``find`` finds, as (memory id, statement): what `secret_sweep` would
+        forget. Read only, never logged."""
+        def read(captured: _Captured) -> list[tuple[str, str]]:
+            scope = self._scope(captured, user_id)
+            if captured.ready.writer.get_control(f"scope:{scope.scope_id}") is None:
+                return []
+            return [(memory, statement) for memory, _, statement
+                    in self._value_holders(captured, scope, find, skip)]
+
+        return self._admitted(read)
+
+    def _evidence_holding(self, captured: _Captured, scope: ScopeV1,
+                          find: Callable[[str], list[tuple[int, int]]]) -> list[QuoteSpanV1]:
+        """Each place of the scope's active Evidence that holds a value ``find`` finds."""
+        spans: list[QuoteSpanV1] = []
         for row in self._pages(captured, EvidenceRows(scope_kind=scope.scope_kind,
                                                       scope_id=scope.scope_id)):
+            if row["state"] != "active":
+                continue
+            text = cast(str, row["text"])
+            for start, end in find(text):
+                low = len(text[:start].encode("utf-8", errors="surrogatepass"))
+                high = low + len(text[start:end].encode("utf-8", errors="surrogatepass"))
+                base = cast(int, row["byte_start"])
+                spans.append(QuoteSpanV1(evidence_id=row["object_id"],
+                                         byte_start=base + low, byte_end=base + high))
+        return spans
+
+    def secret_sweep(self, user_id: str, find: Callable[[str], list[tuple[int, int]]],
+                     statement: str) -> tuple[int, int, bool]:
+        """Forget every current memory of the user that holds a value ``find`` finds in its
+        statement, keywords, naming or quotes, then withhold every other place of the user's
+        Evidence that still holds one, under one tombstone of ``statement`` (which holds no
+        value: the caller hides them).
+
+        A forget of a kept secret runs this after its confirmation
+        (``quotemem.agent.gateway``), so the value is removed wherever the user said it.
+
+        Returns:
+            How many memories were forgotten, how many spans withheld, and whether a current
+            memory or an active Evidence part still holds a value afterwards.
+
+        Raises:
+            QuoteMemError: The core's refusals of a forget.
+        """
+        from quotemem.service.forget import ForgetService
+        from quotemem.service.forget_statement import StatementForget
+        from quotemem.store.forget_run import ForgetOwner
+
+        def run(captured: _Captured) -> tuple[int, int, bool]:
+            writer = captured.ready.writer
+            scope = self._scope(captured, user_id)
+            if writer.get_control(f"scope:{scope.scope_id}") is None:
+                return 0, 0, False
+            self._wait_idle(captured, scope)
+            service = ForgetService(captured.ready, captured.publisher, captured.auth,
+                                    controller=captured.controller, clock=self._clock_ms)
+            forgotten = 0
+            for memory_id, _, _ in self._value_holders(captured, scope, find):
+                # Read again: an earlier forget of this sweep may have changed it.
+                current = writer.get_row("item", memory_id)
+                if current is None or current.get("lifecycle_state", "active") != "active":
+                    continue
+                revision = cast(str, current["current_revision_id"])
+                if not any(find(text) for text in self._memory_texts(captured, revision)):
+                    continue
+                try:
+                    prepared = service.prepare_memory_forget(MemoryForgetPrepareRequestV1(
+                        schema_version=1, user_id=user_id,
+                        client_session_id="quotemem-secrets",
+                        request_id=f"secret-value-{revision}", memory_id=memory_id,
+                        expected_revision_id=revision,
+                    ))
+                    service.forget_memory(prepared.confirmation)
+                    forgotten += 1
+                except QuoteMemError as error:
+                    if error.code != "scope_denied" or writer.get_row("item", memory_id):
+                        raise
+                self._wait_idle(captured, scope)
+            spans = self._evidence_holding(captured, scope, find)
+            if spans:
+                forget = StatementForget(
+                    writer, ForgetOwner(writer, captured.publisher, clock=self._clock_ms),
+                    search=None, provider=None, clock=self._clock_ms, complete=True,
+                    embedder=captured.ready.providers.embedding,
+                )
+                spans.sort(key=lambda span: (span.evidence_id, span.byte_start))
+                chunk: list[QuoteSpanV1] = []
+                chunks: list[list[QuoteSpanV1]] = [chunk]
+                for span in spans:
+                    if len(chunk) == MAX_RESTATING_SPANS or (
+                            span.evidence_id not in {held.evidence_id for held in chunk}
+                            and len({held.evidence_id for held in chunk})
+                            == MAX_TOMBSTONE_SOURCES):
+                        chunk = []
+                        chunks.append(chunk)
+                    chunk.append(span)
+                for part in chunks:
+                    outcome = forget.forget_sentences(
+                        scope, self._grant(captured, scope), session_id="quotemem-secrets",
+                        statement=statement, spans=part)
+                    if outcome.outcome not in {"verified", "forgotten_earlier"}:
+                        raise QuoteMemError("operation_conflict",
+                                            "A forget of a kept secret did not complete")
+                    self._wait_idle(captured, scope)
+            left = bool(self._value_holders(captured, scope, find)) or bool(
+                self._evidence_holding(captured, scope, find))
+            return forgotten, len(spans), left
+
+        return self._admitted(run)
+
+    def statement_confirmed(self, fields: dict[str, object]) -> dict[str, Any]:
+        """A statement forget's confirmation run again (it resumes: what it forgot is
+        ``forgotten_earlier``), as the forget routes answer it; its own check then reads
+        what is left readable afresh. A forget of a kept secret that left the value only
+        where `secret_sweep` then took it runs this to report the result.
+
+        Raises:
+            QuoteMemError: The core's refusals of a confirmation.
+        """
+        from quotemem.api.memory_forget import (
+            MemoryForgetStatementRequestV1,
+            parse_memory_forget_request,
+        )
+        from quotemem.service.forget import ForgetService
+
+        request = parse_memory_forget_request(fields, MemoryForgetStatementRequestV1)
+
+        def run(captured: _Captured) -> dict[str, Any]:
+            service = ForgetService(captured.ready, captured.publisher, captured.auth,
+                                    controller=captured.controller, clock=self._clock_ms)
+            answer: object = json.loads(service.forget_statement(request).model_dump_json())
+            return cast(dict[str, Any], answer)
+
+        return self._admitted(run)
+
+    def _markers(self, captured: _Captured, scope: ScopeV1) -> list[QuoteSpanV1]:
+        """Each withheld marker in the active Evidence of ``scope``, in message bytes, read
+        with the bytes an earlier forget filled put back (``store.withheld_bytes``)."""
+        marker = WITHHELD_MARKER.encode("utf-8")
+        found: list[QuoteSpanV1] = []
+        for row in original_rows(captured.ready.writer, self._pages(
+                captured, EvidenceRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id))):
             if row["state"] != "active" or WITHHELD_MARKER not in row["text"]:
                 continue
             data = cast(str, row["text"]).encode("utf-8")
@@ -702,18 +976,21 @@ class AgentStore:
         if writer.is_scope_quarantined(scope.scope_id):
             raise QuoteMemError("operation_conflict",
                            "The user is quarantined; run quotemem repair first")
-        self._wait_idle(captured, scope)
-        # Consent goes first, before any forget advances the erase epoch: an Add received
-        # before the deletion is then refused ``consent_fenced`` for good, never re-admitted
-        # as one a forget overtook (``service/add_followup.py``), even when the user has no
-        # source left to erase.
-        withdraw_consent(writer, scope, now=self._clock_ms())
-        forgotten, refused = self._forget_all(captured, user_id, scope)
-        self._wait_idle(captured, scope)
-        erased = self._erase_all(captured, scope)
-        report.update(found=True, forgotten_memories=forgotten, forget_refusals=refused,
-                      erased_sources=erased, remaining=self._remaining(captured, scope),
-                      log_truncated=self._truncate_log(captured))
+        early = known_early(writer)
+        # What the user said and is not stored yet is never shown while they are deleted.
+        with nullcontext() if early is None else early.paused(scope.scope_id):
+            self._wait_idle(captured, scope)
+            # Consent goes first, before any forget advances the erase epoch: an Add received
+            # before the deletion is then refused ``consent_fenced`` for good, never re-admitted
+            # as one a forget overtook (``service/add_followup.py``), even when the user has no
+            # source left to erase.
+            withdraw_consent(writer, scope, now=self._clock_ms())
+            forgotten, refused = self._forget_all(captured, user_id, scope)
+            self._wait_idle(captured, scope)
+            erased = self._erase_all(captured, scope)
+            report.update(found=True, forgotten_memories=forgotten, forget_refusals=refused,
+                          erased_sources=erased, remaining=self._remaining(captured, scope),
+                          log_truncated=self._truncate_log(captured))
         return report
 
     def _truncate_log(self, captured: _Captured) -> bool:

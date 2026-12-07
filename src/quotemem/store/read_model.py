@@ -82,6 +82,7 @@ from quotemem.store.failures import is_runtime_failure
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.indexed import IndexedReader
 from quotemem.store.snapshot_rows import cold_projections, commit_delta
+from quotemem.store.withheld_bytes import restored_row
 from quotemem.store.writer import CommittedRows, Writer
 
 
@@ -239,9 +240,12 @@ def _require_outside_writer(writer: Writer) -> None:
         raise QuoteMemError("reader_busy", "Reader drain cannot wait under the Writer mutex")
 
 
-def _source_projection(evidence: EvidenceRowV1) -> SourceRowV2:
-    """Project one committed Evidence row as the root holds it (``SourceRowV2``)."""
-    return SourceRowV2.from_evidence(evidence.model_dump(mode="json"))
+def _source_projection(evidence: EvidenceRowV1, writer: Writer) -> SourceRowV2:
+    """Project one committed Evidence row as the root holds it (``SourceRowV2``): with the
+    bytes a forget filled put back from their seal (``store.withheld_bytes``), as every
+    reader of the root masks withheld bytes itself."""
+    return SourceRowV2.from_evidence(
+        restored_row(writer.withheld_seal(), evidence.model_dump(mode="json")))
 
 
 def _check_scope(
@@ -3716,7 +3720,7 @@ class StoreReadModel:
                 raise QuoteMemError(
                     "service_unhealthy", "Cold source projection crosses workspace binding"
                 )
-            sources.append(_source_projection(evidence))
+            sources.append(_source_projection(evidence, writer))
         projected = cold_projections(writer.iter_rows)
         return RecallSnapshot.rebuild(
             generation=writer.get_counter("commit_seq"),
@@ -3833,7 +3837,7 @@ class StoreReadModel:
                 following = self._live_publisher().current.apply(
                     generation=receipt.visibility_commit_seq,
                     source_changes=[
-                        _source_projection(row) for row in evidence
+                        _source_projection(row, writer) for row in evidence
                     ],
                     scope_changes=[self._scope(kind, scope) for kind, scope in sorted(scopes)],
                 )

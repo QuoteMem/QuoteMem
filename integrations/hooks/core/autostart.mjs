@@ -1,7 +1,7 @@
 // The local memory service, started on demand.
 //
 // QuoteMem runs on the user's own computer: `quotemem serve` (the Python
-// package `quotemem`, run through uvx) listens on 127.0.0.1:8765, and every
+// package `quotemem`, run through uvx) listens on 127.0.0.1:28765, and every
 // agent's plugin talks to it. After a one-time `npx quotemem setup`, which
 // writes the model settings to ~/.quotemem/service.env, no one starts the
 // service by hand: the first plugin call that finds nothing listening starts
@@ -11,6 +11,19 @@
 //   ~/.quotemem/service.lock  the one started instance: pid, start time, URL
 //   ~/.quotemem/service.log   its output (the previous start's in service.log.1)
 //   ~/.quotemem/service.lock.replacing  the older instance last replaced (replaceOlder)
+//   <data-dir>/service.json   where the running service listens (it writes it)
+//
+// Where the plugins look for the service (serviceUrl), unless QUOTEMEM_URL
+// says: the address <data-dir>/service.json records while its service runs,
+// else the running instance service.lock records (a service of an earlier
+// release writes no service.json), else DEFAULT_URL. Only an address on
+// DEFAULT_PORT or EARLIER_DEFAULT_PORT is followed: what the plugins keep for
+// a service (queued memories and forgets, capture.mjs ownerKey) is kept by
+// its address, and these two name one owner. A service elsewhere needs
+// QUOTEMEM_URL, so its owner stays the same while it runs and while it does not.
+// QUOTEMEM_URL on the earlier default address (http://127.0.0.1:8765) names
+// the service on this computer, as it did when that was the default: it
+// follows the running service the same way (setAddress).
 //
 // Rules:
 // - Only a loopback service URL is ever started (QUOTEMEM_URL unset, or
@@ -32,14 +45,29 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 
 import { lockOwned, readJson, tryLock, writeFileAtomic } from './lock.mjs';
-import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, powershellEnv, powershellPath, spawnDetached } from './proc.mjs';
+import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, powershellEnv, powershellPath, recordOutlived, spawnDetached } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
-export const SERVICE_RELEASE = '0.3.5';
+export const SERVICE_RELEASE = '0.4.0';
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
-export const DEFAULT_PORT = 8765;
+export const DEFAULT_PORT = 28765;
+/** The service URL when nothing else names one. */
+export const DEFAULT_URL = `http://127.0.0.1:${DEFAULT_PORT}`;
+/** The default port of releases up to 0.3.5 (`quotemem doctor` and `install` name a setting on it). */
+export const EARLIER_DEFAULT_PORT = 8765;
+/** The address record a running service keeps in its data folder. */
+export const RECORD_FILE = 'service.json';
+const MAX_RECORD_BYTES = 4096;
+const RECORD_PROOF_MS = 750;
+const RECORD_NONCE = /^[a-f0-9]{32}$/;
+// The only addresses a record may name: this computer's, over plain http.
+const RECORDED_URL = /^http:\/\/(127\.0\.0\.1|\[::1\]):([1-9]\d{0,4})$/;
+// The ports whose service the plugins follow without QUOTEMEM_URL (serviceUrl).
+const FOLLOWED_PORTS = new Set([DEFAULT_PORT, EARLIER_DEFAULT_PORT]);
+const EARLIER_DEFAULT_URL = new RegExp(`^http://(127\\.0\\.0\\.1|localhost|\\[::1\\]):${EARLIER_DEFAULT_PORT}/*$`, 'i');
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
 // A first start downloads the service and its dependencies through uvx; a
 // started process that has not answered for this long gets a warning.
@@ -160,11 +188,17 @@ export function readEnvFile(file) {
 // gives the service its identity (token, data folder, model settings and
 // their OPENAI_* / DASHSCOPE_* fallbacks) comes from service.env alone, so
 // the service is the same whichever tool (a GUI app, a shell) starts it.
+// The desktop session's variables let the service show its tray icon on
+// Linux (DISPLAY or WAYLAND_DISPLAY, and what a tray needs to reach them).
+export const DESKTOP_NAMES = Object.freeze([
+  'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP',
+]);
 const BASE_NAMES = new Set([
   'PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'USER', 'USERNAME', 'LOGNAME', 'SHELL',
   'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA',
   'TEMP', 'TMP', 'TMPDIR', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'LANG', 'LANGUAGE', 'TZ',
   'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
+  ...DESKTOP_NAMES,
 ]);
 const BASE_PATTERN = /^(?:LC_[A-Z]+|UV_[A-Z0-9_]+|(?:HTTP|HTTPS|ALL|NO)_PROXY)$/;
 
@@ -175,11 +209,16 @@ function baseName(name) {
 
 /**
  * The environment the service runs with: the base variables of this one
- * (paths, locale, proxies, uv's own), overlaid with service.env.
+ * (paths, locale, proxies, uv's own, the desktop session), overlaid with
+ * service.env.
  */
 export function serviceEnvironment(env = process.env, serviceEnv = readServiceEnv(env)) {
   const out = {};
   for (const [name, value] of Object.entries(env)) if (typeof value === 'string' && baseName(name)) out[name] = value;
+  // A display forwarded over SSH (host:10.0) is not this computer's desktop: the
+  // service would show its icon on the SSH client's screen and hold the session open.
+  const ssh = Boolean(env.SSH_CONNECTION || env.SSH_TTY);
+  if (ssh && typeof out.DISPLAY === 'string' && !out.DISPLAY.trim().startsWith(':')) delete out.DISPLAY;
   Object.assign(out, serviceEnv ?? {});
   // An empty token is unset.
   for (const name of ['QUOTEMEM_TOKEN', 'QUOTEMEM_HTTP_AUTH_SECRET']) if (out[name] === '') delete out[name];
@@ -226,6 +265,143 @@ export function localService(env, url) {
 }
 
 /**
+ * The data folder of the service the plugins start (service.env's settings,
+ * as localService reads it), whatever URL a tool uses.
+ */
+export function serviceDataDir(env = process.env) {
+  const paths = servicePaths(env);
+  return dataDirOf(serviceEnvironment(env, readServiceEnv(env)), paths.dir);
+}
+
+/**
+ * The URL the running service recorded in `<data-dir>/service.json`, or
+ * null. Taken only from a regular file (not a link) of at most 4 KiB that,
+ * on POSIX, this user owns and no other user can read or write, naming an
+ * http URL on 127.0.0.1 or [::1] with a port. On POSIX the process that
+ * wrote it still runs (proc.mjs recordOutlived). On Windows the listener
+ * proves it holds the record's nonce.
+ * @returns {{url: string, pid: number, release: string|null, file: string}|null}
+ */
+export function recordedAddress(env = process.env, dataDir = serviceDataDir(env), ports = null) {
+  const file = path.join(dataDir, RECORD_FILE);
+  let record;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > MAX_RECORD_BYTES) return null;
+    if (process.platform !== 'win32' && ((stat.mode & 0o077) !== 0 || (typeof process.getuid === 'function' && stat.uid !== process.getuid()))) return null;
+    record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+  const url = typeof record?.url === 'string' ? record.url : '';
+  const match = RECORDED_URL.exec(url);
+  const port = match ? Number(match[2]) : 0;
+  if (!match || match[0] !== url || port > 65535 || (ports && !ports.has(port))) return null;
+  if (!Number.isInteger(record.pid) || record.pid <= 0) return null;
+  const windows = process.platform === 'win32';
+  if ((!windows && !ownProcess(record.pid)) || recordOutlived(record, record.pid)) return null;
+  if (windows && !recordProof(url, record.nonce)) return null;
+  return { url, pid: record.pid, release: typeof record.release === 'string' ? record.release : null, file };
+}
+
+// A worker performs the Windows loopback probe while the synchronous settings
+// lookup waits up to RECORD_PROOF_MS, including the worker's startup.
+function recordProof(url, nonce) {
+  if (typeof nonce !== 'string' || nonce.length !== 32 || !RECORD_NONCE.test(nonce)) return false;
+  const result = new Int32Array(new SharedArrayBuffer(4));
+  try {
+    const worker = new Worker(new URL('./record-proof.mjs', import.meta.url), {
+      workerData: { url, nonce, result },
+      execArgv: [],
+    });
+    worker.on('error', () => {});
+    worker.unref();
+    if (Atomics.wait(result, 0, 0, RECORD_PROOF_MS) !== 'timed-out') return Atomics.load(result, 0) === 1;
+    void worker.terminate();
+  } catch {
+    // A probe that cannot start leaves the address unverified.
+  }
+  return false;
+}
+
+// POSIX: whether a process with this pid runs that this user may signal.
+function ownProcess(pid) {
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a URL is the default address of releases up to 0.3.5: plain http
+ * on this computer (127.0.0.1, localhost or [::1]) at EARLIER_DEFAULT_PORT,
+ * with no path, query or credentials.
+ */
+export function isEarlierDefaultUrl(url) {
+  return EARLIER_DEFAULT_URL.test(String(url ?? '').trim());
+}
+
+/**
+ * The address for a QUOTEMEM_URL that is set: as written (`env`), except
+ * the earlier default address, which names the service on this computer as
+ * it did when it was the default: it follows that service where serviceUrl
+ * finds it running (on DEFAULT_PORT when another tool started it there), and
+ * stays as written when none runs (a service it starts listens there).
+ * @returns {{url: string, source: 'env'|'recorded'|'started'}}
+ */
+export function setAddress(url, env = process.env) {
+  if (isEarlierDefaultUrl(url)) {
+    const found = serviceUrl(env);
+    if (found.source !== 'default') return found;
+  }
+  return { url, source: 'env' };
+}
+
+// Whether a URL is plain http on this computer at a followed port.
+function followedLoopback(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' && LOOPBACK.has(parsed.hostname) && FOLLOWED_PORTS.has(Number(parsed.port));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a tool finds the service on this computer wherever it runs on a
+ * followed port: its URL is one QuoteMem chose (not QUOTEMEM_URL), or
+ * QUOTEMEM_URL on the earlier default address (setAddress).
+ */
+export function followsService(settings) {
+  return followedLoopback(settings?.url) && (settings.urlSource !== 'env' || isEarlierDefaultUrl(settings.url));
+}
+
+/**
+ * Where the plugins find the service when QUOTEMEM_URL does not say (the
+ * header): `recorded` (service.json), `started` (the running instance
+ * service.lock records), each only on a followed port, else `default`.
+ * @returns {{url: string, source: 'recorded'|'started'|'default'}}
+ */
+export function serviceUrl(env = process.env) {
+  const recorded = recordedAddress(env, serviceDataDir(env), FOLLOWED_PORTS);
+  if (recorded) return { url: recorded.url, source: 'recorded' };
+  try {
+    const current = stateOf(servicePaths(env), { checkCommand: false });
+    const url = current.record?.url;
+    if (current.running && typeof url === 'string' && isLoopbackUrl(url)) {
+      const parsed = new URL(url);
+      if (FOLLOWED_PORTS.has(Number(parsed.port))) return { url: parsed.href.replace(/\/+$/, ''), source: 'started' };
+    }
+  } catch {
+    // no record
+  }
+  return { url: DEFAULT_URL, source: 'default' };
+}
+
+/**
  * The first executable named uvx on PATH, or null. On Windows only uvx.exe:
  * a .cmd shim cannot be started without a shell.
  */
@@ -247,9 +423,28 @@ export function findUvx(env = process.env) {
   return null;
 }
 
-/** The `uvx` arguments that run the service for a local service record. */
-export function serveArgs(local) {
-  const args = ['--from', `quotemem==${SERVICE_RELEASE}`, 'quotemem', 'serve'];
+// QUOTEMEM_TRAY values that turn the icon off (as the service reads them).
+const TRAY_OFF = new Set(['off', '0', 'false', 'no']);
+
+/**
+ * Whether the service needs the `tray` extra for its icon: on Linux, in a
+ * desktop session (DISPLAY or WAYLAND_DISPLAY in the environment it runs
+ * with), unless QUOTEMEM_TRAY turns the icon off. Windows and macOS draw the
+ * icon with programs of the system.
+ */
+export function wantsTrayExtra(runEnv, platform = process.platform) {
+  if (platform !== 'linux') return false;
+  if (TRAY_OFF.has(String(runEnv?.QUOTEMEM_TRAY ?? '').trim().toLowerCase())) return false;
+  return Boolean(String(runEnv?.DISPLAY ?? '').trim() || String(runEnv?.WAYLAND_DISPLAY ?? '').trim());
+}
+
+/**
+ * The `uvx` arguments that run the service for a local service record, in
+ * the environment `env` it runs with (`serviceEnvironment`).
+ */
+export function serveArgs(local, { env = {}, platform = process.platform } = {}) {
+  const from = wantsTrayExtra(env, platform) ? 'quotemem[tray]' : 'quotemem';
+  const args = ['--from', `${from}==${SERVICE_RELEASE}`, 'quotemem', 'serve'];
   if (local.host && local.host !== '127.0.0.1' && local.host !== 'localhost') args.push('--host', local.host);
   if (local.port !== DEFAULT_PORT) args.push('--port', String(local.port));
   return args;
@@ -547,6 +742,8 @@ function startService(settings, local, { env, log, spawnFn, platform }) {
         // One lock serves every port: an instance for another address is not this tool's.
         const recorded = typeof current.record.url === 'string' ? endpointOf(current.record.url) : null;
         if (recorded && recorded !== endpointOf(settings.url)) {
+          // A tool that follows the service finds it there on its next lookup (serviceUrl).
+          if (followsService(settings) && followedLoopback(current.record.url)) return { state: 'starting', pid: current.record.pid, url: current.record.url };
           return { state: 'other-url', pid: current.record.pid, url: current.record.url, note: NOTES['other-url'] };
         }
         if (age > STARTUP_GRACE_MS) log?.warnOnce?.('autostart:slow', `the memory service started ${Math.round(age / 60_000)} minutes ago (pid ${current.record.pid}) still does not answer; see ${paths.log}`);
@@ -566,7 +763,10 @@ function startService(settings, local, { env, log, spawnFn, platform }) {
   }
   if (!handle) return { state: 'starting' };
 
-  const args = serveArgs(local);
+  // A service the tool followed (it is gone now) is started again on the
+  // default address, as replaceOlder does: an address QuoteMem chose is not kept.
+  const startUrl = settings.urlSource === 'recorded' || settings.urlSource === 'started' ? DEFAULT_URL : settings.url;
+  const args = serveArgs(startUrl === settings.url ? local : { ...local, host: '127.0.0.1', port: DEFAULT_PORT }, { env: runEnv, platform });
   let fd = null;
   let child = null;
   try {
@@ -592,12 +792,12 @@ function startService(settings, local, { env, log, spawnFn, platform }) {
     }
     writeFileAtomic(paths.lock, JSON.stringify({
       host: hostName(), boot: bootTime(), pid, nonce: handle.nonce,
-      startedAt: Date.now(), url: settings.url, release: SERVICE_RELEASE, log: paths.log,
+      startedAt: Date.now(), url: startUrl, release: SERVICE_RELEASE, log: paths.log,
       starter: process.pid, ...(child.via ? { via: child.via } : {}),
     }));
     child.unref?.();
     log?.debug?.(`started the memory service, pid ${pid ?? 'unknown'}`);
-    return { state: 'started', pid };
+    return { state: 'started', pid, url: startUrl };
   } catch (error) {
     // A started but unrecorded service could never be stopped: stop it now.
     if (child && Number.isInteger(child.pid)) abort(child.pid);
@@ -735,7 +935,9 @@ export function replaceOlder(settings, { env = process.env, log, spawnFn = spawn
   if (!/^(node|bun)(\.exe)?$/i.test(path.basename(process.execPath))) return { state: 'older' };
   try {
     writeFileAtomic(mark, JSON.stringify({ nonce: record.nonce, pid: record.pid, at: now }));
-    const child = spawnFn(process.execPath, [fileURLToPath(import.meta.url), '--replace', paths.lock, String(record.nonce), String(record.pid), settings.url], { env, cwd: paths.dir, label: 'quotemem replace', log, mark: path.join(paths.dir, DIRECT_START_FILE) });
+    // A URL QuoteMem chose (not QUOTEMEM_URL) restarts on the default address.
+    const restart = settings.urlSource && settings.urlSource !== 'env' ? DEFAULT_URL : settings.url;
+    const child = spawnFn(process.execPath, [fileURLToPath(import.meta.url), '--replace', paths.lock, String(record.nonce), String(record.pid), restart], { env, cwd: paths.dir, label: 'quotemem replace', log, mark: path.join(paths.dir, DIRECT_START_FILE) });
     child.on?.('error', () => {});
   } catch {
     return { state: 'older' };

@@ -2,6 +2,199 @@
 
 All notable changes to QuoteMem are listed here. Dates are UTC.
 
+## Unreleased
+
+## 0.4.0 - 2026-12-07
+
+### Added
+
+- **Memory console.** Open `http://127.0.0.1:28765/console/` to see which
+  tools use QuoteMem and browse each user's memories, quotes and history.
+  Sort memories in a table or view them as cards. Add, correct or forget
+  a memory, or erase a user. Sign in with a one-time code. The console
+  answers only on this computer. If the default user has no memories, it
+  opens on a user who has some. See [Console](docs/service.md#console).
+- **Open the console from the command line.** `quotemem open` opens the
+  console in an app window when Edge, Chrome, Chromium or Brave is
+  installed. Otherwise it uses the default browser. The npm command can
+  start the service when automatic start is enabled. The Python command
+  opens a running service.
+- **Desktop tray icon.** Open the console, open the data folder, stop the
+  service or hide the icon from the Windows taskbar, macOS menu bar or
+  Linux system tray. The icon is gray during startup and shows an amber
+  dot when it needs attention. On Windows, it follows display scaling.
+  Linux uses a StatusNotifierItem or an X11 tray icon and needs
+  `quotemem[tray]`. Set `QUOTEMEM_TRAY=off` to hide the icon or
+  `QUOTEMEM_LANG` to `en` or `zh` for its language.
+- **Memory sources.** Plugins, MCP servers and the `quotemem` commands
+  identify themselves with the `x-quotemem-client` header. The header
+  carries no content. The console, `POST /memory/list` and
+  `quotemem memories` give each memory a `source` field. When the source is
+  known, it gives the tool, version, time and action. Older memories have
+  no recorded source. An Add without a valid header shows an unknown tool.
+  Forgetting a memory or erasing its user removes its source record.
+  Run `quotemem memories` from the same release as the service. See
+  [Which tool saved a memory](docs/service.md#which-tool-saved-a-memory).
+- **Memory IDs in Add results.** Each item in an Add's `agent` result
+  includes `memory_ids` for the memories it writes or restates and
+  `target_memory_ids` for the memories it ends or contradicts. The console
+  links each result to its memory.
+- **Early search for saved messages.** Interactive Search usually shows
+  what the user said in a saved message in about a second, as a message
+  hit with `Status: not_reviewed`. Early hits are kept in RAM, and a
+  message saved more than 30 minutes earlier is not shown this way.
+  Pending forgets hold them back. After a forget, a message appears early
+  only if a check by the `deepseek-v4.1-flash` chat model, with reasoning
+  off, passes. The check uses at most a tenth of the daily chat call and
+  spend limits. After a restart, the service prepares saved messages again
+  for up to 512 users. Update the service and plugins together. Set
+  `QUOTEMEM_EARLY_SEARCH=0` to turn this off. See
+  [Run the memory service](docs/service.md).
+
+### Changed
+
+- **Default port 28765.** The service and clients default to
+  `http://127.0.0.1:28765`. Without `QUOTEMEM_URL`, clients still use a
+  running service on this computer that recorded port 8765, and the plugins
+  and the npm commands also use one on 8765 that older plugins started.
+  Saved turns and forgets that wait to be sent go to the running service. With
+  `QUOTEMEM_URL` set to the earlier local default on 8765, the plugins
+  start the service on 8765 when none runs. Use `--port` for the service
+  and `QUOTEMEM_URL` or `--url` where supported to choose another port.
+  Update plugins of 0.3.5 or older so they find the new default. A port
+  the service cannot bind stops it with `port_in_use`. `quotemem doctor`
+  explains the address in use.
+- **Windows checks the recorded service address.** Before using the
+  address in `service.json`, clients verify that the listener is the
+  service instance that recorded it.
+- **Dates use the sender's calendar.** An Add message can carry
+  `utc_offset_minutes`, or an ISO 8601 timestamp with an offset. Relative
+  dates and weekdays then use that offset, and Search shows the sender's
+  date. The plugins send the offset with timed messages when it is not
+  zero. Without an offset, dates use UTC.
+- **Similar spellings need confirmation.** In the `agent` Add mode, a name
+  close to a stored one triggers a name check: two model votes that read
+  the user's quoted words and nearby sentences. A Latin-letter name next to
+  Chinese, Japanese or Korean text counts as a word of its own. Each vote
+  gives the current name and classifies the similar spelling. An answer
+  counts only when both votes give it and both are certain. A rename needs
+  votes that give the new spelling as current, plus a correction in memory
+  review. A former name needs votes that give the stored name as current.
+  Nicknames and former names also need the matching annotation. Each pair
+  of votes covers up to 24 checks, with up to 64 checks and six votes for
+  each extraction unit. See
+  [Extraction](docs/architecture.md#extraction).
+- **Facts can keep the established name.** A fact can stay with the
+  person, without the checked spelling, when both votes read the spelling
+  as a mention, or both read it as a mistake, a record, a name they almost
+  had or someone else's name. The fact must state more than
+  the name and write one of their stored names. This applies when the
+  model does not give them the spelling as their name or a nickname. Two
+  certain votes that the spelling is none of theirs refuse a fact that
+  only gives them that name. A naming for someone else can still be
+  stored. This includes a fact that ties the other person to the one
+  checked through a possessive of one of their current names.
+- **Corrections preserve names.** When a fact that gives no name updates
+  a memory that only names someone, that memory stays and the fact is
+  stored beside it. A memory with names and other details changes only
+  when the fact is about everyone it names and writes all their names. A
+  rename can keep the previous name as a former name.
+- **Facts grouped by their written spelling.** In the `agent` Add mode,
+  facts that one extraction holds apart from the same stored people or
+  animals share an entry when their spelling matches. Each other spelling
+  gets its own entry. A fact that review cannot place on a person whose
+  name it writes another way is held apart too, also after a confirmed
+  rename. A forget of a linked person's name or of all their
+  memories takes these entries. A request that writes a spelling takes
+  the entry of that spelling. If such a forget leaves one readable,
+  confirmation reports `incomplete`.
+
+### Fixed
+
+- **Name forgets keep supported details.** A forget of a name reads "The
+  user's wife is Sofia." as naming her when the memory's own naming
+  annotation gives the word after "is" as a name. Her other memories are
+  then reworded to name her by the relationship ("The user's wife is a
+  pharmacist.") instead of being taken. A quote that gives the name to
+  someone else prevents that rewording. Some Chinese quotes can keep a
+  separate clause after the name is withheld. See
+  [Forgetting](docs/forgetting.md).
+- **Queued Adds finish without a resend.** If a forget starts before an
+  Add acknowledged with `202` is stored, the service still stores the Add
+  in session order, also while the forget runs. A repeated request returns
+  `202` while the Add is pending.
+- **An invalid identity answer gets another review.** If the second
+  answer still names someone in a way the question does not allow,
+  `agent` mode reads it as unsure when the fact can be stored on an entry
+  of its own. Other facts wait for a later review.
+
+### Privacy
+
+- **Confirmation checks what arrives during a forget.** In the `agent` Add
+  mode, a forget checks memories stored and messages saved after its
+  prepare. It removes what restates a forgotten fact before it reports
+  success, also for a forget inside an Add. If confirmation returns a
+  retryable error, send the same confirmation again. In the `lean-local`
+  and `full` Add modes, a memory the prepare did not read that states a
+  forgotten fact word for word makes confirmation `incomplete`.
+- **Overlapping forgets keep their own reference.** In the `agent` Add
+  mode, if another request's forget takes a target first, confirmation
+  checks what was stored meanwhile against the user's words of the fact,
+  which the prepare keeps encrypted, and their embedding. It then keeps a
+  tombstone of those words for later Adds. Without the words and their
+  embedding, or such a tombstone from an earlier attempt, confirmation
+  reports `incomplete` while something stored meanwhile is still readable.
+- **A bundled forget checks individual facts.** A later sentence or
+  memory that restates one fact of a bundled memory or request goes with
+  the forget. A statement that only contradicts the forgotten facts can
+  stay.
+- **Confirmation reports readable names.** After a name forget,
+  confirmation returns `incomplete` with `left_readable` when a current
+  memory still shows a name that a taken memory tied to someone of the
+  user's. A memory that ties the name to someone else does not count. A
+  kept memory appears as `unreadable` in `affected` only once Search and
+  the memory list hide it.
+- **Optional local secret storage.** Set `QUOTEMEM_KEEP_SECRETS=on` or use
+  `quotemem serve --keep-secrets on` to keep recognized passwords, keys,
+  tokens, ID numbers and card numbers. Search, recall and the console can
+  show them. QuoteMem replaces recognized values with placeholders before
+  it sends text to its chat and embedding providers, and puts them back on
+  this computer. Turning the setting off hides values already stored. Use
+  `quotemem rebuild --keep-secrets on` to keep values in a rebuilt store.
+  `quotemem doctor` reports the setting.
+  See [Secrets](docs/configuration.md#secrets).
+- **Forget a kept secret by value.** A prepare of the forget routes lists
+  the user's other memories that hold the same value. Confirmation forgets
+  those memories and hides the value in the user's other saved text.
+- **Withheld text is overwritten.** QuoteMem replaces withheld characters
+  in saved messages with filler of the same UTF-8 length and keeps spaces
+  and punctuation. It encrypts the original words, the earlier versions a
+  forget or privacy erase changes, and forgotten statements. It keys the
+  digests of recorded messages and forgotten facts. An older release
+  cannot open a store after this release writes an Add or forget to it.
+  Use `quotemem export` and `quotemem rebuild` to move a store.
+- **SQLite cleanup after a forget.** The store zeroes deleted SQLite
+  space. A forget ends with a write-ahead log checkpoint. If the store is
+  busy, the checkpoint runs again in the background and shows as pending
+  in `/agent/status`. A start empties a log that a crash left.
+- **Background cleanup of model and Search records.** QuoteMem deletes
+  the model replies, proposals, review records and embedding records of
+  finished Adds that showed forgotten words. It keeps their IDs, outcomes,
+  quote coordinates and keyed digests. A forget deletes the Search
+  records that returned what it forgets. Once a user has forgotten
+  something, the record of each Search they make keeps no words of its
+  query or answer choices.
+  `/agent/status` shows pending cleanup. A clean stop gives cleanup up to
+  four seconds, plus the transaction already in progress, then empties the
+  write-ahead log once cleanup has run. Remaining work resumes after the
+  next start. On its first start on an older store, QuoteMem applies the
+  same protections to earlier forgets and privacy erases.
+- **Compact an older store.** Run `quotemem doctor --compact` with the
+  service stopped to rewrite the database files with only their live
+  rows. The command checks for space first. If compaction stops early,
+  `quotemem doctor` names the leftover file and the next start of the
+  service removes it.
+
 ## 0.3.5 - 2026-12-01
 
 - **QuoteMem moved to github.com/QuoteMem/QuoteMem.** The old address

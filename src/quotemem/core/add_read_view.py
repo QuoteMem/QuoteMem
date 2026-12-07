@@ -119,7 +119,8 @@ class EvidenceRecord:
     Offsets are message coordinates: ``byte_start`` and ``byte_end`` locate the
     part inside its unsplit message, and withheld ranges and entity bindings
     use the same coordinates. An erased part keeps its placeholders: empty
-    text, zero offsets and a zero vector.
+    text, zero offsets and a zero vector. ``utc_offset_minutes`` is the
+    message's stated sender offset, if any (`quotemem.core.time_zone`).
     """
 
     object_id: str
@@ -149,6 +150,7 @@ class EvidenceRecord:
     embedding_space: str
     withheld_spans: tuple[WithheldSpanV1, ...]
     entity_bindings: tuple[EntityBindingV1, ...]
+    utc_offset_minutes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

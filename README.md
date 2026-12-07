@@ -1,5 +1,12 @@
 # QuoteMem
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/logo.svg" width="360" alt="QuoteMem">
+  </picture>
+</p>
+
 [![npm](https://img.shields.io/npm/v/quotemem)](https://www.npmjs.com/package/quotemem) [![PyPI](https://img.shields.io/pypi/v/quotemem)](https://pypi.org/project/quotemem/) [![CI](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml)
 
 QuoteMem is a long-term memory service for AI agents that keeps the exact words behind every memory.
@@ -149,7 +156,12 @@ data.
 Search ranks memories and stored message parts together, and a higher score
 ranks first. It returns each memory with its status and its quotes. It leaves
 out forgotten memories and withheld words, and drops the hits that a
-forget's record marks as about the forgotten fact. After the story:
+forget's record marks as about the forgotten fact. A message the service has
+saved is usually found within about a second, before its memories are made:
+what the user said comes back marked `Status: not_reviewed`. Once the user has
+forgotten something, a recent message is found only once it is read into memory
+and checked against what was forgotten, or sooner when a short chat check finds
+that it does not touch what was forgotten. After the story:
 
 | Question | What came back |
 |---|---|
@@ -182,7 +194,7 @@ data folder, with the service stopped.
 
 | Table or place | One row is, or it holds |
 |---|---|
-| `agent_memory_evidence` | a part of a stored message (at most 1,000 bytes): its text, session, time, vector and the byte ranges a forget withheld |
+| `agent_memory_evidence` | a part of a stored message (at most 1,000 bytes): its text, session, time, vector and the byte ranges a forget withheld, with their original bytes encrypted once the forget overwrote them |
 | `agent_memory_item` | a memory: its current version and status |
 | `agent_memory_revision` | one version of a memory: statement, quotes, time, keywords, vector and the decision that wrote it |
 | `agent_memory_link` | a relation between memories (supersedes, contradicts) or from a memory to an entity |
@@ -194,6 +206,8 @@ data folder, with the service stopped.
 | `agent_memory_control` | a setting or counter: the store binding, counters, per-user forget state |
 | `agent_memory_recall` | one Search answer: which memories and message parts it returned |
 | `hb-system.db` | the registry of HeavenBase, the included storage engine; no user data |
+| `console/sources.sqlite3`, beside `workspace/` | which tool saved each memory: ids, tools, versions, times and actions; no words |
+| `console/clients.json`, beside `workspace/` | the tools that used the service: ids, versions, counts, times |
 | RAM, not a file | a read copy of each user's memories and messages, for Search and the list |
 | an export, outside the store | the messages, and the forgotten statements encrypted |
 
@@ -254,7 +268,33 @@ from [bailian.console.aliyun.com](https://bailian.console.aliyun.com) (China reg
    `My cat`, and no name. For a later "What is my cat called?", Search drops
    a hit that names the forgotten name.
 
-`quotemem status` shows the service; `quotemem stop` stops it.
+`quotemem open` shows your memories. `quotemem status` shows the service;
+`quotemem stop` stops it.
+
+## See and manage your memories
+
+`quotemem open` opens the memory console, a page the memory service serves
+on your computer, in its own window. It shows:
+
+- which agents are connected, and which are using the memory right now;
+- every memory with its quotes, its history of versions and why it was kept;
+- what each agent did recently: adds, searches and forgets.
+
+<p align="center"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/console.png" width="900" alt="QuoteMem console overview"></p>
+
+You can also manage the memories by hand there: add something in your own
+words, correct a memory by saying the correction, and forget a memory, with
+the plan shown before you confirm.
+
+While the service runs on a desktop, a QuoteMem icon sits in the taskbar
+(the menu bar on macOS, the system tray on Linux, where a service you start
+yourself needs the `tray` extra: `uvx --from "quotemem[tray]" quotemem serve`;
+GNOME shows it with the AppIndicator extension, see
+[Tray icon](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#tray-icon)).
+Double-click it on Windows (click it on macOS and Linux) to open the console. Its menu opens the data folder, stops the
+service, or hides the icon; the service keeps running without it, and
+`quotemem open` shows it again. Nothing is installed to start at login: the
+service still starts the first time an agent needs it.
 
 ## Works with your tools, and they share one memory
 
@@ -275,7 +315,7 @@ defaults to your OS user name.
 | OpenClaw | `quotemem install openclaw` prints the `openclaw plugins install` command |
 | DSH | `dsh plugin --profile quotemem add quotemem` (needs [pnpm](https://pnpm.io) on `PATH`), then start `dsh --profile quotemem` |
 
-The service runs on `127.0.0.1:8765`. To use a port of your own, put
+The service runs on `127.0.0.1:28765`. To use a port of your own, put
 `QUOTEMEM_URL=http://127.0.0.1:<port>` in `~/.quotemem/env` and in the
 environment Claude Code, Codex and DSH start in. The service keeps the proxy settings of the tool
 or shell that starts it; if your proxy is only for downloads, add the model
@@ -288,12 +328,12 @@ The HTTP service takes a bearer token from its data folder:
 
 ```bash
 TOKEN_FILE=~/.local/share/quotemem/token
-curl -s http://127.0.0.1:8765/memory/add \
+curl -s http://127.0.0.1:28765/memory/add \
   -H "Authorization: Bearer $(cat "$TOKEN_FILE")" -H "Content-Type: application/json" \
   -d '{"user_id": "u1", "session_id": "s1",
        "messages": [{"role": "user", "content": "I moved to Lisbon last spring.",
                      "timestamp": "2026-11-25T10:00:00Z"}]}'
-curl -s http://127.0.0.1:8765/memory/search \
+curl -s http://127.0.0.1:28765/memory/search \
   -H "Authorization: Bearer $(cat "$TOKEN_FILE")" -H "Content-Type: application/json" \
   -d '{"user_id": "u1", "query": "Where do I live?"}'
 ```

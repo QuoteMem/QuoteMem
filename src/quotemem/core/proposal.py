@@ -59,6 +59,7 @@ from quotemem.core.statement import (
     token_contained,
 )
 from quotemem.core.technical_types import LocalId
+from quotemem.core.written_names import kept_as_written
 from quotemem.store.metadata import OpaqueIdSpec, RefSpec, StrictModel
 
 ACTIONABILITY: Final = 0.5
@@ -147,6 +148,11 @@ class ProposalV2(StrictModel):
     duplicates, and every position the concerns settlement raised. Quote spans
     are in their first appearance over the admitted groups in reply order, and
     the groups are canonical: sorted, unique and covering every span.
+
+    Only the primary anchor may be an unresolved referent, except a mention kept as written
+    (``written_names.kept_as_written``), which any anchor may be: an ``agent`` Add stores such a
+    one on an entity of its own, held apart from the stored one the extraction named
+    (``ingestion/extraction_admission``'s name checks).
     """
 
     schema_version: Literal[2]
@@ -203,8 +209,9 @@ class ProposalV2(StrictModel):
         cut = [(span.evidence_id, span.byte_start, span.byte_end) for span in self.cut]
         if cut != sorted(set(cut)):
             raise ValueError("The spans a proposal withholds are sorted and unique")
-        if any(choice.kind == "unresolved" for choice in self.anchors[1:]):
-            raise ValueError("Only the primary anchor may be unresolved")
+        if any(choice.kind == "unresolved" and not kept_as_written(choice)
+               for choice in self.anchors[1:]):
+            raise ValueError("Only the primary anchor may be unresolved, or one kept as written")
         self._check_naming()
         self._check_support()
         self._check_time()

@@ -22,6 +22,7 @@ references; an ``EntityRef`` is a local identity, because ``user`` has no row.
 from __future__ import annotations
 
 import hashlib
+import re
 import unicodedata
 from collections.abc import Mapping
 from types import MappingProxyType
@@ -237,12 +238,57 @@ class ForgetRemainderV1(StrictModel):
     embedding_space: Annotated[str, Field(min_length=1, max_length=256)]
 
 
+SEALED_ALPHABET: Final = "bcdfghjkmnpqrstv"
+"""The sixteen letters sealed bytes are written in, one for each value of four bits. None is a
+digit or a vowel, so their stored form holds no number and no word that has a vowel."""
+
+_Sealed = Annotated[str, StringConstraints(pattern=f"^[{SEALED_ALPHABET}]+$")]
+
+
+class SealedBytesV1(StrictModel):
+    """Bytes kept encrypted (AES-256-GCM) under a key derived from the store's key file.
+
+    Attributes:
+        key: The key the bytes are sealed under: ``tenant-v1``, derived from ``tenant.key``.
+        nonce: The 12-byte nonce, in `SEALED_ALPHABET`.
+        ciphertext: The encrypted bytes and their 16-byte tag, in `SEALED_ALPHABET`.
+    """
+
+    model_config = ConfigDict(frozen=True)
+    key: Literal["tenant-v1"]
+    nonce: Annotated[_Sealed, Field(min_length=24, max_length=24)]
+    ciphertext: Annotated[_Sealed, Field(min_length=32)]
+
+
+SEALED_STATEMENT_PREFIX: Final = "tenant-v1:"
+"""The start of a sealed statement: the key it is sealed under, then its 12-byte nonce and its
+encrypted bytes with their 16-byte tag, in `SEALED_ALPHABET`."""
+MAX_SEALED_STATEMENT_CHARS: Final = len(SEALED_STATEMENT_PREFIX) + 2 * (
+    12 + 4 * MAX_STATEMENT_CHARS + 16)
+"""The longest sealed statement: that of a statement of ``MAX_STATEMENT_CHARS`` characters of
+four UTF-8 bytes each."""
+_SEALED_STATEMENT: Final = re.compile(
+    f"{re.escape(SEALED_STATEMENT_PREFIX)}(?:[{SEALED_ALPHABET}]{{2}}){{29,}}")
+
+
+def is_sealed_statement(statement: str, digest: str) -> bool:
+    """Whether a stored statement is sealed: written in the sealed form, and not the statement
+    ``digest`` is the digest of (``statement_digest`` identifies the statement as said, which
+    only its seal holds)."""
+    return _SEALED_STATEMENT.fullmatch(statement) is not None and (
+        statement_digest(statement) != digest)
+
+
 class WithheldSpanV1(StrictModel):
     """One withheld byte range of an Evidence part.
 
     Offsets use the same message coordinates as `QuoteSpanV1`. A span
     intersecting a withheld range is unreadable (``p_span``). The part's last withheld
     range may carry its readable rest's vector (``remainder``, ``ForgetRemainderV1``).
+    Once a forget's final scan passes, the stored text keeps the withheld bytes only as
+    fill characters (``core.scrub``), and one range of the part, the last one when it was
+    written, carries the original bytes of every filled range, sealed (``sealed``,
+    ``store.withheld_bytes``).
     """
 
     model_config = ConfigDict(frozen=True)
@@ -252,6 +298,7 @@ class WithheldSpanV1(StrictModel):
     run_id: Annotated[ULID, RefSpec("run", ref_mode="historical_locator", fulfillment="none")]
     remainder: ForgetRemainderV1 | None = Field(
         default=None, exclude_if=lambda value: value is None)
+    sealed: SealedBytesV1 | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def check_range(self) -> Self:
@@ -358,12 +405,17 @@ class LocalKeyRefV1(StrictModel):
 
 
 class UnresolvedChoiceV1(StrictModel):
-    """A referent the sources do not establish; it is never guessed."""
+    """A referent the sources do not establish; it is never guessed.
+
+    ``as_written``: the mention writes a name and its fact is stored as written, on an entity
+    of its own minted under ``core/written_names.as_written_key``, which the facts of one
+    extraction unit held apart from the same stored ones share (``agent`` mode).
+    """
 
     model_config = ConfigDict(frozen=True)
     kind: Literal["unresolved"]
     mention: Annotated[str, Field(min_length=1, max_length=MAX_MENTION_CHARS)] | None
-    reason: Literal["ambiguous", "insufficient_context"]
+    reason: Literal["ambiguous", "insufficient_context", "as_written"]
     candidates: Annotated[
         list[EntityRef | LocalKeyRefV1], Field(max_length=MAX_REFERENT_CANDIDATES),
     ]

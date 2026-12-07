@@ -49,15 +49,49 @@ In the `agent` Add mode, a forget also works inside sentences and on names:
 - When the detail cannot be cut out cleanly, for example when it is a word
   inside the user's phrase ("我的橘猫" for the cat's colour), the whole quote
   is withheld, and a memory that rested only on it can no longer be recalled
-  (listed as `unreadable` in `affected`).
+  (listed as `unreadable` in `affected`). A confirmation lists a memory it
+  keeps as `unreadable` only when Search and the memory list no longer show
+  it.
 - A request to forget the name of the user's own person or pet, ending with
   the name phrase ("forget my brother's name", "forget my friend Alice's name",
   "忘掉我弟弟的名字", "忘掉我朋友小雪的名字") takes the memories that give that
   name, when they are about just one person or pet. Other memories about that
   person or pet that show the name are reworded to leave it out, or taken when
   they cannot be reworded; the prepare lists each in `affected` with its effect
-  (`reworded`, `unreadable` or `forgotten`). A request for a nickname ("my
-  cat's nickname", "小名") is handled like any other forget.
+  (`reworded`, `unreadable` or `forgotten`). A memory that says who the
+  person or pet is by the name alone ("The user's wife is Sofia.") ties the
+  name as one that names them does ("Sofia is the user's wife.") when its
+  own annotation gives that word as a name; a breed or a faith told the
+  same way ("The user's dog is Labrador.") is no name. A rewording names the
+  bearer by that tie ("The user's wife is a pharmacist.") only when no
+  readable quote of the memory ties the name to someone else ("My coworker
+  Max ..." for the user's cat Max); otherwise the memory is taken. A target
+  of the forget whose quote is in Chinese and does not show the name is
+  reworded only when the name is written in Chinese characters and the quote
+  is one clause that follows the name in the user's message, with nothing
+  but commas, colons or spaces between them, and opens with 他, 她, 它, 牠
+  or 祂 (not before 们 or 的, as in 他们 or 她的女儿), or with 是 before a
+  count or a measure word (一, 两, 几, a digit, 个, 位, 只 or 条):
+  "我的狗叫旺财，是一只柯基", "我弟弟叫李伟，他在北京上大学". The clause holds
+  nothing but Chinese characters and digits (a space or a mark inside it, as
+  in "他在北京上大学（小维）", makes the target taken), no 是 other than
+  before a count or a measure word ("他是我们家的小维" is taken), and none
+  before a measure word and 小, 阿 or 老 ("他是位小维迷" is taken), no
+  character of the name, no digit or numeral when the name holds a numeral
+  ("我弟弟叫李三，他在家排行第3" is taken), no word that names someone (叫,
+  称, 号, 喊, 唤, 姓, 呼, 谓, 字, 人送, 誉为, or 名 other than a count such as
+  一名) and no word of a list that gives a name in another form (such as 意思,
+  中文, 拼音 or 亦作). The clause and the name are read in simplified characters where
+  the forms are known: the traditional forms of the opening words (牠, 祂,
+  兩, 幾, 個, 隻, 條) and a list of pairs that GB 2312 holds both forms of
+  (such as 於 for 于, 叁 for 三, and a family name's newer form, 闫 for 阎 or
+  肖 for 萧). A character still outside the common simplified set GB 2312,
+  such as a traditional form of the name (張偉 for 张伟), makes the target
+  taken. Any other such target is taken ("我弟弟叫李伟，在北京上大学"), and
+  so is every one when the name is written in Latin letters
+  ("我的狗叫Biscuit，是一只柯基", "我老婆叫Sofia，很多人以为索菲亚是意大利人").
+  A request for a nickname ("my cat's nickname", "小名") is handled like any
+  other forget.
 - A request for a detail of the user's own pet, person or thing (its colour,
   its breed, its age, the place the user works) can reword a memory that
   shows the detail beside other facts to leave it out, and withhold the words
@@ -182,9 +216,51 @@ In the `agent` Add mode, a forget also works inside sentences and on names:
   the memories that rest on it. For a request for the old value, a Chinese
   clause telling what a value changed to loses only what it names of the
   forgotten value ahead of its verb, and keeps the new value.
+- What an `agent` Add stored apart from a person or animal on an entry of its
+  own is linked to them. Examples: "Bela got a new puppy." beside a friend
+  Bella; "Cristina moved to Lisbon." told of a friend Christina; "The user
+  took their cat Maxx to the groomer." told of the cat Max. **Extraction** and
+  **Review** in [architecture.md](architecture.md) describe when. The Add
+  records whom the fact was held apart from, and a forget reads that record,
+  never the memories' words. Every memory of the entry goes, whoever else it
+  is about, in three cases:
+  - the forget takes every memory about one of them, or takes their name;
+  - the request asks for everything about one of them in the form the
+    whole-person rule above reads;
+  - the request writes, in any case, the name the fact was stored under
+    ("Forget Jhon from your memory.", "forget jhon", "把Jhon忘掉"), even if
+    someone else now bears that name; this takes the entry of that spelling.
+
+  Such a forget that leaves one readable answers `incomplete`, never
+  `verified`. Any other request that writes the name of one of them, or a name
+  a letter or two off, shows the fact to the forget's model. The fact is
+  marked with the name it was stored under and whom it was kept apart from,
+  and the model decides as for any memory, so a request about one fact of
+  John ("Forget that John is a chef.") need not take a fact told of "Jhon
+  from work".
 - A request whose words the model matches to no memory, and that none of the
   rules above covers ("forget Dr. Lee" with no memory of a Dr. Lee), answers
   `nothing_matched`, and nothing is forgotten.
+- In the `agent` Add mode, the confirm then checks the memories stored and
+  the messages saved after its prepare read the memories, as every later
+  message is checked against a forget: a memory or a sentence that states a
+  fact the confirm forgot goes too. When another forget took a target first,
+  the check reads that forget's tombstone and the user's words of the fact,
+  which the prepare keeps encrypted with their embedding for the confirm; a
+  memory or a sentence that states one of several facts the words give is
+  checked against them too. When only other requests' forgets took a
+  target, the confirm then writes a tombstone of the user's words, unless one
+  already states them, so every later Add is checked against the fact as
+  after the confirm's own forget. A message saved while the plan waits for
+  confirmation is received before the forget, so the exception for the
+  user's own statement after the forget does not cover it.
+  The confirm answers only once that check is done; when the model cannot
+  answer, it answers `provider_unavailable`, and the same confirmation sent
+  again checks again. A forget request inside a chat checks what is stored
+  while it runs in the same way, and a forget by memory id checks what is
+  stored and saved after its prepare read the memories before it returns its
+  receipt; when the model cannot answer, it answers the retryable
+  `service_unhealthy`, and the same confirmation sent again checks again.
 - The confirm then checks what it left. It answers `incomplete`, with a last
   outcome `left_readable` that names no memory, when one of these checks
   finds something:
@@ -194,6 +270,19 @@ In the `agent` Add mode, a forget also works inside sentences and on names:
     or with an older memory it removed or hid that shares one: a name,
     place, number or code one of them states as its own value, or, for a
     past memory, the place both give as where someone lives;
+  - in the `lean-local` and `full` Add modes, a current memory its prepare
+    did not read states a fact it forgot word for word (one stored while the
+    plan waited);
+  - in the `agent` Add mode, the request's targets were already forgotten by
+    an earlier attempt that forgot again a fact an earlier forget had taken,
+    and a memory or sentence stored while the plan waited states, in words or
+    by its embedding (a cosine of 0.6 or more), a fact an earlier forget
+    took; the next plan of the request reads it;
+  - in the `agent` Add mode, only other requests' forgets took a target
+    first, the confirm cannot read the user's words with their embedding nor
+    a tombstone of them that an earlier attempt kept, and a memory or a
+    sentence stored while the plan waited is still readable after the check;
+    the next plan of the request reads it;
   - a memory its prepare listed as forgotten or unreadable is still read
     with such a name, value, number or code;
   - a current memory, a readable part of its quotes, or a readable saved
@@ -204,6 +293,13 @@ In the `agent` Add mode, a forget also works inside sentences and on names:
   - the value a rewording left out is still shown by a current memory, or by
     a readable part of a message the plan withholds from or the reworded
     memory quotes;
+  - after a request to forget a name, a current memory, or a readable part
+    of its quotes, still shows a name that a memory the forget took tied to
+    someone of the user's ("Sofia" of "Sofia is the user's wife."). A
+    memory that ties that name to someone else ("The user's coworker Sofia
+    runs the lab.") does not count, and a name the forget took with the
+    person or pet that bore it is read as the name rules read it, so a
+    memory about another person or pet with that name stays readable;
   - any version of a memory that History shows (the memories the list hides
     behind a forget's names too), or a sentence of any saved message that
     Search delivers (the words of a forget request, which Search withholds,
@@ -354,3 +450,130 @@ A model decides which memories a request matches. The prepare returns
 `confirmation_required` or `nothing_matched`, the matched memories in
 `candidates`, and the other memories the forget changes in `affected`, so a
 client can show the list before it confirms.
+
+**Kept secrets.** In a data directory that keeps secrets
+(`QUOTEMEM_KEEP_SECRETS`, [Secrets](configuration.md#secrets)), a forget
+through the forget routes (`/memory/forget/prepare`, then
+`/memory/forget/confirm`) of a memory that holds a recognized secret value
+also forgets every other current memory of the same user that holds that
+value, and hides the value everywhere else in what the user said, under a
+tombstone of the forgotten memory's statement. A value is matched by its own
+characters, without its label; a short one (under eight characters, only
+digits, or a plain word) only where a label of the same kind (a password, a
+key or token, a code) gives it. The prepare lists those other memories in
+`secrets.also_forgotten`, each marked `via: value`. The forget's answers
+never show a whole value: a prepare shows its kind (and, for a value of 16 or
+more characters, its last four characters), and the confirmation counts what
+else went in `secrets`. A forget the in-chat rules read inside an Add forgets
+the memories it matches and leaves the value elsewhere as it is.
+Words said before the forget and saved after it, with their time, are stored
+with the value hidden; a message saved without a time is stored as sent.
+A plugin that sent its salt masks the value in its own session and unsent
+queue files. Host agents' transcripts and model contexts that already
+received the value, and exports written before the forget, keep it.
+
+**What stays in the store's files.** Every connection of the store
+overwrites what it deletes with zeros (SQLite `secure_delete`): the free
+space in a page and every page it frees. A forget ends with a checkpoint
+that copies the write-ahead log into `memory.db` and empties the log
+(`memory.db-wal`). While a Search or an Add still holds the store, the
+checkpoint waits for it at most 50 ms and then runs again in the background
+until it finishes; until then `/agent/status` shows `store.log_checkpoint`
+as pending. A start empties a log that a crash left, and SQLite removes the
+log when the service stops.
+
+A forget overwrites the words it withholds in the user's saved message: each
+letter, digit and other character becomes a fixed filler character of the
+same UTF-8 length, and spaces and punctuation stay, so the message keeps its
+length and its word and sentence breaks. An Add that withholds a restated
+forgotten fact does the same in its own commit. The forget encrypts each
+earlier version of a memory it rewords or changes, and its tombstone keeps
+the forgotten statement encrypted; a privacy erase encrypts the earlier
+versions of each memory it changes the same way. The original words, those
+versions and the statement are kept encrypted (AES-256-GCM) with a key
+derived from the data folder's `tenant.key`, because later forgets, the
+checks of later Adds, a memory's history and `quotemem export` read them;
+anyone who has both `memory.db` and `tenant.key` can read them. In the
+`agent` Add mode, a prepared plan keeps the user's words of the fact
+encrypted the same way, and their embedding as numbers, until its confirm; a
+plan that expires unconfirmed keeps them until the next forget. A forget
+overwrites only the messages it withholds words in. The first start of this
+version on a store an earlier version wrote does the same, before it answers,
+for every forget and privacy erase that store holds: it overwrites the words
+those forgets withheld and encrypts the earlier versions and the tombstones'
+statements.
+
+After a forget, and after an Add that withheld a restated forgotten fact,
+QuoteMem deletes in the background the recorded model replies, proposals,
+review records and embedding records of finished Adds that showed the
+forgotten words, and keeps only their ids, outcome codes and the coordinates
+of their quotes. This happens shortly after the forget, not at once:
+`/agent/status` counts the users whose records wait in `store.records_scrub`.
+A clean stop works on them before the store closes: once the last Add has
+ended, it spends at most 4 seconds on them, besides the deletion under way
+then, and once a deletion has run it empties the write-ahead log as a forget
+does. What is left, or what a crash left, goes on after the next start.
+After its first start on a store an earlier version wrote, it does the same
+for that store's forgets. A kept memory whose review showed the forgotten
+words then shows no review verdict in its explanation.
+
+QuoteMem keeps a record of each Search: its query, its options, the query's
+vector and the ids it returned. A forget deletes the record of each Search
+that returned what it forgets. Once a user has forgotten something, and
+while a forget of theirs waits or runs, the record of each Search they make
+keeps no words of its query or of its answer choices, so the words of a
+later query that names what they forgot are not kept.
+
+When a user who forgot something saves a message while an earlier batch of
+theirs is still being read into memory, the service sends their forgotten
+statements, at most 16, to the configured chat model with that batch: up to
+three short calls for each user message and one for the batch's unusual words.
+This is how the batch is checked before it is shown in Search (`/memory/add`
+in [the service](service.md)). Without such a wait nothing is sent this way.
+The answers hold message, word and statement numbers and true or false values
+only, and nothing of the check is stored or logged; `early-fuse.json` in the
+data folder holds only the ids of users whose early messages are not shown for
+a day, and when that ends.
+
+Of the rows a forget leaves in `memory.db`, one still holds its words in
+plain text, and no read returns it to a client: the recorded proposal, with
+its embedding record, of a fact an Add extracted that still waits for review,
+which its review reads. Once a later Add settles that fact, they are deleted
+in the background too.
+
+Vectors stay as numbers: the tombstone's vector of the forgotten statement,
+which later Adds are checked against, the vector of each saved message, the
+vector of each Search query, and the vector of each encrypted earlier
+version. The tombstone stores the digest
+of the forgotten statement keyed with the store's key, and so do the outcome
+row of an Add that says a forgotten fact again and the outcome row of each
+fact whose records were deleted; an Add records the digest of each message it
+read keyed the same way. Without `tenant.key` none of them can confirm a
+guess. Other digests stay: the SHA-256 digest of each message as received, in
+the records of the Adds an earlier version made, and the digest of a
+forgotten statement that the outcome row of a fact still waiting for review
+keeps. A digest does not hold the words, but it can confirm a guessed value,
+such as a short number.
+
+A store this version writes keeps nothing of a deleted row in its files. A
+store an earlier version wrote may still keep deleted words in the pages it
+freed; `quotemem doctor` says so while the service runs, until the store is
+compacted after this version's first start. `quotemem doctor --compact`, run
+while the service is stopped, rewrites `memory.db` and `hb-system.db` with
+only their live rows (SQLite `VACUUM INTO`) into new files private to the
+user, and puts each new file in place of the old one in one rename, after it
+checks that the data folder and the temporary folder have room. It never
+runs by itself, and a stop at any step leaves a store that opens. A stop
+before a rename can leave the new file beside the store, a copy of its live
+rows that no later forget reaches: the service removes it when it next
+starts, before it opens the store, and `quotemem doctor` names it until then.
+
+The record of which tool saved each memory, `console/sources.sqlite3` in the
+data folder, holds ids, tools, versions, times and actions, never a memory's
+words, and drops the row of a memory a forget took
+([Which tool saved a memory](service.md#which-tool-saved-a-memory)).
+
+`quotemem delete-user` erases all of them for its user. A backup, a copy or a
+file-system snapshot of the data folder made before the forget keeps what it
+held, and a disk can keep old blocks of a file after they are overwritten:
+keep the data folder on an encrypted disk when that matters.

@@ -73,6 +73,7 @@ from quotemem.core.judge_output import JudgeV8
 from quotemem.core.judge_records import CONFIRMATION_VOTES
 from quotemem.core.neighbor_snapshot import NeighborSnapshotV1
 from quotemem.core.review_rounds import RoundNo
+from quotemem.core.written_names import spelled_apart, store_as_written
 from quotemem.ingestion.judge_batch import (
     BATCHED_OUTPUT_TOKENS,
     Followup,
@@ -93,7 +94,12 @@ from quotemem.ingestion.judge_input import (
     PackingRuleV1,
     pack_requests,
 )
-from quotemem.ingestion.nomination import ContentBinder, NominationV1
+from quotemem.ingestion.nomination import (
+    ContentBinder,
+    NominationV1,
+    is_as_written,
+    renamed_or_unnamed,
+)
 from quotemem.providers.contracts import StructuredInferenceProvider
 
 
@@ -131,6 +137,32 @@ class ReviewMemberV1:
     def repeats_unavailable(self) -> bool:
         """Whether an exhausted read timeout settles ``review_unavailable_repeated``."""
         return self.snapshot.reentry_reason_code == "review_unavailable"
+
+
+def may_be_written(member: ReviewMemberV1) -> bool:
+    """Whether an ``agent`` Add may store a member's fact as written when the judge is unsure
+    whom a slot means (``review_round``'s ``written``), under
+    ``written_names.store_as_written``: a member of the owner's own Add (not re-entered) with a
+    referent kept as written, or whose primary slot nominates a stored entity it gives no name,
+    or a name both votes of the name check certified as a rename (`renamed_or_unnamed`), while
+    its statement or quotes write another spelling of that entity's name
+    (``written_names.spelled_apart``). Only such a member's last reply is read with its entity
+    slips unsure (``judge_batch.prepare_member_outputs``'s ``fallback``)."""
+    if not store_as_written() or member.snapshot.reentry_reason_code is not None:
+        return False
+    nominated = member.nomination.member
+    if any(is_as_written(found.slot, found.entity) for found in member.nomination.slots):
+        return True
+    primary = next((found for found in member.nomination.slots if found.slot.slot == 0), None)
+    if primary is None or primary.entity is None:
+        return False
+    slot, entity = primary.slot, primary.entity
+    if (slot.binding != "nominated" or slot.mint_key is not None
+            or entity.participant_key is not None or entity.entity_type == "user"
+            or not renamed_or_unnamed(nominated.naming, entity)):
+        return False
+    said = (member.input.member.statement, *(quote.text for quote in member.input.member.quotes))
+    return bool(spelled_apart(said, (row.name for row in entity.names)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,14 +318,17 @@ class JudgeStage:
     def __init__(self, records: JudgeRecords, provider: StructuredInferenceProvider, *,
                  binding: InferenceBindingV1, bind: ContentBinder, owner_run_id: str,
                  packing: PackingRuleV1 = FULL_PACKING,
-                 output_bound: OutputBound = BATCHED_OUTPUT_TOKENS) -> None:
+                 output_bound: OutputBound = BATCHED_OUTPUT_TOKENS,
+                 written: bool = False) -> None:
         """Bind the owner's records, provider, frozen judge binding and keyed binder.
 
         ``packing`` is the full mode's rule, or the batched packing's
         (``judge_input.BATCHED_PACKING``): one Add's members in as few requests as the
         bounds allow, their unaccepted members and confirmation votes kept together.
         ``output_bound`` bounds the batched packing's replies (``judge_batch``'s
-        ``AGENT_OUTPUT_TOKENS`` for an ``agent`` release).
+        ``AGENT_OUTPUT_TOKENS`` for an ``agent`` release). ``written``: the owner is an
+        ``agent`` release, whose members `may_be_written` keep a last reply with entity
+        slips as unsure.
         """
         if binding.purpose != "judge" or binding.concurrency is None:
             raise QuoteMemError("binding_mismatch",
@@ -302,6 +337,7 @@ class JudgeStage:
         self._bind, self._owner, self._packing = bind, owner_run_id, packing
         self._batched = packing != FULL_PACKING
         self._output_bound = output_bound
+        self._written = written
         self._ballots: dict[int, JudgeRecords] = {}
         self._ballots_lock = threading.Lock()
         self.requests: tuple[tuple[PositionKey, ...], ...] = ()
@@ -374,7 +410,9 @@ class JudgeStage:
         execute_round(packing.requests, self._provider, self._records, binding=self._binding,
                       bind=self._bind, owner=self._owner,
                       after=None if ahead is None else ahead.release, halving=self._batched,
-                      output_bound=self._output_bound)
+                      output_bound=self._output_bound, fallback=frozenset(
+                          member.position_key for member in pending
+                          if self._written and may_be_written(member)))
         for plan in packing.requests:
             for item in plan.members:
                 member = by_position[item.position_key]

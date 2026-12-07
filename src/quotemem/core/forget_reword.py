@@ -27,6 +27,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
+from quotemem.core.forget_match import told_tie
 from quotemem.core.statement import canonical_statement, own_token, token_contained, token_seq
 
 MAX_REWORDINGS: Final = 16
@@ -292,6 +293,11 @@ def tie_descriptions(statements: Sequence[str]) -> dict[str, str]:
                 found.setdefault(match["name"].strip(), set()).add(description)
             break
         else:
+            # "The user's wife is Sofia." says who the wife is by her name alone.
+            told = told_tie(statement)
+            if told is not None:
+                found.setdefault(told[1], set()).add(told[0])
+                continue
             match = _APPOSITION.match(text)
             # No kin word is a name: "The user's paternal grandmother is also called 兰兰奶奶."
             if (match is not None and match["description"] not in _NOT_TIES
@@ -858,22 +864,24 @@ def existence_of(statement: str) -> str | None:
     """What a statement tying a name to a person, animal or plant of the user's says besides
     the name ("The user has a cat." of "The user's cat is named Bob.", "The user's daughter
     has a piano teacher." of "陈雅琴 is the user's daughter's piano teacher."): the existence a
-    forget of the name keeps when no other memory says it; None for any other statement, or a
-    tie naming no one the user has (`_KIN`, `_HAD`)."""
-    for pattern in _EXISTENCE:
-        match = pattern.fullmatch(statement.strip())
-        if match is None:
-            continue
-        description = re.sub(r"[’]", "'", match["description"])
-        head = description.split()[-1]
-        if not (_kin_word(head) or head in _HAD) or description in _NOT_TIES:
-            return None
-        owner, _, had = description.rpartition("'s ")
-        article = _article(had)
-        if owner:
-            return f"The user's {owner} has {article} {had}."
-        return f"The user has {article} {had}."
-    return None
+    forget of the name keeps when no other memory says it, "The user has a wife." of "The
+    user's wife is Sofia." too (`told_tie`); None for any other statement, or a tie naming no
+    one the user has (`_KIN`, `_HAD`)."""
+    matches = (pattern.fullmatch(statement.strip()) for pattern in _EXISTENCE)
+    match = next((match for match in matches if match is not None), None)
+    told = told_tie(statement) if match is None else None
+    if match is None and told is None:
+        return None
+    description = re.sub(r"[’]", "'", match["description"] if match is not None
+                         else told[0] if told is not None else "")
+    head = description.split()[-1]
+    if not (_kin_word(head) or head in _HAD) or description in _NOT_TIES:
+        return None
+    owner, _, had = description.rpartition("'s ")
+    article = _article(had)
+    if owner:
+        return f"The user's {owner} has {article} {had}."
+    return f"The user has {article} {had}."
 
 
 def _parenthesis_of(statement: str, value: str, form: str) -> bool:
@@ -1216,7 +1224,8 @@ def reworded_statement(statement: str, *, names: Mapping[str, str],
         bearer in it ("the user's wife"), or None when it names none; None when no safe
         rewording exists or two descriptions would stand for names.
     """
-    if any(pattern.fullmatch(statement.strip()) for pattern in _TIES):
+    if any(pattern.fullmatch(statement.strip()) for pattern in _TIES) or (
+            told_tie(statement) is not None):
         return None
     text = statement
     ties: set[str] = set()

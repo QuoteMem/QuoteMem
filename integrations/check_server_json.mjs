@@ -50,7 +50,9 @@ export function checkServerJson(server, pkg, source) {
       ok(typeof name === 'string' && new RegExp(`\\benv\\.${name}\\b`).test(source), `server.json names ${name}, which the MCP server does not read`);
       ok(variable?.isRequired !== true, `server.json marks ${name} as required; the server needs no variable`);
       if (variable?.default !== undefined) {
-        ok(source.includes(`env.${name} || '${variable.default}'`), `server.json default of ${name} (${variable.default}) differs from the MCP server's`);
+        // QUOTEMEM_URL's default is the server's DEFAULT_URL (it first looks for the service on this computer).
+        const named = name === 'QUOTEMEM_URL' && source.includes(`const DEFAULT_URL = '${variable.default}';`);
+        ok(named || source.includes(`env.${name} || '${variable.default}'`), `server.json default of ${name} (${variable.default}) differs from the MCP server's`);
       }
     }
   }

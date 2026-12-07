@@ -24,6 +24,8 @@ from quotemem.store.metadata import RefSpec, StrictModel
 ScopeKind = Literal["user", "project", "agent", "organization"]
 TimeGranularity = Literal["HOUR", "DAY", "MONTH", "YEAR", "unanchored"]
 HistoricalTimestamp = Annotated[int, Field(ge=-(2**63), le=2**63 - 1)]
+UtcOffsetMinutes = Annotated[int, Field(ge=-1080, le=1080)]
+"""A sender's clock minus UTC, in minutes: 480 eight hours east, -300 five hours west."""
 SystemTimestamp = Annotated[int, Field(ge=0, le=253402300799000)]
 ShortText = Annotated[str, Field(max_length=1024)]
 LongText = Annotated[str, Field(max_length=65535)]
@@ -75,16 +77,30 @@ TimeExpressionV1 = Annotated[
 
 
 class AnchorV1(StrictModel):
-    """Describe time anchoring without duplicating the source-span Evidence authority."""
+    """Describe time anchoring without duplicating the source-span Evidence authority.
+
+    ``utc_offset_minutes`` is the sender's UTC offset an anchored window was read
+    in, when the message stated a nonzero one; without it the window was read in
+    UTC. A DAY, MONTH or YEAR window stands for the sender's dates in that offset
+    (`quotemem.core.time_zone.window_instant`); an HOUR window is an instant.
+    """
 
     kind: Literal["source_observed_at", "absolute_source_text", "unanchored", "not_applicable"]
     source_time: HistoricalTimestamp | None = None
+    utc_offset_minutes: UtcOffsetMinutes | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def check_source_time(self) -> Self:
-        """Only an observed-source-time anchor carries its frozen timestamp."""
+        """Keep a timestamp on observed anchors only, an offset on anchored windows only."""
         if (self.kind == "source_observed_at") != (self.source_time is not None):
             raise ValueError("source_time is required only for source_observed_at")
+        if self.utc_offset_minutes is not None and (
+            self.kind not in {"source_observed_at", "absolute_source_text"}
+            or self.utc_offset_minutes == 0
+        ):
+            raise ValueError("A nonzero utc_offset_minutes belongs to an anchored window")
         return self
 
 

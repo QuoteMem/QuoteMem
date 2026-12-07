@@ -34,6 +34,10 @@ the stored rows instead (`erase_dependents`):
   (`credential_records`): a model reply can state a credential its source
   spelled in a form the detector does not read.
 
+Once its batches are applied, the erase stores sealed every earlier version of each memory it
+compensated (`seal_earlier_versions`, ``store.sealed_rows``): History still reads those
+versions, opened.
+
 Privacy erase writes no tombstone and no withheld span: the
 business rows written here are memories, revisions, links, entity names, entities
 and pending-candidate expiries; artifact witnesses retain no erased payload.
@@ -68,17 +72,19 @@ from quotemem.store.indexed import (
     LinkTargetRows,
     MemoryTableRows,
     RevisionRows,
+    RunRevisionRows,
     ScopedRunRows,
     TombstoneRows,
 )
 from quotemem.store.memory_commit import readability
+from quotemem.store.withheld_bytes import original_row, original_rows
 
 if TYPE_CHECKING:
     from quotemem.core.entities import RevisionReason
     from quotemem.core.extraction_context import ExtractContextV2
     from quotemem.core.judge_records import JudgeCallManifestV1, JudgeResultIndexV8
     from quotemem.core.neighbor_snapshot import NeighborSnapshotV1
-    from quotemem.store.writer import RowDelete, RowWrite, Writer
+    from quotemem.store.writer import RowDelete, RowWrite, Writer, WriteTicket
 
 Row = dict[str, Any]
 RecordGroup = tuple[tuple[str, Row], ...]
@@ -164,6 +170,48 @@ def source_participant_keys(scope_id: str, row: Mapping[str, Any]) -> frozenset[
         label_speaker_key(scope_id, match.name)
         for match in scan_labels(text, row.get("speaker_entity"), row.get("role"))
     )
+
+
+def unsealed_earlier_versions(
+    writer: Writer, run_id: str, reworded: Iterable[str] = (),
+) -> list[str]:
+    """The earlier versions a Run changed that storage still keeps unsealed, in id order.
+
+    These are every version older than a version ``run_id`` wrote, and every version but the
+    head of each memory in ``reworded``. A forget and a privacy erase store them sealed
+    (``store.sealed_rows``) before they end. The set holds more than the versions that state
+    what was taken (a version older than a rewording may state none of it): a seal changes no
+    logical row, and a narrower test is the judgement that misses a paraphrase. Seal status
+    is read from storage, so a step that finds none left proves every one sealed.
+    """
+    bounds: dict[str, int | None] = {}
+    for row in _pages(writer, RunRevisionRows(origin_run_id=run_id)):
+        bound = bounds.get(row["memory_id"], 0)
+        if bound is not None:
+            bounds[row["memory_id"]] = max(bound, row["version"])
+    for memory_id in reworded:
+        bounds[memory_id] = None
+    selected: list[str] = []
+    for memory_id, bound in sorted(bounds.items()):
+        item = writer.get_row("item", memory_id)
+        if item is None:
+            continue
+        selected.extend(
+            row["object_id"] for row in _pages(writer, RevisionRows(memory_id=memory_id))
+            if row["object_id"] != item["current_revision_id"]
+            and (bound is None or row["version"] < bound))
+    return writer.unsealed("revision", sorted(selected))
+
+
+def seal_earlier_versions(writer: Writer, ticket: WriteTicket, *, batch: int) -> int:
+    """Store sealed every earlier version a privacy erase's Run changed
+    (`unsealed_earlier_versions`), ``batch`` versions a transaction; a version already
+    sealed is skipped, so a resumed erase redoes nothing. Returns how many it sealed."""
+    total = 0
+    while versions := unsealed_earlier_versions(writer, cast(str, ticket.run_id)):
+        total += writer.commit_reseals(
+            ticket, [("revision", revision) for revision in versions[:batch]])
+    return total
 
 
 def _pages(writer: Writer, query: IndexedQuery) -> Iterator[Row]:
@@ -301,9 +349,11 @@ def compensate_erased(
     complete group or an earlier eligible version, else gets its content-free
     head; then the entities the compensated heads anchored, and the
     participants whose source this transaction erases, are erased when left
-    unanchored. A memory's rows never split: the memories are taken in order while
-    the written rows, deletes and possible entity erasures stay within
-    ``room``; with ``first`` the first memory is taken whatever its size.
+    unanchored; an erased part's speaker labels are read with the bytes a forget
+    filled put back (``store.withheld_bytes``). A memory's rows never split: the
+    memories are taken in order while the written rows, deletes and possible
+    entity erasures stay within ``room``; with ``first`` the first memory is taken
+    whatever its size.
 
     Args:
         writer: The single Writer, inside the transaction's write scope.
@@ -330,7 +380,7 @@ def compensate_erased(
     erased: set[str] = set()
     lost_keys: set[str] = set()
     for row in evidence:
-        before = writer.get_row("evidence", row["object_id"])
+        before = original_row(writer, writer.get_row("evidence", row["object_id"]))
         if row["state"] == "erased" and (before is None or before["state"] != "erased"):
             erased.add(row["object_id"])
             if before is not None:
@@ -1042,7 +1092,8 @@ def participant_has_source(txn: TxnRows) -> Any:
     """Whether a participant keeps a non-erased source in the scope.
 
     Privacy erase and forget pass it to `erase_unanchored_entities`. Forget never
-    erases Evidence, so a participant it leaves unanchored keeps its source.
+    erases Evidence, so a participant it leaves unanchored keeps its source. Speaker
+    labels are read with the bytes a forget filled put back (``store.withheld_bytes``).
     """
     keys: set[str] | None = None
 
@@ -1050,10 +1101,9 @@ def participant_has_source(txn: TxnRows) -> Any:
         nonlocal keys
         if keys is None:
             keys = set()
-            stored: Iterable[Row] = txn.pages(
-                EvidenceRows(scope_kind=txn.scope_kind, scope_id=txn.scope_id)
-            )
-            for row in txn.merged("evidence", stored, lambda row: row["state"] != "erased"):
+            for row in original_rows(txn.writer, txn.merged("evidence", txn.pages(
+                    EvidenceRows(scope_kind=txn.scope_kind, scope_id=txn.scope_id),
+            ), lambda row: row["state"] != "erased")):
                 keys |= source_participant_keys(txn.scope_id, row)
         return entity["participant_key"] in keys
 

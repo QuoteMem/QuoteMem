@@ -53,6 +53,7 @@ from quotemem.ingestion.reentry import ReentryTouchV1
 from quotemem.store.entity_ops import TxnRows, restore_support
 from quotemem.store.indexed import CandidateRows
 from quotemem.store.request_completion import require_owner_budget
+from quotemem.store.withheld_bytes import filled_row, place_seal, sealed_of
 
 if TYPE_CHECKING:
     from quotemem.store.writer import CommittedRows, ExpectedHead, Writer, WriteTicket
@@ -168,7 +169,8 @@ def candidate_row(
     """Write one position's candidate row with its final disposition.
 
     A re-entered position updates its stored pending row; any other position
-    gets a new row. The status follows the code: ``evidence_invalidated``
+    gets a new row. A new ``denied_by_forget`` row stores its statement digest keyed
+    (``WithheldSeal.forgotten_key``). The status follows the code: ``evidence_invalidated``
     expires a pending row and rejects any other. ``hold_evidence`` holds only
     while pending. A re-entry touch writes its count and wake key, and
     its input digest only after a review.
@@ -200,7 +202,10 @@ def candidate_row(
         "object_id": new_id or new_ulid(), "scope_kind": txn.scope_kind, "scope_id": txn.scope_id,
         "owner_run_id": owner_run_id, "unit_no": unit_no, "position": number,
         "extraction_ref": position.extraction_ref, "proposal_ref": position.proposal_ref,
-        "statement_digest": position.statement_digest,
+        # A restated forgotten fact's digest is stored keyed with the store's key: the
+        # digest of a short statement could confirm a guessed value.
+        "statement_digest": txn.writer.withheld_seal().forgotten_key(position.statement_digest)
+        if code == "denied_by_forget" else position.statement_digest,
         "evidence_ids": sorted(set(position.evidence_ids)),
         "last_input_digest": None, "last_wake_digest": None, "reentry_count": 0,
         "created_commit_seq": txn.commit_seq, "created_at": txn.now,
@@ -311,7 +316,10 @@ def withhold_spans(
     """Withhold located spans in their Evidence rows.
 
     Ranges are appended while the Evidence is active, sorted, and kept within
-    256 entries; withholding never changes the text, hash or vector.
+    256 entries; withholding never changes the vector. A forget fills the bytes it
+    withholds once its final scan passes (``ForgetOwner._scrub``); a rejected
+    restatement fills and seals them here (``store.withheld_bytes.filled_row``), in
+    the Add's own commit.
 
     Args:
         txn: The transaction.
@@ -336,15 +344,18 @@ def withhold_spans(
         # A part's remainder (``ForgetRemainderV1``) encodes the bytes readable before this
         # withholding: it leaves in the same transaction, so no stored vector of the part
         # still encodes a byte withheld now.
-        current = [{key: value for key, value in span.items() if key != "remainder"}
-                   for span in row["withheld_spans"]]
+        current = [{key: value for key, value in span.items()
+                    if key not in {"remainder", "sealed"}} for span in row["withheld_spans"]]
         held = {(span["byte_start"], span["byte_end"], span["reason"]) for span in current}
         added = [{"byte_start": start, "byte_end": end, "reason": reason, "run_id": run_id}
                  for start, end in sorted(ranges) if (start, end, reason) not in held]
         if added:
-            txn.put("evidence", {**row, "withheld_spans": _bounded(
+            written = {**row, "withheld_spans": place_seal(_bounded(
                 current + added, (row["byte_start"], row["byte_end"]),
-            )})
+            ), sealed_of(row))}
+            if reason == "restated_forgotten":
+                written = filled_row(txn.writer.withheld_seal(), written) or written
+            txn.put("evidence", written)
             changed.add(evidence_id)
     return changed
 

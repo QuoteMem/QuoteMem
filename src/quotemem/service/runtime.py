@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import threading
 import time
@@ -72,7 +73,7 @@ from quotemem.core.controls import JobValueV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import ExtractionPolicyConfigV2, extraction_pipeline
 from quotemem.core.failure_reason import FailureReason, failure_reason
-from quotemem.core.identity import ContentBindingDigest
+from quotemem.core.identity import ContentBindingDigest, scope_id
 from quotemem.core.inference import MAX_JUDGE_CONCURRENCY
 from quotemem.core.recall_policy import RecallPolicyConfigV4
 from quotemem.core.request_budget import (
@@ -82,6 +83,13 @@ from quotemem.core.request_budget import (
     current_budget,
 )
 from quotemem.ingestion.boundary import AddRequestV1, parse_add_request
+from quotemem.ingestion.early_check import EarlyCheck, EarlyCheckSettings
+from quotemem.ingestion.early_parts import (
+    MAX_STARTUP_SCOPES,
+    EarlyParts,
+    early_parts,
+    forget_early,
+)
 from quotemem.ingestion.service import AddReceipt, AddService
 from quotemem.providers.auth import SingleUserAuth
 from quotemem.providers.bindings import (
@@ -105,6 +113,7 @@ from quotemem.service.traffic import JobTraffic
 from quotemem.service.traffic_worker import JobTrafficWorker, TrafficDrainResult
 from quotemem.store.erasure_gate import known_gate
 from quotemem.store.read_model import StoreReadModel
+from quotemem.store.records_scrub import RecordsScrubRunner
 from quotemem.store.row_cache import (
     INTERACTIVE_ROW_BINDING_BYTES,
     INTERACTIVE_ROW_CACHE_BYTES,
@@ -119,6 +128,8 @@ type Concurrency = Literal["bench", "interactive"]
 ``bench`` is the delivery under the Writer mutex, one FIFO for all users.
 ``interactive`` is the plugin delivery (``api/bench_search.PluginDelivery``).
 """
+
+_LOG = logging.getLogger(__name__)
 
 
 class BenchController(RecoveryOperations, Protocol):
@@ -202,7 +213,8 @@ class ForgetFactory(Protocol):
 
 type RuntimeInspection = Callable[[Writer, StoreReadModel, BenchExactUserAuth], None]
 type DrainStage = Literal[
-    "listener", "controller", "http", "traffic", "inspection", "publisher", "drained",
+    "listener", "controller", "http", "traffic", "records_scrub", "inspection", "publisher",
+    "drained",
 ]
 
 
@@ -267,6 +279,8 @@ class _Reception(AddService):
     """Carries out the completed Add's in-chat forget requests when the policy names a rule."""
     followups: AddFollowups | None = None
     """Completes acknowledged Adds in the background (interactive concurrency, a plugin's)."""
+    early: EarlyParts | None = None
+    """Search's view of saved Adds not stored yet (``ingestion/early_parts.py``)."""
     warm: Callable[[str], None] | None = None
     """Builds what the user's next Search reads from its changed scope, once an Add is
     stored (``api/bench_search.SearchUseCase.warm``)."""
@@ -280,6 +294,10 @@ class _Reception(AddService):
                 yield dispatch
             else:
                 yield FollowedDispatch(dispatch, followups, request)
+
+    def early_forget_rule(self) -> str | None:
+        """The rule `chat_forget` carries out a saved Add's forget requests under."""
+        return None if self.chat_forget is None else self.chat_forget.rule
 
     def _check_finalize_pending(self, request: AddRequestV1) -> None:
         budget = current_budget()
@@ -301,6 +319,9 @@ class _Reception(AddService):
         outcome = controller.complete_add(request, receipt, budget)
         if self.chat_forget is not None:
             forgets = self.chat_forget.carry_out(request, budget)
+            if self.early is not None:
+                # Its requests were carried out: they block the user's early parts no more.
+                self.early.settled(scope_id("user", request.user_id), receipt.run_id)
             if forgets is not None and forgets.taken:
                 # A memory this Add made that its own in-chat forget took (the record of the
                 # request, a restatement of a forgotten fact) is no memory it added.
@@ -389,9 +410,15 @@ class BenchRuntime:
         self._recall_rows: DeferredRecallRows | None = None
         self._followups: AddFollowups | None = None
         self._chat_forget: ChatForget | None = None
+        self._early: EarlyParts | None = None
+        self._early_reception: _Reception | None = None
         self.followup_hold: Callable[[], bool] | None = None
         """While it answers True no background Add completion starts (``agent serve``'s
         spend cap)."""
+        self.early_check: EarlyCheckSettings | None = None
+        """The early check that may show a recent message of a user who forgot something
+        (``ingestion/early_check.py``; ``agent serve`` sets it for a measured chat model);
+        None shows none of such a user's messages before they are read into memory."""
         self.followup_store: FollowupStore | None = None
         """What background Add completions read of the store (``agent serve``'s
         ``AgentStore``; ``service/add_followup.py``)."""
@@ -405,6 +432,7 @@ class BenchRuntime:
         self._publisher: StoreReadModel | None = None
         # The store whose erasure waits `withdraw` ends (`quotemem.store.erasure_gate`).
         self._erasure_store: object | None = None
+        self._records_scrub: RecordsScrubRunner | None = None
         self._controller: BenchController | None = None
         self._traffic: JobTrafficWorker | None = None
         self._listener: BenchListener | None = None
@@ -478,6 +506,11 @@ class BenchRuntime:
         """Acknowledged Adds this process is still completing in the background."""
         followups = self._followups
         return 0 if followups is None else followups.running()
+
+    def early_check_status(self) -> dict[str, object] | None:
+        """The early check's counts and pauses (content-free); None without early parts."""
+        early = self._early
+        return None if early is None else early.check_status()
 
     @property
     def followups(self) -> AddFollowups | None:
@@ -698,6 +731,15 @@ class BenchRuntime:
                     raise QuoteMemError("unsupported_variant",
                                         "In-chat forget requests need forget by statement")
                 reception.chat_forget = self._chat_forget = ChatForget(operations, rule)
+            if interactive is not None and interactive.early_parts:
+                # The interactive Search also shows what a user's saved, unordered Adds say
+                # (``ingestion/early_parts.py``).
+                reception.early = self._early = early_parts(ready.writer, clock=self._clock_ms)
+                check = None if self.early_check is None else EarlyCheck(
+                    self.early_check, judge, bind)
+                self._early.bind(reception, settles_requests=reception.chat_forget is not None,
+                                 check=check)
+                self._early_reception = reception
             return create_app(
                 application, self._credentials,
                 max_top_k=recall.parameters.max_top_k if interactive is None
@@ -743,6 +785,17 @@ class BenchRuntime:
         if self._listener is None or self._withdrawn or self._closed:
             raise RuntimeError("Activation requires the attached listener owner")
         self._lifetime.activate()
+        if self._workspace is not None and self._records_scrub is None:
+            # After readiness, the records of ended Adds that showed forgotten words leave in
+            # the background (``store.records_scrub``), the queue an earlier start left first.
+            self._records_scrub = RecordsScrubRunner(self._workspace.writer,
+                                                     clock=self._clock_ms)
+            self._records_scrub.start()
+        early, reception = self._early, self._early_reception
+        if early is not None and reception is not None:
+            # What users said before a restart is shown early again without their next Add.
+            threading.Thread(target=_list_saved, args=(early, reception),
+                             name="quotemem-early-startup", daemon=True).start()
 
     def withdraw(self) -> None:
         """Permanently stop admission; do not wait or close resources here."""
@@ -752,9 +805,13 @@ class BenchRuntime:
             self._followups.stop()
         # A forget or read waiting for its scope's erasure turn answers at once now; a
         # turn already given runs to its end.
+        if self._records_scrub is not None:
+            self._records_scrub.stop()
         gate = None if self._erasure_store is None else known_gate(self._erasure_store)
         if gate is not None:
             gate.close()
+        if self._erasure_store is not None:
+            forget_early(self._erasure_store)
         # Attempt every owned withdrawal even when one reports failure.
         failed = False
         for owner in (self._listener, self._controller):
@@ -839,7 +896,8 @@ class BenchRuntime:
             except RuntimeError:
                 return RuntimeDrainResult(self._stage, False, failed=True)
             stages: tuple[DrainStage, ...] = (
-                "listener", "http", "controller", "traffic", "inspection", "publisher",
+                "listener", "http", "controller", "traffic", "records_scrub", "inspection",
+                "publisher",
             )
             for stage in stages[stages.index(self._stage):]:
                 self._stage = stage
@@ -862,6 +920,14 @@ class BenchRuntime:
                         continue
                     traffic = self._traffic
                     result = await self._blocking(partial(traffic.drain, deadline), deadline)
+                elif stage == "records_scrub":
+                    if self._records_scrub is None:
+                        continue
+                    # Every Add owner has ended: the records of the store's queued scopes
+                    # that showed forgotten words leave before it closes, within a bound
+                    # (``store.records_scrub``); what is left waits for the next start.
+                    scrub = self._records_scrub
+                    result = await self._blocking(partial(scrub.finish, deadline), deadline)
                 elif stage == "inspection":
                     if self._inspection is None or self._inspection_done:
                         continue
@@ -1104,3 +1170,13 @@ class BenchRuntime:
             return True
         finally:
             self._lock.release()
+
+
+def _list_saved(early: EarlyParts, reception: AddService) -> None:
+    """Prepare the early parts of the users with saved Adds when the service starts
+    (``EarlyParts.list_saved``); a failure logs one content-free line."""
+    try:
+        early.list_saved(reception.early_scopes(MAX_STARTUP_SCOPES))
+    except Exception as error:  # noqa: BLE001 - such users are prepared by their next Add
+        _LOG.warning("early parts: start-up listing failed: %s %s", type(error).__name__,
+                     getattr(error, "code", ""))

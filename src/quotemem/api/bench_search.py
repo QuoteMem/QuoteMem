@@ -76,6 +76,7 @@ from quotemem.core.knowledge import KnowledgeReadView
 from quotemem.core.query import FrozenScopeGrantSetV1, QueryBundleV1, ReturnedItemV1, ScopeV1
 from quotemem.core.readability import Readability, VersionContent
 from quotemem.core.recall import (
+    EarlyHit,
     Hidden,
     carried_parts,
     recall_interactive,
@@ -86,6 +87,7 @@ from quotemem.core.recall_agent import SHADOW_PURPOSE, AgentContext, ForgetShado
 from quotemem.core.recall_corpora import EvidenceDocument, MemoryDocument
 from quotemem.core.recall_snapshot import RecallSnapshot, evidence_record
 from quotemem.core.run_inputs import InputMessageV1
+from quotemem.ingestion.early_parts import EarlyParts, EarlyView, forget_stamp, known_early
 from quotemem.ingestion.forget_requests import asked_part, forget_requests, request_reach
 from quotemem.ingestion.relearn import asserts
 from quotemem.providers.auth import AuthProvider, AuthRequest, PrincipalGrant
@@ -118,6 +120,9 @@ WARM_AFTER_SEARCH_SECONDS = 600.0
 """How recently a scope must have been searched for an Add to build its next Search's reads."""
 MAX_SEARCHED_SCOPES = 4096
 """The scopes whose last Search time `SearchUseCase` keeps; the oldest go first."""
+QUERY_NOT_KEPT = "[query not kept]"
+"""What the ``recall`` row of a Search by a user who forgot something keeps in place of the
+query's words, and of its answer choices (`kept_bundle`)."""
 
 type Profile = Literal["product", "bench"]
 
@@ -386,12 +391,15 @@ def scope_kept(
     writer: ControlReader, scope: ScopeV1,
 ) -> dict[tuple[str, str], tuple[tuple[int, int], ...]]:
     """What the scope's complete forgets judged and kept (``forget_kept:{s}``): each kept
-    memory and Evidence part with the clock windows of the forgets that kept it."""
+    memory and Evidence part with the clock windows of the forgets that kept it. Only the
+    record's ``entries`` are read: its pending plans, each with the user's words and their
+    vector, are never parsed by a Search."""
     stored = writer.get_control(f"forget_kept:{scope.scope_id}")
     if stored is None:
         return {}
     found: dict[tuple[str, str], tuple[tuple[int, int], ...]] = {}
-    for entry in ForgetKeptV1.model_validate(stored["value"]).entries:
+    entries = cast(Mapping[str, Any], stored["value"]).get("entries", [])
+    for entry in ForgetKeptV1.model_validate({"entries": entries}).entries:
         window = ((entry.start, entry.end),)
         for key in (*(("memory", memory_id) for memory_id in entry.memories),
                     *(("evidence", part_id) for part_id in entry.parts)):
@@ -418,6 +426,80 @@ def _unheld(
             continue
         kept.append(target.model_copy(update={"rank": len(kept) + 1}))
     return tuple(kept)
+
+
+@dataclass(frozen=True, slots=True)
+class _Unreviewed:
+    """The stored parts of a user who forgot something that wait for their review.
+
+    Attributes:
+        parts: Their ids.
+        version: The scope's completed-prefix Control version they were read at (-1 when
+            absent); a delivery after it moved computes again.
+    """
+
+    parts: frozenset[str] = frozenset()
+    version: int = -1
+
+
+def _unreviewed(
+    writer: Writer, root: RecallSnapshot, scope: ScopeV1, early: EarlyParts, now_ms: int,
+) -> _Unreviewed:
+    """A fenced scope's stored parts above its completed prefix (not reviewed yet), less the
+    user parts of Adds the early check cleared (``ingestion/early_parts.EarlyParts.cleared``).
+
+    First, a part the check cleared that the review withheld as a restatement fuses the scope
+    (``EarlyParts.missed``). A scope with no tombstone, or without a completed prefix (no Add
+    completed, or a store written before the prefix existed), hides nothing here.
+    """
+    key = scope.scope_id
+    if writer.get_control(f"tombstone_seq:{key}") is None:
+        return _Unreviewed()
+    seq = writer.get_counter(f"tombstone_seq:{key}")
+    if seq <= 0:
+        return _Unreviewed()
+    early.missed(key, seq, lambda evidence_id: (row := root.get_source(evidence_id)) is not None
+                 and any(span.reason == "restated_forgotten" for span in row.withheld_spans),
+                 now_ms)
+    prefix = writer.get_control(f"completed_prefix:{key}")
+    if prefix is None:
+        return _Unreviewed()
+    reviewed = int(prefix["value"]["accepted_prefix_commit_seq"])
+    cleared = early.cleared(key, seq)
+    return _Unreviewed(frozenset(
+        row.object_id for row in root.scope_sources(key)
+        if row.ingested_commit_seq > reviewed
+        and not (row.role == "user" and row.object_id in cleared)), int(prefix["version"]))
+
+
+def _prefix_version(writer: Writer, scope: ScopeV1) -> int:
+    prefix = writer.get_control(f"completed_prefix:{scope.scope_id}")
+    return -1 if prefix is None else int(prefix["version"])
+
+
+def _joined(hidden: Hidden | None, parts: frozenset[str]) -> Hidden | None:
+    """``hidden`` that also leaves out the Evidence parts ``parts`` names."""
+    if not parts:
+        return hidden
+
+    def joined(document: MemoryDocument | EvidenceDocument) -> bool:
+        if isinstance(document, EvidenceDocument) and document.row.object_id in parts:
+            return True
+        return hidden is not None and hidden(document)
+
+    return joined
+
+
+def _without(
+    returned: tuple[ReturnedItemV1, ...], parts: frozenset[str],
+) -> tuple[ReturnedItemV1, ...]:
+    """``returned`` without the Evidence parts ``parts`` names, ranked again from 1."""
+    if not parts:
+        return returned
+    kept = [target for target in returned
+            if target.kind == "memory" or target.object_id not in parts]
+    return tuple(target.model_copy(update={"rank": rank})
+                 for rank, target in enumerate(kept, start=1))
 
 
 def _hidden(held: Withheld) -> Hidden | None:
@@ -857,12 +939,27 @@ class SearchUseCase:
         # What an accepted forget withholds is ranked out, so the top k are filled without
         # it; such a ranking is never reused.
         hidden = _hidden(withheld_in(writer, scope.scope_id))
+        # What the user's saved Adds say before they are stored (``ingestion/early_parts``),
+        # for an agent's plain or current read; a ranking with any is never reused.
+        # A stored part of a user who forgot something waits for its review, unless its Add
+        # passed the early check; such a ranking is never reused (early search on only).
+        registry = known_early(writer) if agent is not None else None
+        unreviewed = _Unreviewed() if registry is None else _unreviewed(
+            writer, root, scope, registry, context.query_time)
+        hidden = _joined(hidden, unreviewed.parts)
+        early = registry if mode in {"plain", "current"} and knowledge is None else None
+        view = EarlyView() if early is None else early.readable(
+            scope.scope_id, fence=context.fence,
+            stamp=lambda: forget_stamp(writer, scope.scope_id),
+            token=str(context.embedding_token), now_ms=context.query_time,
+            stored=lambda evidence_id: root.get_source(evidence_id) is not None)
         # A knowledge read ranks its selected projections; it is never reused.
-        key = None if knowledge is not None or hidden is not None else _ranking_digest(
+        key = None if knowledge is not None or hidden is not None or view.rows else _ranking_digest(
             root, scope, bundle, allowed, mode, withdrawn, reranked=self._rerank is not None,
             agent=agent,
         )
         statuses: Mapping[str, Status] = {}
+        early_hits: tuple[EarlyHit, ...] = ()
         selected = None if knowledge is None else {
             row.object_id: row for row in knowledge.root.memory_rows(scope.scope_id)
         }
@@ -875,9 +972,9 @@ class SearchUseCase:
                 context=agent, depth=self._interactive.max_top_k,
                 cache=self._publisher.recall_corpora(root),
                 withdrawn=withdrawn, lexical_only=state.lexical_only, hidden=hidden,
-                knowledge=selected,
+                knowledge=selected, early=view.rows,
             )
-            returned, statuses = ranking.returned, ranking.statuses
+            returned, statuses, early_hits = ranking.returned, ranking.statuses, ranking.early
         else:
             returned = recall_pure(
                 root, bundle, bundle.policy_snapshot, allowed_scopes=allowed,
@@ -889,7 +986,8 @@ class SearchUseCase:
                 hidden=hidden,
             )
         state.ranked = None if key is None else (key, returned, statuses)
-        returned = _unheld(shown, returned, withheld_in(writer, scope.scope_id))
+        returned = _without(_unheld(shown, returned, withheld_in(writer, scope.scope_id)),
+                            unreviewed.parts)
         _check_guarded(delivery, guard)
         versions = _delivered_versions(shown, returned)
         speakers = quote_speakers(writer, shown, scope, versions, now=context.query_time)
@@ -903,7 +1001,7 @@ class SearchUseCase:
         ) if self._interactive is None else render_compact(
             projections, scope=scope, query=request.query, marks=self._marks(scope),
             lexical_only=state.lexical_only,
-            statuses=None if agent is None else statuses,
+            statuses=None if agent is None else statuses, early=early_hits,
         )
         reader = None
         if self._reader is not None and mode in {"plain", "current"}:
@@ -931,12 +1029,20 @@ class SearchUseCase:
         generation = writer.mutex.progress_generation
         stale = False
 
+        def unshown() -> bool:
+            """Whether an early part this result shows stopped being shown since, or a review
+            of the scope completed since its unreviewed parts were read."""
+            return (bool(early_hits) and early is not None and (
+                early.generation(scope.scope_id) != view.generation)) or (
+                unreviewed.version >= 0
+                and _prefix_version(writer, scope) != unreviewed.version)
+
         def commit() -> bool:
             nonlocal stale
             if not writer.mutex.acquire(blocking=False):
                 return False
             try:
-                if hold_generation(writer, scope.scope_id) != holds:
+                if hold_generation(writer, scope.scope_id) != holds or unshown():
                     stale = True
                     return False
                 try:
@@ -965,7 +1071,7 @@ class SearchUseCase:
 
             def enqueue() -> None:
                 _check_delivery(delivery)
-                if hold_generation(writer, scope.scope_id) != holds:
+                if hold_generation(writer, scope.scope_id) != holds or unshown():
                     raise QuoteMemError("delivery_stale", "A forget was accepted during the Search")
                 rows.enqueue(row, erase_epoch=context.fence.erase_epoch,
                              consent_epoch=context.fence.consent_epoch)
@@ -1172,7 +1278,8 @@ class SearchUseCase:
         delivery: SearchDelivery,
         now: int,
     ) -> ReplayableRecallRowV1:
-        """The ``recall`` delivery row of one Search delivered at ``now``."""
+        """The ``recall`` delivery row of one Search delivered at ``now``: its query's words
+        only for a user who forgot nothing (`kept_bundle`)."""
         writer = self._writer
         frozen = context.allowed_scopes
         scope = frozen.requested_scope
@@ -1191,10 +1298,32 @@ class SearchUseCase:
                 "as_of": None if bundle.as_of is None else bundle.as_of.model_dump(mode="json"),
                 "top_k": bundle.top_k,
             }),
-            query_bundle=bundle, allowed_scopes=frozen,
+            query_bundle=kept_bundle(writer, scope.scope_id, bundle), allowed_scopes=frozen,
             snapshot_generation=context.metadata.generation,
             returned=list(returned), delivered_kind="rendered_evidence",
         )
+
+
+def kept_bundle(writer: Writer, scope_id: str, bundle: QueryBundleV1) -> QueryBundleV1:
+    """The QueryBundle a Search's ``recall`` row keeps: as searched, or, once the scope has a
+    tombstone or while a forget of it waits or runs, with `QUERY_NOT_KEPT` in place of the
+    query and of each answer choice in its options. A later query can name what the user
+    forgot, and no forget or records scrub reads a delivery that returned nothing forgotten;
+    the row keeps the query's keyed digest, its time order, its vector and what it
+    returned."""
+    stored = writer.get_control(f"tombstone_seq:{scope_id}")
+    if (stored is None or writer.get_counter(f"tombstone_seq:{scope_id}") <= 0) and not (
+            withheld_in(writer, scope_id)):
+        return bundle
+    options = bundle.options
+    if isinstance(options, list):
+        options = [QUERY_NOT_KEPT] if options else []
+    else:
+        # An explicit time order's envelope (`core.time_order`): only the order stays.
+        choices = options.get("choices")
+        options = {key: value for key, value in options.items() if key == "time_order"}
+        options["choices"] = [QUERY_NOT_KEPT] if choices else []
+    return bundle.model_copy(update={"query": QUERY_NOT_KEPT, "options": options})
 
 
 @functools.lru_cache(maxsize=16_384)

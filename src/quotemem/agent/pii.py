@@ -47,6 +47,13 @@ def _digits(value: str) -> int:
     return sum(character.isdigit() for character in value)
 
 
+def has_pii(text: str) -> bool:
+    """Whether scrubbing would replace something in ``text``: an email address, or a phone
+    number of at least eight digits (`Scrubbing.scrub`'s patterns)."""
+    return _EMAIL.search(text) is not None or any(
+        _digits(match.group(0)) >= 8 for match in _PHONE.finditer(text))
+
+
 @dataclass
 class Scrubbing:
     """The placeholders one request issued, for restoring its reply.

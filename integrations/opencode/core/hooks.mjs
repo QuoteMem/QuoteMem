@@ -50,6 +50,7 @@ import { homeDir, settleLaunches } from './proc.mjs';
 import { RecallBreaker, newRecallMemo, recallQuery, recallTurn, rememberIds, searchRecall } from './recall.mjs';
 import { leansOnReplies, listStateFolder, namesSecret, readRecent } from './recent.mjs';
 import { REDACT_MARGIN, redactText } from './redact.mjs';
+import { redactFor } from './secrets.mjs';
 import { serviceToken } from './token.mjs';
 import { promptHead, readConversation, turnReply } from './transcript.mjs';
 
@@ -338,10 +339,11 @@ export class HookMemory {
     }, { timeoutMs: lockMs, staleMs: SESSION_LOCK_STALE_MS });
   }
 
-  // A user message as kept on disk: redacted, capped; '' when it is only a secret.
+  // A user message as kept on disk: redacted (unless the service keeps
+  // secrets), capped; '' when it is only a secret.
   stored(text) {
     const raw = String(text ?? '');
-    const redacted = redactText(raw.length > this.settings.maxMessageChars + REDACT_MARGIN ? raw.slice(0, this.settings.maxMessageChars + REDACT_MARGIN) : raw);
+    const redacted = redactFor(this.settings, raw.length > this.settings.maxMessageChars + REDACT_MARGIN ? raw.slice(0, this.settings.maxMessageChars + REDACT_MARGIN) : raw);
     return redacted.secretOnly ? '' : redacted.text;
   }
 
@@ -1492,12 +1494,14 @@ export class HookMemory {
  * said before the forget are queued now, while the forget is kept, and get
  * it again behind them. Another user's sessions are never touched. Never
  * throws.
+ * @param {{client?: string, version?: string}} [from] - the tool that asks
+ *   (resolveSettings), named in the requests that send these turns.
  * @returns {Promise<number>} sessions whose turns were queued.
  */
-export async function queueOwnerSessions(env) {
+export async function queueOwnerSessions(env, { client, version } = {}) {
   const quiet = { warn() {}, warnOnce() {}, debug() {} };
   try {
-    const settings = resolveSettings({}, env, {});
+    const settings = resolveSettings({}, env, { client, version });
     if (settings.problem) return 0;
     // QUOTEMEM_STATE_DIR (or the default) and every host folder in
     // ~/.quotemem: hooks without the MCP server's QUOTEMEM_STATE_DIR keep

@@ -14,7 +14,8 @@ import { pathToFileURL } from 'node:url';
 import { CORE, tempDir } from './helpers.mjs';
 
 const { CAPTURE_BUSY_MAX_WAIT_MS, PLAIN_URL_PROBLEM, publicSettings, resolveSettings } = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
-const { isLoopbackUrl, plainHttpUrl } = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
+const autostart = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
+const { isLoopbackUrl, plainHttpUrl } = autostart;
 const { resolveToken } = await import(pathToFileURL(path.join(CORE, 'token.mjs')).href);
 const INTEGRATIONS = path.resolve(CORE, '..');
 const hooksEnv = await import(pathToFileURL(path.join(INTEGRATIONS, 'hooks', 'env.mjs')).href);
@@ -88,14 +89,40 @@ test('manifests pass the token and mode under the new names only', async () => {
   assert.match(patch, /filter\(\(\[k, v\]\) => typeof v === 'string' && k\.startsWith\('QUOTEMEM_'\)\)/, 'DSH passes the QUOTEMEM_* variables only');
 });
 
-test('default URL: the port `quotemem serve` listens on (8765) in the core, every MCP server copy and the CLI', () => {
-  assert.equal(resolveSettings({}, { QUOTEMEM_TOKEN: 't0k' }).url, 'http://127.0.0.1:8765');
+test('default URL: the port `quotemem serve` listens on (28765) in the core, every MCP server copy and the CLI', () => {
+  const home = tempDir('qm-config-default-');
+  assert.equal(resolveSettings({}, { QUOTEMEM_TOKEN: 't0k', HOME: home, USERPROFILE: home }).url, 'http://127.0.0.1:28765');
+  const { DEFAULT_PORT, DEFAULT_URL } = autostart;
+  assert.equal(DEFAULT_URL, `http://127.0.0.1:${DEFAULT_PORT}`);
+  assert.equal(DEFAULT_PORT, 28765);
   for (const dir of ['claude-code', 'codex', 'dsh', 'gemini-cli', 'openclaw']) {
     const server = fs.readFileSync(path.join(INTEGRATIONS, dir, 'server.mjs'), 'utf8');
-    assert.match(server, /env\.QUOTEMEM_URL \|\| 'http:\/\/127\.0\.0\.1:8765'/, `${dir}/server.mjs`);
+    assert.match(server, /const DEFAULT_URL = 'http:\/\/127\.0\.0\.1:28765';/, `${dir}/server.mjs`);
+    assert.match(server, /if \(env\.QUOTEMEM_URL\) return core \? core\.autostart\.setAddress\(env\.QUOTEMEM_URL, env\) : \{ url: env\.QUOTEMEM_URL, source: 'env' \};/, `${dir}/server.mjs`);
   }
   const cli = fs.readFileSync(path.join(INTEGRATIONS, 'cli', 'quotemem.mjs'), 'utf8');
-  assert.match(cli, /const SERVICE_PORT = '8765';/);
+  assert.match(cli, /const SERVICE_PORT = String\(DEFAULT_PORT\);/);
+});
+
+test('no shipped plugin file, manifest or guide names the earlier default port, except as the earlier default', () => {
+  // The earlier default (8765) may be named only by the constant that keeps
+  // a service still on it reachable, and by the guides that explain that.
+  const allowed = new Set(['core/autostart.mjs', 'core/capture.mjs']);
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      const rel = path.relative(INTEGRATIONS, file).split(path.sep).join('/');
+      if (entry.isDirectory()) {
+        if (!['node_modules', 'test'].includes(entry.name)) walk(file);
+      } else if (/\.(mjs|js|cjs|json|md|toml|yml|yaml|jsonc|sh)$/.test(entry.name) && !allowed.has(rel.replace(/^[^/]+\/core\//, 'core/'))) {
+        const text = fs.readFileSync(file, 'utf8');
+        if (/(?<![0-9])8765(?![0-9])/.test(text)) found.push(rel);
+      }
+    }
+  };
+  walk(INTEGRATIONS);
+  assert.deepEqual(found, []);
 });
 
 test('capture limits: QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS is read from the environment and kept in its range, like the other capture limits', () => {

@@ -374,7 +374,10 @@ _PATTERNS: tuple[tuple[SecretCategory, re.Pattern[str]], ...] = (
             r"xox[baprs]-[A-Za-z0-9-]{10,})(?![A-Za-z0-9_-])"
         ),
     ),
-    ("session_token", re.compile(r"(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._~+/-]{8,}=*", re.I)),
+    (
+        "session_token",
+        re.compile(r"(?<![A-Za-z0-9_])Bearer\s+(?P<bare>[A-Za-z0-9._~+/-]{8,}=*)", re.I),
+    ),
     (
         "session_token",
         re.compile(
@@ -388,7 +391,7 @@ _PATTERNS: tuple[tuple[SecretCategory, re.Pattern[str]], ...] = (
             r"(?<![A-Za-z0-9_])(?:otp|verification[ _-]?code|"
             r"one[ _-]?time[ _-]?(?:password|code)|"
             + "\u9a8c\u8bc1\u7801"
-            + r")\s*(?:[:=\uff1a\uff1d]|\bis\b)?\s*[\"']?[0-9]{4,10}(?![0-9])",
+            + r")\s*(?:[:=\uff1a\uff1d]|\bis\b)?\s*[\"']?(?P<bare>[0-9]{4,10})(?![0-9])",
             re.I,
         ),
     ),
@@ -396,7 +399,16 @@ _PATTERNS: tuple[tuple[SecretCategory, re.Pattern[str]], ...] = (
 _PLACEHOLDERS = frozenset({"[redacted]", "[removed]"})
 
 
-def _matches(content: bytes) -> list[tuple[SecretCategory, int, int]]:
+def _value_span(match: re.Match[str]) -> tuple[int, int]:
+    """The span of a match's value: its ``quoted`` or ``bare`` group, else the whole match."""
+    groups = match.groupdict()
+    for name in ("quoted", "bare"):
+        if groups.get(name) is not None:
+            return match.span(name)
+    return match.span()
+
+
+def _matches(content: bytes, *, values: bool = False) -> list[tuple[SecretCategory, int, int]]:
     # A 512-byte tail can start inside one UTF-8 character. Surrogate escape
     # preserves those boundary bytes; no replacement or normalization is used.
     text = content.decode("utf-8", errors="surrogateescape")
@@ -406,7 +418,8 @@ def _matches(content: bytes) -> list[tuple[SecretCategory, int, int]]:
     found: set[tuple[SecretCategory, int, int]] = set()
     for category, pattern in _PATTERNS:
         for match in pattern.finditer(text):
-            found.add((category, offsets[match.start()], offsets[match.end()]))
+            start, end = _value_span(match) if values else match.span()
+            found.add((category, offsets[start], offsets[end]))
     labeled = _LABELED
     if credential_lexicon.has_label(text):
         labeled += credential_lexicon.FORMS
@@ -416,7 +429,8 @@ def _matches(content: bytes) -> list[tuple[SecretCategory, int, int]]:
             value = groups.get("quoted") or groups.get("bare") or ""
             if value.casefold() in _PLACEHOLDERS or re.fullmatch(r"\$\{[A-Z_][A-Z0-9_]*\}", value):
                 continue
-            found.add((category, offsets[match.start()], offsets[match.end()]))
+            start, end = _value_span(match) if values else match.span()
+            found.add((category, offsets[start], offsets[end]))
     return sorted(found, key=lambda value: (value[1], value[2], value[0]))
 
 
@@ -445,6 +459,23 @@ def recognized_credential_spans(content: bytes) -> list[tuple[SecretCategory, in
         not certify the text as free of secrets.
     """
     return _matches(content)
+
+
+def recognized_credential_value_spans(
+    content: bytes,
+) -> list[tuple[SecretCategory, int, int]]:
+    """The byte spans of the values alone in what `recognized_credential_spans` finds.
+
+    A labeled form ("password is X") gives the span of X, without the label and its
+    separator; a form without a label gives the whole match.
+
+    Args:
+        content: Transient UTF-8 text; it is never logged.
+
+    Returns:
+        Each value as (category, start byte, end byte), sorted by position.
+    """
+    return _matches(content, values=True)
 
 
 def _source_match(

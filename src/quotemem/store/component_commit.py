@@ -161,6 +161,7 @@ from quotemem.store.memory_commit import (
     withhold_spans,
     write_disposition,
 )
+from quotemem.store.withheld_bytes import opened_tombstones, original_row
 
 if TYPE_CHECKING:
     from quotemem.store.writer import CommittedRows, ExpectedHead, Writer, WriteTicket
@@ -497,9 +498,10 @@ class _Build:
         if self.forgotten is None:
             txn = self.txn
             self.forgotten = tuple(
-                row["statement"] for row in txn.merged("tombstone", txn.pages(TombstoneRows(
-                    scope_kind=txn.scope_kind, scope_id=txn.scope_id,
-                    after_tombstone_seq=0)), lambda _row: True)
+                row["statement"] for row in opened_tombstones(txn.writer, txn.merged(
+                    "tombstone", txn.pages(TombstoneRows(
+                        scope_kind=txn.scope_kind, scope_id=txn.scope_id,
+                        after_tombstone_seq=0)), lambda _row: True))
                 if row["statement"])
         if not self.forgotten:
             return list(keywords)
@@ -522,9 +524,9 @@ class _Build:
         if not self.cut:
             return []
         if self.names is None:
-            rows = txn.merged("tombstone", txn.pages(TombstoneRows(
-                scope_kind=txn.scope_kind, scope_id=txn.scope_id, after_tombstone_seq=0)),
-                lambda _row: True)
+            rows = list(opened_tombstones(txn.writer, txn.merged("tombstone", txn.pages(
+                TombstoneRows(scope_kind=txn.scope_kind, scope_id=txn.scope_id,
+                              after_tombstone_seq=0)), lambda _row: True)))
 
             def bearers(name: str) -> list[str]:
                 norm = name_norm(name)
@@ -542,7 +544,7 @@ class _Build:
         spans = [span for group in groups for span in group]
         found: list[QuoteSpanV1] = []
         for evidence_id in sorted({span.evidence_id for span in spans}):
-            row = txn.get("evidence", evidence_id)
+            row = original_row(lambda: txn.writer, txn.get("evidence", evidence_id))
             if row is None:
                 continue
             text, start = str(row["text"]), int(row["byte_start"])
@@ -557,7 +559,7 @@ class _Build:
 
 def _quoted(txn: TxnRows, span: QuoteSpanV1) -> str | None:
     """The text a span quotes, or None when its Evidence cannot show it."""
-    row = txn.get("evidence", span.evidence_id)
+    row = original_row(lambda: txn.writer, txn.get("evidence", span.evidence_id))
     if row is None:
         return None
     data = str(row["text"]).encode("utf-8")
@@ -1044,7 +1046,7 @@ def _unnamed_groups(txn: TxnRows, snapshot: MemorySnapshotV2, name: str,
         row: Row | None = None
         for index in group:
             span = snapshot.quote_spans[index]
-            row = txn.get("evidence", span.evidence_id)
+            row = original_row(lambda: txn.writer, txn.get("evidence", span.evidence_id))
             if row is None:
                 return None
             found = unnamed(span, str(row["text"]), int(row["byte_start"]), name)

@@ -8,6 +8,7 @@
 // without a second extraction: 200 with the result once it is stored, 202
 // while it is still pending. An older service ignores the preference and
 // answers 200 when the batch is stored, as before.
+import { SECRETS_HEADER } from './secrets.mjs';
 import { MAX_ID_CHARS } from './config.mjs';
 import { LOST_EFFECTS, effectCounts, memoryKey, requestKey } from './forget.mjs';
 import { codeOf, errKind, postJson, retryAfterMs, retryable } from './http.mjs';
@@ -45,7 +46,8 @@ const POLL_HINT_MAX_MS = 60_000;
 export async function sendAdd(settings, job, signal) {
   let response;
   try {
-    response = await postJson(settings, '/memory/add', { ...job.body, request_id: job.request_id }, signal, ADD_HEADERS);
+    const headers = job.secrets === 'kept' ? { ...ADD_HEADERS, [SECRETS_HEADER]: 'kept' } : ADD_HEADERS;
+    response = await postJson(settings, '/memory/add', { ...job.body, request_id: job.request_id }, signal, headers);
   } catch (error) {
     // Not sent: the program on the service's port did not prove it holds the token.
     if (error?.code === 'ELISTENER') return { kind: 'held', why: `listener ${error.kind ?? ''}`.trim() };

@@ -62,6 +62,24 @@ Two optional controls act here, on the wire (``quotemem.agent.spend``, ``quoteme
 a spend guard refuses a call locally, as a 429 without any network request, once its
 daily cap is reached and prices each reply's usage; and PII scrubbing replaces email
 addresses and phone numbers in every outgoing text and restores them in chat replies.
+
+In a store that keeps secrets, or kept them before (``quotemem.agent.secrets``), every
+recognized or registered secret value, a forgotten one too, is replaced, before PII, by a
+placeholder such as ``[secret-1]``: in each string of a chat message that is JSON (its
+identifier fields excepted; a message is encoded again only when one of its strings
+changed) or in its plain text, and in each embedding input on its own. A chat reply that
+is JSON has its strings restored after PII; an extraction fact whose statement, keywords
+or naming hold a placeholder its own quotes do not hold keeps its quotes unrestored, so
+the core refuses exactly that fact (``secret_binding_refused``), and every other string of
+an extraction reply gets back only the values it may take (``secrets.restore_reply``):
+outside the facts, those of the request's own fresh sources.
+
+The early check of a recent message (``ingestion/early_check.py``) sends its calls through a
+route view of its own (`ProviderRoutes.strict_thinking`): the same endpoints, PII scrubbing
+and secret placeholders, always without extended thinking, its own health record, and its
+own share of the spend guard. A provider that refuses ``thinking`` fails such a call
+instead of getting it again without the parameter, and every later call of the view is
+refused locally.
 """
 
 from __future__ import annotations
@@ -80,16 +98,23 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 import httpx
 
 from quotemem.agent.pii import Scrubbing
+from quotemem.agent.secrets import (
+    ExtractionTexts,
+    SecretMatcher,
+    SecretScrubbing,
+    restore_reply,
+)
 from quotemem.agent.settings import (
     CANONICAL_CHAT_BASE_URL,
     CANONICAL_EMBEDDING_BASE_URL,
     ChatEndpoint,
     EmbeddingEndpoint,
 )
+from quotemem.core.identity import canonical_json
 from quotemem.core.model_identity import current_inference_model
 
 if TYPE_CHECKING:
-    from quotemem.agent.spend import SpendGuard
+    from quotemem.agent.spend import CheckSpend, SpendGuard
 
 type Role = Literal["chat", "embedding"]
 
@@ -170,14 +195,26 @@ class RoleHealth:
     cancelled: int = 0
 
 
+SECRET_COUNTERS: Final = ("scrubbed_secrets", "secret_binding_refused")
+"""Counters reported only by a store that keeps or kept secrets (`ProviderHealth.kept`)."""
+
+
 @dataclass
 class ProviderHealth:
-    """Thread-safe call records of both roles."""
+    """Thread-safe call records of both roles.
+
+    Attributes:
+        kept: The store keeps or kept secrets: `SECRET_COUNTERS` are reported.
+    """
 
     clock_ms: Callable[[], int] = field(default=lambda: time.time_ns() // 1_000_000)
     _roles: dict[Role, RoleHealth] = field(
         default_factory=lambda: {"chat": RoleHealth(), "embedding": RoleHealth()},
     )
+    kept: bool = False
+    _secrets: dict[Role, dict[str, int]] = field(default_factory=lambda: {
+        "chat": dict.fromkeys(SECRET_COUNTERS, 0),
+        "embedding": dict.fromkeys(SECRET_COUNTERS, 0)})
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def record(self, role: Role, *, failure: str | None = None, **counts: int) -> None:
@@ -220,6 +257,11 @@ class ProviderHealth:
         with self._lock:
             self._roles[role].scrubbed += replaced
 
+    def add_secret(self, role: Role, name: str, value: int) -> None:
+        """Add to one of `SECRET_COUNTERS`."""
+        with self._lock:
+            self._secrets[role][name] += value
+
     def count(self, role: Role, name: str) -> int:
         """One counter of one role."""
         with self._lock:
@@ -228,7 +270,8 @@ class ProviderHealth:
     def snapshot(self) -> dict[Role, dict[str, object]]:
         """A copy of both roles' records."""
         with self._lock:
-            return {role: dict(vars(health)) for role, health in self._roles.items()}
+            return {role: {**vars(health), **(self._secrets[role] if self.kept else {})}
+                    for role, health in self._roles.items()}
 
 
 @dataclass(frozen=True)
@@ -238,16 +281,28 @@ class ProviderRoutes:
     Attributes:
         spend: The daily spend guard, or None when uncapped.
         scrub: Replace email addresses and phone numbers in outgoing texts.
+        secrets: The matcher of what a store that keeps or kept secrets never sends
+            (``KeptSecrets.wire_matcher``), read for each request; None for any other
+            store, which sends texts as they are.
+        strict_thinking: The early check's view: a chat call the provider refuses for its
+            ``thinking`` parameter fails, and once that happened every later chat call is
+            refused locally, never sent without the parameter.
     """
 
     chat: ChatEndpoint
     embedding: EmbeddingEndpoint
     dimensions: int
     health: ProviderHealth = field(default_factory=ProviderHealth)
-    spend: SpendGuard | None = None
+    spend: SpendGuard | CheckSpend | None = None
     scrub: bool = False
+    secrets: Callable[[], SecretMatcher] | None = None
+    strict_thinking: bool = False
     _thinking_refused: threading.Event = field(default_factory=threading.Event, repr=False)
     """Set once the chat provider refused ``thinking`` (``off``); later calls omit it."""
+
+    def thinking_refused(self) -> bool:
+        """Whether the chat provider refused the ``thinking`` parameter."""
+        return self._thinking_refused.is_set()
 
     def role(self, request: httpx.Request) -> Role:
         """The role of a request to a canonical endpoint.
@@ -274,7 +329,7 @@ class ProviderRoutes:
 
     def route_scrubbed(
         self, request: httpx.Request, *, thinking: bool = True, spent: float | None = None,
-    ) -> tuple[Role, str, httpx.Request, Scrubbing | None]:
+    ) -> tuple[Role, str, httpx.Request, WireScrubbing | None]:
         """``route``, also returning the placeholders scrubbing issued (None when off).
 
         ``thinking=False`` sends a chat call under ``high`` as ``off`` sends it: the
@@ -288,6 +343,10 @@ class ProviderRoutes:
         payload = cast(dict[str, Any], json.loads(request.content))
         logical = cast(str, payload.get("model", ""))
         scrubbing = Scrubbing() if self.scrub else None
+        matcher = self.secrets() if self.secrets is not None else None
+        hidden: SecretScrubbing | None = None
+        extraction: ExtractionTexts | None = None
+        secret_count = 0
         high = role == "chat" and self.chat.reasoning == "high"
         left = _time_left(request, spent or 0.0) if high else None
         wait: float | None = None
@@ -299,6 +358,10 @@ class ProviderRoutes:
         if role == "chat":
             endpoint: ChatEndpoint | EmbeddingEndpoint = self.chat
             base, canonical = self.chat.base_url, CANONICAL_CHAT_BASE_URL
+            if matcher is not None:
+                hidden = SecretScrubbing(matcher)
+                extraction = _scrub_secret_messages(payload, hidden)
+                secret_count = hidden.replaced
             if scrubbing is not None:
                 _scrub_messages(payload, scrubbing)
             payload = self._chat_payload(payload, thinking=thinking)
@@ -308,10 +371,14 @@ class ProviderRoutes:
             payload["model"] = self.embedding.model
             if not self.embedding.send_dimensions:
                 payload.pop("dimensions", None)
+            if matcher is not None:
+                secret_count = _scrub_secret_inputs(payload, matcher)
             if scrubbing is not None:
                 _scrub_inputs(payload, scrubbing)
         if scrubbing is not None and scrubbing.replaced:
             self.health.record_scrub(role, scrubbing.replaced)
+        if secret_count:
+            self.health.add_secret(role, "scrubbed_secrets", secret_count)
         headers = [
             (name, value) for name, value in request.headers.multi_items()
             if name.lower() not in _DROPPED_REQUEST_HEADERS
@@ -327,10 +394,19 @@ class ProviderRoutes:
             content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             extensions=extensions,
         )
-        return role, logical, outgoing, scrubbing
+        wire = None if scrubbing is None and hidden is None else WireScrubbing(
+            scrubbing, hidden, extraction)
+        return role, logical, outgoing, wire
 
     def refusal(self, role: Role, request: httpx.Request) -> httpx.Response | None:
-        """A local 429 when the spend guard refuses this call, else None."""
+        """A local 429 when the spend guard refuses this call, a local 400 for a chat call of a
+        strict view whose provider refused ``thinking``, else None."""
+        if self.strict_thinking and role == "chat" and self._thinking_refused.is_set():
+            self.health.record(role, failure="thinking_refused")
+            return httpx.Response(400, json={"error": {
+                "code": "thinking_refused",
+                "message": "The provider does not take the thinking parameter",
+            }}, request=request)
         if self.spend is None or self.spend.admit(role):
             return None
         self.health.record(role, failure="spend_cap_reached", spend_refusals=1)
@@ -448,7 +524,7 @@ class ProviderRoutes:
 
     def adapt(
         self, role: Role, logical: str, request: httpx.Request, response: httpx.Response,
-        scrubbing: Scrubbing | None = None,
+        scrubbing: WireScrubbing | None = None,
     ) -> httpx.Response:
         """Map one reply back to the core's identities and record the call.
 
@@ -487,7 +563,13 @@ class ProviderRoutes:
         if role == "embedding":
             counts.update(self._embedding_reply(values))
         elif scrubbing is not None:
-            _restore_choices(values, scrubbing)
+            if scrubbing.pii is not None:
+                _restore_choices(values, scrubbing.pii)
+            if scrubbing.secrets is not None:
+                refused = _restore_secret_choices(values, scrubbing.secrets,
+                                                  scrubbing.extraction)
+                if refused:
+                    self.health.add_secret(role, "secret_binding_refused", refused)
         counts.update(_usage(role, values, request))
         if self.spend is not None:
             self.spend.charge(role, values.get("usage"))
@@ -544,6 +626,139 @@ def _scrub_messages(payload: dict[str, Any], scrubbing: Scrubbing) -> None:
             entry["content"] = scrubbing.scrub(cast(str, entry["content"]))
     for part in parts:
         part["text"] = scrubbing.scrub(cast(str, part["text"]))
+
+
+@dataclass(frozen=True)
+class WireScrubbing:
+    """What one outgoing request replaced: PII placeholders, secret placeholders and, for an
+    extraction request, its texts (scrubbed) that its reply may take values from."""
+
+    pii: Scrubbing | None
+    secrets: SecretScrubbing | None
+    extraction: ExtractionTexts | None = None
+
+
+def _extraction_texts(value: object) -> ExtractionTexts | None:
+    """An extraction request's texts (one with ``sources``): its listed memories' string
+    leaves by handle, its sources' texts and its fresh sources' texts; else None."""
+    if not isinstance(value, dict):
+        return None
+    fields = cast(dict[str, object], value)
+    listed = fields.get("sources")
+    if not isinstance(listed, list):
+        return None
+    sources = [cast(dict[str, object], source) for source in cast(list[object], listed)
+               if isinstance(source, dict)]
+    memories: dict[str, tuple[str, ...]] = {}
+    found = fields.get("memories")
+    for memory in cast(list[object], found) if isinstance(found, list) else []:
+        if not isinstance(memory, dict):
+            continue
+        entry = cast(dict[str, object], memory)
+        if isinstance(handle := entry.get("handle"), str):
+            memories[handle] = tuple(_leaves(entry))
+    return ExtractionTexts(
+        memories=memories,
+        sources=tuple(text for source in sources if isinstance(text := source.get("text"), str)),
+        fresh=tuple(text for source in sources
+                    if source.get("fresh") is True and isinstance(text := source.get("text"), str)))
+
+
+def _leaves(value: object) -> list[str]:
+    """Every string leaf of a JSON value."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [text for item in cast(list[object], value) for text in _leaves(item)]
+    if isinstance(value, dict):
+        return [text for item in cast(dict[str, object], value).values()
+                for text in _leaves(item)]
+    return []
+
+
+def _scrub_secret_messages(payload: dict[str, Any], scrubbing: SecretScrubbing,
+                           ) -> ExtractionTexts | None:
+    """Replace kept secret values in every chat message; for an extraction request, its
+    texts as scrubbed (None for any other request)."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return None
+    entries = [cast(dict[str, Any], entry) for entry in cast(list[Any], messages)
+               if isinstance(entry, dict)]
+    parsed: list[tuple[dict[str, Any], object | None]] = []
+    for entry in entries:
+        content = entry.get("content")
+        if not isinstance(content, str):
+            continue
+        try:
+            loaded: object = json.loads(content)
+        except (ValueError, RecursionError):
+            loaded = None
+        document = cast(object, loaded) if isinstance(loaded, dict | list) else None
+        parsed.append((entry, document))
+        if document is None:
+            scrubbing.reserve(content)
+        else:
+            scrubbing.reserve_leaves(document)
+    extraction: ExtractionTexts | None = None
+    for entry, document in parsed:
+        content = cast(str, entry["content"])
+        if document is None:
+            entry["content"] = scrubbing.scrub(content)
+            continue
+        scrubbed, changed = scrubbing.scrub_leaves(document)
+        if changed:
+            entry["content"] = canonical_json(scrubbed)
+        extraction = _extraction_texts(scrubbed) or extraction
+    return extraction
+
+
+def _scrub_secret_inputs(payload: dict[str, Any], matcher: SecretMatcher) -> int:
+    """Replace kept secret values in each embedding input on its own; how many inputs."""
+    texts = payload.get("input")
+    changed = 0
+
+    def scrub(text: str) -> str:
+        nonlocal changed
+        scrubbed = SecretScrubbing(matcher)
+        scrubbed.reserve(text)
+        result = scrubbed.scrub(text)
+        changed += scrubbed.replaced
+        return result
+
+    if isinstance(texts, str):
+        payload["input"] = scrub(texts)
+    elif isinstance(texts, list):
+        payload["input"] = [scrub(text) if isinstance(text, str) else text
+                            for text in cast(list[Any], texts)]
+    return changed
+
+
+def _restore_secret_choices(values: dict[str, Any], scrubbing: SecretScrubbing,
+                            extraction: ExtractionTexts | None) -> int:
+    """Restore secret placeholders in every chat choice whose content is JSON
+    (`restore_reply`); a choice that is not JSON keeps them (the core refuses it). How many
+    facts were refused."""
+    choices = values.get("choices")
+    if not isinstance(choices, list) or not scrubbing.originals:
+        return 0
+    refused = 0
+    for choice in cast(list[Any], choices):
+        message = cast(dict[str, Any], choice).get("message") if isinstance(choice, dict) else None
+        if not isinstance(message, dict):
+            continue
+        content = cast(dict[str, Any], message).get("content")
+        if not isinstance(content, str) or "[secret-" not in content:
+            continue
+        try:
+            document: object = json.loads(content)
+        except (ValueError, RecursionError):
+            continue
+        restored, count = restore_reply(document, scrubbing, extraction)
+        refused += count
+        cast(dict[str, Any], message)["content"] = json.dumps(
+            restored, ensure_ascii=False, separators=(",", ":"))
+    return refused
 
 
 def _scrub_inputs(payload: dict[str, Any], scrubbing: Scrubbing) -> None:
@@ -705,7 +920,8 @@ class RoutedClient(httpx.Client):
             return refused
         try:
             response = self._attempt(role, outgoing, **kwargs)
-            if response is not None and routes.refuses_thinking(role, outgoing, response):
+            if response is not None and routes.refuses_thinking(
+                    role, outgoing, response) and not routes.strict_thinking:
                 response.close()
                 role, logical, outgoing, scrubbing = routes.route_scrubbed(
                     request, spent=time.monotonic() - started)
@@ -753,7 +969,8 @@ class RoutedAsyncClient(httpx.AsyncClient):
         unread = _Unread()
         try:
             response = await self._attempt(role, outgoing, unread, **kwargs)
-            if response is not None and routes.refuses_thinking(role, outgoing, response):
+            if response is not None and routes.refuses_thinking(
+                    role, outgoing, response) and not routes.strict_thinking:
                 await response.aclose()
                 role, logical, outgoing, scrubbing = routes.route_scrubbed(
                     request, spent=time.monotonic() - started)

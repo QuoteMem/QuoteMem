@@ -354,6 +354,8 @@ class RenderedSource:
         observed_at (int | None): The message's ``source_observed_at``.
         granularity (TimeGranularity): The granularity of ``observed_at``.
         masked (MaskedText): The rendered text and its segment map.
+        utc_offset_minutes (int | None): The message's stated sender offset;
+            its relative dates are read on the sender's clock.
     """
 
     source_id: str
@@ -364,6 +366,7 @@ class RenderedSource:
     observed_at: int | None
     granularity: TimeGranularity
     masked: MaskedText
+    utc_offset_minutes: int | None = None
 
     @property
     def fresh(self) -> bool:
@@ -449,6 +452,7 @@ def render_source(
         observed_at=first.source_observed_at,
         granularity=first.time_granularity,
         masked=masked,
+        utc_offset_minutes=first.utc_offset_minutes,
     )
 
 

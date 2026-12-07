@@ -95,6 +95,7 @@ from quotemem.core.semantic import (
     SystemTimestamp,
     TimeGranularity,
     TrustTier,
+    UtcOffsetMinutes,
 )
 from quotemem.core.snapshot_memo import decoded_snapshot, remember_snapshot
 from quotemem.core.source_participants import (
@@ -297,7 +298,8 @@ class SourceRowV2:
     Add read view: the reception headers, text and vector, plus the part's
     ``withheld_spans`` and ``entity_bindings``. Offsets are
     message coordinates. An erased part keeps its placeholders, with no
-    withheld span and no binding.
+    withheld span and no binding. ``utc_offset_minutes`` is the message's
+    stated sender offset, from the Evidence ``source_descriptor``.
     """
 
     object_id: ULID
@@ -328,6 +330,7 @@ class SourceRowV2:
     entity_bindings: tuple[EntityBindingV1, ...]
     speaker_entity: ShortText | None = None
     source_participant: SourceParticipantProjection | None = None
+    utc_offset_minutes: UtcOffsetMinutes | None = None
 
     def __post_init__(self) -> None:
         """Keep the vector dimension, the part range and its spans and bindings coherent."""
@@ -362,8 +365,13 @@ class SourceRowV2:
         values = {
             field.name: row[field.name]
             for field in fields(cls)
-            if field.name not in {"source_participant", "withheld_spans", "entity_bindings"}
+            if field.name not in {
+                "source_participant", "withheld_spans", "entity_bindings", "utc_offset_minutes",
+            }
         }
+        descriptor = cast(Mapping[str, Any] | None, row.get("source_descriptor"))
+        if descriptor is not None:
+            values["utc_offset_minutes"] = descriptor.get("utc_offset_minutes")
         participant = row.get("source_participant")
         if participant is not None:
             validated = SourceParticipantV1.model_validate(
@@ -2840,4 +2848,5 @@ def evidence_record(row: SourceRowV2) -> EvidenceRecord:
         route_state=row.route_state, expires_at=row.expires_at, text=row.text,
         embedding=row.embedding, embedding_space=row.embedding_space,
         withheld_spans=row.withheld_spans, entity_bindings=row.entity_bindings,
+        utc_offset_minutes=row.utc_offset_minutes,
     )

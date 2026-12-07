@@ -33,6 +33,7 @@ import {
   HookMemory,
   OFF,
   RECALL_HEADER,
+  SERVICE_RELEASE,
   errKind,
   fileSink,
   makeLog,
@@ -698,6 +699,8 @@ export function createAdapter(options = {}, baseEnv = process.env, overrides = {
   const settings = resolveSettings(options && typeof options === 'object' ? options : {}, env, {
     defaultStateDir: path.join(homeDir(), '.quotemem', HOST),
     configName: 'OpenCode plugin options',
+    client: HOST,
+    version: SERVICE_RELEASE,
   });
   const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
   for (const warning of [...notes, ...settings.warnings]) log.warnOnce(`settings:${warning}`, warning);

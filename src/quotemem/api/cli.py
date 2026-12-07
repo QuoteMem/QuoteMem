@@ -49,6 +49,7 @@ from quotemem.ingestion.add_controller_factory import (
     add_controller_factory,
     composed_owner_factory,
 )
+from quotemem.ingestion.early_parts import early_search_enabled
 from quotemem.ingestion.judge_input import MemberInputObserver
 from quotemem.ingestion.owner_measure import measure_unit
 from quotemem.ingestion.owner_rounds import CommitObserver
@@ -388,7 +389,8 @@ def _interactive_search(options: argparse.Namespace) -> InteractiveSearch | None
     """The interactive Search settings ``--search-profile interactive`` selects, else None."""
     if options.search_profile != "interactive":
         return None
-    return InteractiveSearch.within(options.search_deadline_seconds)
+    return InteractiveSearch.within(options.search_deadline_seconds,
+                                    early_parts=early_search_enabled(os.environ))
 
 
 def _serve_options_valid(options: argparse.Namespace) -> bool:

@@ -9,6 +9,7 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     ValidationError,
+    field_validator,
     model_serializer,
     model_validator,
 )
@@ -28,6 +29,7 @@ from quotemem.core.privacy_persistence import (
 )
 from quotemem.core.provider_budget import EXTRACTION_REQUEST_CAP, source_labels_call_budget
 from quotemem.core.review_rounds import RoundNo
+from quotemem.core.semantic import UtcOffsetMinutes
 from quotemem.core.source_labels import (
     SOURCE_LABELS_VERSION,
     SourceLabelMessageBindingV1,
@@ -122,10 +124,16 @@ class InputMessageV1(StrictModel):
     a half-open range of this original message's UTF-8 bytes to one existing
     entity. Only the SDK supplies them; reception checks that each entity is
     active in the scope and splits them across the message's parts.
+
+    ``utc_offset_minutes`` is the sender's UTC offset when ``timestamp`` was
+    taken (480 for UTC+8). Relative dates in the message are read on the
+    sender's clock (`quotemem.core.time_zone`). It needs a ``timestamp``; 0 is
+    UTC, the same as no offset, and is kept as absent.
     """
 
     role: Literal["system", "user", "assistant", "tool"]
     timestamp: HistoricalTimestamp | None = None
+    utc_offset_minutes: UtcOffsetMinutes | None = None
     content: Annotated[str, Field(min_length=1)]
     speaker: Annotated[str, Field(min_length=1, max_length=1024)] | None = None
     source_participant: SourceParticipantV1 | None = None
@@ -133,15 +141,24 @@ class InputMessageV1(StrictModel):
         list[EntityBindingV1], Field(min_length=1, max_length=128),
     ] | None = None
 
+    @field_validator("utc_offset_minutes")
+    @classmethod
+    def zero_offset_is_utc(cls, value: int | None) -> int | None:
+        """Keep offset 0 as absent: both read the message in UTC."""
+        return None if value == 0 else value
+
     @model_validator(mode="after")
     def validate_message_bindings(self) -> Self:
-        """Require a named speaker for participant metadata and exact entity anchors.
+        """Require a named speaker for participant metadata, a timestamp for an offset
+        and exact entity anchors.
 
         Each entity binding is unique and lies inside this message, on UTF-8
         code-point boundaries at both ends.
         """
         if self.source_participant is not None and self.speaker is None:
             raise ValueError("Source participant metadata requires the original named speaker")
+        if self.utc_offset_minutes is not None and self.timestamp is None:
+            raise ValueError("A UTC offset requires the message timestamp")
         raw = self.content.encode("utf-8")
         seen: set[EntityBindingV1] = set()
         for binding in self.entity_bindings or ():
@@ -159,7 +176,7 @@ class InputMessageV1(StrictModel):
     def serialize_named_speaker(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         """Keep a message without optional metadata byte-identical to its plain form."""
         values: dict[str, Any] = handler(self)
-        for name in ("speaker", "source_participant", "entity_bindings"):
+        for name in ("utc_offset_minutes", "speaker", "source_participant", "entity_bindings"):
             if values.get(name) is None:
                 values.pop(name, None)
         return values
@@ -330,6 +347,11 @@ class FinalizeOwnerRunInputV1(RunInputBaseV1, GoverningExtractionV1):
     ] | None
     source_inventory_count: NonNegativeInt
     source_inventory_digest: ContentDigest
+    inventory_headers: Literal["keyed"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    """The form of the frozen inventory's headers (``FinalizeSourceInventoryBlockV1``): a
+    freeze resumed from an input an earlier version wrote keeps its plain headers."""
 
     @model_validator(mode="after")
     def validate_source_inventory(self) -> Self:

@@ -19,6 +19,9 @@ a privacy commit that revokes the pin fails the read instead of releasing withdr
 Order: ``updated_at_ms`` descending, then ``memory_id`` ascending. The cursor is the last
 listed memory's key, so a page boundary stays stable while memories are added. A user
 the store has never seen gets an empty list, never an error, and is not registered.
+
+Each listed memory's ``source`` (`ListedSourceV1`: the tool whose Add saved it) is null in
+the store's own listing; the agent gateway fills it from ``quotemem.agent.sources``.
 """
 
 from __future__ import annotations
@@ -89,8 +92,24 @@ class ListedQuoteV1(StrictModel):
     text: str
 
 
+class ListedSourceV1(StrictModel):
+    """The Add behind one memory: the tool its request named (``x-quotemem-client``, not a
+    verified identity; ``unknown`` without one), its version, when the service saw the Add,
+    and what the Add did to the memory."""
+
+    model_config = ConfigDict(frozen=True)
+    client: str
+    version: str | None
+    at_ms: int
+    action: Literal["added", "corrected", "supplemented", "unchanged"]
+
+
 class ListedMemoryV1(StrictModel):
-    """One listed memory."""
+    """One listed memory.
+
+    ``source`` is the tool whose Add saved it, as that tool named itself
+    (``quotemem.agent.sources``); null when the service kept no record of it.
+    """
 
     model_config = ConfigDict(frozen=True)
     memory_id: str
@@ -102,6 +121,7 @@ class ListedMemoryV1(StrictModel):
     quotes: list[ListedQuoteV1]
     supersedes: list[str]
     superseded_by: str | None
+    source: ListedSourceV1 | None = None
 
 
 class StatusCountsV1(StrictModel):

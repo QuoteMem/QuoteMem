@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>QuoteMem</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="app.css">
+  <script src="i18n.js" defer></script>
+  <script src="util.js" defer></script>
+  <script src="api.js" defer></script>
+  <script src="views-overview.js" defer></script>
+  <script src="views-agents.js" defer></script>
+  <script src="views-memories.js" defer></script>
+  <script src="views-activity.js" defer></script>
+  <script src="views-settings.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <svg id="icon-sprite" class="sprite" aria-hidden="true" focusable="false"></svg>
+  <a class="skip-link" href="#main" data-i18n="nav.skip">Skip to content</a>
+
+  <div id="app" class="app" hidden>
+    <aside class="rail">
+      <div class="brand">
+        <img class="brand-mark" src="logo.svg" alt="" width="36" height="36">
+        <div class="brand-text">
+          <span class="brand-name">QuoteMem</span>
+          <span class="brand-sub" data-i18n="brand.sub">Memory console</span>
+        </div>
+      </div>
+      <nav class="nav" data-i18n-aria="nav.label" aria-label="Sections">
+        <a class="nav-item" href="#overview" data-section="overview">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-overview"></use></svg>
+          <span class="nav-label" data-i18n="nav.overview">Overview</span>
+        </a>
+        <a class="nav-item" href="#agents" data-section="agents">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-agents"></use></svg>
+          <span class="nav-label" data-i18n="nav.agents">Agents</span>
+          <span class="nav-badge" id="nav-active" hidden></span>
+        </a>
+        <a class="nav-item" href="#memories" data-section="memories">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-memories"></use></svg>
+          <span class="nav-label" data-i18n="nav.memories">Memories</span>
+        </a>
+        <a class="nav-item" href="#activity" data-section="activity">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-activity"></use></svg>
+          <span class="nav-label" data-i18n="nav.activity">Activity</span>
+        </a>
+        <a class="nav-item" href="#settings" data-section="settings">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
+          <span class="nav-label" data-i18n="nav.settings">Settings</span>
+        </a>
+      </nav>
+      <div class="rail-foot" id="rail-status"></div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <img class="topbar-mark" src="logo.svg" alt="" width="28" height="28">
+        <div class="topbar-titles">
+          <h1 id="page-title">QuoteMem</h1>
+          <p id="page-sub" class="page-sub"></p>
+        </div>
+        <div class="topbar-tools">
+          <label class="user-pick" id="user-pick">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-user"></use></svg>
+            <span class="sr-only" data-i18n="user.label">User</span>
+            <select id="user-select"></select>
+          </label>
+          <button class="icon-btn" id="theme-toggle" type="button" data-i18n-aria="theme.toggle" aria-label="Change theme">
+            <svg class="icon" aria-hidden="true" focusable="false"><use id="theme-icon" href="#i-monitor"></use></svg>
+          </button>
+        </div>
+      </header>
+      <div id="banner-slot" class="banner-slot"></div>
+      <main id="main" tabindex="-1">
+        <section class="view" id="view-overview" data-section="overview" hidden></section>
+        <section class="view" id="view-agents" data-section="agents" hidden></section>
+        <section class="view" id="view-memories" data-section="memories" hidden></section>
+        <section class="view" id="view-activity" data-section="activity" hidden></section>
+        <section class="view" id="view-settings" data-section="settings" hidden></section>
+      </main>
+    </div>
+  </div>
+
+  <div id="screen" class="screen">
+    <div class="screen-card">
+      <img class="screen-mark" src="logo.svg" alt="" width="64" height="64">
+      <div class="screen-spinner" aria-hidden="true"></div>
+      <p class="screen-line" data-i18n="boot.opening">Opening QuoteMem…</p>
+    </div>
+  </div>
+  <div id="overlays"></div>
+  <div id="toasts" class="toasts" aria-live="polite" aria-relevant="additions"></div>
+</body>
+</html>

@@ -20,6 +20,7 @@ from typing import Any, Protocol, Self, cast
 
 import heavenbase as hb
 from heavenbase._initialization import configure_explicit_context
+from sqlalchemy import event
 
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import OWNER_LOCK_NAME as OWNER_LOCK_NAME
@@ -28,6 +29,7 @@ from quotemem.core.platform_files import (
     open_private_file,
     validate_private_path,
 )
+from quotemem.store.log_checkpoint import LogCheckpoint
 
 configure_explicit_context()
 
@@ -39,6 +41,11 @@ PRIVACY_KEYS = (
     "heavenbase.llm.cache.enabled",
     "heavenbase.dashboard.assistant.session_log",
 )
+
+SECURE_DELETE = "PRAGMA secure_delete = ON"
+"""Every connection of ``memory.db`` overwrites the content it deletes with zeros, in the free
+space of a page and in a page it frees, so deleted words do not stay in the file's free space
+(`zero_deleted`)."""
 
 SQLITE_PROVIDER_PINS: dict[str, object] = {"vector_packed_type": "float64_blob"}
 """SQLite provider settings QuoteMem pins in every HeavenBase database configuration.
@@ -68,6 +75,26 @@ def pin_sqlite_provider(database_config: dict[str, Any]) -> dict[str, Any]:
     providers = cast(dict[str, Any], database_config.setdefault("providers", {}))
     cast(dict[str, Any], providers.setdefault("sqlite", {})).update(SQLITE_PROVIDER_PINS)
     return database_config
+
+
+def zero_deleted(engine: Any) -> None:
+    """Run ``SECURE_DELETE`` on each connection of ``engine`` before its first use.
+
+    A workspace's registry keeps the connection settings it was created with, so a store
+    created by an earlier release would not take a new HeavenBase pragma: the setting is made
+    when the pool hands a connection out, once per connection.
+    """
+    def checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
+        info = cast(dict[str, object], record.info)
+        if SECURE_DELETE not in info:
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute(SECURE_DELETE)
+            finally:
+                cursor.close()
+            info[SECURE_DELETE] = True
+
+    event.listen(engine, "checkout", checkout)
 
 
 def packaged_bootstrap() -> dict[str, Any]:
@@ -168,8 +195,12 @@ class _RuntimeCleanup:
     keepers: list[sqlite3.Connection]
     context_closed: bool = False
     terminal_failure: bool = False
+    log: LogCheckpoint | None = None
 
     def close(self) -> None:
+        if self.log is not None:
+            self.log.close()
+
         def close_context() -> None:
             if self.terminal_failure:
                 raise RuntimeError("HeavenBase Context disposal remains incomplete")
@@ -211,6 +242,7 @@ class HBRuntime:
         context: Unique machine composition authority for this root.
         workspace: Registered HeavenBase workspace using only memory.db.
         owner: Optional borrowed process owner, held beyond runtime shutdown.
+        log: The checkpoints that empty ``memory.db``'s write-ahead log after a forget.
     """
 
     root: Path
@@ -218,10 +250,11 @@ class HBRuntime:
     workspace: hb.HeavenBase
     _keepers: list[sqlite3.Connection] = field(repr=False)
     owner: StorageOwner | None = field(default=None, repr=False)
+    log: LogCheckpoint | None = field(default=None, repr=False)
     _cleanup: _RuntimeCleanup = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self._cleanup = _RuntimeCleanup(self.context, self._keepers)
+        self._cleanup = _RuntimeCleanup(self.context, self._keepers, log=self.log)
 
     def close(self) -> None:
         """Attempt Context and every keeper; retain each failed resource for retry."""
@@ -326,6 +359,7 @@ def open_runtime(
         )
         with config.scoped(f"{config.base_scope}.{workspace_id}"):
             verify_privacy(config)
+        zero_deleted(workspace.backends.get("main").db.engine)
         for storage in (context.backend(), workspace.backends.get("main")):
             packed = storage.db.dialect_spec.vector_packed_type
             if packed != SQLITE_PROVIDER_PINS["vector_packed_type"]:
@@ -334,6 +368,9 @@ def open_runtime(
                 raise RuntimeError("HeavenBase SQLite connection is not in WAL mode")
             if storage.db.execute("PRAGMA synchronous", readonly=True).scalar() != 1:
                 raise RuntimeError("HeavenBase SQLite connection is not synchronous NORMAL")
+        if workspace.backends.get("main").db.execute(
+                "PRAGMA secure_delete", readonly=True).scalar() != 1:
+            raise RuntimeError("HeavenBase SQLite connection does not zero deleted content")
         for filename in ("hb-system.db", "memory.db"):
             path = root / filename
             if not path.is_file():
@@ -347,9 +384,12 @@ def open_runtime(
             synchronous = keeper.execute("PRAGMA synchronous").fetchone()[0]
             if mode != "wal" or synchronous != 1:
                 raise RuntimeError(f"SQLite runtime gate failed for {filename}")
+        # The start empties a log that a crash left, with pages from before a forget.
+        log = cleanup.log = LogCheckpoint(root / "memory.db")
+        log.request()
         if owner is not None:
             owner.validate()
-        runtime = HBRuntime(root, context, workspace, keepers, owner)
+        runtime = HBRuntime(root, context, workspace, keepers, owner, log)
         runtime._cleanup = cleanup  # pyright: ignore[reportPrivateUsage]
         return runtime
     except BaseException:

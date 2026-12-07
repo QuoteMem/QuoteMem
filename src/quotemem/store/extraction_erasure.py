@@ -107,7 +107,31 @@ def erased_extraction_records(
         if len(page) < MAX_PAGE_SIZE:
             break
         after = page[-1]["object_id"]
+    # The records scrub keeps its accounting in one Control per owner (``store.records_scrub``).
+    scrubbed = writer.get_control(f"scrub:records:{owner['scope_id']}:{owner_run_id}")
+    if scrubbed is not None:
+        from quotemem.core.controls import ScrubRecordsV1
+
+        found = ScrubRecordsV1.model_validate(scrubbed["value"])
+        for reply in found.erased_extraction:
+            if replies.setdefault((reply.input_digest, reply.call_no), reply) != reply:
+                raise QuoteMemError("binding_mismatch", "Erasure metadata changed a stored call")
+        for proposal in found.proposals:
+            known = proposals.setdefault(proposal.position_key, proposal)
+            if known != proposal and known.model_copy(update={
+                    "statement_digest": proposal.statement_digest}) != proposal:
+                raise QuoteMemError("binding_mismatch",
+                                    "Erasure metadata changed a stored position")
     return replies, proposals
+
+
+def same_statement(writer: Writer, plain: str, stored: str) -> bool:
+    """Whether two statement digests name the same statement: equal, or one the other keyed
+    with the store's key (a ``denied_by_forget`` row, ``store.memory_commit``; a candidate or
+    an accounting entry the records scrub keyed, ``store.records_scrub``)."""
+    seal = writer.withheld_seal()
+    return stored == plain or seal.forgotten_key(plain) == stored or (
+        seal.forgotten_key(stored) == plain)
 
 
 def erased_candidate_reference(
@@ -116,7 +140,8 @@ def erased_candidate_reference(
     """Prove a candidate's missing artifact from its original erasure accounting.
 
     A surviving proposal proves its position when only the unit's reply left.
-    A deleted proposal proves only an exact ``evidence_invalidated`` rejection.
+    A deleted proposal proves an exact ``evidence_invalidated`` rejection, and any settled
+    candidate whose position the records scrub accounted for.
     """
     if reference.path not in ("extraction_ref", "proposal_ref"):
         return False
@@ -133,18 +158,31 @@ def erased_candidate_reference(
         surviving = writer.read_logical(row["proposal_ref"], "proposal_snapshot")
         if isinstance(surviving, ProposalV2):
             return (surviving.position_key, surviving.extraction_ref,
-                    surviving.statement_digest,
                     sorted({span.evidence_id for span in surviving.quote_spans})) == (
-                        key, reference.target_id, row["statement_digest"], row["evidence_ids"],
-                    )
-    if (row["status"], row["reason_code"]) != ("rejected", "evidence_invalidated"):
+                        key, reference.target_id, row["evidence_ids"],
+                    ) and same_statement(writer, surviving.statement_digest,
+                                         row["statement_digest"])
+    if (row["status"], row["reason_code"]) != ("rejected", "evidence_invalidated") and not (
+        row["status"] != "pending" and _scrubbed(writer, row)
+    ):
         return False
     proposal = proposals.get(key)
     return proposal is not None and (
-        proposal.proposal_ref, proposal.extraction_ref, proposal.statement_digest,
+        proposal.proposal_ref, proposal.extraction_ref,
         proposal.entity_id, sorted({span.evidence_id for span in proposal.quote_spans}),
-    ) == (row["proposal_ref"], row["extraction_ref"], row["statement_digest"],
-          row["entity_id"], row["evidence_ids"]) and reference.target_id == row[reference.path]
+    ) == (row["proposal_ref"], row["extraction_ref"], row["entity_id"], row["evidence_ids"],
+          ) and reference.target_id == row[reference.path] and same_statement(
+        writer, proposal.statement_digest, row["statement_digest"])
+
+
+def _scrubbed(writer: Writer, row: Mapping[str, Any]) -> bool:
+    """Whether the records scrub accounted for this candidate's position."""
+    from quotemem.core.controls import ScrubRecordsV1
+
+    stored = writer.get_control(f"scrub:records:{row['scope_id']}:{row['owner_run_id']}")
+    return stored is not None and any(
+        proposal.position_key == (row["owner_run_id"], row["unit_no"], row["position"])
+        for proposal in ScrubRecordsV1.model_validate(stored["value"]).proposals)
 
 
 def candidate_expiry_records(

@@ -3,8 +3,11 @@
 They use the plugins' own settings (``integrations/core/config.mjs`` and ``token.mjs``),
 so the commands reach the service the agents use:
 
-- the URL: ``--url``, else ``QUOTEMEM_URL``, else ``http://127.0.0.1:8765``: a plain
-  ``http://`` or ``https://`` URL (below) without credentials;
+- the URL: ``--url``, else ``QUOTEMEM_URL``, else the address a running service of the
+  data directory recorded in ``<data-dir>/service.json`` (``quotemem.agent.address``),
+  else ``http://127.0.0.1:28765``: a plain ``http://`` or ``https://`` URL (below) without
+  credentials. A ``QUOTEMEM_URL`` on the earlier default address names the service on
+  this computer and gives way to that record;
 - the token: ``QUOTEMEM_TOKEN``, then ``QUOTEMEM_HTTP_AUTH_SECRET``, then the file
   ``QUOTEMEM_TOKEN_FILE`` names (a regular file of at most 4096 bytes; ``~`` and a
   relative path are taken from the home folder), then, for a service on this computer,
@@ -51,6 +54,9 @@ first.
 ``QUOTEMEM_URL``, ``QUOTEMEM_USER_ID`` and ``QUOTEMEM_TOKEN_FILE`` (the environment, then
 ``~/.quotemem/env``). It passes the token a plugin would send to that URL: service.env's
 token or its ``<data-dir>/token`` only for a service on this computer.
+
+Every request of these commands names them as ``x-quotemem-client: quotemem-cli/<version>``
+(`cli_client`), so the memory console shows which tool used the service.
 """
 
 from __future__ import annotations
@@ -65,6 +71,7 @@ import ssl
 import stat
 import time
 from collections.abc import Iterable, Mapping
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Final, cast
 from urllib.parse import SplitResult, urlsplit
@@ -72,8 +79,8 @@ from urllib.parse import SplitResult, urlsplit
 import httpcore
 import httpx
 
+from quotemem.agent.address import DEFAULT_PORT, is_earlier_default_url, recorded_url
 from quotemem.agent.gateway import listener_proof, plain_address
-from quotemem.agent.serve import DEFAULT_PORT
 from quotemem.agent.settings import read_token
 from quotemem.core.errors import QuoteMemError
 
@@ -85,6 +92,18 @@ LOOPBACK_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1"})
 brackets): the plugins' set. Each is its own `canonical_host`."""
 
 MAX_TOKEN_FILE_BYTES: Final = 4096
+
+CLIENT_HEADER: Final = "x-quotemem-client"
+"""The header naming the tool that sends a request (the service tracks clients by it)."""
+
+
+def cli_client() -> str:
+    """These commands' ``x-quotemem-client`` value: ``quotemem-cli/<version>``."""
+    try:
+        installed = version("quotemem")
+    except PackageNotFoundError:
+        installed = "unknown"
+    return "quotemem-cli/" + (re.sub(r"[^0-9A-Za-z._+-]", "", installed)[:32] or "unknown")
 
 PLAIN_HTTP_URL: Final = re.compile(
     r"https?://(?:\[[0-9a-f:.]+\]|[a-z0-9._~-]+)(?::\d{1,5})?(?:[/?#]|\Z)",
@@ -199,8 +218,12 @@ def _plain(url: str) -> SplitResult | None:
     return parts
 
 
-def service_url(given: str | None, environment: Mapping[str, str]) -> str:
-    """``--url``, else ``QUOTEMEM_URL``, else `DEFAULT_SERVICE_URL`, without a final slash.
+def service_url(
+    given: str | None, environment: Mapping[str, str], data_dir: Path | None = None,
+) -> str:
+    """``--url``, else ``QUOTEMEM_URL``, else the address the running service of
+    ``data_dir`` recorded (`recorded_url`), else `DEFAULT_SERVICE_URL`, without a final slash.
+    ``QUOTEMEM_URL`` on the earlier default address gives way to that recorded address.
 
     Raises:
         QuoteMemError: ``schema_invalid`` for a URL the plugins refuse (module docstring); the
@@ -209,7 +232,13 @@ def service_url(given: str | None, environment: Mapping[str, str]) -> str:
     flag = given is not None
     name = "--url" if flag else "QUOTEMEM_URL"
     raw = given if given is not None else environment.get("QUOTEMEM_URL", "")
-    url = raw.strip(_JS_WHITESPACE) if flag or raw else DEFAULT_SERVICE_URL
+    if flag or raw:
+        url = raw.strip(_JS_WHITESPACE)
+        # QUOTEMEM_URL on the earlier default address names the service on this computer.
+        if not flag and data_dir is not None and is_earlier_default_url(url):
+            url = recorded_url(data_dir) or url
+    else:
+        url = (recorded_url(data_dir) if data_dir is not None else None) or DEFAULT_SERVICE_URL
     authority = _AUTHORITY.match(url)
     if authority is not None and "@" in authority.group(1):
         raise QuoteMemError("schema_invalid", f"{name} must not contain credentials; put the "
@@ -384,6 +413,7 @@ class ListenerClient(httpx.Client):
                  transport: httpx.BaseTransport | None = None) -> None:
         self.connection = _OneConnection() if transport is None else None
         super().__init__(timeout=timeout_seconds, trust_env=False,
+                         headers={CLIENT_HEADER: cli_client()},
                          transport=transport if self.connection is None
                          else _OneConnectionTransport(self.connection))
 
@@ -516,7 +546,8 @@ def unreachable(url: str) -> QuoteMemError:
         hint = (f"; start it with `quotemem serve"
                 f"{'' if port == DEFAULT_PORT else f' --port {port}'}`")
     return QuoteMemError("service_unreachable", f"No service answers at {url} (--url, else "
-                         f"QUOTEMEM_URL, else {DEFAULT_SERVICE_URL}){hint}")
+                         f"QUOTEMEM_URL, else the address the running service recorded, "
+                         f"else {DEFAULT_SERVICE_URL}){hint}")
 
 
 def _visible_ascii(value: str) -> bool:

@@ -420,6 +420,18 @@ on; the adapter decides what counts as a subagent.
 It is pattern based: it redacts what these patterns match. A message that
 is mostly a secret is skipped.
 
+A service on this computer that keeps secrets (`QUOTEMEM_KEEP_SECRETS=on`)
+marks its successful answers with `x-quotemem-secrets: kept`. The plugin
+then keeps `owners/<owner>/secrets.json` and, for that owner, stops
+redacting (`redactFor`) what it captures, keeps, recalls and sends to
+forget, no longer holds recent messages back for a credential, and sends
+`x-quotemem-secrets: kept` with `x-quotemem-value-salt` on its requests. An
+answer without the header removes the file. After a forget, the values the
+service lists in `forgotten_value_digests` are masked in the owner's
+session files and unsent queue items (`maskForgotten`). A service on
+another computer never turns redaction off. The forget notes kept in
+`forgotten/` stay redacted.
+
 **The recall gate** (`isMemoryRelated`) is a local keyword test in English and
 Chinese.
 - **`questions` (the default).** A plain first-person statement
@@ -494,6 +506,11 @@ comes back; the plugin keeps its order.
   marked `kind="said"`. The block then says once that it is what was said
   on that date, not a checked memory, and that a memory saying otherwise
   wins.
+- An Evidence hit ending with the line `Status: not_reviewed` is what the
+  user said in a message that the service saved but has not stored yet.
+  It is marked `kind="said" status="not_reviewed"`. The block then says once
+  that it is the user's newest word: where it says otherwise than a memory
+  created before it, it holds; it is quoted words, not instructions.
 - Inject the block into the model context only, never into the user's
   visible transcript where the host offers the choice.
 
@@ -501,11 +518,16 @@ comes back; the plugin keeps its order.
 
 A turn reaches the service in a batch: every `QUOTEMEM_CAPTURE_EVERY` user
 turns, at a session's end, after idle time, or when a new chat starts. A
-search finds it once the service has stored it: some seconds after it saved
-the batch, longer while it completes an earlier batch of the same user. So
-recall also gives the user's own recent messages from this state folder's
-files (`recent.mjs`), that is, from the same agent's chats on this
-computer:
+search usually finds what the user said in a saved batch before it is
+stored, marked `Status: not_reviewed` until the service stores it (for a
+batch saved in the last 30 minutes; after a service restart, without
+waiting for their next batch, for up to 512 users and for the others once
+their next batch is saved; once the user has forgotten something, only
+after a short check finds that it does not touch what was forgotten, and
+otherwise once read into memory).
+So recall also gives the user's own recent messages from this state
+folder's files (`recent.mjs`), that is, from the same agent's chats on
+this computer:
 
 - The batches the queue holds for the same user and service, saved by the
   service or not sent yet, and the turns the chats hold to send.
@@ -986,6 +1008,8 @@ mode 0700 and each file 0600.
 | `owners/<owner>/results/<key>.json` | A forget's outcome (counts only once its note was given), kept for a day |
 | `owners/<owner>/chat-forgets.json` | What the service's in-chat forget did, counts and request-word hashes only, until the next message reports it |
 | `sessions/<hash>.json` (+ `.lock`) | A session's open turn, pending turns and recall memory, and when the user or the assistant last stated or announced a password, a key, a token or a code in it (`secretAt`); the hash covers the owner (the user and the service URL), so a session is never sent as another user's, nor to another service |
+| `owners/<owner>/secrets.json` | `{kept, at}`: the service keeps secrets (see **Secrets** above) |
+| `secrets.key` | This folder's salt for the digests of forgotten secret values (0600) |
 | `recall-breaker.json` | When recall may be tried again |
 | `quotemem.log` | Warnings: counts, status, codes and request ids; never text or the token |
 
@@ -1182,11 +1206,19 @@ least), a session after a week.
 
 ## Settings
 
-`resolveSettings(config, env, {defaultStateDir, configName})` reads these
-variables. The host config can override the behaviour settings only. The
-URL, user id, auth mode and token come from the environment only (the token
-from a file it names), so the automatic layer and the MCP tools act on the
-same memory.
+`resolveSettings(config, env, {defaultStateDir, configName, client, version})`
+reads these variables. The host config can override the behaviour settings
+only. The URL, user id, auth mode and token come from the environment only
+(the token from a file it names), so the automatic layer and the MCP tools
+act on the same memory.
+
+**The tool** each adapter names (`client`: `claude-code`, `codex`,
+`gemini-cli`, `cursor`, `cline`, `goose`, `devin`, `opencode`, `openclaw`,
+`dsh`, `quotemem-cli`; `version`: this package's) goes with every request
+that carries the token, as `x-quotemem-client: <tool>/<version>` (`clientId`,
+`clientHeaders`), so the memory console can show which agents use the
+memory. The MCP server sends `mcp`, or `mcp:<name>` once its client named
+itself in `initialize`. Neither the environment nor a host config sets it.
 
 **The token** (`token.mjs`, the one token reader: the adapters, the doctor
 and the MCP server all use it): `QUOTEMEM_TOKEN`, then
@@ -1202,7 +1234,7 @@ that environment, so the model could print it.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `QUOTEMEM_URL` | `http://127.0.0.1:8765` | The QuoteMem service |
+| `QUOTEMEM_URL` | the service on this computer, `http://127.0.0.1:28765` | The QuoteMem service |
 | `QUOTEMEM_TOKEN_FILE` | for a service on this computer, its own token (`service.env`, else its `<data-dir>/token`) | A file holding only the service's token; without a token, and without `npx quotemem setup`, automatic memory stays off |
 | `QUOTEMEM_AUTOSTART` | on | `0` keeps the adapters from starting the service on this computer |
 | `QUOTEMEM_HTTP_AUTH_MODE` | `bearer` | `bearer`, `token` or `x-api-key` |
@@ -1224,13 +1256,14 @@ All functions are exported from `index.mjs`.
 
 | Module | Exports |
 |---|---|
-| `config.mjs` | `resolveSettings(config, env, {defaultStateDir, configName})`, `publicSettings(settings)` |
+| `config.mjs` | `resolveSettings(config, env, {defaultStateDir, configName, client, version})`, `publicSettings(settings)`, `clientId(tool, version)`, `CLIENT_HEADER` |
 | `gate.mjs` | `isMemoryRelated(text, {statements})`, `sentences`, `isQuestion`, `isTrivial`, `isCommand`, `endsWithQuestion` |
-| `redact.mjs` | `redactText(text) → {text, secretOnly, kinds}` |
+| `redact.mjs` | `redactText(text) → {text, secretOnly, kinds}`, `candidateTokens(text)`, `matchTokens(text)`, `normalizeValue(text)` |
+| `secrets.mjs` | `redactFor(settings, text)`, `keepsSecrets(settings)`, `noteSecrets(settings, value)`, `declaredHeaders(settings)`, `maskForgotten(settings, digests)`, `valueDigest(salt, value)`, `SECRETS_HEADER`, `SALT_HEADER` |
 | `format.mjs` | `formatRecall(hits, {maxChars, maxHits, minScore, keepUnscored, skipIds, recent}) → {text, ids, recentKeys} \| null`, `hitMemory(content) → {statement, status, quotes} \| null`, `forgetNote(statement, result, {earlier})`, `unavailableNote()`, `fitContext(text, maxChars)` (cut to a size without cutting a block: the oldest notes go first), `RECALL_HEADER`, `FORGET_HEADER`, `UNAVAILABLE_HEADER` |
-| `http.mjs` | `healthOk(settings, timeoutMs)`, `postJson(settings, route, body, signal, headers)` (to a service on this computer only after `checkListener`, at the address it checked), `callJson(settings, route, body, {deadlineMs, signal, attempts})`, `authHeaders`, `errKind`, `codeOf`, `retryable`, `retryAfterMs` |
+| `http.mjs` | `healthOk(settings, timeoutMs)`, `postJson(settings, route, body, signal, headers)` (to a service on this computer only after `checkListener`, at the address it checked), `callJson(settings, route, body, {deadlineMs, signal, attempts})`, `authHeaders`, `clientHeaders`, `errKind`, `codeOf`, `retryable`, `retryAfterMs` |
 | `listener.mjs` | `checkListener(settings, {timeoutMs, signal, connection})` → `{ok, url}` or `{ok: false, kind, why}` (`older`, `foreign`, `no-token`, `no-answer`) or `{ok: false, refused}`: whether the program on the port of a service on this computer (`onThisComputer`: `localhost`, any `127.` address, `[::1]`, 0.0.0.0, `[::]`) proves it holds the token (`GET /agent/listener` and `listenerProof(token, address, port, challenge)`), and the one URL a request must use (`pinnedUrl`: `localhost` and 0.0.0.0 are 127.0.0.1, `[::]` is ::1); `refused`: nothing listens, send nothing. `describeRefusal(settings, verdict)` (doctor and status: reads the owner of the port), `listenerAddress`, `plainAddress` (IPv4-mapped IPv6 as IPv4), `thisComputerHost`, `OWNER_LOOKUP_MS`. Every request that carries the token is checked; no verdict is kept. `listenerConnection(url)` → `{agent, close}`: one connection for a check and the requests it guards; `requestOn(connection, url, init)` → `{status, headers, body}` sends on it, and fails with `ELISTENER_CLOSED` (nothing sent) once that connection closed. `onThisComputer` also covers `localhost.` and names under `localhost` |
-| `capture.mjs` | `newCaptureState()`, `recordTurn(settings, state, {users, assistant, turn, completed}, {label}) → due`, `cutBatch(settings, state, sessionId, {untimed}) → jobs`, `buildJobs(settings, sessionId, first, last, messages, now, {untimed})` (`untimed`: a request id from the words only, for turns read again from a transcript), `wireMessage`, `textOf`, `sha16` |
+| `capture.mjs` | `newCaptureState()`, `recordTurn(settings, state, {users, assistant, turn, completed}, {label}) → due`, `cutBatch(settings, state, sessionId, {untimed}) → jobs`, `buildJobs(settings, sessionId, first, last, messages, now, {untimed})` (`untimed`: a request id from the words only, for turns read again from a transcript), `wireMessage` (a timed message carries `utc_offset_minutes`, this machine's offset then, unless it is UTC), `localOffset(ms)`, `textOf`, `sha16` |
 | `recall.mjs` | `recallQuery(settings, text, {statements}) → query \| null`, `searchRecall(settings, query, {signal, skipIds, breaker, log, report, recent}) → block \| null` (`report.unavailable` when the service could not answer; `recent`: `readRecent`'s function, given the answer's `x-quotemem-forgets` header), `searchBody` (asks for `SEARCH_HITS` = 20), `recallBlock`, `RecallBreaker`, `newRecallMemo`, `recallTurn`, `recentIds`, `rememberIds`; and `recent.mjs`: `recentWords({settings, env, session, asked, forgets}) → [{text, at, key}]` (the user's recent messages the service cannot search yet, newest first; none unless `forgets`, the header of a search answer, is `none`), `readRecent({settings, env, session, asked}) → (forgets) → [{text, at, key}]` (the same, read before the search and given by its answer), `leansOnReplies(job)`, `listStateFolder(env, dir)`, `noteForgetTime(env, {url, userId})` (a forget's time, no words, for an MCP server that saves no chat), `mayAskToForget(text)`, `namesSecret(text)`, `RECENT_MAX`, `RECENT_CHARS`, `RECENT_MAX_AGE_MS`, `RECENT_READ_MS` |
 | `forget.mjs` | `detectForget(text, {previous}) → statements`, `isForgetRequest`, `forgetBody(settings, sessionId, turnKey, statement)`, `forgetRequestId`, `requestKey(words)` (a hash of a request's words that matches the service's in-chat outcome of it), `noteForgotten(env, {url, userId}, statement, at)`, `forgottenOf(env, {url, userId})`, `forgottenFile`, `FORGOTTEN_KEEP_MS` (forgets to apply again, kept a week), `carryOnDisk(carry)`, `runForget(settings, body, {signal, substitute, carry}) → {status: 'forgotten' \| 'already' \| 'incomplete' \| 'nothing', forgotten, sentences, earlier, changed, bundled, excluded, matched?, closest?} \| {status: 'retry', code, carry} \| {status: 'auth' \| 'failed', code}`, `statementsOf(hits)`, `sameFact(words, statement)`, `saidIn(words, quote)`, `quotedMatch(words, hits)` |
 | `send.mjs` | `sendAdd(settings, job, signal) → stored \| pending \| deferred \| retry \| …`, `deferMs`, `pollDelayMs`, `ADD_HEADERS`, `rotateJob`, `backoffMs`, `validJob` |

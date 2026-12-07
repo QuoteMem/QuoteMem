@@ -3,11 +3,13 @@
 //
 //   quotemem setup                      the memory service's model settings, once;
 //                                       the service then starts by itself
+//   quotemem open                       the memory console (memories, agents) in a window
 //   quotemem status | stop              the memory service on this computer
 //   quotemem install <tool> [--write]   set up one agent (dry run by default)
 //   quotemem mcp                        the QuoteMem MCP server (stdio)
 //   quotemem hook <agent> <event>       the hook program for one agent
 //   quotemem doctor                     check the settings, uvx and the service
+//   quotemem doctor --compact           rewrite the stopped store without its free pages
 //   quotemem --version | --help
 //
 //   quotemem serve | check | memories | export | rebuild | delete-user | repair | bench ...
@@ -27,9 +29,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { DEFAULT_PORT } from '../core/autostart.mjs';
 import { nativeMarkers } from '../core/native.mjs';
 import { homeDir } from '../core/proc.mjs';
-import { cmdSetup, cmdStatus, cmdStop, doctorLines, runServiceCommand } from './service.mjs';
+import { CLI_CLIENT, cmdSetup, cmdStatus, cmdStop, doctorLines, runServiceCommand } from './service.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_DIR = path.resolve(here, '..', '..');
@@ -51,7 +54,7 @@ const HOOK_ALIASES = { claude: 'claude-code', 'gemini-cli': 'gemini', windsurf: 
 /** Commands of the Python service, handed to `uvx quotemem` unchanged. */
 const SERVICE_COMMANDS = ['serve', 'check', 'memories', 'export', 'rebuild', 'delete-user', 'repair', 'bench'];
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
-const SERVICE_PORT = '8765';
+const SERVICE_PORT = String(DEFAULT_PORT);
 /** How long a SIGINT may take to reach the service on its own before it is passed on. */
 const SIGINT_GRACE_MS = 500;
 
@@ -68,6 +71,9 @@ starts by itself whenever an agent needs it, and keeps running for all of them.
 
   quotemem setup                      give the memory service its models, keys,
                                       thinking and review, once
+  quotemem open                       see and manage your memories: the memory
+                                      console, in a window (starts the service
+                                      first when it is not running)
   quotemem status                     is the memory service running? pid, URL, log
   quotemem stop                       stop the service a plugin started (it starts
                                       again when needed unless QUOTEMEM_AUTOSTART=0)
@@ -77,6 +83,8 @@ plugin commands:
   quotemem mcp                        run the QuoteMem MCP server (stdio)
   quotemem hook <agent> <event>       run the hook program (agents: ${Object.keys(HOOKS).join(', ')})
   quotemem doctor                     check the settings, the token, uvx and the service
+  quotemem doctor --compact           rewrite the stopped store without the free pages that
+                                      may keep deleted words (stop the service first)
   quotemem --version
 
 service commands (run as \`uvx quotemem <command> ...\` with the settings of
@@ -94,7 +102,8 @@ service commands (run as \`uvx quotemem <command> ...\` with the settings of
                                       store maintenance; \`quotemem <command> --help\`
   quotemem bench ...                  the benchmark tools
 
-The plugins use http://127.0.0.1:${SERVICE_PORT} unless QUOTEMEM_URL says otherwise.
+The plugins use the service on this computer, http://127.0.0.1:${SERVICE_PORT}, unless
+QUOTEMEM_URL says otherwise.
 The token is read from a file, never needed in the environment: a service on
 this computer is reached with its own token, another one with the file
 QUOTEMEM_TOKEN_FILE names. QUOTEMEM_USER_ID defaults to your OS user name
@@ -160,6 +169,14 @@ async function cmdMcp(argv) {
   for (const note of notes) process.stderr.write(`[quotemem-mcp] ${note}\n`);
   process.argv = [process.argv[0], integration('dsh', 'server.mjs'), ...argv];
   await import(pathToFileURL(integration('dsh', 'server.mjs')).href);
+}
+
+// The doctor's line about the service's QUOTEMEM_KEEP_SECRETS switch.
+function secretsLine(controls) {
+  if (!controls || typeof controls.keep_secrets !== 'boolean') return null;
+  if (controls.keep_secrets) return 'secrets: kept and searchable (QUOTEMEM_KEEP_SECRETS on); the plugins follow it from their next search or save';
+  if (controls.secrets_hidden) return 'secrets: redacted; secrets kept earlier are hidden';
+  return 'secrets: redacted';
 }
 
 async function cmdHook(argv) {
@@ -258,7 +275,7 @@ async function cmdDoctor() {
   const { serviceTokenFile } = await import(pathToFileURL(integration('core', 'token.mjs')).href);
   const { readServiceEnv } = await import(pathToFileURL(integration('core', 'autostart.mjs')).href);
   const { env, notes } = hostEnv(process.env);
-  const settings = resolveSettings({}, env, {});
+  const settings = resolveSettings({}, env, { client: CLI_CLIENT, version: VERSION });
   const lines = [];
   let ok = true;
   const line = (good, text) => {
@@ -318,12 +335,17 @@ async function cmdDoctor() {
     } else if (health.status && settings.token) {
       const auth = { status: checked.status, error: checked.error };
       if (auth.status === 401 && settings.localService) {
-        // Two people signed in at once share 127.0.0.1:8765: the first one's service refuses the second one's token.
+        // Two people signed in at once share one port: the first one's service refuses the second one's token.
         const { portOwner, userPort } = await import(pathToFileURL(path.join(here, '..', 'core', 'proc.mjs')).href);
         const owner = portOwner(settings.localService.port);
         line(false, `the service refused the token: it must equal the service's own (its <data-dir>/token), or the service at ${settings.url} is another user's QuoteMem on this computer${owner && !owner.mine ? ` (it runs as ${owner.owner})` : ''} (two people signed in at once). Then give this user a port of its own: QUOTEMEM_URL=http://127.0.0.1:${userPort(env)} in ~/.quotemem/env and in the environment Claude Code, Codex and DSH start in (its plugins then start its own service there)`);
       } else if (auth.status === 401) line(false, 'the service refused the token (it must equal the service\'s token: the QUOTEMEM_TOKEN it was started with, or its <data-dir>/token)');
-      else if (auth.status >= 200 && auth.status < 300) line(true, 'the service accepts the token');
+      else if (auth.status >= 200 && auth.status < 300) {
+        line(true, 'the service accepts the token');
+        const secrets = secretsLine(checked.data?.controls);
+        if (secrets) line(null, secrets);
+        for (const [good, text] of scrubLines(checked.body)) line(good, text);
+      }
       else line(null, `could not check the token (/agent/status answered ${auth.status || auth.error})`);
     }
   }
@@ -334,6 +356,17 @@ async function cmdDoctor() {
   if (native.length > 0) line(true, `agents seen with their own adapter: ${native.join(', ')}`);
   process.stdout.write(`${lines.join('\n')}\n`);
   return ok ? 0 : 1;
+}
+
+/** What /agent/status says of the background scrub and of the store's freed pages. */
+function scrubLines(body) {
+  let scrub = null;
+  try { scrub = JSON.parse(String(body ?? '')).store?.records_scrub ?? null; } catch { /* none */ }
+  if (!scrub) return [];
+  const out = [];
+  if (scrub.pending_scopes > 0) out.push([null, `the records of earlier forgets are still being deleted in the background for ${scrub.pending_scopes} user(s)${scrub.last_error ? ` (last error: ${scrub.last_error}; tried again later)` : ''}`]);
+  if (scrub.compact_advised) out.push([null, 'this store holds forgets an earlier version made: pages it freed may still keep their words; stop the service (`quotemem stop`) and run `quotemem doctor --compact` to rewrite the store without them']);
+  return out;
 }
 
 /**
@@ -442,7 +475,22 @@ async function main() {
     case 'install': return cmdInstall(argv);
     case 'mcp': return cmdMcp(argv).then(() => null);
     case 'hook': return cmdHook(argv);
-    case 'doctor': return cmdDoctor();
+    case 'doctor':
+      // `uvx quotemem compact` rewrites the store; the service must be stopped.
+      if (argv.includes('--compact')) return cmdService('compact', argv.filter((arg) => arg !== '--compact'));
+      return cmdDoctor();
+    case 'open': {
+      const { OPEN_USAGE, cmdOpen } = await import('./open.mjs');
+      if (argv.includes('--help') || argv.includes('-h')) {
+        process.stdout.write(OPEN_USAGE);
+        return 0;
+      }
+      if (argv.length > 0) {
+        process.stderr.write(OPEN_USAGE);
+        return 2;
+      }
+      return cmdOpen(process.env, { release: VERSION });
+    }
     case 'setup': return cmdSetup(parseArgs(argv).flags, { release: VERSION });
     case 'status': return cmdStatus(process.env, { release: VERSION, probe });
     case 'stop': return cmdStop(process.env);

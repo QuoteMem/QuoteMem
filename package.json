@@ -1,6 +1,6 @@
 {
   "name": "quotemem",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "mcpName": "io.github.QuoteMem/quotemem",
   "description": "Auditable long-term memory for agents: every memory keeps its exact source quote, updates are versioned, and forgetting is confirmed.",
   "main": "integrations/dsh/index.cjs",
@@ -21,6 +21,7 @@
     "integrations/cli/quotemem.mjs",
     "integrations/cli/install.mjs",
     "integrations/cli/service.mjs",
+    "integrations/cli/open.mjs",
     "integrations/core/*.mjs",
     "!integrations/core/sync.mjs",
     "integrations/core/README.md",

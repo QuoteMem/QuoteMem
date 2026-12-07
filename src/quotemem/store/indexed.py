@@ -53,6 +53,7 @@ from quotemem.store.row_cache import (
     note_reads,
     note_unprovable_read,
 )
+from quotemem.store.sealed_rows import SEALED_KINDS, open_row, registered_seal
 
 if TYPE_CHECKING:
     from quotemem.core.work import FinalizeSourceHeaderV1
@@ -356,6 +357,12 @@ class RevisionRows(StrictModel):
     memory_id: ULID
 
 
+class RunRevisionRows(StrictModel):
+    """Page the versions one Run wrote (``ix_revision_run``)."""
+
+    origin_run_id: ULID
+
+
 class LinkTargetRows(StrictModel):
     """Page the links of one type that target one key in one scope (``ix_link_target``).
 
@@ -464,8 +471,9 @@ class ForgetTombstoneRows(StrictModel):
 
 IndexedQuery = (
     RunRows | ScopedRunRows | ArtifactRows | EvidenceRows | LabeledRecallRows | RecallDeliveries
-    | RecallChildren | RevisionLinks | MemoryTableRows | RevisionRows | LinkTargetRows
-    | CandidateRows | EntityRows | EntityNameRows | TombstoneRows | ForgetTombstoneRows
+    | RecallChildren | RevisionLinks | MemoryTableRows | RevisionRows | RunRevisionRows
+    | LinkTargetRows | CandidateRows | EntityRows | EntityNameRows | TombstoneRows
+    | ForgetTombstoneRows
 )
 _QUERY_KINDS: dict[type[StrictModel], str] = {
     RunRows: "run",
@@ -478,6 +486,7 @@ _QUERY_KINDS: dict[type[StrictModel], str] = {
     RevisionLinks: "link",
     MemoryTableRows: "item",
     RevisionRows: "revision",
+    RunRevisionRows: "revision",
     LinkTargetRows: "link",
     CandidateRows: "candidate",
     EntityRows: "entity",
@@ -623,6 +632,14 @@ _SESSION_TAIL_COLUMNS: tuple[str, ...] = (
     "ingested_commit_seq",
 )
 """Evidence columns an active session tail returns; the embedding vector stays in storage."""
+_SESSION_REQUEST_COLUMNS: tuple[str, ...] = (
+    "object_id", "scope_kind", "scope_id", "session_id", "request_id", "kind", "ordinal",
+    "part_no", "text", "byte_start", "byte_end", "withheld_spans", "source_participant",
+    "source_observed_at", "state", "expires_at", "ingested_commit_seq",
+)
+"""Evidence columns `IndexedReader.session_request_rows` returns: the parts of one request as
+extraction shows them (text, withheld ranges, roles, order and source headers), never a
+vector."""
 
 
 def _query_membership(query: object) -> tuple[tuple[str, str], ...] | None:
@@ -1512,6 +1529,42 @@ class IndexedReader:
 
         return self._select("run", statement)
 
+    def inputless_adds_of(
+        self, scope_kind: ScopeKind, scope_id: str, *, limit: int = 64,
+    ) -> list[str]:
+        """List one scope's saved Adds that are not ordered yet, oldest first.
+
+        The same header as `inputless_adds` (queued ``session_ingestion``/``orchestrator``
+        Runs in ``await_input`` with a NULL ``input_ref``), read through the scope prefix of
+        the Run index.
+
+        Args:
+            scope_kind: The exact scope kind.
+            scope_id: The canonical scope id.
+            limit: SQL page bound from 1 through MAX_PAGE_SIZE (512).
+
+        Returns:
+            Their Run ids in object_id order, at most ``limit``.
+
+        Raises:
+            QuoteMemError: If the page size is invalid.
+            RuntimeError: If the workspace or backend is closed.
+        """
+        self._check_page(None, limit, _ULID)
+
+        def statement(table: Table) -> Select[Any]:
+            return select(table).where(
+                table.c.scope_kind == scope_kind,
+                table.c.scope_id == scope_id,
+                table.c.run_kind == "session_ingestion",
+                table.c.commit_mode == "orchestrator",
+                table.c.status == "queued",
+                table.c.stage == "await_input",
+                table.c.input_ref.is_(None),
+            ).order_by(table.c.object_id).limit(limit)
+
+        return [cast(str, row["object_id"]) for row in self._select("run", statement)]
+
     def pending_privacy(
         self, scope_id: str | None = None, *, after: str | None = None, limit: int = 128
     ) -> list[dict[str, Any]]:
@@ -2361,6 +2414,97 @@ class IndexedReader:
                 break
         return list(reversed(selected))
 
+    def tombstone_count(self, scope_kind: ScopeKind, scope_id: str, *, limit: int) -> int:
+        """Count one scope's tombstones up to ``limit``, reading their ids only.
+
+        Args:
+            scope_kind (ScopeKind): The exact scope kind.
+            scope_id (str): Canonical sc_ scope identity.
+            limit (int): The count's bound, from 1 through MAX_PAGE_SIZE (512).
+
+        Returns:
+            int: How many tombstone rows the scope has, at most ``limit``. No statement,
+                digest or vector column is read.
+
+        Raises:
+            QuoteMemError: If the scope or the bound is invalid.
+            RuntimeError: If the workspace or its backend is closed.
+        """
+        query = self._scope_query(scope_kind, scope_id)
+        if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
+            raise QuoteMemError("invalid_request", "Tombstone count bound is invalid")
+
+        def statement(table: Table) -> Select[Any]:
+            return select(table.c.object_id).where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id,
+            ).limit(limit)
+
+        return len(self._select("tombstone", statement, complete=False))
+
+    def session_request_rows(
+        self, scope_kind: ScopeKind, scope_id: str, session_id: str, *, now_ms: int,
+        max_parts: int = 64,
+    ) -> tuple[list[dict[str, Any]], int | None]:
+        """Read every part of a session's newest stored request, and its latest source time.
+
+        Args:
+            scope_kind (ScopeKind): The exact scope kind.
+            scope_id (str): Canonical sc_ scope identity.
+            session_id (str): Original external session identity, matched exactly.
+            now_ms (int): Nonnegative trusted time in epoch milliseconds.
+            max_parts (int): Parts read, from 1 through 511; one more is read so a caller
+                sees a request past it.
+
+        Returns:
+            tuple[list[dict[str, Any]], int | None]: The parts, in any state, of the request
+                whose part was stored last, by (ingested_commit_seq, ordinal, part_no), in
+                (ordinal, part_no) order, at most ``max_parts`` + 1, with the columns of
+                `_SESSION_REQUEST_COLUMNS` (no vector); and the latest
+                ``source_observed_at`` of the session's active parts. ([], None) for a
+                session with no stored part.
+
+        Raises:
+            QuoteMemError: If scope, session, time or bound is invalid.
+            RuntimeError: If the workspace or its backend is closed.
+        """
+        query = self._scope_query(scope_kind, scope_id, session_id)
+        if type(now_ms) is not int or now_ms < 0:
+            raise QuoteMemError("invalid_request", "Session read time must be nonnegative")
+        if type(max_parts) is not int or not 1 <= max_parts < MAX_PAGE_SIZE:
+            raise QuoteMemError("invalid_request", "Session request part bound is invalid")
+
+        def newest(table: Table) -> Select[Any]:
+            return select(table.c.request_id).where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id,
+                table.c.session_id == query.session_id,
+            ).order_by(
+                table.c.ingested_commit_seq.desc(), table.c.ordinal.desc(),
+                table.c.part_no.desc(), table.c.object_id.desc(),
+            ).limit(1)
+
+        found = self._select("evidence", newest, complete=False)
+        if not found:
+            return [], None
+        request_id = found[0]["request_id"]
+
+        def parts(table: Table) -> Select[Any]:
+            return select(*self._columns("evidence", table, _SESSION_REQUEST_COLUMNS)).where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id,
+                table.c.session_id == query.session_id, table.c.request_id == request_id,
+            ).order_by(table.c.ordinal, table.c.part_no, table.c.object_id).limit(max_parts + 1)
+
+        def latest(table: Table) -> Select[Any]:
+            return select(table.c.source_observed_at).where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id,
+                table.c.session_id == query.session_id, table.c.state == "active",
+                table.c.source_observed_at.is_not(None),
+                or_(table.c.expires_at.is_(None), table.c.expires_at > now_ms),
+            ).order_by(table.c.source_observed_at.desc()).limit(1)
+
+        rows = self._select("evidence", parts, complete=False)
+        times = self._select("evidence", latest, complete=False)
+        return rows, (times[0]["source_observed_at"] if times else None)
+
     @staticmethod
     def _scope_query(
         scope_kind: ScopeKind, scope_id: str, session_id: str | None = None
@@ -2513,10 +2657,19 @@ class IndexedReader:
         if normalized:
             self._tenant()
 
+        keyed: str | None = None
+        if isinstance(query, TombstoneRows) and query.statement_digest is not None:
+            # A tombstone stores its digest keyed, or plain as an earlier version wrote it.
+            seal = registered_seal(self._workspace)
+            if seal is None:
+                raise QuoteMemError("service_unhealthy",
+                                    "A tombstone digest is looked up only with the store's key")
+            keyed = seal.forgotten_key(query.statement_digest)
+
         def statement(table: Table) -> Select[Any]:
             if normalized and isinstance(query, LabeledRecallRows | RecallChildren):
                 return self._recall_statement(table, query, after, limit)
-            return self._statement(table, query, after, limit, latest)
+            return self._statement(table, query, after, limit, latest, keyed=keyed)
 
         if normalized and isinstance(query, LabeledRecallRows | RecallChildren):
             rows = [
@@ -2631,6 +2784,8 @@ class IndexedReader:
                         raise QuoteMemError("schema_mismatch",
                                             "Byte projection requires UTF-8 storage")
                     value = workspace._row_codec.decode_schema_row(schema, row)
+                    if kind in SEALED_KINDS:
+                        value = open_row(lambda: registered_seal(workspace), kind, value)
                     if complete:
                         workspace._materializer.assert_query_row_schema(entity, value)
                         if self._normalized(kind):
@@ -2650,10 +2805,14 @@ class IndexedReader:
     @staticmethod
     def _statement(
         table: Table, query: IndexedQuery, after: str | None, limit: int, latest: bool,
+        *, keyed: str | None = None,
     ) -> Select[Any]:
         statement = select(table)
         for field, value in query.model_dump().items():
             if value is None or field in {"kinds", "high_watermark", "name_norms", *_LOWER_BOUNDS}:
+                continue
+            if field == "statement_digest" and keyed is not None:
+                statement = statement.where(table.c[field].in_((keyed, value)))
                 continue
             statement = statement.where(table.c[field] == value)
         for field, column in _LOWER_BOUNDS.items():

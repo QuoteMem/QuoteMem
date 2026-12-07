@@ -18,8 +18,12 @@ and the service lifetime. Until it ends an exact resend answers 202 at once. Aft
 resend reads the stored result (the follow-up is recorded as done, so the forget work is
 not repeated) and answers 200, or answers the failure the background run ended with,
 once and as raised (a ``RecoveryInProgress`` keeps its longer ``Retry-After``); the
-resend after that starts a new background run. Nothing is extracted or stored twice: the
-background run is the same request identity, which the core completes once.
+resend after that starts a new background run. A refusal the background run waits out
+(another forget of the user erasing, a pending finalize or a reception that changed
+meanwhile, `TRANSIENT`) is waited out, a little longer each time, and never told: a resend
+that finds a run that ended so starts it again and answers 202. A run started again keeps
+its place in its session's order. Nothing is extracted or stored
+twice: the background run is the same request identity, which the core completes once.
 
 A run's budget is one request timeout, but an owner queued behind long work can take
 longer. When only that budget ran out, the run waits again under a fresh one, up to
@@ -64,8 +68,11 @@ Three rules keep a re-admission from doing more than the dropped Add would have:
 - The session keeps its order. While a background run of an Add is overtaken, or the
   user's erase epoch moved since it started (a forget committed; the run may yet be
   refused), a later Add of the same session is not received: it answers 429
-  ``delivery_busy`` and its resend tries again (`AddFollowups.held_back`). Two overtaken
-  Adds of one session are re-admitted in the order their runs started.
+  ``delivery_busy`` and its resend tries again (`AddFollowups.held_back`). The same holds
+  while such a run ended with a failure that is not final and its Add is not stored. Two
+  overtaken Adds of one session are re-admitted in the order of their first
+  acknowledgement: a re-admission also waits for an earlier Add of its session whose run
+  ended so, until that Add is stored.
 - An Add whose re-admissions ran out, or that a deletion or consent change refused, is
   refused for good: every resend answers that refusal without a new run, and
   ``/agent/status`` stops counting it in flight (`AddFollowups.refused`).
@@ -107,6 +114,14 @@ OVERTAKEN: Final = "erase_fenced"
 """The Writer's refusal of an Add Run admitted before a forget of its user committed."""
 FINAL_REFUSALS: Final = frozenset({OVERTAKEN, "consent_fenced"})
 """Refusals of an Add's request id that no later run of it can change."""
+TRANSIENT: Final = frozenset({"erasure_in_progress", "finalize_pending", "reception_stale"})
+"""Failures a background run waits out instead of ending with them: refusals made before any
+model call, which the same request passes once another forget's erasure, a pending finalize
+or a reception that changed meanwhile is over."""
+TRANSIENT_WAIT_SECONDS: Final = 0.25
+"""The first wait after a `TRANSIENT` failure; it doubles per failure in a row."""
+TRANSIENT_WAIT_MAX_SECONDS: Final = 2.0
+"""The longest wait after a `TRANSIENT` failure."""
 
 __all__ = ["MAX_READMISSIONS", "AddFollowups", "FollowedDispatch", "FollowupStore"]
 
@@ -175,6 +190,10 @@ class _Run:
     """Whether a forget overtook the Add: from its first refusal until the run ends."""
     final: bool = False
     """Whether ``error`` refuses the Add for good (`_Refusal`)."""
+    started: float = field(default_factory=time.monotonic)
+    """When it started (``time.monotonic``): it waits at most ``WAIT_ROUNDS`` budgets."""
+    expired: bool = False
+    """Whether it ended because its ``WAIT_ROUNDS`` budgets passed: that failure is told."""
     outcome: AddOutcomeV1 | None = None
     error: QuoteMemError | None = None
     ended: threading.Event = field(default_factory=threading.Event)
@@ -201,6 +220,11 @@ class AddFollowups:
         self._complete = complete
         self._seconds = seconds
         self._runs: OrderedDict[FollowupKey, _Run] = OrderedDict()
+        self._order: OrderedDict[FollowupKey, int] = OrderedDict()
+        """Each Add's place in its session, given when its first run started."""
+        self._owed: OrderedDict[FollowupKey, _Run] = OrderedDict()
+        """Runs that ended with a failure that is not final, told or not told (under the
+        spend cap), until a resend starts the Add again: their Adds keep their place."""
         self._refused: OrderedDict[FollowupKey, _Refusal] = OrderedDict()
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
@@ -237,6 +261,13 @@ class AddFollowups:
         with self._lock:
             earlier = [run for other, run in self._runs.items() if run.state == "running"
                        and other[:2] == key[:2] and other[2] != key[2]]
+            now = time.monotonic()
+            ended = [(other, run) for other, run in self._ended()
+                     if other[:2] == key[:2] and other[2] != key[2]
+                     and now < run.started + self._seconds * WAIT_ROUNDS]
+        # A run that ended with a failure that is not final still comes first until its Add
+        # is stored (a resend starts it again in its place), within its own waiting time.
+        earlier += [run for other, run in ended if not self._stored_key(other, run)]
         if not earlier:
             return False
         if any(run.overtaken for run in earlier):
@@ -285,15 +316,24 @@ class AddFollowups:
             raise refusal.error
         if run is None:
             return None
-        while not run.ended.wait(min(WAIT_POLL_SECONDS, max(budget.remaining(), 0.001))):
-            budget.check()
-        with self._lock:
-            if run.state == "done":
-                return run.outcome
-            if self._runs.get(key) is run and not run.final:
-                del self._runs[key]
-        assert run.error is not None
-        raise run.error
+        while True:
+            while not run.ended.wait(min(WAIT_POLL_SECONDS, max(budget.remaining(), 0.001))):
+                budget.check()
+            with self._lock:
+                if run.state == "done":
+                    return run.outcome
+                if self._runs.get(key) is run and not run.final:
+                    self._retire(key, run)
+            assert run.error is not None
+            if run.final or run.expired or run.error.code not in TRANSIENT or not self.start(
+                    request):
+                raise run.error
+            # A failure the run waits out is never told: the resend waits for a new run.
+            with self._lock:
+                replaced = self._runs.get(key)
+            if replaced is None:
+                raise run.error
+            run = replaced
 
     def finished(self, request: AddRequestV1) -> bool:
         """Whether this Add may answer its result now; starts a background run when none.
@@ -318,9 +358,11 @@ class AddFollowups:
                     return True
                 if run.state == "running":
                     return False
-                del self._runs[key]
+                self._retire(key, run)
                 assert run.error is not None
-                raise run.error
+                if run.final or run.expired or self._stopped or run.error.code not in TRANSIENT:
+                    raise run.error
+                # A failure the run waits out is never told: it starts again (202).
         self.start(request)
         return False
 
@@ -343,9 +385,15 @@ class AddFollowups:
             if self._stopped or sum(
                     entry.state == "running" for entry in self._runs.values()) >= MAX_RUNNING:
                 return False
+            seq = self._order.get(key)
+            if seq is None:
+                seq = self._order[key] = next(self._seq)
+                while len(self._order) > MAX_REMEMBERED:
+                    self._order.popitem(last=False)
             run = self._runs[key] = _Run(
                 "running", RequestBudget(self._seconds), user_id=request.user_id,
-                seq=next(self._seq), epoch=epoch)
+                seq=seq, epoch=epoch)
+            self._owed.pop(key, None)
             self._forget_oldest()
         thread = threading.Thread(
             target=contextvars.Context().run, args=(self._run, key, request, run),
@@ -417,31 +465,76 @@ class AddFollowups:
         except QuoteMemError:
             return False
 
+    def _stored_key(self, key: FollowupKey, run: _Run) -> bool:
+        """Whether a result of the Add ``key`` names is stored, under its own request id or a
+        re-admission's; read outside the lock."""
+        store = self.store
+        if store is None:
+            return False
+        coordinates = [(run.user_id, key[1], request_id) for request_id in (
+            key[2], *(readmitted_request_id(key[2], admission)
+                      for admission in range(1, MAX_READMISSIONS + 1)))]
+        try:
+            return bool(store.completed_adds(coordinates))
+        except QuoteMemError:
+            return False
+
     def _wait_turn(self, key: FollowupKey, run: _Run) -> None:
-        """Wait until the runs of the same session that started earlier ended, so their
-        re-admissions keep the session's order; never longer than ``WAIT_ROUNDS``
-        budgets, nor once the service stops."""
+        """Wait until the Adds of the same session acknowledged earlier are no longer before
+        this one: their runs ended, and each that ended with a failure that is not final has
+        its Add stored. So their re-admissions, and their runs started again by a resend,
+        keep the session's order. Never longer than ``WAIT_ROUNDS`` budgets, nor once the
+        service stops; the store is read outside the lock."""
         deadline = time.monotonic() + self._seconds * WAIT_ROUNDS
-        with self._changed:
-            while not self._stopped and any(
-                    other.state == "running" and other.seq < run.seq and other_key[:2] == key[:2]
-                    for other_key, other in self._runs.items()):
+        while True:
+            with self._changed:
+                if self._stopped:
+                    return
+                earlier = [(other_key, other) for other_key, other in (
+                    *((other_key, other) for other_key, other in self._runs.items()
+                      if other.state == "running"), *self._ended())
+                    if other.seq < run.seq and other_key[:2] == key[:2]]
+                running = any(other.state == "running" for _, other in earlier)
+            if not running and all(self._stored_key(other_key, other)
+                                   for other_key, other in earlier):
+                return
+            with self._changed:
                 left = deadline - time.monotonic()
-                if left <= 0:
+                if self._stopped or left <= 0:
                     return
                 self._changed.wait(min(left, WAIT_POLL_SECONDS))
 
     def _waited(self, request: AddRequestV1, run: _Run) -> AddOutcomeV1:
-        for round_no in range(WAIT_ROUNDS):
+        round_no = failures = 0
+        while True:
             budget = run.budget
             try:
                 with request_budget(budget):
                     return self._complete(request)
-            except QuoteMemError:
-                if not self._renewed(run, budget, round_no):
+            except QuoteMemError as error:
+                if self._renewed(run, budget, round_no):
+                    round_no += 1
+                    _LOG.info("Background Add completion waits again (round %d)", round_no + 1)
+                    continue
+                if error.code not in TRANSIENT:
                     raise
-                _LOG.info("Background Add completion waits again (round %d)", round_no + 2)
-        raise AssertionError("unreachable: the last round raises")
+                if budget.cancelled or not self._waited_out(run, failures):
+                    # Its budgets ran out (or the service stops): told once, as raised.
+                    with self._lock:
+                        run.expired = not self._stopped
+                    raise
+                failures += 1
+
+    def _waited_out(self, run: _Run, failures: int) -> bool:
+        """Wait after a `TRANSIENT` failure (``TRANSIENT_WAIT_SECONDS``, doubled per failure
+        in a row); False once the service stops or the run's ``WAIT_ROUNDS`` budgets passed."""
+        pause = min(TRANSIENT_WAIT_SECONDS * 2 ** min(failures, 16), TRANSIENT_WAIT_MAX_SECONDS)
+        with self._changed:
+            left = run.started + self._seconds * WAIT_ROUNDS - time.monotonic()
+            if self._stopped or left <= 0:
+                return False
+            self._changed.wait(min(pause, left))
+            return not self._stopped
 
     def _run(self, key: FollowupKey, request: AddRequestV1, run: _Run) -> None:
         try:
@@ -473,12 +566,26 @@ class AddFollowups:
                 if held:
                     # Under the spend cap the failure is the refused model calls: not told,
                     # the first resend after the reset runs it again.
-                    del self._runs[key]
+                    self._retire(key, run)
                 else:
                     self._runs.move_to_end(key)
                     self._forget_oldest()
             self._changed.notify_all()
         run.ended.set()
+
+    def _ended(self) -> list[tuple[FollowupKey, _Run]]:
+        """Under the lock: the runs that ended with a failure that is not final, kept or told,
+        whose Add no resend started again."""
+        return [*((key, run) for key, run in self._runs.items()
+                  if run.state == "failed" and not run.final), *self._owed.items()]
+
+    def _retire(self, key: FollowupKey, run: _Run) -> None:
+        """Under the lock: forget a failed run that is not final; its Add keeps its place
+        (`_owed`) until a resend starts it again."""
+        del self._runs[key]
+        self._owed[key] = run
+        while len(self._owed) > MAX_REMEMBERED:
+            self._owed.popitem(last=False)
 
     def _forget_oldest(self) -> None:
         excess = len(self._runs) - MAX_REMEMBERED
@@ -493,9 +600,10 @@ class AddFollowups:
         A cancelled run ends at its next budget check; its Add stays saved, and a resend
         after the restart completes it.
         """
-        with self._lock:
+        with self._changed:
             self._stopped = True
             budgets = [run.budget for run in self._runs.values() if run.state == "running"]
+            self._changed.notify_all()
         for budget in budgets:
             budget.cancel()
 

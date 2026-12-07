@@ -48,7 +48,7 @@ from quotemem.core.controls import (
     maintenance_fence_key,
     parse_control_value,
 )
-from quotemem.core.entities import VERDICT_REF
+from quotemem.core.entities import VERDICT_REF, is_sealed_statement
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.gc_safe import IdentityMemo
 from quotemem.core.identity import (
@@ -84,6 +84,7 @@ from quotemem.store.domain import (
     EvidenceRowV1,
     Nonnegative,
     ReplayableRecallRowV1,
+    SourceDescriptorV1,
 )
 from quotemem.store.entities import register_schemas
 from quotemem.store.failures import constraint_violation
@@ -119,8 +120,19 @@ from quotemem.store.row_proofs import (
     check_deletion,
     check_evidence_change,
     check_row,
+    check_tombstone_statement,
     row_anchors,
 )
+from quotemem.store.sealed_rows import (
+    SEALED_KINDS,
+    encode_row,
+    is_sealed_version,
+    open_row,
+    open_version,
+    register_seal,
+    seal_version,
+)
+from quotemem.store.withheld_bytes import WithheldSeal, restore, sealed_tombstone
 from quotemem.store.writer_mutex import WriterMutex
 
 _T = TypeVar("_T")
@@ -690,6 +702,7 @@ class Writer:
 
     # Placeholder artifact addresses of the sizing build in progress (count_commit_rowops only).
     _sizing_refs: frozenset[str] = frozenset()
+    _withheld_seal: WithheldSeal | None = None
 
     def __init__(
         self,
@@ -742,6 +755,7 @@ class Writer:
         self._ws: Any = runtime.workspace
         self._backend: Any = self._ws.backends.get("main")
         self._hook_storage_mutators()
+        register_seal(self._ws, self.withheld_seal)
         self._session_mutexes: dict[tuple[str, str], threading.RLock] = {}
         self._run_executors: dict[str, threading.Lock] = {}
         from quotemem.ingestion.add_admission import AddAdmissionQueue
@@ -767,6 +781,13 @@ class Writer:
         self._session_boot_recovery_open = True
         self._finalize_boot_recovery_open = True
         self._reserved_privacy_parents: frozenset[str] = frozenset()
+
+    def withheld_seal(self) -> WithheldSeal:
+        """The seal of this store's withheld Evidence bytes (``store.withheld_bytes``), its
+        key derived once from the tenant-keyed digest."""
+        if self._withheld_seal is None:
+            self._withheld_seal = WithheldSeal(self.bind_content)
+        return self._withheld_seal
 
     @property
     def normalized_storage(self) -> bool:
@@ -1645,7 +1666,7 @@ class Writer:
                 self._artifact_generations[ticket.run_id] = (
                     self._artifact_generations.get(ticket.run_id, 0) + 1
                 )
-            committed = self._commit_prepared(ticket, *prepared)
+            committed = self._commit_prepared(ticket, *prepared, updated_at=now)
             if checkpoint is not None:
                 checkpoint("cleanup_batch_committed")
             publish(committed)
@@ -2053,6 +2074,10 @@ class Writer:
                 or row.byte_end != part.byte_end
                 or row.role != part.role
                 or row.source_observed_at != part.source_observed_at
+                or row.source_descriptor != (
+                    None if (offset := request.messages[part.ordinal].utc_offset_minutes) is None
+                    else SourceDescriptorV1(utc_offset_minutes=offset)
+                )
                 or row.state != "active"
                 or row.embedding_space != embedding_space
                 or row.route_state != ("indexed" if profile == "bench" else "pending")
@@ -2907,6 +2932,9 @@ class Writer:
         from quotemem.store.normalization import LOGICAL_IMAGE_KINDS
         from quotemem.store.normalized_row_codec import restore_row_image
 
+        if kind in SEALED_KINDS:
+            return [None if row is None else open_row(self.withheld_seal, kind, row)
+                    for row in rows]
         if kind not in LOGICAL_IMAGE_KINDS:
             return list(rows)
         dependency = {"recall": ("recall", "parent_recall_id")}.get(kind)
@@ -6532,7 +6560,85 @@ class Writer:
                     raise QuoteMemError(
                         "immutable_field", "Evidence reception identity cannot be changed"
                     )
-            check_evidence_change(old, row)
+            check_evidence_change(old, row, original=lambda part: restore(
+                self.withheld_seal(), part))
+        if old is None and kind == "tombstone":
+            check_tombstone_statement(row, opened=lambda stone: self.withheld_seal(
+            ).open_statement(stone["scope_id"], stone["object_id"], stone["statement"]))
+
+    def _restating_owners(
+        self, parsed: Sequence[RowWrite], committer: str | None = None,
+    ) -> set[str]:
+        """The Add owners whose records a transaction leaves for the background scrub
+        (``store.records_scrub``): the Runs its Evidence rows newly withhold
+        ``restated_forgotten`` ranges for; the owner of each candidate it settles
+        ``denied_by_forget`` (a pending row of an earlier owner that a later Add re-entered
+        keeps that owner's proposal); and, in a scope a forget or a privacy erase has touched
+        (``erase_epoch``), the earlier owner of each pending candidate that the Add owner
+        ``committer`` settles otherwise. While a candidate waits for review the scrub keeps its
+        proposal, which re-entry reads; once it is settled the scrub reads that owner again."""
+        found: set[str] = set()
+        by_add: bool | None = None
+        touched: dict[str, bool] = {}
+        for write in parsed:
+            if write.kind == "candidate":
+                row = write.row.model_dump(mode="json")
+                if row["reason_code"] == "denied_by_forget":
+                    found.add(row["owner_run_id"])
+                elif (committer is not None and row["status"] != "pending"
+                      and row["owner_run_id"] != committer):
+                    old = self.get_row("candidate", row["object_id"])
+                    if old is None or old["status"] != "pending":
+                        continue
+                    if by_add is None:
+                        run = self.get_row("run", committer)
+                        by_add = run is not None and run["run_kind"] == "finalize"
+                    scope_id = cast(str, row["scope_id"])
+                    if scope_id not in touched:
+                        touched[scope_id] = self.get_counter(f"erase_epoch:{scope_id}") > 0
+                    if by_add and touched[scope_id]:
+                        found.add(row["owner_run_id"])
+                continue
+            if write.kind != "evidence":
+                continue
+            row = write.row.model_dump(mode="json")
+            old = self.get_row("evidence", row["object_id"])
+            before: set[tuple[Any, ...]] = set() if old is None else {
+                (span["byte_start"], span["byte_end"], span["reason"], span["run_id"])
+                for span in old["withheld_spans"]}
+            found.update(
+                span["run_id"] for span in row["withheld_spans"]
+                if span["reason"] == "restated_forgotten" and (
+                    span["byte_start"], span["byte_end"], span["reason"], span["run_id"],
+                ) not in before)
+        return found
+
+    def _rekeyed_candidates(
+        self, post_rows: Mapping[tuple[str, str], Mapping[str, Any]],
+    ) -> frozenset[str]:
+        """The stored candidates of a batch whose statement digest becomes its keyed form
+        (``WithheldSeal.forgotten_key``) with the accounting that names them: the batch writes
+        their owner's ``scrub:records:{s}:{owner}`` Control (``store.records_scrub``), which
+        lists each one as keyed for the first time. `_check_candidate` then lets such a
+        candidate change that one field, even when it is settled."""
+        found: set[str] = set()
+        for (kind, identity), row in post_rows.items():
+            if kind != "candidate":
+                continue
+            old = self.get_row("candidate", identity)
+            if old is None or old["statement_digest"] == row["statement_digest"]:
+                continue
+            key = f"scrub:records:{row['scope_id']}:{row['owner_run_id']}"
+            control = post_rows.get(("control", control_id(key)))
+            if control is None or identity not in control["value"]["keyed"]:
+                continue
+            before = self.get_control(key)
+            if before is not None and identity in before["value"]["keyed"]:
+                continue
+            if self.withheld_seal().forgotten_key(old["statement_digest"]) == row[
+                    "statement_digest"]:
+                found.add(identity)
+        return frozenset(found)
 
     def _vector_space(self) -> VectorSpace:
         """Return the active embedding space every written vector must name."""
@@ -6626,6 +6732,7 @@ class Writer:
             found = post_rows.get((kind, identity))
             return self.get_row(kind, identity) if found is None else found
 
+        rekeyed = self._rekeyed_candidates(post_rows)
         for item in parsed:
             if item.kind == "artifact":
                 raise QuoteMemError(
@@ -6654,7 +6761,7 @@ class Writer:
             if item.kind in MEMORY_ROW_KINDS:
                 check_row(
                     item.kind, row, latest=latest, stored=self.get_row, batch=post_rows,
-                    space=space,
+                    space=space, rekeyed=item.kind == "candidate" and row["object_id"] in rekeyed,
                 )
             self._validate_refs(item.kind, item.row, post, _evidence=evidence)
             if ticket is not None and self._scope(item.kind, row, post) not in (
@@ -6694,8 +6801,9 @@ class Writer:
             parsed, tenant_id=self.tenant_id, authorities=authorities, max_rows=MAX_TX_ROWS,
             checked=checked,
         )
-        return [self._ws._row_inputs.upsert_row(self.entities[item.kind], payload, {})
-                for item, payload in zip(parsed, payloads, strict=True)]
+        return [self._ws._row_inputs.upsert_row(self.entities[item.kind], encode_row(
+            self.withheld_seal(), item.kind, payload) if item.kind in SEALED_KINDS else payload,
+            {}) for item, payload in zip(parsed, payloads, strict=True)]
 
     def _materialize_plan(self, parsed: Sequence[RowWrite]) -> Any:
         """Materialize one validated batch's main and Catalog RowOps inside the write scope.
@@ -6912,7 +7020,8 @@ class Writer:
         """Persist one Search delivery's ``recall`` row in the delivery critical section.
 
         The schema keeps the copied row; delivery makes it the only durable copy of the
-        query and options and requires its ``latency_ms``. The Search use case
+        query and options, which a user who forgot something keeps without their words
+        (``api.bench_search.kept_bundle``), and requires its ``latency_ms``. The Search use case
         calls this after ``SnapshotReadGuard.check_search_delivery`` and before
         its response enqueue, under the same outermost Writer mutex, so the row
         and the delivered bytes describe one linearized delivery. The row has
@@ -7166,7 +7275,8 @@ class Writer:
             )
             if prepared is None:
                 return None
-            committed = self._commit_prepared(ticket, *prepared, journal=journal)
+            committed = self._commit_prepared(ticket, *prepared, journal=journal,
+                                              updated_at=updated_at)
             publish(committed)
             return committed
 
@@ -7235,9 +7345,158 @@ class Writer:
             if prepared is None:
                 return None
             self._check_heads(heads)
-            committed = self._commit_prepared(ticket, *prepared, journal=journal)
+            committed = self._commit_prepared(ticket, *prepared, journal=journal,
+                                              updated_at=updated_at)
             publish(committed)
             return committed
+
+    def commit_reseals(
+        self, ticket: WriteTicket, reseals: Sequence[tuple[str, str]], *,
+        progress: Sequence[RowWrite] = (),
+    ) -> int:
+        """Store rows in their sealed form (``store.sealed_rows``), with the owner's progress.
+
+        A reseal rewrites only how a stored row is kept: every logical read of the row, its
+        ``commit_seq``, the counters and the read view stay as they are, and nothing is
+        published. Each named revision must be in the ticket's scope and must not be its
+        memory's head; its sealed form must open to the stored row. A row already sealed is
+        left as it is, so a repeated reseal writes nothing. The rewrites and ``progress`` (the
+        owner's Control post-images, validated as ``plan_rows`` validates them) commit in one
+        transaction.
+
+        Args:
+            ticket: The admitted owner: a forget or retention Run of the rows' scope.
+            reseals: The kind and identity of each row to store sealed.
+            progress: Control rows written in the same transaction.
+
+        Returns:
+            How many rows were rewritten.
+
+        Raises:
+            QuoteMemError: ``invalid_write_mode`` for another kind or owner,
+                ``reference_missing`` for an absent row, ``immutable_field`` for a head,
+                ``scope_denied`` for another scope, ``parity_mismatch`` when the sealed form
+                does not open to the stored row, ``budget_exceeded`` beyond ``MAX_TX_ROWS``.
+        """
+        with self.write_scope():
+            self.check_ticket(ticket)
+            run = self.get_row("run", cast(str, ticket.run_id))
+            if run is None or run["run_kind"] not in {"forget", "retention"}:
+                raise QuoteMemError("invalid_write_mode",
+                                    "Only a forget or a privacy run stores rows sealed")
+            inputs = self._reseal_inputs((ticket.scope_kind, ticket.scope_id), reseals)
+            if not inputs and not progress:
+                return 0
+            if len(inputs) + len(progress) > MAX_TX_ROWS:
+                raise QuoteMemError("budget_exceeded", "A reseal transaction exceeds its budget")
+            plan: Any = None
+            if progress:
+                _, plan = self.plan_rows(progress, None)
+            if inputs:
+                sealed = self._ws._writer.prepare_upsert_rows(
+                    inputs, overwrite=True, catalog_mode="merge")
+                if set(sealed.entity_ops) != {"main"}:
+                    raise QuoteMemError("parity_mismatch", "A reseal left the main backend")
+                if plan is None:
+                    plan = sealed
+                else:
+                    plan.entity_ops["main"].extend(sealed.entity_ops["main"])
+                    for route, operations in sealed.catalog_ops.items():
+                        plan.catalog_ops.setdefault(route, []).extend(operations)
+            self.write_plan(plan)
+            return len(inputs)
+
+    def upgrade_reseals(self, reseals: Sequence[tuple[str, str]]) -> int:
+        """Store sealed what an earlier version kept in plain form, before any reader opens:
+        a revision as `commit_reseals` does, and a tombstone with its statement sealed and its
+        digest keyed (``withheld_bytes.sealed_tombstone``, ``sealed_rows.encode_row``), whether
+        its statement was plain or already sealed beside a plain digest. The
+        tombstone's opened statement and every other field stay as they were; the
+        TombstoneIndex and the read model are built after it (boot step ``store_scrub``). A
+        row already sealed is skipped. One transaction.
+
+        Raises:
+            QuoteMemError: ``invalid_write_mode`` once a read model is registered, or for
+                another kind; and `commit_reseals`'s refusals.
+        """
+        from quotemem.store.read_model import StoreReadModel
+
+        with self.write_scope():
+            if StoreReadModel.get(self) is not None:
+                raise QuoteMemError("invalid_write_mode",
+                                    "A store is upgraded only before its readers open")
+            revisions = [(kind, identity) for kind, identity in reseals if kind == "revision"]
+            inputs = self._reseal_inputs(None, revisions)
+            seal = self.withheld_seal()
+            for kind, identity in dict.fromkeys(reseals):
+                if kind == "revision":
+                    continue
+                if kind != "tombstone":
+                    raise QuoteMemError("invalid_write_mode",
+                                        "Only a revision or a tombstone is stored sealed")
+                stored = self._get_physical_row(kind, identity)
+                if stored is None:
+                    raise QuoteMemError("reference_missing", "A resealed row does not exist")
+                logical = open_row(seal, kind, stored)
+                physical = encode_row(seal, kind, sealed_tombstone(seal, logical))
+                if physical == stored:
+                    continue
+                opened = open_row(seal, kind, physical)
+                plain = {**logical, "statement": seal.open_statement(
+                    stored["scope_id"], identity, logical["statement"],
+                )} if is_sealed_statement(logical["statement"], logical["statement_digest"]) \
+                    else logical
+                if {**opened, "statement": seal.open_statement(
+                        stored["scope_id"], identity, opened["statement"])} != plain:
+                    raise QuoteMemError("parity_mismatch",
+                                        "A sealed tombstone differs from its row")
+                inputs.append(self._ws._row_inputs.upsert_row(self.entities[kind], physical, {}))
+            if not inputs:
+                return 0
+            if len(inputs) > MAX_TX_ROWS:
+                raise QuoteMemError("budget_exceeded", "A reseal transaction exceeds its budget")
+            plan = self._ws._writer.prepare_upsert_rows(inputs, overwrite=True,
+                                                        catalog_mode="merge")
+            if set(plan.entity_ops) != {"main"}:
+                raise QuoteMemError("parity_mismatch", "A reseal left the main backend")
+            self.write_plan(plan)
+            return len(inputs)
+
+    def unsealed(self, kind: str, object_ids: Sequence[str]) -> list[str]:
+        """The identities among ``object_ids`` whose stored row exists and is not sealed
+        (``store.sealed_rows``), in the given order; read from storage, not from a logical
+        image."""
+        if kind != "revision":
+            raise QuoteMemError("unsupported_variant", "Only a revision is stored sealed")
+        return [object_id for object_id, row in zip(
+            object_ids, self._get_physical_rows(kind, object_ids), strict=True)
+            if row is not None and not is_sealed_version(row)]
+
+    def _reseal_inputs(
+        self, scope: tuple[str | None, str | None] | None, reseals: Sequence[tuple[str, str]],
+    ) -> list[Any]:
+        """Prove each reseal and build its physical row input; a sealed row is skipped. With
+        ``scope`` each row must be in it (an owner's ticket); None is the store's upgrade."""
+        seal = self.withheld_seal()
+        inputs: list[Any] = []
+        for kind, object_id in dict.fromkeys(reseals):
+            if kind != "revision":
+                raise QuoteMemError("invalid_write_mode", "Only a revision is stored sealed")
+            stored = self._get_physical_row(kind, object_id)
+            if stored is None:
+                raise QuoteMemError("reference_missing", "A resealed row does not exist")
+            if is_sealed_version(stored):
+                continue
+            item = self.get_row("item", stored["memory_id"])
+            if item is None or item["current_revision_id"] == object_id:
+                raise QuoteMemError("immutable_field", "A memory's head is stored as written")
+            if scope is not None and self._scope(kind, stored, {}) != scope:
+                raise QuoteMemError("scope_denied", "A resealed row is outside its owner's scope")
+            physical = seal_version(seal, stored)
+            if canonical_json(open_version(seal, physical)) != canonical_json(stored):
+                raise QuoteMemError("parity_mismatch", "A sealed version differs from its row")
+            inputs.append(self._ws._row_inputs.upsert_row(self.entities[kind], physical, {}))
+        return inputs
 
     def _check_heads(self, heads: Sequence[ExpectedHead]) -> None:
         """Refuse a transaction whose expected memory heads moved (``target_changed``)."""
@@ -7255,12 +7514,13 @@ class Writer:
         removed: Sequence[tuple[str, dict[str, Any]]],
         plan: Any,
         anchored: frozenset[str],
-        *, journal: StrictModel | None = None,
+        *, journal: StrictModel | None = None, updated_at: int,
     ) -> CommittedRows:
         """Write one transaction ``_prepare_commit`` proved, under the write scope.
 
         The generation of every entity its rows are anchored to advances first,
-        because a committed write can lose its acknowledgement.
+        because a committed write can lose its acknowledgement. ``updated_at`` is the
+        transaction's trusted time, which a queued records scrub is stamped with.
 
         Returns:
             The committed rows, for the read model's publication.
@@ -7296,9 +7556,28 @@ class Writer:
                     directory.keys, directory.token, physical,
                     membership_key("artifact", cast(str, ticket.run_id)),
                 )
+        restating = self._restating_owners(parsed, ticket.run_id)
+        if restating:
+            # An Add that withheld a restated forgotten fact, or settled a candidate that
+            # waited for review, queues those owners' records for the background scrub in
+            # the same transaction (``store.records_scrub``).
+            from quotemem.store.records_scrub import pending_rows
+
+            _, queued = self.plan_rows(pending_rows(
+                self, cast(str, ticket.scope_id), owners=sorted(restating), now=updated_at),
+                None)
+            plan.entity_ops["main"].extend(queued.entity_ops["main"])
+            for route, operations in queued.catalog_ops.items():
+                plan.catalog_ops.setdefault(route, []).extend(operations)
+        # The log's older page images may still hold the bytes a sealed part's text filled.
+        fills = any(write.kind == "evidence" and any(
+            span.sealed is not None for span in cast(Any, write.row).withheld_spans)
+            for write in parsed)
         with extension as receipt:
             self.write_plan(plan)
             verified = self.storage_epoch
+            if fills and self.runtime.log is not None:
+                self.runtime.log.request(wait=False)
             exact = False
             if receipt is not None:
                 actual = self._get_physical_rows("artifact", [identity for _, identity in physical])

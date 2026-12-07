@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>QuoteMem</title>
+  <g fill="none" stroke="#000" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 38V12H32"/>
+    <path d="M52 26V52H32"/>
+  </g>
+  <rect x="21" y="28" width="22" height="8" rx="4" fill="#000"/>
+</svg>

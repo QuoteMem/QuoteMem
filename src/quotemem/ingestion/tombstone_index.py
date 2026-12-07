@@ -15,11 +15,13 @@ from typing import Final
 from pydantic import ValidationError
 
 from quotemem.core.add_read_view import TombstoneRecord
+from quotemem.core.entities import is_sealed_statement
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.query import ScopeV1
 from quotemem.core.semantic import ScopeKind
 from quotemem.store.domain import TombstoneRowV1
 from quotemem.store.indexed import MAX_PAGE_SIZE, IndexedReader, TombstoneRows
+from quotemem.store.withheld_bytes import WithheldSeal
 
 TOMBSTONE_CHUNK_SIZE: Final = 1024
 """Rows prepared together during the cold load."""
@@ -51,7 +53,7 @@ class TombstoneIndex:
     @classmethod
     def load(
         cls, reader: IndexedReader, scope: ScopeV1, *, sequence: Callable[[], int],
-        check: Callable[[], None],
+        check: Callable[[], None], seal: WithheldSeal,
     ) -> TombstoneIndex:
         """Stream a complete scope in 1,024-row chunks and verify its sequence.
 
@@ -62,6 +64,8 @@ class TombstoneIndex:
             sequence: Reads the required ``tombstone_seq:{scope_id}`` counter.
             check: Validates the owner's read guard/lease; called before and
                 after storage reads and whenever content is requested.
+            seal: The store's seal (``Writer.withheld_seal``), which opens each sealed
+                statement as it is loaded (``store.withheld_bytes.opened_tombstone``).
 
         Returns:
             A fully loaded index implementing ``TombstoneSource``.
@@ -77,7 +81,7 @@ class TombstoneIndex:
         index = cls(scope, current, sequence=sequence, check=check)
         try:
             rows: list[TombstoneRecord] = []
-            for chunk in batched(index._stream(reader), TOMBSTONE_CHUNK_SIZE):
+            for chunk in batched(index._stream(reader, seal), TOMBSTONE_CHUNK_SIZE):
                 for row in chunk:
                     key = (row.entity_id, row.statement_digest)
                     if key in index._keys:
@@ -92,7 +96,7 @@ class TombstoneIndex:
             index.close()
             raise
 
-    def _stream(self, reader: IndexedReader) -> Iterator[TombstoneRecord]:
+    def _stream(self, reader: IndexedReader, seal: WithheldSeal) -> Iterator[TombstoneRecord]:
         query = TombstoneRows(scope_kind=self.scope_kind, scope_id=self.scope_id)
         after: str | None = None
         while True:
@@ -102,6 +106,11 @@ class TombstoneIndex:
             for raw in page:
                 try:
                     row = TombstoneRowV1.model_validate(raw)
+                    if is_sealed_statement(row.statement, row.statement_digest):
+                        # Validated again opened: the statement its digest names.
+                        row = TombstoneRowV1.model_validate({
+                            **row.model_dump(mode="json"), "statement": seal.open_statement(
+                                row.scope_id, row.object_id, row.statement)})
                 except ValidationError:
                     raise QuoteMemError("parity_mismatch", "Invalid stored tombstone") from None
                 if (row.scope_kind, row.scope_id) != (self.scope_kind, self.scope_id):

@@ -2,13 +2,15 @@
 
 By default it asks the running service (``POST /memory/list``), found and
 authenticated as the plugins do (`quotemem.agent.client`: ``--url``, else ``QUOTEMEM_URL``,
-else ``http://127.0.0.1:8765``; ``QUOTEMEM_TOKEN``, ``QUOTEMEM_TOKEN_FILE`` or
+else the address the running service recorded in ``<data-dir>/service.json``, else
+``http://127.0.0.1:28765``; ``QUOTEMEM_TOKEN``, ``QUOTEMEM_TOKEN_FILE`` or
 ``<data-dir>/token``). When no service on this computer answers there, it reads the
 store itself, read-only (`read_offline`): under the store's process lock, so it refuses
 while a service or another command holds the store, and through `ExistingStore`, which
 opens only a cleanly closed store and never writes. Both give the same list: the
 statuses, quotes and order of `quotemem.api.memory_list`, with nothing forgotten (offline,
-quotes carry no speaker name, only the role).
+quotes carry no speaker name, only the role), and kept secrets hidden where the folder's
+setting hides them (`as_served`).
 
 Output: one block per memory (status, statement, dates, at most three quotes as
 "who, date: text"), then the counts, every control, format and line-separator character
@@ -19,6 +21,9 @@ and dark), mode 0600. ``--limit`` is the most memories listed (default 50; with
 ``--html`` every one). Every output says where the list came from: the text ends with
 one ``source:`` line, and ``--json`` and ``--html``'s report carry ``source``, either
 ``{"kind": "service", "url": ...}`` or ``{"kind": "store", "data_dir": ...}``.
+Each memory's own ``source`` says which tool saved it (``quotemem.agent.sources``): the text
+shows it as one "saved by <tool> <version>" line; the stopped store's listing reads the rows
+the service kept, read-only.
 """
 
 from __future__ import annotations
@@ -37,8 +42,11 @@ from typing import Any, Final, cast
 
 import httpx
 
+from quotemem.agent.console.clients import UNKNOWN_CLIENT
 from quotemem.api.memory_list import (
     MAX_LIST_LIMIT,
+    ListedMemoryV1,
+    ListedSourceV1,
     MemoryListRequestV1,
     MemoryListV1,
     StatusCountsV1,
@@ -52,6 +60,11 @@ QUOTES_SHOWN: Final = 3
 STATUS_LABELS: Final[Mapping[str, str]] = {
     "current": "current", "past": "past", "possibly_outdated": "possibly outdated",
 }
+SOURCE_VERBS: Final[Mapping[str, str]] = {
+    "added": "saved", "corrected": "corrected", "supplemented": "supported",
+    "unchanged": "restated",
+}
+"""How a memory's ``source`` reads: "saved by claude-code 0.4.0" (as the tool named itself)."""
 
 
 def collect(
@@ -96,10 +109,13 @@ def fetch_online(
         httpx.ConnectError: When no service answers at ``url``.
         QuoteMemError: With the service's error code for any answer but 200.
     """
+    from quotemem.agent.client import CLIENT_HEADER, cli_client
+
     def post(sender: httpx.Client, request: MemoryListRequestV1) -> httpx.Response:
         return sender.post(url + "/memory/list", content=request.model_dump_json(),
                            headers={"Authorization": f"Bearer {token}",
-                                    "Content-Type": "application/json"})
+                                    "Content-Type": "application/json",
+                                    CLIENT_HEADER: cli_client()})
 
     def page(request: MemoryListRequestV1) -> MemoryListV1:
         if client is not None:
@@ -183,7 +199,7 @@ def _offline_page(
     now = time.time_ns() // 1_000_000
     root = roots.get(scope.scope_id)
     if root is None:
-        root = roots[scope.scope_id] = offline_root(store, scope)
+        root = roots[scope.scope_id] = offline_root(store, scope, bind)
     listed = agent_listing(
         root, scope_kind=scope.scope_kind, scope_id=scope.scope_id, now=now,
         context=agent_context(store, scope, lambda term: bind(SHADOW_PURPOSE, term), bind),
@@ -192,12 +208,14 @@ def _offline_page(
     return listing_page(root, listed, request, now=now, speakers=lambda _page: {})
 
 
-def offline_root(store: Any, scope: ScopeV1) -> Any:
+def offline_root(store: Any, scope: ScopeV1, bind: Callable[[str, object], str]) -> Any:
     """A cold read root of one user scope from a stopped store's committed rows.
 
     It projects the scope's rows as the read model's cold rebuild does
-    (``cold_projections``, ``SourceRowV2.from_evidence``) under the store's released
-    recall policy and embedding state.
+    (``cold_projections``, ``SourceRowV2.from_evidence`` of each part with its sealed bytes
+    put back under the key ``bind`` derives, ``store.withheld_bytes``, and each sealed version
+    opened under it, ``store.sealed_rows``) under the store's released recall policy and
+    embedding state.
     """
     from quotemem.core.controls import ControlRowV1, parse_control_value
     from quotemem.core.embedding import embedding_state_token
@@ -212,6 +230,7 @@ def offline_root(store: Any, scope: ScopeV1) -> Any:
     from quotemem.core.retained_policy import read_released_recall_config
     from quotemem.store.domain import EvidenceRowV1
     from quotemem.store.snapshot_rows import cold_projections
+    from quotemem.store.withheld_bytes import WithheldSeal, restored_row
 
     policy = store.get_control("policy:recall")
     embedding = store.get_control("policy:embedding_space")
@@ -222,14 +241,16 @@ def offline_root(store: Any, scope: ScopeV1) -> Any:
     normalized = normalize_recall_policy(read_released_recall_config(store, reference))
     selected = scope.scope_id
 
+    seal = WithheldSeal(bind)
+
     def rows(kind: str) -> Iterator[dict[str, Any]]:
-        for row in store.domain_rows(kind):
+        for row in store.domain_rows(kind, seal):
             if kind in {"revision", "link"} or row.get("scope_id") == selected:
                 yield row
 
     projected = cold_projections(rows)
-    sources = [SourceRowV2.from_evidence(EvidenceRowV1.model_validate(raw).model_dump(
-        mode="json")) for raw in rows("evidence")]
+    sources = [SourceRowV2.from_evidence(restored_row(seal, EvidenceRowV1.model_validate(
+        raw).model_dump(mode="json"))) for raw in rows("evidence")]
     return RecallSnapshot.rebuild(
         generation=cast(Any, parse_control_value("commit_seq", counter["value"])).seq,
         scopes=[ScopeFence(scope_kind="user", scope_id=selected, scope_seq=0, erase_epoch=0,
@@ -281,6 +302,57 @@ def printable(text: str) -> str:
         for character in text)
 
 
+def saved_by(memory: ListedMemoryV1) -> str | None:
+    """Which tool saved a memory, as the tool named itself (``source``; "an unknown tool" for
+    an Add that named none); None without a record."""
+    source = memory.source
+    if source is None:
+        return None
+    if source.client == UNKNOWN_CLIENT:
+        tool = "an unknown tool"
+    else:
+        tool = source.client if source.version is None else f"{source.client} {source.version}"
+    return f"{SOURCE_VERBS[source.action]} by {tool}"
+
+
+def with_sources(document: MemoryListV1, data_dir: Path, user_id: str) -> MemoryListV1:
+    """A stopped store's listing with the ``source`` rows its service kept, read only."""
+    from quotemem.agent.sources import read_sources
+
+    found = read_sources(data_dir.expanduser(), user_id,
+                         [memory.memory_id for memory in document.memories])
+    if not found:
+        return document
+    return document.model_copy(update={"memories": [
+        memory.model_copy(update={"source": ListedSourceV1.model_validate(
+            found[memory.memory_id].document())}) if memory.memory_id in found else memory
+        for memory in document.memories]})
+
+
+def as_served(document: MemoryListV1, data_dir: Path, user_id: str,
+              environment: Mapping[str, str]) -> MemoryListV1:
+    """A stopped store's listing as its service shows it (`quotemem.agent.secret_reads`): in a
+    folder that kept secrets whose setting is off (``QUOTEMEM_KEEP_SECRETS`` in
+    ``environment``, else the saved setting, as a start of the service decides it), each
+    value the folder registered for the user, and each the detector finds, written as
+    ``[redacted credential]``.
+
+    Raises:
+        QuoteMemError: The setting file's refusals (`resolve_setting`) and the registry key's
+            (`recorded_matchers`).
+    """
+    from quotemem.agent.secret_reads import hidden, mask_leaves
+    from quotemem.agent.secret_registry import recorded_matchers
+    from quotemem.agent.secrets import resolve_setting
+
+    folder = data_dir.expanduser()
+    if not resolve_setting(None, environment, folder, write=False).hidden:
+        return document
+    matcher = recorded_matchers(folder, folder / "workspace")(user_id)
+    masked, changed = mask_leaves(document.model_dump(mode="json"), hidden(matcher))
+    return MemoryListV1.model_validate(masked) if changed else document
+
+
 def render_text(document: MemoryListV1) -> str:
     """One block per memory, then the counts; every stored text passes `printable`."""
     blocks: list[str] = []
@@ -290,6 +362,8 @@ def render_text(document: MemoryListV1) -> str:
                  f"{_date(memory.updated_at_ms)}; id {printable(memory.memory_id)}"]
         if memory.superseded_by is not None:
             lines.append(f"  replaced by {printable(memory.superseded_by)}")
+        if (saved := saved_by(memory)) is not None:
+            lines.append(f"  {printable(saved)}")
         for quote in memory.quotes[:QUOTES_SHOWN]:
             dumped = quote.model_dump()
             lines.append(f"  - {printable(_who(dumped))}, {_date(quote.said_at_ms)}: "
@@ -348,6 +422,8 @@ def render_html(document: MemoryListV1, *, user_id: str, generated_at_ms: int) -
             for quote in memory.quotes)
         replaced = "" if memory.superseded_by is None else (
             f"; replaced by {esc(memory.superseded_by)}")
+        saved = saved_by(memory)
+        replaced += "" if saved is None else f"; {esc(saved)}"
         cards.append(
             f'<article class="{esc(memory.status)}" data-status="{esc(memory.status)}">'
             f'<div class="st">{esc(STATUS_LABELS[memory.status])}</div>'
@@ -509,7 +585,9 @@ def list_memories(
             if refused is not None and error.code in {"workspace_locked", "reference_missing"}:
                 raise refused from None
             raise
-        return (collect(page, user_id=user_id, status=status, limit=limit),
+        listed = collect(page, user_id=user_id, status=status, limit=limit)
+        return (as_served(with_sources(listed, data_dir, user_id), data_dir, user_id,
+                          environment),
                 "store" if refused is None else "store_not_served")
 
 

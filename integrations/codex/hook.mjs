@@ -28,7 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { HookMemory, fileSink, forgetWaitWithin, homeDir, makeLog, processStartedAt, resolveSettings, settleLaunches, sha16 } from './core/index.mjs';
+import { HookMemory, SERVICE_RELEASE, fileSink, forgetWaitWithin, homeDir, makeLog, processStartedAt, resolveSettings, settleLaunches, sha16 } from './core/index.mjs';
 
 const HOST = 'codex';
 const MAX_STDIN_BYTES = 16 * 1024 * 1024;
@@ -139,7 +139,7 @@ export function promptOutput(context) {
  * @returns {Promise<string>} what to print on stdout ('' for nothing).
  */
 export async function handle(event, input, { env = process.env } = {}) {
-  const settings = resolveSettings({}, env, { defaultStateDir: defaultStateDir(env), configName: 'Codex hook config' });
+  const settings = resolveSettings({}, env, { defaultStateDir: defaultStateDir(env), configName: 'Codex hook config', client: HOST, version: SERVICE_RELEASE });
   const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
   if (settings.problem) {
     if (event === 'SessionStart') log.warnOnce('problem', `automatic memory is off: ${settings.problem}`);

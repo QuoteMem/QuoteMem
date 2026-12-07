@@ -7,14 +7,21 @@ rest, so a later release can still read a store an earlier release wrote, which 
 what a rebuild across releases needs:
 
 - Evidence: one row per stored message part, with its user scope, session,
-  request, message position, text, withheld ranges and timestamps;
+  request, message position, text, withheld ranges, timestamps and UTC offsets;
 - Control ``scope:<id>`` rows: the user id each scope was created for;
-- Tombstones: the statement of every memory a forget retired, with its time;
+- Tombstones: the statement of every memory a forget retired, with its time; a statement a
+  forget stored sealed is opened with the store's key file (``workspace/tenant.key``);
 - Memories, their head revisions and ``supersedes`` links: the quoted ranges of each
   memory that ended without a surviving successor (its successor was forgotten or
   erased), and when it ended, which the journal names as ``retired`` so a rebuild
   ends it again at the same point of the replay. A range a memory still active
   also quotes is left out and counted (``ambiguous_retired``).
+
+A folder that kept secrets (``QUOTEMEM_KEEP_SECRETS``) is exported with them as stored,
+and its header says ``kept_secrets``. Its forgotten statements are exported with every
+value either detector finds and every value its registry holds, forgotten ones too,
+replaced by ``[redacted credential]`` (`hidden_forgets`): a forget's tombstone keeps the
+words of what it forgot, which a rebuild would send to the providers and store again.
 
 The forgotten statements are sealed in the journal (``quotemem.agent.journal_key``):
 under ``<data dir>/journal.key``, made by the first export, or under a key derived
@@ -32,9 +39,10 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
+from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -55,8 +63,13 @@ from quotemem.agent.journal import (
     write_journal,
 )
 from quotemem.agent.journal_key import JournalKey, data_dir_key
+from quotemem.agent.secret_registry import recorded_matchers
+from quotemem.agent.secrets import KEEP_SECRETS_FILE
+from quotemem.core.entities import is_sealed_statement
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import OWNER_LOCK_NAME, exclusive_owner, open_private_file
+from quotemem.providers.keyring import LocalKeyring
+from quotemem.store.withheld_bytes import WithheldSeal
 
 EVIDENCE_TABLE: Final = "agent_memory_evidence"
 CONTROL_TABLE: Final = "agent_memory_control"
@@ -71,10 +84,12 @@ _EVIDENCE_COLUMNS: Final = (
     "state", "text", "byte_start", "source_observed_at", "ingested_at",
     "ingested_commit_seq", "withheld_spans",
 )
-_EVIDENCE_OPTIONAL: Final = ("role", "speaker_entity", "source_participant")
+_EVIDENCE_OPTIONAL: Final = ("role", "speaker_entity", "source_participant", "source_descriptor")
 _TOMBSTONE_COLUMNS: Final = (
-    "scope_kind", "scope_id", "statement", "forget_run_id", "tombstone_seq", "created_at",
+    "object_id", "scope_kind", "scope_id", "statement", "forget_run_id", "tombstone_seq",
+    "created_at",
 )
+_TOMBSTONE_OPTIONAL: Final = ("statement_digest",)
 _ENDED: Final[Mapping[str, Literal["update", "correct", "retract"]]] = {
     "superseded": "update", "corrected": "correct", "retracted": "retract",
 }
@@ -130,6 +145,7 @@ def _rows(
 class _Message:
     role: Literal["user", "assistant", "system"]
     timestamp: int | None
+    utc_offset_minutes: int | None
     speaker: str | None
     participant: dict[str, Any] | None
     pieces: list[tuple[int, int, str | None, list[tuple[int, int]]]] = field(
@@ -439,20 +455,30 @@ def _requests(
         ordinal = int(row["ordinal"])
         message = request.messages.get(ordinal)
         if message is None:
-            participant = _json(row.get("source_participant"))
             message = request.messages[ordinal] = _Message(
                 role=role,
                 timestamp=None if row["source_observed_at"] is None
                 else int(row["source_observed_at"]),
-                speaker=cast(str | None, row.get("speaker_entity")),
-                participant=cast(dict[str, Any], participant)
-                if isinstance(participant, dict) else None,
+                utc_offset_minutes=None, speaker=None, participant=None,
             )
         start = int(row["byte_start"])
         if state == "erased":
             request.erased += 1
             message.pieces.append((int(row["part_no"]), start, None, []))
             continue
+        # An erased part keeps none of these, so they come from the first part that has them.
+        if message.utc_offset_minutes is None:
+            descriptor = _json(row.get("source_descriptor"))
+            offset = (cast(dict[str, Any], descriptor).get("utc_offset_minutes")
+                      if isinstance(descriptor, dict) else None)
+            message.utc_offset_minutes = offset if type(offset) is int else None
+        if message.speaker is None:
+            message.speaker = cast(str | None, row.get("speaker_entity"))
+        if message.participant is None:
+            participant = _json(row.get("source_participant"))
+            message.participant = (
+                cast(dict[str, Any], participant) if isinstance(participant, dict) else None
+            )
         relative: list[tuple[int, int]] = []
         for span in _withheld(row["withheld_spans"]):
             request.withheld.append(JournalWithheldV1(
@@ -483,6 +509,7 @@ def _requests(
                 pending.append((len(entries), len(messages), place[0], place[1], span))
             messages.append(JournalMessageV1(
                 role=message.role, content=content, timestamp=message.timestamp,
+                utc_offset_minutes=message.utc_offset_minutes,
                 speaker=message.speaker if message.role != "system" else None,
                 source_participant=message.participant if message.role != "system" else None,
             ))
@@ -511,11 +538,11 @@ def _requests(
 
 
 def _forgets(
-    connection: sqlite3.Connection, users: Mapping[str, str],
+    connection: sqlite3.Connection, users: Mapping[str, str], seal: Callable[[], WithheldSeal],
 ) -> list[Forget]:
     operations: dict[tuple[str, str], tuple[int, list[str]]] = {}
     for row in _rows(
-        connection, TOMBSTONE_TABLE, _TOMBSTONE_COLUMNS, (),
+        connection, TOMBSTONE_TABLE, _TOMBSTONE_COLUMNS, _TOMBSTONE_OPTIONAL,
         '"created_at", "tombstone_seq", "object_id"',
     ):
         if row["scope_kind"] != "user" or row["scope_id"] not in users:
@@ -523,6 +550,8 @@ def _forgets(
         key = (cast(str, row["scope_id"]), cast(str, row["forget_run_id"]))
         at, statements = operations.setdefault(key, (int(row["created_at"]), []))
         statement = cast(str, row["statement"])
+        if is_sealed_statement(statement, cast(str, row.get("statement_digest", ""))):
+            statement = seal().open_statement(key[0], cast(str, row["object_id"]), statement)
         if statement and statement not in statements:
             statements.append(statement)
         operations[key] = (min(at, int(row["created_at"])), statements)
@@ -533,6 +562,21 @@ def _forgets(
         )
         if statements
     ]
+
+
+def hidden_forgets(entries: Sequence[ReplayEntry], data_dir: Path) -> list[ReplayEntry]:
+    """``entries`` with each forgotten statement's kept values hidden: every value either
+    detector finds and every value the folder's registry holds for its user, forgotten
+    ones too (`recorded_matchers`)."""
+    matchers = recorded_matchers(data_dir, data_dir / "workspace")
+    hidden: list[ReplayEntry] = []
+    for entry in entries:
+        if isinstance(entry, Forget):
+            matcher = matchers(entry.user_id)
+            entry = Forget(entry.user_id, entry.at_ms, tuple(dict.fromkeys(
+                matcher.mask(statement) for statement in entry.statements)))
+        hidden.append(entry)
+    return hidden
 
 
 def _store_binding(data_dir: Path) -> JournalStoreV1:
@@ -615,7 +659,8 @@ def read_store(data_dir: Path) -> StoreContent:
             users = _users(connection)
             entries: list[ReplayEntry] = [
                 *_requests(connection, users, skips, _retired(connection, users, skips)),
-                *_forgets(connection, users),
+                *_forgets(connection, users, cache(lambda: WithheldSeal(
+                    LocalKeyring.load(workspace / "tenant.key").digest))),
             ]
     return StoreContent(_store_binding(data_dir.expanduser()), entries, skips)
 
@@ -642,9 +687,12 @@ def export_store(
             key = JournalKey.from_passphrase(passphrase)
         else:
             key, key_file = data_dir_key(data_dir.expanduser())
+    kept = (data_dir.expanduser() / KEEP_SECRETS_FILE).exists()
+    entries = hidden_forgets(content.entries, data_dir.expanduser()) if kept \
+        else content.entries
     header = JournalHeaderV1(
         exported_at_ms=time.time_ns() // 1_000_000, aml_version=_aml_version(),
-        store=content.store, encryption=key.encryption,
+        store=content.store, encryption=key.encryption, kept_secrets=True if kept else None,
     )
-    end = write_journal(out, header, content.entries, key)
+    end = write_journal(out, header, entries, key)
     return ExportResult(end, content.skips, key.key_id, key_file)

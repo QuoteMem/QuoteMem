@@ -87,6 +87,10 @@ class TxnRows:
     run_id: str
     written: dict[tuple[str, str], Row] = field(default_factory=dict[tuple[str, str], Row])
     deleted: dict[tuple[str, str], Row] = field(default_factory=dict[tuple[str, str], Row])
+    reseals: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    """The stored rows to keep sealed (``store.sealed_rows``), in order: not written rows, so
+    not validated, stamped, published or read back by `get` and `merged`, which keep returning
+    the logical rows. ``Writer.commit_reseals`` stores them."""
 
     def get(self, kind: str, object_id: str) -> Row | None:
         """Return a row as the transaction leaves it: written, deleted (None) or stored."""
@@ -114,6 +118,11 @@ class TxnRows:
             self.deleted[key] = stored
         elif not written:
             raise QuoteMemError("reference_missing", "A deleted row does not exist")
+
+    def reseal(self, kind: str, object_id: str) -> None:
+        """Keep a stored row sealed (`reseals`); its logical row is unchanged."""
+        if (kind, object_id) not in self.reseals:
+            self.reseals.append((kind, object_id))
 
     def pages(self, query: IndexedQuery) -> Iterator[Row]:
         """Every stored row of one bounded indexed query, page by page."""

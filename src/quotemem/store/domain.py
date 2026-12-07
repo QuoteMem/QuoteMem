@@ -13,6 +13,7 @@ from typing import Annotated, Any, Literal, Self
 from pydantic import Field, TypeAdapter, model_validator
 
 from quotemem.core.entities import (
+    MAX_SEALED_STATEMENT_CHARS,
     REVISION_REASONS,
     VERDICT_REF,
     ActivationMode,
@@ -30,6 +31,7 @@ from quotemem.core.entities import (
     RevisionReason,
     SupersedeRelation,
     WithheldSpanV1,
+    is_sealed_statement,
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import (
@@ -53,6 +55,7 @@ from quotemem.core.semantic import (
     SystemTimestamp,
     TimeGranularity,
     TrustTier,
+    UtcOffsetMinutes,
 )
 from quotemem.core.source_participants import SourceParticipantV1
 from quotemem.core.statement import (
@@ -64,7 +67,6 @@ from quotemem.core.statement import (
     MAX_NAME_NORM_CHARS,
     MAX_NAMING,
     MAX_REPLY_FACTS,
-    MAX_STATEMENT_CHARS,
     MAX_TOMBSTONE_SOURCES,
     MAX_UNIT_NO,
     MAX_WITHHELD_SPANS,
@@ -102,17 +104,28 @@ class ByteRangeV1(StrictModel):
         return self
 
 
-class SourceDescriptorV1(StrictModel):
-    """Closed external source metadata; these are never QuoteMem foreign keys."""
+def _absent() -> Any:
+    """An optional field left out of the stored JSON while it is None."""
+    return Field(default=None, exclude_if=lambda value: value is None)
 
-    uri: Annotated[ShortText, OpaqueIdSpec("external")] | None = None
-    document_id: Annotated[ShortText, OpaqueIdSpec("external")] | None = None
-    file_path_hash: Annotated[IntegrityDigest, OpaqueIdSpec("digest")] | None = None
-    mime: ShortText | None = None
-    checksum: Annotated[IntegrityDigest, OpaqueIdSpec("digest")] | None = None
-    tool_name: ShortText | None = None
-    tool_call_id: Annotated[ShortText, OpaqueIdSpec("external")] | None = None
-    byte_range: ByteRangeV1 | None = None
+
+class SourceDescriptorV1(StrictModel):
+    """Closed external source metadata; these are never QuoteMem foreign keys.
+
+    Only the fields that are set are stored. ``utc_offset_minutes`` is a message's
+    stated sender offset (the Add message's field of that name); a message without
+    one has no descriptor.
+    """
+
+    uri: Annotated[ShortText, OpaqueIdSpec("external")] | None = _absent()
+    document_id: Annotated[ShortText, OpaqueIdSpec("external")] | None = _absent()
+    file_path_hash: Annotated[IntegrityDigest, OpaqueIdSpec("digest")] | None = _absent()
+    mime: ShortText | None = _absent()
+    checksum: Annotated[IntegrityDigest, OpaqueIdSpec("digest")] | None = _absent()
+    tool_name: ShortText | None = _absent()
+    tool_call_id: Annotated[ShortText, OpaqueIdSpec("external")] | None = _absent()
+    byte_range: ByteRangeV1 | None = _absent()
+    utc_offset_minutes: UtcOffsetMinutes | None = _absent()
 
 
 def _utf8_boundary(encoded: bytes, offset: int) -> bool:
@@ -130,10 +143,13 @@ class EvidenceRowV1(StrictModel):
     had none. ``withheld_spans`` holds the byte ranges forget withheld, sorted
     by ``(byte_start, byte_end, reason, run_id)``. Both use original-message
     coordinates, lie inside this part and fall on character boundaries.
-    Withholding never changes ``text``, ``content_hash`` or ``embedding``; an
-    erased row has no bindings and no withheld ranges. That each bound entity
-    is active in the scope, and that withheld ranges only grow, are Writer
-    checks across rows.
+    Withholding never changes ``embedding``. Once a forget's final scan passes, a
+    withheld byte of ``text`` is kept only as a fill character of the same length
+    (``core.scrub``), ``content_hash`` is the digest of the stored text, and one
+    withheld range carries the original bytes sealed (``WithheldSpanV1.sealed``).
+    An erased row has no bindings and no withheld ranges. That each bound entity
+    is active in the scope, that withheld ranges only grow and that the text
+    changes only by that fill are Writer checks across rows.
     """
 
     object_id: Annotated[ULID, OpaqueIdSpec("local")]
@@ -257,6 +273,8 @@ class EvidenceRowV1(StrictModel):
             raise ValueError("withheld_spans are unique, sorted by (start, end, reason, run_id)")
         if not all(inside(span.byte_start, span.byte_end) for span in self.withheld_spans):
             raise ValueError("A withheld range lies inside its part on character boundaries")
+        if sum(span.sealed is not None for span in self.withheld_spans) > 1:
+            raise ValueError("At most one withheld range carries the part's sealed bytes")
 
 
 class MemoryRow(StrictModel):
@@ -317,7 +335,9 @@ class RevisionRowV2(StrictModel):
     requote, an erase or a rewording is written by its committing candidate. A
     rewording is a ``revise`` with no candidate that rewords a head a
     correction outdated: the correction that caused it wrote its own revision with
-    its candidate, in the same transaction. Rows are deleted only by forget or purge.
+    its candidate, in the same transaction. Rows are deleted only by forget or purge; a
+    forget or a privacy erase may store a version that is not its memory's head sealed
+    (``store.sealed_rows``), and every reader reads it opened.
     """
 
     object_id: Annotated[ULID, OpaqueIdSpec("local")]
@@ -656,7 +676,12 @@ class TombstoneRowV1(StrictModel):
     One row per forgotten ``(entity_id, statement_digest)``. It names no
     memory, revision, quote or state; only ``TombstoneIndex`` and the Writer
     guard read it, and its statement is never readable. Its validity bounds
-    are signed Integer milliseconds.
+    are signed Integer milliseconds. A forget stores the statement sealed
+    under the store's key (``core.entities.is_sealed_statement``,
+    ``store.withheld_bytes``); ``statement_digest`` stays the digest of the
+    statement as said, and the Writer checks it against the opened statement.
+    Storage keeps that digest keyed with the store's key (``store.sealed_rows``);
+    every reader sees the plain digest.
     """
 
     object_id: Annotated[ULID, OpaqueIdSpec("local")]
@@ -666,7 +691,7 @@ class TombstoneRowV1(StrictModel):
     about_entity_ids: Annotated[
         list[EntityRef], Field(max_length=MAX_ABOUT_ENTITIES), OpaqueIdSpec("local"),
     ]
-    statement: Annotated[str, Field(max_length=MAX_STATEMENT_CHARS)]
+    statement: Annotated[str, Field(max_length=MAX_SEALED_STATEMENT_CHARS)]
     statement_digest: Annotated[HexDigest, OpaqueIdSpec("digest")]
     kind: MemoryKind
     valid_from: HistoricalTimestamp | None = None
@@ -685,10 +710,11 @@ class TombstoneRowV1(StrictModel):
     @model_validator(mode="after")
     def check_tombstone(self) -> Self:
         """Apply the copied version's statement, anchor, time and vector rules."""
-        if canonical_statement(self.statement) != self.statement:
-            raise ValueError("A tombstone keeps its version's canonical statement")
-        if self.statement_digest != statement_digest(self.statement):
-            raise ValueError("statement_digest does not match the statement")
+        if not is_sealed_statement(self.statement, self.statement_digest):
+            if canonical_statement(self.statement) != self.statement:
+                raise ValueError("A tombstone keeps its version's canonical statement")
+            if self.statement_digest != statement_digest(self.statement):
+                raise ValueError("statement_digest does not match the statement")
         about = self.about_entity_ids
         if about != sorted(set(about)) or self.entity_id in about:
             raise ValueError("about_entity_ids are sorted, unique and exclude the primary")

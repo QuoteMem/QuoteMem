@@ -5,7 +5,7 @@
 //
 //   node --test integrations/cli/test/*.test.mjs   (the shell expands the glob)
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -428,6 +428,57 @@ test('service commands: handed to `uvx --from quotemem==<this version> quotemem`
   assert.ok(!fs.readFileSync(argsFile, 'utf8').includes('--version'));
 });
 
+test('doctor --compact hands `quotemem compact` to uvx with the other arguments', { skip: process.platform === 'win32' ? 'POSIX shell fake' : false }, async () => {
+  const home = freshHome();
+  const cwd = path.join(home, 'project');
+  const bin = fakeUvx(home);
+  const argsFile = path.join(home, 'uvx-args');
+  const env = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, HOME: home, USERPROFILE: home, QM_FAKE_UVX_ARGS: argsFile, QM_FAKE_UVX_STDIN: path.join(home, 'uvx-stdin'), QM_FAKE_UVX_EXIT: '0' };
+  const run = await quotemem(['doctor', '--compact', '--data-dir', 'my dir'], { env, cwd, input: '' });
+  assert.equal(run.code, 0, run.err);
+  assert.deepEqual(fs.readFileSync(argsFile, 'utf8').split('\n').slice(0, -1), ['--from', `quotemem==${VERSION}`, 'quotemem', 'compact', '--data-dir', 'my dir']);
+});
+
+test('doctor: says when records of forgets wait and when the store should be compacted', async () => {
+  const scrub = { pending_scopes: 2, upgrade_scopes: 1, last_error: 'storage_conflict', compact_advised: true };
+  const server = await serve({
+    '/health': () => ({ body: {} }),
+    '/agent/status': () => ({ body: { phase: 'serving', store: { records_scrub: scrub } } }),
+  });
+  const home = freshHome();
+  const cwd = path.join(home, 'project');
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN };
+  const told = await quotemem(['doctor'], { env, cwd });
+  assert.match(told.out, /note {2}the records of earlier forgets are still being deleted in the background for 2 user\(s\) \(last error: storage_conflict; tried again later\)/);
+  assert.match(told.out, /note {2}this store holds forgets an earlier version made: [^\n]*`quotemem doctor --compact`/);
+  Object.assign(scrub, { pending_scopes: 0, last_error: null, compact_advised: false });
+  const quiet = await quotemem(['doctor'], { env, cwd });
+  assert.doesNotMatch(quiet.out, /earlier forgets|doctor --compact/);
+});
+
+test('doctor: names the copy of the store that a stopped compaction left', async () => {
+  const server = await serve({ '/health': () => ({ body: {} }) });
+  const home = freshHome();
+  const cwd = path.join(home, 'project');
+  const workspace = path.join(home, '.local', 'share', 'quotemem', 'workspace');
+  fs.mkdirSync(workspace, { recursive: true });
+  const marker = path.join(workspace, 'compacting.json');
+  fs.writeFileSync(path.join(workspace, 'memory.db'), 'the store');
+  fs.writeFileSync(path.join(workspace, 'hb-system.db.compact'), 'a copy');
+  const ended = spawnSync(process.execPath, ['-e', '']).pid;
+  fs.writeFileSync(marker, JSON.stringify({ pid: ended, started_at: 1 }));
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url };
+  const stopped = await quotemem(['doctor'], { env, cwd });
+  assert.match(stopped.out, /FAIL {2}a stopped `quotemem compact` left hb-system\.db\.compact in [^\n]*workspace, a copy of the store that later forgets do not reach: the service removes it when it next starts/);
+  fs.writeFileSync(marker, JSON.stringify({ pid: process.pid, started_at: 1 }));
+  const running = await quotemem(['doctor'], { env, cwd });
+  assert.match(running.out, new RegExp(`note {2}\`quotemem compact\` \\(pid ${process.pid}\\) is rewriting the store`));
+  assert.doesNotMatch(running.out, /a stopped `quotemem compact`/);
+  fs.rmSync(path.join(workspace, 'hb-system.db.compact'));
+  const clean = await quotemem(['doctor'], { env, cwd });
+  assert.doesNotMatch(clean.out, /a stopped `quotemem compact`|is rewriting the store/);
+});
+
 /** A fake `uvx` that writes its environment and arguments to files, and exits 0. */
 function envUvx(home) {
   const bin = path.join(home, 'env-bin');
@@ -469,7 +520,7 @@ test('service commands: memories, repair and delete-user get the plugins\' URL a
     const local = await forwarded(args);
     assert.equal(local.vars.QUOTEMEM_TOKEN, 'service-env-token', `${args[0]}: the local service's token`);
     assert.equal(local.vars.QUOTEMEM_HTTP_AUTH_SECRET, undefined);
-    assert.equal(local.vars.QUOTEMEM_URL, 'http://127.0.0.1:8765', 'the default URL, as checked');
+    assert.equal(local.vars.QUOTEMEM_URL, 'http://127.0.0.1:28765', 'the default URL, as checked');
     assert.equal(local.vars.QUOTEMEM_DATA_DIR, '~/store');
     assert.equal(local.vars.QUOTEMEM_CHAT_MODEL, 'm1');
     // A service on another computer, named only in ~/.quotemem/env: its URL
@@ -618,7 +669,7 @@ test('help lists the plugin commands and the service commands; doctor reports uv
   assert.match(without.out, /note {2}uvx not on PATH: `quotemem serve` and the other service commands need uv/);
   const port = new URL(url).port;
   assert.ok(without.out.includes(`; start it with \`quotemem serve --port ${port}\``), `a URL off the default port gets --port: ${without.out}`);
-  assert.match(help.out, /quotemem serve \[options\] +run the memory service on 127\.0\.0\.1:8765/);
+  assert.match(help.out, /quotemem serve \[options\] +run the memory service on 127\.0\.0\.1:28765/);
   assert.match(help.out, /quotemem memories \[--user U\] \[--status S\] \[--json \| --html FILE\]\n +list what is remembered \(read-only\)/);
 });
 

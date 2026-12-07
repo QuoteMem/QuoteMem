@@ -20,11 +20,11 @@ import heapq
 import itertools
 import logging
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Final, Literal, Protocol
 
@@ -98,6 +98,7 @@ class JudgeReplyV1:
 def prepare_member_outputs(
     plan: JudgeRequestPlanV1, result: InferenceResult, *, binding: InferenceBindingV1,
     request_digest: IntegrityDigest, timeout_ms: int | None = None,
+    fallback: Container[PositionKey] = (),
 ) -> JudgeReplyV1:
     """Validate one reply and materialize accepted stored member outputs.
 
@@ -107,6 +108,14 @@ def prepare_member_outputs(
         binding: The owner's frozen physical judge binding.
         request_digest: Integrity digest of the complete physical InferenceRequest.
         timeout_ms: Actual wait carried by that request, including its owner cap.
+        fallback: The members for which the request is their last phase (``judge_attempt``
+            2) of their first review (not a confirmation vote) and whose fact an ``agent``
+            Add may store as written (``judge.may_be_written``): such a member the reply
+            refuses only for its ``entities`` is accepted with its slips, or every judged
+            slot, ``ambiguous`` (``JudgeMemberAcceptanceV8.fallback``), never lost as
+            ``unavailable`` for how it named an entity. Any other member, and a
+            confirmation vote, keeps such a reply refused, so it is reviewed again later
+            and never counts toward ending a memory.
 
     Returns:
         All accepted outputs and refusals. The output identity uses each member's
@@ -129,6 +138,12 @@ def prepare_member_outputs(
     accepted: list[AcceptedJudgeMemberV8] = []
     refused: list[JudgeMemberAcceptanceV8] = []
     for member, acceptance in zip(plan.members, acceptances, strict=True):
+        if (acceptance.verdict is None and acceptance.fallback is not None
+                and member.position_key in fallback):
+            owner, unit_no, position = member.position_key
+            _LOG.warning("Judge reply accepted with every entity ambiguous: member=%s.%d.%d "
+                         "fault=entities entities_fallback", owner, unit_no, position)
+            acceptance = replace(acceptance, verdict=acceptance.fallback, fault=None)
         if acceptance.verdict is None:
             refused.append(acceptance)
             continue
@@ -184,10 +199,12 @@ def describe_refusal(refusal: JudgeReplyRefusalV1) -> str:
     return f"{cause} members={refusal.members} output_tokens={refusal.output_tokens}"
 
 
-def _log_refusal(owner: str, member: MemberInputV1, refusal: JudgeReplyRefusalV1) -> None:
+def _log_refusal(owner: str, member: MemberInputV1, refusal: JudgeReplyRefusalV1,
+                 shape: str | None = None) -> None:
     _, unit_no, position = member.position_key
-    _LOG.warning("Judge reply not accepted: owner=%s member=%s.%d.%d %s", owner,
-                 member.position_key[0], unit_no, position, describe_refusal(refusal))
+    _LOG.warning("Judge reply not accepted: owner=%s member=%s.%d.%d %s%s", owner,
+                 member.position_key[0], unit_no, position, describe_refusal(refusal),
+                 "" if shape is None else f" entities=[{shape}]")
 
 
 def _log_unavailable(owner: str, refusal: JudgeMemberUnavailableV1) -> None:
@@ -481,10 +498,11 @@ class _Round:
     def __init__(self, provider: StructuredInferenceProvider, carrier: JudgeCarrier, *,
                  binding: InferenceBindingV1, bind: ContentBinder, owner: str,
                  after: AcceptedHook | None = None, halving: bool = False,
-                 output_bound: OutputBound = BATCHED_OUTPUT_TOKENS, vote: int = 1) -> None:
+                 output_bound: OutputBound = BATCHED_OUTPUT_TOKENS, vote: int = 1,
+                 fallback: frozenset[PositionKey] = frozenset()) -> None:
         self.provider, self.carrier, self.binding = provider, carrier, binding
         self.bind, self.owner, self.after, self.halving = bind, owner, after, halving
-        self.output_bound, self.vote = output_bound, vote
+        self.output_bound, self.vote, self.fallback = output_bound, vote, fallback
         self.cancelled: list[tuple[PositionKey, ...]] = []
         self.accepted: dict[PositionKey, AcceptedJudgeMemberV8] = {}
         self.unavailable: set[PositionKey] = set()
@@ -536,7 +554,10 @@ class _Round:
         authorize()
         reply = prepare_member_outputs(plan, result, binding=self.binding,
                                        request_digest=integrity_digest(request),
-                                       timeout_ms=request.timeout_ms)
+                                       timeout_ms=request.timeout_ms,
+                                       fallback=self.fallback if (
+                                           request.judge_attempt == 2 and self.vote == 1
+                                       ) else ())
         if reply.accepted:
             self.carrier.persist(plan, request, reply)
             with self.lock:
@@ -549,9 +570,10 @@ class _Round:
             members=len(members), fault=acceptance.fault, schema_refusal=None,
             output_tokens=result.usage.output_tokens,
         ) for acceptance in reply.refused}
+        shapes = {acceptance.member_id: acceptance.shape for acceptance in reply.refused}
         for member in members:
             if member.digest in refused:
-                _log_refusal(self.owner, member, refused[member.digest])
+                _log_refusal(self.owner, member, refused[member.digest], shapes[member.digest])
         return reply, refused
 
     @contextmanager
@@ -881,6 +903,7 @@ def execute_round(
     carrier: JudgeCarrier, *, binding: InferenceBindingV1, bind: ContentBinder, owner: str,
     after: AcceptedHook | None = None, halving: bool = False,
     output_bound: OutputBound = BATCHED_OUTPUT_TOKENS, vote: int = 1,
+    fallback: frozenset[PositionKey] = frozenset(),
 ) -> RoundResultV1:
     """Run one owner's round of packed requests.
 
@@ -918,6 +941,8 @@ def execute_round(
             ``agent`` release, else `BATCHED_OUTPUT_TOKENS`).
         vote: The confirmation vote the round sends (1 for a review), which keys its
             in-flight requests (`IN_FLIGHT`).
+        fallback: The members whose last reply may be read with its entity slips unsure
+            (`prepare_member_outputs`).
 
     Returns:
         The persisted accepted members and the settled unavailable members.
@@ -929,7 +954,7 @@ def execute_round(
     if binding.concurrency is None:
         raise QuoteMemError("binding_mismatch", "A judge round requires its frozen concurrency")
     state = _Round(provider, carrier, binding=binding, bind=bind, owner=owner, after=after,
-                   halving=halving, output_bound=output_bound, vote=vote)
+                   halving=halving, output_bound=output_bound, vote=vote, fallback=fallback)
     failures = _run([_Lane(state, plans, contextvars.copy_context())], binding.concurrency)
     if failures:
         raise failures[0].error  # a lane without ``needed``: every failure stopped it

@@ -51,16 +51,21 @@ GroupRule = Literal[
 ]
 FactRule = Literal[
     "no_valid_group", "statement_invalid", "kind_invalid", "fact_bound", "secret",
-    "sensitive_inference", "user_unattested", "fact_count_exceeded",
+    "sensitive_inference", "user_unattested", "fact_count_exceeded", "naming_spelling",
 ]
 """Fact rules: each refuses its fact. ``user_unattested`` refuses a fact that
 refers to the user (the ``user`` anchor, the template's wording for the user or its
 closed translations) when the unit renders no authenticated-self source or, for that
-wording, no admitted group quotes an authenticated-self source."""
+wording, no admitted group quotes an authenticated-self source. ``naming_spelling``
+refuses a fact that states nothing but a name of the stored one that both votes of its name
+check are certain the user gave as no name that one has or had
+(``extraction_admission._name_checks``)."""
 AnchorRule = Literal[
     "self_not_proven", "handle_unknown", "declaration_missing", "declaration_invalid",
-    "duplicate", "anchor_bound", "secondary_unresolved", "anchor_conflict",
+    "duplicate", "anchor_bound", "secondary_unresolved", "anchor_conflict", "as_written",
 ]
+"""Anchor rules. ``as_written`` notes an anchor kept as written (its fact is stored on an entity
+of its own); every other rule drops or degrades the anchor."""
 FieldName = Literal[
     "statement", "kind", "time", "naming", "revises", "corrects_text", "keywords", "sensitivity",
 ]
@@ -70,11 +75,13 @@ FieldRule = Literal[
     "naming_unquoted", "naming_former_unknown", "naming_duplicate",
     "revises_unknown", "revises_duplicate", "revises_bound",
     "corrects_text_invalid", "keyword_invalid", "keyword_bound", "sensitivity_invalid",
-    "secret", "alias_normalized",
+    "secret", "alias_normalized", "naming_spelling",
 ]
 """Field rules. ``secret`` notes a bench fact whose credential forced
 ``restricted`` instead of refusing it. ``alias_normalized`` records each field changed
-by the source-grounded alias naming rule, with no source or model text."""
+by the source-grounded alias naming rule, with no source or model text. ``naming_spelling``
+drops a naming annotation that spells a stored name another way and that its name check does
+not keep."""
 
 Position = Annotated[int, Field(ge=0, lt=MAX_REPLY_FACTS)]
 _Index = Annotated[int, Field(ge=0)]

@@ -124,7 +124,7 @@ same memory. The behaviour settings may also come from the plugin options:
 
 | Variable | Option | Default | Purpose |
 |---|---|---|---|
-| `QUOTEMEM_URL` | (env only) | `http://127.0.0.1:8765` | The service |
+| `QUOTEMEM_URL` | (env only) | the service on this computer, `http://127.0.0.1:28765` | The service |
 | `QUOTEMEM_TOKEN_FILE` | (env only) | for a service on this computer, its own token | A file holding only the service's token; without a token, and without `npx quotemem setup`, the plugin stays off. `QUOTEMEM_TOKEN` still wins when set, but never export it where OpenCode starts |
 | `QUOTEMEM_AUTOSTART` | (env only) | on | `0` keeps the plugin from starting the service on this computer |
 | `QUOTEMEM_USER_ID` | (env only) | OS user name | Whose memory |

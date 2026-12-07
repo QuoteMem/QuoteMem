@@ -5,7 +5,8 @@ import { formatRecall } from './format.mjs';
 import { isCommand, isMemoryRelated } from './gate.mjs';
 import { codeOf, errKind, postJson, retryAfterMs, sleep } from './http.mjs';
 import { userPort } from './proc.mjs';
-import { REDACT_MARGIN, redactText } from './redact.mjs';
+import { REDACT_MARGIN } from './redact.mjs';
+import { redactFor } from './secrets.mjs';
 import { AUTH_PAUSE_MS } from './send.mjs';
 
 const BREAKER_MIN_MS = 30_000;
@@ -24,7 +25,7 @@ export function recallQuery(settings, text, { statements = settings.recallGate =
   const raw = String(text ?? '').trim().slice(0, settings.queryMaxChars + REDACT_MARGIN);
   if (raw.length < settings.recallMinChars || isCommand(raw)) return null;
   if (settings.recall === 'gated' && !isMemoryRelated(raw, { statements })) return null;
-  const redacted = redactText(raw);
+  const redacted = redactFor(settings, raw);
   if (redacted.secretOnly) return null;
   return redacted.text.slice(0, settings.queryMaxChars);
 }
@@ -217,7 +218,7 @@ export async function searchRecall(settings, query, {
   if (response.status === 401 || response.status === 403) {
     breaker.authPause();
     // A local service that refuses this user's token may be another OS
-    // user's (two people signed in at once share 127.0.0.1:8765).
+    // user's (two people signed in at once share the default port).
     log?.warnOnce('recall-auth', settings.localService
       ? `recall skipped: the memory service at ${settings.url} refused this user's token (${response.status}); it may be another user's QuoteMem on this computer (two people signed in at once). Give this user a port of its own: QUOTEMEM_URL=http://127.0.0.1:${userPort()} in ~/.quotemem/env and in the environment Claude Code, Codex and DSH start in (see \`quotemem doctor\`)`
       : `recall skipped: the service refused the token (${response.status})`);

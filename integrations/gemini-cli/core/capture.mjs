@@ -6,9 +6,11 @@
 // pending into /memory/add jobs with deterministic request ids.
 import { createHash } from 'node:crypto';
 
+import { DEFAULT_PORT, EARLIER_DEFAULT_PORT } from './autostart.mjs';
 import { MAX_ID_CHARS } from './config.mjs';
 import { endsWithQuestion, isCommand, isTrivial } from './gate.mjs';
 import { REDACT_MARGIN, redactText } from './redact.mjs';
+import { keepsSecrets } from './secrets.mjs';
 
 const MAX_MESSAGES = 256;
 // How long a session file is kept (hooks.mjs): its pending turns are queued
@@ -34,9 +36,15 @@ export function sha16(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 }
 
+// The service on this computer at the default port and at the earlier
+// default port is one owner, kept under the earlier default's address: what
+// was queued or recorded for that address stays this service's.
+const LOCAL_DEFAULT = new RegExp(`^(http://(?:127\\.0\\.0\\.1|localhost|\\[::1\\]|0\\.0\\.0\\.0|\\[::\\])):${DEFAULT_PORT}$`, 'i');
+
 /** The owner of a user's memory at one service: what keeps users and services apart in one state folder. */
 export function ownerKey(url, userId) {
-  return sha16(['owner', String(url ?? ''), String(userId ?? '')]);
+  const text = String(url ?? '').replace(LOCAL_DEFAULT, `$1:${EARLIER_DEFAULT_PORT}`);
+  return sha16(['owner', text, String(userId ?? '')]);
 }
 
 /** A millisecond timestamp from a number or a date string; now when invalid. */
@@ -46,23 +54,43 @@ export function timeOf(value) {
 }
 
 /**
+ * This machine's UTC offset in minutes at a millisecond time: 480 in UTC+8, -300
+ * in UTC-5. 0 when it is UTC or not a whole number of minutes within 18 hours.
+ */
+export function localOffset(ms) {
+  const offset = -new Date(ms).getTimezoneOffset();
+  return Number.isInteger(offset) && Math.abs(offset) <= 1080 ? offset + 0 : 0;
+}
+
+/**
  * One /memory/add message: redacted, cut to `maxMessageChars`. Null for a slash
  * command, an empty text or a text that is mostly a secret.
  * @param {any} time - when it was said; `null`: unknown, and the message
  *   carries no time (the service takes the time it receives it), so the
- *   same words give the same message every time.
+ *   same words give the same message every time. A timed message also
+ *   carries this machine's UTC offset at that time (`utc_offset_minutes`,
+ *   left out in UTC), so the service reads "tomorrow" on the user's calendar.
  * @param {string} label - names the plugin in the truncation marker, e.g. "DSH plugin".
  */
 export function wireMessage(settings, role, text, time, label = 'plugin') {
   if (!text || isCommand(text)) return null;
   // Cut first, so a huge paste costs no regex time in the turn's path.
   const cut = text.length > settings.maxMessageChars + REDACT_MARGIN;
-  const redacted = redactText(cut ? text.slice(0, settings.maxMessageChars + REDACT_MARGIN) : text);
+  const said = cut ? text.slice(0, settings.maxMessageChars + REDACT_MARGIN) : text;
+  // Kept as written for a service that keeps secrets: the message remembers it
+  // (`kept`, never sent), so its batch says so even if the service's answer
+  // changes before the batch is cut (buildJobs).
+  const verbatim = keepsSecrets(settings);
+  const redacted = verbatim ? { text: said, secretOnly: false } : redactText(said);
   if (redacted.secretOnly) return null;
   let content = redacted.text.trim();
   if (!content) return null;
   if (cut || content.length > settings.maxMessageChars) content = `${content.slice(0, settings.maxMessageChars)}\n[truncated by the QuoteMem ${label}]`;
-  return time === null ? { role, content } : { role, content, timestamp: timeOf(time) };
+  const kept = verbatim ? { kept: true } : {};
+  if (time === null) return { role, content, ...kept };
+  const timestamp = timeOf(time);
+  const offset = localOffset(timestamp);
+  return offset === 0 ? { role, content, timestamp, ...kept } : { role, content, timestamp, utc_offset_minutes: offset, ...kept };
 }
 
 /** An empty capture state. */
@@ -134,7 +162,11 @@ export function buildJobs(settings, sessionId, firstTurn, lastTurn, messages, no
   }
   if (current.length > 0) chunks.push(current);
   const session = String(sessionId).slice(0, MAX_ID_CHARS);
-  return chunks.map((chunk, index) => {
+  const declared = keepsSecrets(settings);
+  return chunks.map((taken, index) => {
+    // A message captured as written carries `kept` on disk only.
+    const verbatim = taken.some((message) => message.kept === true);
+    const chunk = verbatim ? taken.map((message) => Object.fromEntries(Object.entries(message).filter(([name]) => name !== 'kept'))) : taken;
     const part = chunks.length > 1 ? `:p${index + 1}` : '';
     const key = sha16(untimed ? chunk.map(({ role, content }) => [role, content]) : chunk);
     const suffix = `:${untimed ? 'x' : 't'}${firstTurn}-${lastTurn}${part}:${key}`;
@@ -143,6 +175,8 @@ export function buildJobs(settings, sessionId, firstTurn, lastTurn, messages, no
       request_id: requestId,
       body: { user_id: settings.userId, session_id: session, request_id: requestId, messages: chunk },
       url: settings.url,
+      // Captured as written for a service that keeps secrets: sent saying so.
+      ...(verbatim || declared ? { secrets: 'kept' } : {}),
       created: now,
       attempts: 0,
       nextAt: 0,

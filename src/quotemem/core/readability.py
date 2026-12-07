@@ -40,7 +40,8 @@ from quotemem.core.entities import (
     RevisionReason,
     SupersedeRelation,
 )
-from quotemem.core.semantic import TimeGranularity
+from quotemem.core.semantic import AnchorV1, TimeGranularity
+from quotemem.core.time_zone import window_instant
 
 WITHHELD_MARKER = "[withheld]"
 """The literal that replaces every maximal run of unreadable message bytes."""
@@ -173,6 +174,16 @@ class TimedVersion(VersionContent, Protocol):
 
     @property
     def time_granularity(self) -> TimeGranularity: ...
+
+    @property
+    def anchored_from(self) -> AnchorV1: ...
+
+
+def _instant(version: TimedVersion, value: int) -> int:
+    """The instant a bound of a version's window stands for (`window_instant`)."""
+    return window_instant(
+        value, version.time_granularity, version.anchored_from.utc_offset_minutes,
+    )
 
 
 class LinkRef(Protocol):
@@ -406,6 +417,8 @@ class WorldEnd:
         basis (EffectiveBasis | None): The witness's ``effective_basis``; None for
             the other sources.
         link_id (str | None): The witness link; None for the other sources.
+        utc_offset_minutes (int | None): The offset a window bound ``at`` was read in
+            (its memory's anchor); None for a source time, which is an instant.
     """
 
     at: int
@@ -413,6 +426,12 @@ class WorldEnd:
     granularity: TimeGranularity
     basis: EffectiveBasis | None = None
     link_id: str | None = None
+    utc_offset_minutes: int | None = None
+
+    @property
+    def instant(self) -> int:
+        """The instant the end stands for, which intervals compare (`window_instant`)."""
+        return window_instant(self.at, self.granularity, self.utc_offset_minutes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,8 +439,8 @@ class WorldInterval:
     """One non-empty interval over which a memory is world-visible: ``start <= t < end``.
 
     Attributes:
-        start (int | None): The first visible instant in epoch milliseconds;
-            None when open.
+        start (int | None): The first visible instant in epoch milliseconds, a
+            window bound read as the instant it stands for; None when open.
         end (WorldEnd | None): Where visibility ends; None when open.
         corrects (str | None): For a Corrected-history stand-in, the revision it
             replaces; None for a memory's own interval.
@@ -441,7 +460,7 @@ class WorldInterval:
             bool: True when ``start <= at < end``, with open bounds unbounded.
         """
         return (self.start is None or self.start <= at) and (
-            self.end is None or at < self.end.at
+            self.end is None or at < self.end.instant
         )
 
 
@@ -455,7 +474,7 @@ def _end_order(end: WorldEnd) -> tuple[int, int, int, str]:
         rank = 2 if end.basis == "valid_from" else 3
     else:
         rank = 0 if end.source == "valid_to" else 1
-    return end.at, rank, _GRANULARITY_ORDER[end.granularity], end.link_id or ""
+    return end.instant, rank, _GRANULARITY_ORDER[end.granularity], end.link_id or ""
 
 
 def _past_order(interval: WorldInterval) -> tuple[int, int, int, str, str]:
@@ -471,7 +490,7 @@ def _interval(
 ) -> WorldInterval | None:
     """Return the interval that ends at the first of ``ends``, or None when it is empty."""
     end = min(ends, key=_end_order, default=None)
-    if start is not None and end is not None and start >= end.at:
+    if start is not None and end is not None and start >= end.instant:
         return None
     return WorldInterval(start, end, corrects)
 
@@ -480,7 +499,10 @@ def _own_end(version: TimedVersion) -> list[WorldEnd]:
     """An event's own ``valid_to`` as an end; nothing for a state."""
     if version.kind != "event" or version.valid_to is None:
         return []
-    return [WorldEnd(version.valid_to, "valid_to", version.time_granularity)]
+    return [WorldEnd(
+        version.valid_to, "valid_to", version.time_granularity,
+        utc_offset_minutes=version.anchored_from.utc_offset_minutes,
+    )]
 
 
 @dataclass(frozen=True, slots=True)
@@ -804,6 +826,9 @@ class Readability:
             )
             ends.append(WorldEnd(
                 link.effective_at, "witness", granularity, link.effective_basis, link.link_id,
+                # Basis valid_from is the successor's window start; a source time is an instant.
+                successor.head.anchored_from.utc_offset_minutes
+                if link.effective_basis == "valid_from" else None,
             ))
         return min(ends, key=_end_order, default=None)
 
@@ -818,7 +843,10 @@ class Readability:
         elif memory.lifecycle_state != "active":
             return None
         start = memory.head.valid_from
-        if start is None:
+        if start is not None:
+            start = _instant(memory.head, start)
+        else:
+            # Without a valid_from, an update's effective_at is a source time, an instant.
             start = min((
                 link.effective_at for link in memory.links
                 if link.link_type == "supersedes" and link.relation == "update"
@@ -849,7 +877,11 @@ class Readability:
                 replace(own.end, source="corrected_valid_to") if own.end.source == "valid_to"
                 else own.end
             )
-        starts = [value for value in (own.start, memory.head.valid_from) if value is not None]
+        starts = [value for value in (
+            own.start,
+            None if memory.head.valid_from is None
+            else _instant(memory.head, memory.head.valid_from),
+        ) if value is not None]
         return _interval(max(starts, default=None), ends, revision_id)
 
     def render_masked(

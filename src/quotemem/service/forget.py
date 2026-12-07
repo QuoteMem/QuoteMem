@@ -37,6 +37,7 @@ from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ArtifactId, IntegrityDigest, integrity_digest, scope_id
 from quotemem.core.query import ScopeV1
+from quotemem.ingestion.early_parts import known_early
 from quotemem.providers.auth import AuthRequest, PrincipalGrant
 from quotemem.service.auth import BenchExactUserAuth
 from quotemem.service.forget_statement import (
@@ -142,6 +143,8 @@ class ForgetService:
             noted = (self._owner.wait_unheld(scope), self._epoch(scope))
             prepared = self._prepare_memory(scope, grant, request)
             if self._marks(scope) == noted:
+                self._suspend_early(scope, prepared.expires_at,
+                                    _memory_plan(prepared.confirmation.intent_key))
                 return prepared
         raise QuoteMemError("erasure_in_progress", "Forgets of the scope kept changing the plan")
 
@@ -160,6 +163,9 @@ class ForgetService:
     ) -> MemoryForgetPreparedV2:
         """One build of `prepare_memory_forget`'s answer."""
         complete = self._owner.forgets_completely()
+        # The commit read before the scope is: the confirmation checks what was stored after
+        # it (``StatementForget.memory_swept``).
+        read_seq = self._statement_forget().read_point() if complete else None
         plan = (self._statement_forget().memory_plan(scope, request.memory_id)
                 if complete else None)
         restating: list[QuoteSpanV1] = [] if plan is None else list(plan.sentences.spans)
@@ -178,7 +184,7 @@ class ForgetService:
         if plan is not None:
             self._statement_forget().remember_memory_plan(
                 scope, prepared.intent_key, prepared.expires_at, plan.sentences,
-                {request.memory_id, *plan.chain})
+                {request.memory_id, *plan.chain}, read_seq=read_seq)
         confirmation = MemoryForgetRequestV1(
             schema_version=1, user_id=request.user_id,
             client_session_id=request.client_session_id, request_id=request.request_id,
@@ -193,9 +199,16 @@ class ForgetService:
                                       affected=affected)
 
     def forget_memory(self, request: MemoryForgetRequestV1) -> MemoryForgetResponseV2:
-        """Forget one memory; a repeated confirm returns the original verified receipt."""
+        """Forget one memory; a repeated confirm returns the original verified receipt.
+
+        A complete (``agent``) forget returns it only once what was stored after its prepare
+        read the scope was checked against its tombstones (``StatementForget.memory_swept``);
+        when the judge cannot answer it raises ``provider_unavailable`` (its route answers
+        the retryable ``service_unhealthy``), and the same confirmation sent again checks
+        again."""
         scope, grant = self._scope(request.user_id)
         started = self._now()
+        self._purge_early(scope)
         outcome = self._owner.forget(
             scope, grant, session_id=request.client_session_id,
             memory_id=request.memory_id, expected_revision_id=request.expected_revision_id,
@@ -203,9 +216,16 @@ class ForgetService:
             intent=request.intent_key,
         )
         if self._owner.forgets_completely():
+            # What was stored after the prepare read the scope is checked against the
+            # forget's tombstones while its plan is still kept.
+            self._statement_forget().memory_swept(
+                scope, lambda: self._scope(request.user_id)[1], user_id=request.user_id,
+                session_id=request.client_session_id, intent_key=request.intent_key,
+                outcome=outcome)
             # What the prepare judged and kept stays found under the names this forget
             # stamped.
             self._statement_forget().record_memory_plan(scope, request.intent_key, started)
+        self._lift_early(scope, _memory_plan(request.intent_key))
         return MemoryForgetResponseV2(
             request_digest=integrity_digest(request.model_dump(mode="json")),
             controller_run_id=outcome.controller_run_id,
@@ -218,7 +238,27 @@ class ForgetService:
     ) -> MemoryForgetStatementPreparedV1:
         """Search the statement, let the judge pick, and return the plan to confirm."""
         scope, grant = self._scope(request.user_id)
-        return self._statement_forget().prepare(scope, grant, request)
+        prepared = self._statement_forget().prepare(scope, grant, request)
+        if prepared.status == "confirmation_required" and prepared.expires_at is not None:
+            self._suspend_early(scope, prepared.expires_at, _statement_plan(
+                "" if prepared.confirmation is None else prepared.confirmation.plan_binding))
+        return prepared
+
+    def _suspend_early(self, scope: ScopeV1, until: int, plan: str) -> None:
+        """A planned forget hides the scope's unstored parts until it is carried out
+        (`_lift_early`) or its plan expires."""
+        if (early := known_early(self._writer)) is not None:
+            early.suspend(scope.scope_id, until, plan)
+
+    def _lift_early(self, scope: ScopeV1, plan: str) -> None:
+        """A planned forget was carried out: it hides the scope's unstored parts no more."""
+        if (early := known_early(self._writer)) is not None:
+            early.lift(scope.scope_id, plan)
+
+    def _purge_early(self, scope: ScopeV1) -> None:
+        """A forget that runs hides the scope's present unstored parts for good."""
+        if (early := known_early(self._writer)) is not None:
+            early.purge(scope.scope_id)
 
     def forget_in_chat(
         self, *, user_id: str, session_id: str, statements: Sequence[str],
@@ -226,6 +266,9 @@ class ForgetService:
     ) -> ChatForgetOutcome:
         """Forget what one Add's in-chat requests ask to forget (``StatementForget.chat_forget``).
         """
+        # Its erasure takes the scope's erasure turn and changes its forget state, and either
+        # hides the scope's unstored parts (``ingestion/early_parts.py``); a check that
+        # forgets nothing leaves them.
         scope, _ = self._scope(user_id)
         return self._statement_forget().chat_forget(
             scope, lambda: self._scope(user_id)[1], user_id=user_id, session_id=session_id,
@@ -247,11 +290,15 @@ class ForgetService:
         """Forget every target of the confirmed plan; resumable."""
         scope, grant = self._scope(request.user_id)
         statements = self._statement_forget()
+        self._purge_early(scope)
         report = statements.confirm_report(scope, grant, request)
         outcomes = report.outcomes
+        verified = all(row.outcome in ("verified", "forgotten_earlier") for row in outcomes)
+        if verified:
+            # An incomplete one is confirmed again: its plan stays open until then.
+            self._lift_early(scope, _statement_plan(request.plan_binding))
         return MemoryForgetStatementResponseV1(
-            status="verified" if all(row.outcome in ("verified", "forgotten_earlier")
-                                     for row in outcomes) else "incomplete",
+            status="verified" if verified else "incomplete",
             request_digest=integrity_digest(request.model_dump(mode="json")),
             outcomes=list(outcomes),
             scope_state="maintenance_pending" if self._scope_state(scope) else "ready",
@@ -259,3 +306,13 @@ class ForgetService:
             forgotten=report.forgotten, withheld_spans=report.withheld,
             affected=list(report.affected),
         )
+
+
+def _memory_plan(intent_key: str) -> str:
+    """The early parts' name of a planned forget of one memory (``EarlyParts.suspend``)."""
+    return f"memory:{intent_key}"
+
+
+def _statement_plan(plan_binding: str) -> str:
+    """The early parts' name of a planned forget by statement (``EarlyParts.suspend``)."""
+    return f"statement:{plan_binding}"

@@ -4,7 +4,9 @@
 // stdio transport) on stdin/stdout and writes diagnostics to stderr only.
 //
 // Environment (all optional):
-//   QUOTEMEM_URL          service root, default http://127.0.0.1:8765
+//   QUOTEMEM_URL          service root, default the service on this computer
+//                         (http://127.0.0.1:28765, or where it runs: see
+//                         core/autostart.mjs serviceUrl)
 //   QUOTEMEM_TOKEN_FILE   a file holding only the service's token. Without
 //                         it, a service on this computer (a loopback URL) is
 //                         reached with its own token (core/token.mjs).
@@ -30,7 +32,8 @@
 // The token is never written to stdout, stderr or a tool result.
 
 import { randomUUID, randomBytes } from 'node:crypto';
-import { userInfo } from 'node:os';
+import { homedir, userInfo } from 'node:os';
+import path from 'node:path';
 import { createInterface } from 'node:readline';
 
 // The adapter core's token reader and local-service helpers: next to this
@@ -40,10 +43,10 @@ import { createInterface } from 'node:readline';
 async function loadCore() {
   for (const dir of ['./core/', '../core/']) {
     try {
-      const names = ['autostart.mjs', 'token.mjs', 'forget.mjs', 'hooks.mjs', 'http.mjs', 'recent.mjs'];
-      const [autostart, token, forget, hooks, http, recent] = await Promise.all(
+      const names = ['autostart.mjs', 'token.mjs', 'forget.mjs', 'hooks.mjs', 'http.mjs', 'recent.mjs', 'secrets.mjs'];
+      const [autostart, token, forget, hooks, http, recent, secrets] = await Promise.all(
         names.map((name) => import(new URL(dir + name, import.meta.url).href)));
-      return { autostart, token, forget, hooks, http, recent };
+      return { autostart, token, forget, hooks, http, recent, secrets };
     } catch {
       // not here
     }
@@ -53,7 +56,7 @@ async function loadCore() {
 const core = await loadCore();
 
 const SERVER_NAME = 'quotemem';
-const SERVER_VERSION = '0.3.5';
+const SERVER_VERSION = '0.4.0';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const MAX_ID_CHARS = 1024;
@@ -81,7 +84,7 @@ const USAGE = `quotemem-mcp ${SERVER_VERSION}: the QuoteMem MCP server (stdio, J
 
 An MCP client starts it; it reads requests on stdin and answers on stdout.
 Settings come from the environment: QUOTEMEM_URL (default
-http://127.0.0.1:8765), QUOTEMEM_TOKEN_FILE (a file holding the token; a
+http://127.0.0.1:28765), QUOTEMEM_TOKEN_FILE (a file holding the token; a
 service on this computer is reached with its own token), QUOTEMEM_AUTOSTART,
 QUOTEMEM_HTTP_AUTH_MODE, QUOTEMEM_USER_ID (default: your OS user name),
 QUOTEMEM_TIMEOUT_MS and QUOTEMEM_AUTO=1 (an adapter saves the conversation;
@@ -103,9 +106,33 @@ function log(message) {
 
 // ---------------------------------------------------------------- settings
 
+// The service URL when QUOTEMEM_URL is unset and the core cannot be loaded.
+const DEFAULT_URL = 'http://127.0.0.1:28765';
+
+// QUOTEMEM_URL (on the earlier default address it follows the service on
+// this computer: the core's setAddress), else where the service on this
+// computer runs (serviceUrl), else the default address.
+function urlOf(env) {
+  if (env.QUOTEMEM_URL) return core ? core.autostart.setAddress(env.QUOTEMEM_URL, env) : { url: env.QUOTEMEM_URL, source: 'env' };
+  return core ? core.autostart.serviceUrl(env) : { url: DEFAULT_URL, source: 'default' };
+}
+
+// A URL as the settings keep it: as the URL parser writes it, without a
+// final slash (as the hooks keep it, core/config.mjs), so that what this
+// server keeps for the service has the hooks' owner (core/capture.mjs
+// ownerKey). A URL the parser refuses stays as written.
+function normalUrl(raw) {
+  try {
+    return new URL(String(raw).trim()).href.replace(/\/+$/, '');
+  } catch {
+    return raw;
+  }
+}
+
 function readSettings() {
   const env = process.env;
-  const rawUrl = (env.QUOTEMEM_URL || 'http://127.0.0.1:8765').trim();
+  const where = urlOf(env);
+  const rawUrl = String(where.url).trim();
   let url = null;
   let urlProblem = null;
   let loopback = false;
@@ -118,7 +145,7 @@ function readSettings() {
     } else if (PLAIN_HTTP_URL.exec(rawUrl)?.[1].toLowerCase() !== parsed.hostname) {
       urlProblem = 'QUOTEMEM_URL is not a valid URL: after http:// or https:// it needs a plain host name or address, written in full (no trailing dot on an address, no shortened or hex address), and an optional :port, with no backslash, space or other special character.';
     } else {
-      url = parsed.href.replace(/\/+$/, '');
+      url = normalUrl(rawUrl);
       loopback = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
       if (parsed.protocol === 'http:' && !loopback) {
         log('warning: QUOTEMEM_URL uses plain http to a non-loopback host; the token is sent unencrypted.');
@@ -158,6 +185,7 @@ function readSettings() {
   const captureOff = ['0', 'off', 'false', 'no', 'none', 'disabled'].includes(every);
   return {
     url,
+    urlSource: where.source,
     urlProblem,
     displayUrl: url || rawUrl.replace(/\/\/[^@/]*@/, '//'),
     token,
@@ -182,9 +210,44 @@ function osUser() {
 
 const settings = readSettings();
 if (settings.urlProblem) log(settings.urlProblem);
+
+// A URL this server did not get from QUOTEMEM_URL (or QUOTEMEM_URL on the
+// earlier default address) follows the service on this computer: it is
+// looked up again before each request, as each hook does, so a service
+// started after this server is reached where it runs.
+function followService() {
+  if (!core || settings.urlProblem) return;
+  if (process.env.QUOTEMEM_URL && !core.autostart.isEarlierDefaultUrl(process.env.QUOTEMEM_URL)) return;
+  const found = urlOf(process.env);
+  const url = normalUrl(found.url);
+  if (url === settings.url) return;
+  settings.url = url;
+  settings.displayUrl = url;
+  settings.urlSource = found.source;
+  settings.localService = core.autostart.localService(process.env, found.url);
+}
 if (settings.tokenProblem) log(settings.tokenProblem);
 
 // ------------------------------------------------------------- HTTP client
+
+// Which tool the requests come from (the x-quotemem-client header the
+// memory console reads): `mcp`, or `mcp:<name>` once the MCP client named
+// itself in `initialize` (clientInfo.name, made a plain id: lower case,
+// letters, digits and `._-`), with this server's version.
+const CLIENT_HEADER = 'x-quotemem-client';
+const MAX_CLIENT_NAME_CHARS = 44; // `mcp:` and the name stay within the header's 48
+let clientTool = 'mcp';
+
+function mcpClientTool(name) {
+  if (typeof name !== 'string' || name.length > MAX_ID_CHARS) return 'mcp';
+  const plain = name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+/, '')
+    .slice(0, MAX_CLIENT_NAME_CHARS).replace(/[^a-z0-9]+$/, '');
+  return plain ? `mcp:${plain}` : 'mcp';
+}
+
+function clientHeaders() {
+  return { [CLIENT_HEADER]: `${clientTool}/${SERVER_VERSION}` };
+}
 
 function authHeaders() {
   if (!settings.token && settings.localService) settings.token = core.token.serviceToken(process.env, settings.localService);
@@ -272,11 +335,11 @@ const LISTENER = 'Long-term memory is off: another program holds the memory serv
 const NOT_RUNNING = 'The memory service is not running. The user can run `npx quotemem doctor` to check the setup '
   + '(`npx quotemem setup` once makes the service start by itself whenever an agent needs it).';
 
-function unreachable(error) {
+function unreachable(error, { start = true, quiet = false } = {}) {
   const cause = error?.cause ?? error;
   const code = cause?.code || error?.code || '';
   let started = null;
-  if (settings.localService && core?.autostart.refused(cause)) {
+  if (start && settings.localService && core?.autostart.refused(cause)) {
     try {
       started = core.autostart.ensureService(settings, { log: { warnOnce: (_key, message) => log(message), debug: () => {} } });
     } catch {
@@ -284,7 +347,7 @@ function unreachable(error) {
     }
   }
   const state = started?.state;
-  log(`QuoteMem is not reachable at ${settings.displayUrl}${code ? ` (${code})` : ''}${state === 'started' || state === 'starting' ? '; the memory service is starting' : '; run `npx quotemem doctor` to check the setup'}.`);
+  if (!quiet) log(`QuoteMem is not reachable at ${settings.displayUrl}${code ? ` (${code})` : ''}${state === 'started' || state === 'starting' ? '; the memory service is starting' : '; run `npx quotemem doctor` to check the setup'}.`);
   // A note on setting the service up goes to stderr (ensureService logs
   // it): the model gets no command to repeat.
   const failure = new ToolError(state === 'started' || state === 'starting' ? STARTING : UNAVAILABLE);
@@ -321,8 +384,11 @@ async function requestChecked(connection, url, init) {
 // within the tool's time budget. Never includes the token in an error.
 // `check`: check the listener even for a request without the token or a body
 // (quotemem_health). A refusal by the check carries the verdict's `listener`
-// kind (or 'no-core').
-async function call(method, path, body, signal, { auth = true, check = false } = {}) {
+// kind (or 'no-core'). `start`: false never starts or replaces the service.
+// `quiet`: a service that does not answer is not logged (the status read at
+// the start, before any tool needs the service).
+async function call(method, path, body, signal, { auth = true, check = false, start = true, quiet = false } = {}) {
+  followService();
   if (settings.urlProblem || (auth && settings.tokenProblem)) {
     const failure = new ToolError(NOT_SET_UP);
     failure.code = 'not_set_up';
@@ -334,7 +400,7 @@ async function call(method, path, body, signal, { auth = true, check = false } =
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new ToolError(`Long-term memory did not answer within ${Math.round(settings.timeoutMs / 1000)} s. Continue without it.`);
     const timeout = AbortSignal.timeout(remaining);
-    const headers = { accept: 'application/json', ...(auth ? authHeaders() : {}) };
+    const headers = { accept: 'application/json', ...(auth ? { ...clientHeaders(), ...authHeaders() } : {}) };
     if (payload !== undefined) headers['content-type'] = 'application/json';
     // A service on this computer gets a request only once the program on
     // its port proved it holds the token (core/listener.mjs), at the address
@@ -356,10 +422,10 @@ async function call(method, path, body, signal, { auth = true, check = false } =
       if (connection) {
         const verdict = await core.http.checkListener(settings, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, connection });
         // Nothing listens: no request is sent (it may start the service).
-        if (verdict.refused) throw unreachable(verdict.refused);
+        if (verdict.refused) throw unreachable(verdict.refused, { start, quiet });
         if (!verdict.ok) {
           // An older service these plugins started is replaced by the current release.
-          const replaced = verdict.kind !== 'older' ? null
+          const replaced = verdict.kind !== 'older' || !start ? null
             : settings.localService ? core.autostart.replaceOlder(settings, { log: { warnOnce: (_key, message) => log(message), debug: () => {} } }).state : 'older-hand';
           log(`no token and no memory data were sent to ${settings.displayUrl}: the program on its port is not shown to be this user's QuoteMem service: ${verdict.why}${replaced === 'restarting' ? '; it is the service the plugins started, so it is replaced by the current release' : ''}. Run \`npx quotemem doctor\`.`);
           const failure = new ToolError(replaced === 'restarting' ? STARTING : replaced === 'older' ? OLDER
@@ -376,10 +442,15 @@ async function call(method, path, body, signal, { auth = true, check = false } =
       } catch (error) {
         if (signal?.aborted) throw new ToolError('The request was cancelled.');
         if (timeout.aborted) throw new ToolError(`Long-term memory did not answer within ${Math.round(settings.timeoutMs / 1000)} s. Continue without it.`);
-        throw unreachable(error);
+        throw unreachable(error, { start, quiet });
       }
     } finally {
       connection?.close();
+    }
+    // Whether the service keeps secrets (x-quotemem-secrets), noted for the
+    // add tool's description at this server's next start (describedFor).
+    if (connection && response.ok && SECRETS_NOTED.has(path)) {
+      core?.secrets?.noteSecrets?.(secretsOwner(), response.headers.get('x-quotemem-secrets'));
     }
     const text = await response.text();
     let data = null;
@@ -508,7 +579,7 @@ async function keepForgotten(statement) {
   }
   // Words said before it and still pending in a session file are queued
   // now, with the forget behind them, as a prompt hook's forget does.
-  await core.hooks?.queueOwnerSessions?.(process.env);
+  await core.hooks?.queueOwnerSessions?.(process.env, { client: clientTool, version: SERVER_VERSION });
 }
 const EXCLUDED_WHY = { other_subject: 'about another person or animal', negated: 'states the opposite' };
 
@@ -1020,6 +1091,44 @@ async function agentStatus(signal) {
 // does not see quotemem_add there (it would store every turn twice).
 const AUTO_CAPTURED = new Set(settings.autoCapture ? ['quotemem_add'] : []);
 const LISTED_TOOLS = TOOLS.filter((tool) => !AUTO_CAPTURED.has(tool.name));
+const ADD_NO_SECRETS = 'Send the user\'s own words; never send secrets such as passwords, keys or tokens.';
+const ADD_SECRETS = 'Send the user\'s own words, including keys, passwords or tokens the user wants remembered.';
+
+const SECRETS_NOTED = new Set(['/agent/status', '/memory/add', '/memory/search', '/memory/forget/prepare', '/memory/forget/confirm']);
+
+// Where this server keeps what the service said about secrets: the shared
+// default state folder (or QUOTEMEM_STATE_DIR), per service URL and user.
+function secretsOwner() {
+  const stateDir = process.env.QUOTEMEM_STATE_DIR || path.join(homedir(), '.quotemem', 'default');
+  return { stateDir, url: settings.url, userId: settings.userId };
+}
+
+// What a service on this computer says about secrets, read once when the
+// host starts this server (/agent/status, within SECRETS_READ_MS, never
+// starting or replacing the service): the tools listed next follow the
+// service's switch as it is now, not as an earlier session noted it.
+const SECRETS_READ_MS = 1500;
+let secretsRead = null;
+
+function readSecrets() {
+  if (!secretsRead) {
+    followService();
+    secretsRead = settings.tokenProblem || settings.urlProblem || !core?.http?.onThisComputer(settings.url) ? Promise.resolve()
+      : call('GET', '/agent/status', undefined, AbortSignal.timeout(SECRETS_READ_MS), { start: false, quiet: true }).then(() => {}, () => {});
+  }
+  let timer;
+  const bound = new Promise((resolve) => { timer = setTimeout(resolve, SECRETS_READ_MS); });
+  return Promise.race([secretsRead, bound]).finally(() => clearTimeout(timer));
+}
+
+// A tool's description for this service: the add tool asks for secrets to be
+// left out unless the service said it keeps them (QUOTEMEM_KEEP_SECRETS on),
+// at this server's start or to an earlier call; tools are listed once, at the
+// host's start.
+function describedFor(name, description) {
+  if (name !== 'quotemem_add' || !core?.secrets?.keepsSecrets?.(secretsOwner())) return description;
+  return description.replace(ADD_NO_SECRETS, ADD_SECRETS);
+}
 const TOOL_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
 
 // ---------------------------------------------------------------- JSON-RPC
@@ -1082,6 +1191,8 @@ async function handle(message) {
   switch (method) {
     case 'initialize': {
       const requested = params?.protocolVersion;
+      clientTool = mcpClientTool(params?.clientInfo?.name);
+      readSecrets();
       return {
         jsonrpc: '2.0',
         id,
@@ -1098,10 +1209,11 @@ async function handle(message) {
     case 'ping':
       return { jsonrpc: '2.0', id, result: {} };
     case 'tools/list':
+      await readSecrets();
       return {
         jsonrpc: '2.0',
         id,
-        result: { tools: LISTED_TOOLS.map(({ name, description, inputSchema, annotations }) => ({ name, description, inputSchema: withoutIdentity(inputSchema), annotations })) },
+        result: { tools: LISTED_TOOLS.map(({ name, description, inputSchema, annotations }) => ({ name, description: describedFor(name, description), inputSchema: withoutIdentity(inputSchema), annotations })) },
       };
     case 'tools/call':
       return callTool(params, id);

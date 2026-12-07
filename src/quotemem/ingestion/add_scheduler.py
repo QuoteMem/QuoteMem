@@ -80,6 +80,7 @@ from quotemem.core.timing import FinalizeCompletion
 from quotemem.ingestion.add_owner import OwnerExecutor, OwnerStalled, OwnerStopped, StopCause
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.ingestion.boundary import AddRequestV1
+from quotemem.ingestion.early_parts import known_early
 from quotemem.ingestion.segment import message_chunk_index
 from quotemem.ingestion.service import (
     AddReceipt,
@@ -1956,7 +1957,9 @@ class AddController:
                 ):
                     continue
                 try:
-                    writer.abandon_add_run(raw["object_id"], self._clock())
+                    if writer.abandon_add_run(raw["object_id"], self._clock()) and (
+                            early := known_early(writer)) is not None:
+                        early.dropped(raw["object_id"])
                 except QuoteMemError as error:
                     self._record_refusal("reception_expiry", error)
             if len(rows) < _PAGE:

@@ -70,6 +70,7 @@ import { codeOf, errKind, postJson, retryAfterMs, retryable } from './http.mjs';
 import { readJson, withLock, writeFileAtomic } from './lock.mjs';
 import { homeDir } from './proc.mjs';
 import { redactText } from './redact.mjs';
+import { maskForgotten, redactFor } from './secrets.mjs';
 
 export const MAX_FORGET_STATEMENT_CHARS = 1000;
 const MAX_FORGETS = 4;
@@ -1984,11 +1985,12 @@ export function forgetRequestId(sessionId, turnKey, statement) {
 }
 
 /**
- * The prepare body of one forget, with the statement redacted.
+ * The prepare body of one forget, with the statement redacted (as written
+ * when the service keeps secrets, so it can match a value).
  * @returns {object|null} null when the statement is only a secret.
  */
 export function forgetBody(settings, sessionId, turnKey, statement) {
-  const redacted = redactText(statement);
+  const redacted = redactFor(settings, statement);
   if (redacted.secretOnly) return null;
   const text = bounded(redacted.text);
   if (!text) return null;
@@ -2140,8 +2142,9 @@ function addOutcomes(sum, outcomes, plan, resent) {
 
 // Add what one confirmation forgot now. An agent-mode service also answers
 // its own counts (`forgotten`: every memory it removed, the cascade's
-// included; `withheld_spans`: every sentence it withheld, those withheld with
-// the first forgotten memory included), which are taken when this is the
+// included; `withheld_spans`: the plan's sentences it withheld, with the first
+// forgotten memory or alone, never the targets' own quotes, which each
+// outcome's receipt counts instead), which are taken when this is the
 // plan's first confirmation. Otherwise (a repeated confirmation, whose own
 // counts say only what it did this time, or a service without them) the
 // outcomes are counted, and a forgotten memory withheld the plan's
@@ -2305,6 +2308,7 @@ async function forgetOnce(settings, body, signal, carry = {}) {
       if (error?.code === 'ELISTENER') return { status: 'retry', code: errKind(error), delay: null, transport: true, held: true, carry: { plan, sum } };
       return { status: 'retry', code: errKind(error), delay: null, transport: true, maybeDone: true, carry: { plan, sum } };
     }
+    if (confirmed.status >= 200 && confirmed.status < 300) maskForgotten(settings, confirmed.data?.forgotten_value_digests);
     if (confirmed.status < 200 || confirmed.status >= 300) {
       if (confirmed.status === 422 && PREPARE_AGAIN.has(codeOf(confirmed))) {
         if (!again) {

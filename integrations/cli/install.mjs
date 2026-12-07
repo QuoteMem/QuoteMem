@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { DEFAULT_URL, EARLIER_DEFAULT_PORT, isEarlierDefaultUrl } from '../core/autostart.mjs';
 import { homeDir } from '../core/proc.mjs';
 
 import { install as codexInstall, writeConfigFile } from '../codex/install.mjs';
@@ -395,6 +396,31 @@ function shellNames(env) {
   return Object.keys(env).filter((name) => /^QUOTEMEM_[A-Z0-9_]+$/.test(name) && env[name] !== '' && saved[name] !== env[name]).sort();
 }
 
+/**
+ * A note when ~/.quotemem/env sets QUOTEMEM_URL to the earlier default
+ * address: the setting is kept (it was written by hand; it names the service
+ * on this computer, autostart.mjs setAddress), and the note says how to use
+ * the current default instead. Empty otherwise.
+ */
+export function earlierDefaultNote(env = process.env) {
+  let saved = {};
+  try {
+    saved = parseEnvFile(fs.readFileSync(envFilePath({ HOME: env.HOME, USERPROFILE: env.USERPROFILE }), 'utf8'));
+  } catch {
+    return [];
+  }
+  const url = String(saved.QUOTEMEM_URL ?? '').trim();
+  if (!isEarlierDefaultUrl(url)) return [];
+  return [
+    '',
+    `note: ~/.quotemem/env sets QUOTEMEM_URL=${url}, the default address of earlier releases;`,
+    'it names the memory service on this computer, so the agents with it use that service',
+    `where it runs and start it on port ${EARLIER_DEFAULT_PORT} when none runs. To use the current`,
+    `default (${DEFAULT_URL}), remove that line (and QUOTEMEM_URL from the environment`,
+    'the agents start in).',
+  ];
+}
+
 function shellOnlyWarning(env = process.env) {
   const out = [];
   const service = shellNames(env).filter(serviceSetting);
@@ -445,7 +471,7 @@ export function install(name, { write = false, node = process.execPath, project 
   }
   if (tool.run) {
     const result = tool.run({ write, node, project, args });
-    return { ok: result.ok, lines: [...lines, ...result.lines, '', ...envHint(toolOf(name))] };
+    return { ok: result.ok, lines: [...lines, ...result.lines, '', ...envHint(toolOf(name)), ...earlierDefaultNote()] };
   }
   const plan = tool.plan({ node, project, args });
   if (plan.problem) return { ok: false, lines: [...lines, plan.problem] };
@@ -474,6 +500,6 @@ export function install(name, { write = false, node = process.execPath, project 
     if (plan.files.length > 0) lines.push('', `wrote ${plan.files.length} file${plan.files.length === 1 ? '' : 's'}`);
     for (const backup of backups) lines.push(`backup of the old file: ${backup}`);
   }
-  lines.push('', ...envHint(toolOf(name)));
+  lines.push('', ...envHint(toolOf(name)), ...earlierDefaultNote());
   return { ok: true, lines };
 }

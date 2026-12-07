@@ -16,7 +16,7 @@ import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from itertools import islice
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -41,6 +41,7 @@ from quotemem.core.run_inputs import FinalizeBusinessKeyV1, FinalizeOwnerRunInpu
 from quotemem.core.semantic import SystemTimestamp
 from quotemem.core.technical_types import MessageRangeKeyV2
 from quotemem.core.work import (
+    FinalizeSourceHeaderV1,
     FinalizeSourceInventoryBlockV1,
     FinalizeSourceInventoryMemberV1,
     PlanMessageRangeKeyV1,
@@ -643,9 +644,11 @@ def inspect_finalize_source_inventory_artifacts(
         if value.previous_ref != previous or value.owner_run_id != owner["object_id"] or (
             value.finalize_cycle, value.freeze_time, value.root_input_heads_digest,
             value.receipt_high_watermark, value.base_ref, value.base_count, value.removed_ids,
+            value.inventory_headers,
         ) != (
             first.finalize_cycle, first.freeze_time, first.root_input_heads_digest,
             first.receipt_high_watermark, first.base_ref, first.base_count, first.removed_ids,
+            first.inventory_headers,
         ) or (
             value.is_head and number != len(blocks) - 1
         ):
@@ -787,16 +790,33 @@ class _InventoryMember:
         return f"{self.head}{index}{self.tail}"
 
 
+HeaderForm = Literal["keyed"] | None
+"""The form of a frozen inventory's headers (``FinalizeSourceInventoryBlockV1``)."""
+FREEZE_HEADERS: HeaderForm = "keyed"
+"""The form a new freeze writes; a resumed one keeps the form it began with."""
+
+
+def keyed_header(writer: Writer, header: FinalizeSourceHeaderV1) -> FinalizeSourceHeaderV1:
+    """A header as a keyed freeze stores it: its ``content_hash``, the SHA-256 of the message
+    part as received, keyed with the store's key, in hex. Without ``tenant.key`` it cannot be
+    matched to a guessed message; the in-memory header keeps the plain digest."""
+    keyed = hashlib.sha256(
+        str(writer.bind_content("source-content", header.content_hash)).encode("utf-8"),
+    ).hexdigest()
+    return header.model_copy(update={"content_hash": keyed})
+
+
 def _source_inventory_members(
     writer: Writer, reader: IndexedReader, query: FinalizeEvidenceQuery,
-    check: Callable[[], None],
+    check: Callable[[], None], form: HeaderForm = "keyed",
 ) -> Iterator[_InventoryMember]:
     """Project original rows while the actual freeze still authorizes their content.
 
     The rows are the support headers; each row-state digest comes from the
     scope index or the binding memo, and only rows both miss are read in full
     (``row_elements``). A member and its serializations are memoized per row
-    and receipt coordinates, so a late Add serializes only its new members.
+    and receipt coordinates, so a late Add serializes only its new members. A keyed
+    ``form`` stores each header keyed (`keyed_header`).
     """
     session_id: str | None = None
     orders: dict[str, RequestOrder] = {}
@@ -841,7 +861,7 @@ def _source_inventory_members(
         if order is None:
             raise QuoteMemError("parity_mismatch", "Frozen inventory lost its original receipt")
         member_key = ("source-inventory-member", header.object_id, order, session_time,
-                      partitions.get((header.session_id, header.request_id), 0))
+                      partitions.get((header.session_id, header.request_id), 0), form)
         cached_member = member_memo.lookup(member_key)
         if cached_member is not MISSING:
             yield cast(_InventoryMember, cached_member)
@@ -858,7 +878,8 @@ def _source_inventory_members(
         )
         member = FinalizeSourceInventoryMemberV1(
             index=index, key=key_type.model_validate(key.model_dump(mode="python")),
-            row_binding_digest=digest, header=header,
+            row_binding_digest=digest,
+            header=keyed_header(writer, header) if form == "keyed" else header,
         )
         projected = _InventoryMember.of(member)
         member_memo.store(member_key, token, (("evidence", header.object_id),), projected,
@@ -877,8 +898,12 @@ def _source_inventory(
     check: Callable[[], None],
     base_keys: set[tuple[str, str]] | None = None,
     original: FinalizeSourceInventoryBlockV1 | None = None,
+    form: HeaderForm = "keyed",
 ) -> tuple[ArtifactId | None, int, ContentBindingDigest, int]:
-    """Prewrite bounded metadata or compare the already selected original chain read-only."""
+    """Prewrite bounded metadata or compare the already selected original chain read-only.
+
+    Its headers take ``form``; a prior inventory of the other form shares no member, so the
+    freeze writes every member once in full."""
     stream = writer.content_array_binding("finalize-source-inventory")
     records = list(_source_inventory_members(
         writer, reader,
@@ -886,7 +911,7 @@ def _source_inventory(
             tenant_id=writer.tenant_id, scope=scope, freeze_time=freeze_time,
             receipt_high_watermark=receipt_high_watermark,
         ),
-        check,
+        check, form,
     ))
     # Trust tiers interleave new sources with historical members. Persist only
     # changed identities; expansion restores the original support order.
@@ -895,7 +920,7 @@ def _source_inventory(
     # whose whole budget is 16 MB, evicted it, or the census evicted it, on
     # every Add, and every Add then read the prior inventory again.
     memo = writer.binding_memo()
-    memo_key = ("source-inventory-snapshot", scope.scope_kind, scope.scope_id)
+    memo_key = ("source-inventory-snapshot", scope.scope_kind, scope.scope_id, form)
     cached = memo.lookup(memo_key)
     snapshot: tuple[str, ArtifactId, dict[str, str], tuple[tuple[str, str], ...]] | None = (
         None if cached is MISSING else cast(
@@ -996,6 +1021,7 @@ def _source_inventory(
             records=block, record_count=len(block), total_record_count=binding.count,
             cumulative_digest=binding.digest(), is_head=not following,
             base_ref=base_ref, base_count=base_count, removed_ids=removed_ids,
+            inventory_headers=form,
         )
         existing = inventory.find(body)
         if stored is not None:
@@ -1088,6 +1114,11 @@ def prepare_finalize_input(
             if not isinstance(head, FinalizeSourceInventoryBlockV1):
                 raise QuoteMemError("parity_mismatch", "Selected inventory lost its original head")
             original = head
+    # A freeze resumed from an earlier version's prewrite or input keeps its plain headers.
+    form: HeaderForm = (
+        original.inventory_headers if original is not None
+        else FREEZE_HEADERS if stored is None else stored[1].inventory_headers
+    )
     if receipt_high_watermark > guard.metadata.generation:
         raise QuoteMemError("binding_mismatch", "Finalize receipt cutoff exceeds its held baseline")
     receipts = inspect_finalize_receipts(
@@ -1125,7 +1156,7 @@ def prepare_finalize_input(
     inventory_ref, inventory_count, inventory_digest, artifact_generation = _source_inventory(
         writer, ticket, guard, grant, reader, scope, freeze_time, heads, receipt_high_watermark,
         None if stored is None else stored[1], artifact_generation, clock, check_content,
-        base_keys, original,
+        base_keys, original, form,
     )
     final_evidence = inspect_finalize_evidence_digest(
         writer, scope, freeze_time=freeze_time, receipt_high_watermark=receipt_high_watermark,
@@ -1155,7 +1186,7 @@ def prepare_finalize_input(
         evidence_count=evidence.count, evidence_rows_digest=evidence.digest,
         input_heads_digest=finalize_input_heads_digest(writer, evidence),
         source_inventory_ref=inventory_ref, source_inventory_count=inventory_count,
-        source_inventory_digest=inventory_digest,
+        source_inventory_digest=inventory_digest, inventory_headers=form,
     )
     if stored is not None and stored[1] != body:
         raise QuoteMemError("parity_mismatch",

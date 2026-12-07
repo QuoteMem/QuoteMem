@@ -18,6 +18,8 @@ import { plainHttpUrl } from '../core/autostart.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name)).href);
+/** The tool id the npm CLI names in its requests (x-quotemem-client). */
+export const CLI_CLIENT = 'quotemem-cli';
 
 const DASHSCOPE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
 /** Where the key of the default and fast presets comes from. */
@@ -858,7 +860,7 @@ export async function cmdStatus(env = process.env, { release, probe }) {
   const auto = await core('autostart.mjs');
   const { hostEnv } = await import(pathToFileURL(path.join(here, '..', 'hooks', 'env.mjs')).href);
   const { resolveSettings } = await core('config.mjs');
-  const settings = resolveSettings({}, hostEnv(env).env, {});
+  const settings = resolveSettings({}, hostEnv(env).env, { client: CLI_CLIENT, version: release });
   const paths = auto.servicePaths(env);
   const state = auto.serviceState(env);
   auto.capLog(paths.log);
@@ -887,7 +889,7 @@ export async function cmdStatus(env = process.env, { release, probe }) {
 }
 
 /**
- * Two people signed in at once share 127.0.0.1:8765: the service there may
+ * Two people signed in at once share the default port: the service there may
  * be another user's, which refuses this user's token. Null when it is not.
  */
 // The user of the program on the service's port (null when it cannot be read).
@@ -954,9 +956,11 @@ export async function doctorLines(env, settings) {
   else if (local.autostart) out.push([true, `autostart: on; a plugin starts the service when nothing answers at ${settings.url}`]);
   else if (local.configured) out.push([null, 'autostart: off (QUOTEMEM_AUTOSTART=0)']);
   else out.push([null, 'autostart: off until `quotemem setup` is run']);
+  for (const line of await addressLines(env, settings, auto)) out.push(line);
   const state = auto.serviceState(env);
   if (state.record && state.running) out.push([true, `started by a plugin: pid ${state.record.pid ?? 'unknown'}, log ${paths.log}`]);
   else if (state.record) out.push([null, `the last started service (pid ${state.record.pid ?? 'unknown'}) is not running; see ${paths.log}`]);
+  out.push(...compactionLines(local));
   // Windows: background processes start through PowerShell, so they hold
   // none of an agent's handles; without it they are started directly.
   const proc = await core('proc.mjs');
@@ -973,6 +977,77 @@ export async function doctorLines(env, settings) {
     out.push([false, `a background process was last started directly at ${at} (PowerShell: ${record?.reason ?? 'unknown'}); see ${file}`]);
   }
   return out;
+}
+
+/**
+ * Doctor lines about the service's address: where the URL came from, a
+ * QUOTEMEM_URL on the earlier default port, a service recorded on a port the
+ * plugins do not follow, a program on the earlier default address.
+ */
+export async function addressLines(env, settings, auto, { probe = answers } = {}) {
+  const out = [];
+  if (!settings.url) return out;
+  const port = (url) => { try { return Number(new URL(url).port); } catch { return 0; } };
+  const earlier = `http://127.0.0.1:${auto.EARLIER_DEFAULT_PORT}`;
+  const set = String(env.QUOTEMEM_URL ?? '').trim();
+  if (set && auto.isEarlierDefaultUrl(set)) {
+    out.push([null, `QUOTEMEM_URL=${set} is the default address of earlier releases: it names the service on this computer, so the tools with it use that service where it runs and start it on port ${auto.EARLIER_DEFAULT_PORT} when none runs. To use the current default (${auto.DEFAULT_URL}), remove QUOTEMEM_URL from ~/.quotemem/env and from the environment the agents start in`]);
+  }
+  if (settings.urlSource === 'env') return out;
+  const recorded = auto.recordedAddress(env);
+  if (settings.urlSource === 'recorded') out.push([true, `the service runs at ${settings.url}, as it recorded in ${recorded?.file ?? auto.RECORD_FILE}`]);
+  if (settings.urlSource === 'started') {
+    out.push([null, port(settings.url) === auto.EARLIER_DEFAULT_PORT
+      ? `the plugins use the service they started at ${settings.url}, the default address of earlier releases; once it stops (\`quotemem stop\`) the next one starts at ${auto.DEFAULT_URL}`
+      : `the plugins use the service they started at ${settings.url}; it records its address in ${auto.RECORD_FILE} in its data folder once its store is open`]);
+  }
+  if (recorded && recorded.url !== settings.url) {
+    out.push([null, `the service of this data folder runs at ${recorded.url} (${recorded.file}); the plugins use it only with QUOTEMEM_URL=${recorded.url} in ~/.quotemem/env and in the environment the agents start in`]);
+  }
+  if (port(settings.url) !== auto.EARLIER_DEFAULT_PORT && await probe(`${earlier}/health`)) {
+    out.push([null, `a program answers at ${earlier}, the default address of earlier releases: if it is a QuoteMem service you started by hand, stop it and start the current release, so the plugins reach it at ${settings.url} (one data folder is open in one service at a time)`]);
+  }
+  return out;
+}
+
+// Whether anything answers HTTP at a URL within a second and a half.
+async function answers(url) {
+  try {
+    await fetch(url, { method: 'GET', signal: AbortSignal.timeout(1500) });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The new copies of the database files that a stopped `quotemem compact`
+// leaves beside the store: they hold its live rows as they were, which later
+// forgets do not reach. The service removes them when it next starts, before
+// it opens the store; `compacting.json` names the compaction's process while
+// it runs.
+const COMPACT_COPIES = ['memory.db', 'hb-system.db'].flatMap((name) => ['', '-wal', '-shm', '-journal'].map((log) => `${name}.compact${log}`));
+
+function compactionLines(local) {
+  if (!local) return [];
+  const workspace = path.join(local.dataDir, 'workspace');
+  const copies = COMPACT_COPIES.filter((name) => fs.existsSync(path.join(workspace, name)));
+  if (copies.length === 0) return [];
+  let marker = null;
+  try { marker = JSON.parse(fs.readFileSync(path.join(workspace, 'compacting.json'), 'utf8')); } catch { /* none */ }
+  if (Number.isInteger(marker?.pid) && marker.pid > 0 && processAlive(marker.pid)) {
+    return [[null, `\`quotemem compact\` (pid ${marker.pid}) is rewriting the store in ${workspace}`]];
+  }
+  return [[false, `a stopped \`quotemem compact\` left ${copies.join(', ')} in ${workspace}, a copy of the store that later forgets do not reach: the service removes it when it next starts, or run \`quotemem doctor --compact\` again`]];
+}
+
+/** Whether a process with this id runs (signal 0 tests and sends nothing). */
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
 }
 
 // The direct-start records: ~/.quotemem's, each agent's state folder in it,

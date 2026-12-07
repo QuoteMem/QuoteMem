@@ -603,6 +603,12 @@ class _Member:
     other_occurrence: bool = False
     """The occurrence rule turned a supplement into ``independent``: another occurrence is a new
     fact."""
+    name_kept: bool = False
+    """The naming rule of ``resolve``'s ``kept`` turned a change of a naming head into
+    ``independent``: the member is a new fact beside the name the head gives."""
+    carrying: set[str] = field(default_factory=set[str])
+    """The naming heads (memory ids) of ``resolve``'s ``carried`` that the member changes: its
+    write keeps the names they give."""
     contradicted: list[_Member] = field(default_factory=lambda: list[_Member]())
     effective: dict[_Key, tuple[str, _Committed]] = field(
         default_factory=dict[_Key, tuple[str, _Committed]],
@@ -740,8 +746,9 @@ def _other_occurrence(state: _Member, target: HeadTargetV1) -> bool:
 
 
 def _violates_naming(state: _Member, relation: str, target: HeadTargetV1) -> bool:
-    """A naming head ends or changes only through a naming fact of its entity."""
-    if not target.naming:
+    """A naming head ends or changes only through a naming fact of its entity, or through a
+    write that keeps the names it gives (``resolve``'s ``carried``)."""
+    if not target.naming or target.memory_id in state.carrying:
         return False
     named = set(target.naming)
     if relation == "retract":
@@ -757,8 +764,19 @@ class _Round:
     def __init__(self, members: Sequence[ResolutionMemberV1], round_no: RoundNo,
                  kinds: Mapping[PositionKey | str, MemoryKind] | None = None,
                  replaced: Mapping[PositionKey, frozenset[str]] | None = None,
-                 requested: Set[PositionKey] = frozenset()) -> None:
+                 requested: Set[PositionKey] = frozenset(),
+                 written: Mapping[tuple[PositionKey, int], EntityKey] | None = None,
+                 spelled: Set[tuple[PositionKey, int]] = frozenset(),
+                 held: Mapping[tuple[PositionKey, int], frozenset[EntityKey]] | None = None,
+                 kept: Mapping[PositionKey, frozenset[str]] | None = None,
+                 carried: Mapping[PositionKey, frozenset[str]] | None = None,
+                 ) -> None:
         self.kinds = kinds
+        self.written = written or {}
+        self.spelled = spelled
+        self.held = held or {}
+        self.kept = kept or {}
+        self.carried = carried or {}
         self.replaced = replaced or {}
         self.requested = requested
         keys = [member.position_key for member in members]
@@ -796,20 +814,60 @@ class _Round:
             # statement; a quote that does not state it stays readable for its siblings.
             state.withheld = tuple(sorted(frozenset[_Span]().union(*state.supported)))
             return state.done("denied_by_forget")
+        # A slot the judge found ambiguous is stored as written where the round allows it
+        # (``resolve``'s ``written``): on its own entity, changing no stored memory.
+        position = state.m.position_key
+        apart = {entry.slot for entry in verdict.entities if entry.verdict == "ambiguous"
+                 and (position, entry.slot) in self.written}
+        # A slot writing another spelling of the stored one's name that the judge's reason
+        # names (``spelled``), confirmed but judged not faithful to its quotes, is the same
+        # doubt of whom it means: stored apart.
+        spelled = {entry.slot for entry in verdict.entities if entry.verdict != "repick"
+                   and (position, entry.slot) in self.spelled
+                   and (position, entry.slot) in self.written}
+        if not apart and verdict.support == "supported" and verdict.fidelity != "complete":
+            apart = spelled
+        if apart:
+            for slot in apart:
+                state.anchors[slot] = self.written[(position, slot)]
+            heads = {target.handle for target in state.m.targets
+                     if isinstance(target, HeadTargetV1)}
+            for handle in [handle for handle, relation in state.relations.items()
+                           if handle in heads and relation in _KIND_BOUND]:
+                state.relations[handle] = "independent"
+        # A fact stored on its own entity (``written``) changes none of the memories of the
+        # stored entities it is held apart from (``held``): "The user's cat is named Maxx." kept
+        # apart from the cat Max neither corrects nor repeats Max's naming memory.
+        held = frozenset[EntityKey]().union(*(
+            self.held.get((position, slot), frozenset[EntityKey]())
+            for slot, anchor in state.anchors.items()
+            if anchor is not None and self.written.get((position, slot)) == anchor))
+        if held:
+            for target in state.m.targets:
+                if (isinstance(target, HeadTargetV1)
+                        and state.relations.get(target.handle) in _KIND_BOUND
+                        and (target.primary in held or held & set(target.naming))):
+                    state.relations[target.handle] = "independent"
+        # A judge whose reason names the spelling ("The quote names Maxx, not Max") may judge
+        # the statement not faithful to its quotes for that spelling alone: stored apart, the
+        # fact claims no stored one, so that doubt no longer refuses it. Support is judged as
+        # for any fact.
+        doubt = bool(apart & spelled)
         # A compound verdict of one replacement counts the replaced value (``replaced``);
         # whether it still is one is checked again after the relation rewrites below.
         replacing = verdict.atomicity == "compound" and self.one_replacement(state)
         checks: tuple[tuple[bool, ReasonCode], ...] = (
             (verdict.support == "contradicted", "unsupported_by_source"),
             (verdict.atomicity == "compound" and not replacing, "not_atomic"),
-            (verdict.fidelity == "incomplete", "source_fidelity_incomplete"),
+            (verdict.fidelity == "incomplete" and not doubt, "source_fidelity_incomplete"),
             (verdict.support == "insufficient" or verdict.atomicity == "uncertain",
              "semantic_evidence_insufficient"),
-            (verdict.fidelity == "uncertain", "source_fidelity_uncertain"),
+            (verdict.fidelity == "uncertain" and not doubt, "source_fidelity_uncertain"),
             (verdict.sensitive_attribution == "inferred" or (
                 verdict.sensitive_attribution == "direct" and not self.user_supported(state)
             ), "unsupported_sensitive_inference"),
-            (any(entry.verdict == "ambiguous" for entry in verdict.entities) or bool(
+            (any(entry.verdict == "ambiguous" and entry.slot not in apart
+                 for entry in verdict.entities) or bool(
                 disputed & {key for key, _referent in _new_entity_bindings(state)}
             ), "identity_unresolved"),
         )
@@ -855,6 +913,29 @@ class _Round:
                 # naming head gives, so the member is another fact beside the head.
                 relations[handle] = "independent"
                 state.alias_added = True
+        keeps = self.kept.get(state.m.position_key, frozenset[str]())
+        for handle in [handle for handle, relation in relations.items()
+                       if relation in ("update", "correct") and handle in heads
+                       and heads[handle].memory_id in keeps]:
+            # A member that gives the head's ones no name, and none of the head's names as a
+            # former one, would leave them without the name the head gives: it is another
+            # fact beside the head, never a rename and never refused for it ("The user's cat
+            # Max, not Maxx, had his checkup today." with "Maxx" as a former name, or with
+            # none, never ends "The user's cat is named Max.").
+            relations[handle] = "independent"
+            state.name_kept = True
+        carries = self.carried.get(state.m.position_key, frozenset[str]())
+        anchored = {anchor for anchor in state.anchors.values() if anchor is not None}
+        for handle in [handle for handle, relation in relations.items()
+                       if relation in ("update", "correct") and handle in heads
+                       and heads[handle].memory_id in carries]:
+            # A member that gives the head's ones no name changes a head that states more than
+            # their names only when it is about every one of them: its write then keeps the
+            # names the head gives ("The user's sister Anna is a nurse, not a doctor." ends "The
+            # user's sister Anna is a doctor." and keeps Anna's name). Otherwise the change of
+            # a naming memory is unclear, as for any member that names none of its ones.
+            if set(heads[handle].naming) <= anchored:
+                state.carrying.add(heads[handle].memory_id)
         if replacing and not self.one_replacement(state):
             # The alias rule above ended the update the compound verdict was read through: the
             # statement would stand beside the value it names as replaced, so it is refused.
@@ -1044,7 +1125,7 @@ class _Round:
             return self.annotate(state, history)
         same = [t for r, t in heads if r == "same"]
         supplements = [t for r, t in heads if r == "supplement" and t.primary == state.primary]
-        new_fact = state.alias_added or state.other_occurrence
+        new_fact = state.alias_added or state.other_occurrence or state.name_kept
         if state.m.correction_requested and not new_fact and not (
             changes or state.sibling_change or same or supplements
         ):
@@ -1342,6 +1423,11 @@ def resolve(
     kinds: Mapping[PositionKey | str, MemoryKind] | None = None,
     replaced: Mapping[PositionKey, frozenset[str]] | None = None,
     requested: Set[PositionKey] = frozenset(),
+    written: Mapping[tuple[PositionKey, int], EntityKey] | None = None,
+    spelled: Set[tuple[PositionKey, int]] = frozenset(),
+    held: Mapping[tuple[PositionKey, int], frozenset[EntityKey]] | None = None,
+    kept: Mapping[PositionKey, frozenset[str]] | None = None,
+    carried: Mapping[PositionKey, frozenset[str]] | None = None,
 ) -> ResolutionPlanV1:
     """Resolve one owner's round into dispositions, writes and re-review requests.
 
@@ -1390,6 +1476,47 @@ def resolve(
             carries asked about ("Forget my old address since I moved to 27 Birch Lane."
             stores the move and leaves the address to the forget); a ``same`` or a
             ``supplement`` of a head restating the new value told before still folds into it.
+        written (Mapping[tuple[PositionKey, int], EntityKey] | None): By position and slot,
+            the entity key a slot is stored under as written when the judge finds its identity
+            ``ambiguous``, given only under the ``agent`` Add mode: a referent kept as written
+            (its own key), or a stored entity's slot of a member whose statement writes a name
+            (the ``as_written_key`` of its unit and that entity). Instead of
+            ``identity_unresolved``, the member is stored on that entity and its ``same``,
+            ``supplement``, ``update``, ``correct`` and ``retract`` of a stored head count as
+            ``independent``: a fact the judge could not tie to a stored person or animal
+            changes none of their memories. Its support, fidelity and atomicity are judged as
+            for any fact. None keeps every ``ambiguous`` slot ``identity_unresolved``.
+        spelled (Set[tuple[PositionKey, int]]): The ``written`` slots whose member statement
+            or quotes write another spelling of the slot's name and whose judge reason names
+            that spelling. When the judge confirms such a slot and finds the quotes support the
+            member but are not faithful to it, the slot is stored as written too: the judge
+            read the spelling as a doubt of whom it means. A member stored apart over such a
+            slot is not refused for its fidelity.
+        held (Mapping[tuple[PositionKey, int], frozenset[EntityKey]] | None): By ``written``
+            slot, the stored entities its fact is held apart from (a referent's candidates,
+            or the entity the extraction named). A member whose slot is stored on its
+            ``written`` entity, confirmed or found ambiguous, has its ``same``,
+            ``supplement``, ``update``, ``correct`` and ``retract`` of a head about one of
+            them, or naming one of them, count as ``independent``: a fact held apart changes
+            none of their memories. None holds nothing apart.
+        kept (Mapping[PositionKey, frozenset[str]] | None): By position, the issued naming
+            heads (memory ids) the member cannot end or change, given only under the ``agent``
+            Add mode: heads that give someone a name or a nickname, when the member gives none
+            of them a name or a nickname and none of the names the head gives them as a former
+            one. Its ``update`` or ``correct`` of such a head counts as ``independent``: the
+            member is stored beside the head, which keeps the names it gives, instead of
+            ending them with no name in their place or being refused as an unclear change of
+            a naming memory. None keeps the judged relations.
+        carried (Mapping[PositionKey, frozenset[str]] | None): By position, the issued
+            naming heads (memory ids) that state more than the names they give, all of which the
+            member's statement writes, when the member gives none of their ones a name or a
+            nickname and none of their names as a former one, given only under the ``agent``
+            Add mode. Its ``update`` or ``correct`` of such a
+            head stands when the member is about every one the head names: the write ends or
+            revises the head and keeps the names it gives (``review_round.carried_names``), so
+            the old value ends while the names stay. Otherwise the change is
+            ``relation_unclear``, as for any member that names none of a naming head's ones.
+            None carries nothing.
 
     Returns:
         ResolutionPlanV1: One final disposition per position not deferred to
@@ -1401,7 +1528,8 @@ def resolve(
             target, slot candidate, quote or history entry its member was not
             issued.
     """
-    resolution = _Round(members, round_no, kinds, replaced, requested)
+    resolution = _Round(members, round_no, kinds, replaced, requested, written, spelled, held,
+                        kept, carried)
     referents: dict[EntityKey, set[EntityKey]] = {}
     for state in resolution.order:
         if state.m.settled is None:

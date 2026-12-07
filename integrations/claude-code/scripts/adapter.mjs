@@ -24,7 +24,7 @@
 // on without memory.
 import path from 'node:path';
 
-import { HookMemory, cursorPromptContext, errKind, fileSink, fitContext, foreignHost, homeDir, isCommand, lastAssistantReply, makeLog, nativeAdapterFor, resolveSettings } from '../core/index.mjs';
+import { HookMemory, SERVICE_RELEASE, cursorPromptContext, errKind, fileSink, fitContext, foreignHost, homeDir, isCommand, lastAssistantReply, makeLog, nativeAdapterFor, resolveSettings } from '../core/index.mjs';
 import { HOOK_PREFIX, applyOptions } from './env.mjs';
 
 export const HOST = 'claude-code';
@@ -93,7 +93,7 @@ export function open(env = process.env) {
   const hostEnv = applyOptions(env, HOOK_PREFIX);
   const data = typeof env.CLAUDE_PLUGIN_DATA === 'string' && env.CLAUDE_PLUGIN_DATA ? env.CLAUDE_PLUGIN_DATA : null;
   const defaultStateDir = data ? path.join(data, 'state') : path.join(homeDir(), '.quotemem', HOST);
-  const settings = resolveSettings({}, hostEnv, { defaultStateDir, configName: 'Claude Code plugin options' });
+  const settings = resolveSettings({}, hostEnv, { defaultStateDir, configName: 'Claude Code plugin options', client: HOST, version: SERVICE_RELEASE });
   const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
   if (settings.problem) return { settings, log, memory: null };
   settings.maxInjectChars = Math.min(settings.maxInjectChars, MAX_CONTEXT_CHARS);

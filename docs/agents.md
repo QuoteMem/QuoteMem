@@ -2,7 +2,7 @@
 
 One npm package, `quotemem`, carries every agent adapter, the MCP server and
 a small command, `quotemem`. Everything runs on your own computer: the agents'
-plugins share one memory service (`quotemem serve`, on `127.0.0.1:8765`), so a
+plugins share one memory service (`quotemem serve`, on `127.0.0.1:28765`), so a
 fact learned in one agent is recalled in the others. Every adapter uses the
 same memory by default: `QUOTEMEM_USER_ID`, which defaults to your OS user name.
 
@@ -82,8 +82,25 @@ The service keeps running after the agents exit, because they all share it.
 ever started, and only for a service URL on this computer (`QUOTEMEM_URL`
 unset, or `localhost`, `127.0.0.1` or `[::1]`).
 
+**Where the plugins find the service.** At `QUOTEMEM_URL` when it is set,
+whatever its port. Without it, at `http://127.0.0.1:28765`, or at a service of
+this computer that runs on port 8765, the default of releases up to 0.3.5:
+one the plugins of such a release started, or one started with
+`--port 8765`. That service is used until it stops; the next one starts on
+28765. A running service records its address in `<data-dir>/service.json`,
+where the plugins and the `quotemem` commands look first.
+`QUOTEMEM_URL=http://127.0.0.1:8765` (or `localhost` or `[::1]` on 8765), the
+earlier default address, names the service on this computer, as it did
+then: the tools with it use that service where it runs, on 8765 or 28765,
+and start it on 8765 when none runs. So tools with and without that setting
+share one service, whichever starts it. What the plugins keep for the
+service (saved turns and forgets that wait to be sent) belongs to both ports
+alike, so nothing waiting is left behind. A plugin of release 0.3.5 or older
+looks at 8765 only: update the plugin of every agent. For any other port,
+set `QUOTEMEM_URL`; `npx quotemem doctor` says which address is used and why.
+
 **Two people signed in at once** on one computer (fast user switching,
-remote desktop, a shared server) cannot both use port 8765. So before the
+remote desktop, a shared server) cannot both use port 28765. So before the
 plugins, the MCP server and the `quotemem` commands send the token to a
 service on this computer, they check who listens on its port. The service
 must answer a fresh challenge at `GET /agent/listener` that only the
@@ -103,7 +120,7 @@ status also read who owns the port, and name a port of that person's own
 environment their Claude Code, Codex and DSH start in, and their plugins start
 their own service there. Claude Code can also take the URL in its plugin's URL
 option.
-The first person keeps 8765.
+The first person keeps 28765.
 
 **After an upgrade from 0.3.2 or older**, a service that is still running
 cannot answer the check, so it gets no token and no content either. If the
@@ -132,11 +149,13 @@ between the check and the request, gets neither the token nor the request.
 The proof is keyed by the token: if you choose a token yourself, make it
 long and random, as the service's own is.
 
-A service reached through a forward to another port (`ssh -L 9000:127.0.0.1:8765`,
+A service reached through a forward to another port (`ssh -L 9000:127.0.0.1:28765`,
 or a local proxy) proves itself for the port it listens on, not the one
 the plugins connect to, so the plugins refuse it: forward to the same port
-number (`ssh -L 8765:127.0.0.1:8765`). A gateway on this computer that puts
-keys of its own in front of the service is refused too.
+number (`ssh -L 28765:127.0.0.1:28765`), with `QUOTEMEM_URL` set to that
+address; port 8765 of this computer is its own service's address (above). A
+gateway on this computer that puts keys of its own in front of the service is
+refused too.
 
 No token needs to be copied: the service creates one in `<data-dir>/token` on
 its first start, and every plugin reads it from there. The data folder is
@@ -208,7 +227,10 @@ would do; add `--write` to write the files. It never writes the token.
 A file it changes keeps its permissions, is written through a symlink, and
 its old text is kept as `<file>.quotemem.bak`.
 `quotemem doctor` checks the settings, the token, the service, its
-autostart and `uvx`. The service's own commands also run through this
+autostart and `uvx`; `quotemem doctor --compact` runs `uvx quotemem compact`,
+which rewrites the stopped store without its free pages
+([What stays in the store's files](forgetting.md)). The service's own
+commands also run through this
 command: `quotemem serve`, `check`, `memories`, `export`, `rebuild`, `delete-user`,
 `repair` and `bench` are handed to `uvx quotemem` with their arguments and
 the settings of `~/.quotemem/service.env`. `memories`, `delete-user` and
@@ -269,7 +291,8 @@ When depends on whether the agent reports a chat's end:
   before in a chat closed just now is then in the new chat's first memory
   question, from the service when it can search it within those 3 s, else as
   a recent message, unless a forget, a word of forgetting or a credential
-  holds the recent messages back. A chat whose turn still runs keeps its
+  holds the recent messages back (a credential does not when the service
+  keeps secrets, [Secrets](configuration.md#secrets)). A chat whose turn still runs keeps its
   batch, and goes once it has been idle a minute.
 - **Claude Code, Codex, Gemini CLI, Devin, goose, OpenCode, OpenClaw and
   DSH**: a closed chat goes out at its own session end. A new chat sends the

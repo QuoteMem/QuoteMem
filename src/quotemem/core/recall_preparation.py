@@ -12,8 +12,14 @@ from typing import Protocol
 
 from pydantic import JsonValue
 
-from quotemem.core.delivery import AutomaticRead, KnowledgeSelection, MemoryMode, memory_eligible
-from quotemem.core.entities import USER
+from quotemem.core.delivery import (
+    AutomaticRead,
+    KnowledgeSelection,
+    MemoryMode,
+    memory_eligible,
+    said_time,
+)
+from quotemem.core.entities import USER, MemorySnapshotV2
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.query import AsOfV1, FrozenScopeGrantSetV1, ObjectLocatorV1
 from quotemem.core.query_routes import EVIDENCE_ROUTES, VECTOR_ROUTES, select_query_routes
@@ -32,6 +38,7 @@ from quotemem.core.recall_corpora import (
 from quotemem.core.recall_policy import RecallPolicySnapshotV4, Route
 from quotemem.core.recall_snapshot import MemoryRowV2, RecallSnapshot, SourceRowV2
 from quotemem.core.statement import named_participants, token_seq
+from quotemem.core.time_zone import window_label
 from quotemem.core.vector_score import UnitVector, unit_vector
 from quotemem.ingestion.temporal import calendar_windows
 
@@ -356,13 +363,20 @@ def prepare_recall(
     def dated(at: int | None) -> bool:
         return at is not None and any(start <= at < end for start, end in windows)
 
+    # The query's dates are written on the calendar coded as UTC, as memory windows
+    # are: a memory's start and a source's time are compared on the sender's calendar.
+    def starts_dated(snapshot: MemorySnapshotV2) -> bool:
+        start = snapshot.valid_from
+        return start is not None and dated(window_label(
+            start, snapshot.time_granularity, snapshot.anchored_from.utc_offset_minutes))
+
     def quoted_on(document: MemoryDocument) -> bool:
         for span in document.snapshot.quote_spans:
             source = root.get_source(span.evidence_id)
             if (
                 source is not None
                 and (source.scope_kind, source.scope_id) == (grant.scope_kind, grant.scope_id)
-                and dated(source.source_observed_at)
+                and dated(said_time(source))
             ):
                 return True
         return False
@@ -384,11 +398,11 @@ def prepare_recall(
         evidence_typicality,
         frozenset(
             document.memory_id for document in memories
-            if dated(document.snapshot.valid_from) or quoted_on(document)
+            if starts_dated(document.snapshot) or quoted_on(document)
         ) if windows else frozenset(),
         frozenset(
             document.row.object_id for document in evidence
-            if dated(document.row.source_observed_at)
+            if dated(said_time(document.row))
         ) if windows else frozenset(),
         frozenset(
             document.memory_id for document in memories

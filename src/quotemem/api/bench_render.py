@@ -19,6 +19,7 @@ from quotemem.core.delivery import (
     delivery_projections,
     format_date,
     said_on,
+    said_time,
 )
 from quotemem.core.delivery import rendered_quotes as rendered_quotes
 from quotemem.core.entities import QuoteSpanV1
@@ -205,7 +206,7 @@ def render_projections(
             source = projection.source
             if (source.scope_kind, source.scope_id) != (scope.scope_kind, scope.scope_id):
                 raise QuoteMemError("scope_denied", "Evidence rendering crossed its scope")
-            said = format_date(source.source_observed_at, source.time_granularity)
+            said = format_date(said_time(source), source.time_granularity)
             body = "\n".join(
                 (
                     f"Evidence {source.object_id}; role: {source.role or 'not provided'}; "

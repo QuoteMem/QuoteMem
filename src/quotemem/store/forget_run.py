@@ -18,8 +18,9 @@ the scope's ``erasure:{scope}:{controller}`` fence value (``ErasureFenceV1``):
   nothing when any forgotten version is sensitive. The worker has
   no parent Run (a parent shares its child's exact scope, and the controller is
   global); its admission and the fence bind it to its controller. (b) the
-  worker's first NL (natural-language) transaction writes the tombstones (reusing an existing
-  ``(entity_id, statement_digest)`` row), advances ``tombstone_seq``/
+  worker's first NL (natural-language) transaction writes the tombstones, each statement
+  sealed under the store's key (``store.withheld_bytes``), reusing an existing
+  ``(entity_id, statement_digest)`` row, advances ``tombstone_seq``/
   ``erase_epoch``/``scope_seq``/``commit_seq`` together and withholds the first
   spans of S (up to ``MAX_TX_ROWS``). The fence installed in (a) bars every reader
   and writer of the scope, so (a)+(b) is atomic to every observer; a crash between
@@ -47,6 +48,12 @@ the scope's ``erasure:{scope}:{controller}`` fence value (``ErasureFenceV1``):
 * ``scan``: six checks over durable storage and the read view (one of them reruns the
   dependent and entity choices, which must find nothing left to do); the keyed
   scan digest is bound into the fence, then into ``ForgetReceiptV3``.
+* ``scrub``: bounded batches, in id order, fill every withheld byte of the Evidence
+  parts of S (``core.scrub.scrub_text``) and seal the original bytes under the
+  store's key (``store.withheld_bytes``), so those rows keep no withheld word in
+  plain text; the forget code reads them back sealed. Then bounded batches store
+  sealed every earlier version of each memory the forget wrote a version of or
+  reworded (``store.sealed_rows``); every reader reads them opened.
 * ``release``: receipts written and verified, ``privacy_quiescence``, the fence
   removed and both Runs succeed.
 
@@ -82,9 +89,10 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal, cast
 
 from pydantic import ValidationError
@@ -220,6 +228,7 @@ from quotemem.store.erasure_gate import (
     check_request_end,
     gate_for,
     note_admitted,
+    on_event_loop,
     one_operation,
     patient_deadline,
     user_request,
@@ -269,8 +278,19 @@ from quotemem.store.memory_commit import (
     readability,
     withhold_spans,
 )
-from quotemem.store.privacy_compensation import participant_has_source
+from quotemem.store.privacy_compensation import (
+    participant_has_source,
+    unsealed_earlier_versions,
+)
 from quotemem.store.read_model import StoreReadModel
+from quotemem.store.records_scrub import nudge as records_nudge
+from quotemem.store.records_scrub import pending_rows
+from quotemem.store.withheld_bytes import (
+    filled_row,
+    opened_tombstone,
+    original_row,
+    sealed_tombstone,
+)
 from quotemem.store.writer import MAX_TX_ROWS, RowWrite, Writer, WriteTicket
 
 FORGET_RECEIPT_KINDS = frozenset({
@@ -376,7 +396,7 @@ def check_controller_artifact(
     """The receipt write proof: only the fence's controller, only after the scan.
 
     The controller writes exactly its receipt pair and their selection, at
-    ``restricted``, while its ``erasure`` fence is in the ``scanned`` phase; a
+    ``restricted``, while its ``erasure`` fence is in the ``scrubbed`` phase; a
     final receipt must carry the fence's bound ``final_scan_digest``.
 
     Raises:
@@ -392,7 +412,7 @@ def check_controller_artifact(
     if control is None:
         raise QuoteMemError("invalid_write_mode", "Forget receipts require the controller's fence")
     fence = ErasureFenceV1.model_validate(control["value"])
-    if fence.controller_run_id != ticket.run_id or fence.phase != "scanned":
+    if fence.controller_run_id != ticket.run_id or fence.phase != "scrubbed":
         raise QuoteMemError("invalid_write_mode", "Forget receipts follow the bound final scan")
     if isinstance(source, ForgetReceiptV3) and source.final_scan_digest != fence.scan_digest:
         raise QuoteMemError("invalid_write_mode", "The final receipt names another scan")
@@ -417,6 +437,21 @@ def intent_key(scope_id: str, principal_id: str, binding: str, nonce: str) -> st
 def fence_key(scope_id: str, controller_run_id: str) -> str:
     """``erasure:{scope}:{controller}``."""
     return f"erasure:{scope_id}:{controller_run_id}"
+
+
+def admitted_worker(writer: Writer, scope: ScopeV1, intent: str,
+                    value: ForgetIntentV1) -> dict[str, Any] | None:
+    """The scoped worker Run the admission of a consumed intent (``intent``, its key)
+    created, found by its admission family; its tombstones name it
+    (``ForgetTombstoneRows``). None for an intent no admission consumed."""
+    if value.controller_run_id is None:
+        return None
+    target = ({"target_kind": "memory", "target_id": value.memory_id}
+              if value.memory_id is not None
+              else {"target_kind": "scope", "target_id": scope.scope_id})
+    return writer.indexed_reader().latest_run("forget", _family(writer, _admission(
+        "forget", "destructive_scan", value.principal_id, scope, target, intent,
+        value.controller_run_id)))
 
 
 @dataclass(frozen=True)
@@ -463,12 +498,18 @@ class _AdmissionPlan:
 
 @dataclass(frozen=True)
 class ForgetOutcome:
-    """A verified forget: the controller, its receipt pair and the published scope state."""
+    """A verified forget: the controller, its receipt pair and the published scope state.
+
+    ``tombstone_ids`` are the tombstones it enforces, created or reused, when this call ran
+    or resumed it; empty when it only read back the outcome of a forget that had finished.
+    They are not compared: a repeated confirmation returns the same outcome.
+    """
 
     controller_run_id: str
     prepare_ref: str
     receipt_ref: str
     receipt: ForgetReceiptV3
+    tombstone_ids: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -511,6 +552,13 @@ def _no_checkpoint(_name: str) -> None:
     """The default crash-point hook: no injected failure."""
 
 
+SCRUB_BATCH: Final = 256
+"""The most Evidence parts one scrub batch fills and seals (``ForgetOwner._scrub``)."""
+SCRUB_SINCE_MARGIN_MS: Final = 600_000
+"""How much earlier than the forgotten content's reception the records scrub starts reading Add
+owners (``store.records_scrub``): an owner is created when its first request is taken."""
+
+
 class ForgetOwner:
     """The single Writer's forget producer for one workspace."""
 
@@ -529,6 +577,8 @@ class ForgetOwner:
         self._embed_remainders = embed_remainders
         self._prefilled: dict[str, Mapping[str, tuple[str, list[float], str]]] = {}
         """The remainders each running forget embedded before its admission, by controller."""
+        self._turns = threading.local()
+        """How many erasure turns this thread holds (`_turn`)."""
 
     def embed_remainders_with(self, embed: RemainderEmbedder | None) -> None:
         """Give the owner the workspace's embedder for the remainders a complete forget keeps
@@ -560,6 +610,7 @@ class ForgetOwner:
         support_only: bool = False, modifier_only: bool = False,
         rewordings: Sequence[ForgetRewordV1] = (),
         asked: Sequence[ContentBindingDigest] = (), name_asked: bool = False,
+        requests: Sequence[ContentBindingDigest] = (),
     ) -> ForgetPrepared:
         """Issue one bounded intent bound to the memory's current head, in the
         scope's erasure turn (`quotemem.store.erasure_gate`): behind another erasure of the scope
@@ -570,7 +621,7 @@ class ForgetOwner:
             expected_revision_id=expected_revision_id, restating=restating, seed=seed,
             enforces=enforces, allowed=allowed, listed=listed, support_only=support_only,
             modifier_only=modifier_only, rewordings=rewordings, asked=asked,
-            name_asked=name_asked))
+            name_asked=name_asked, requests=requests))
 
     def _prepare(
         self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str, memory_id: str,
@@ -580,6 +631,7 @@ class ForgetOwner:
         support_only: bool = False, modifier_only: bool = False,
         rewordings: Sequence[ForgetRewordV1] = (),
         asked: Sequence[ContentBindingDigest] = (), name_asked: bool = False,
+        requests: Sequence[ContentBindingDigest] = (),
     ) -> ForgetPrepared:
         """Issue one bounded intent bound to the memory's current head.
 
@@ -613,7 +665,8 @@ class ForgetOwner:
         survivor about that thing (``ForgottenCitation.modifier``); the intent binds it too. A
         complete forget rewords the memories ``rewordings`` names instead of taking them
         (`_reword_planned`). ``asked`` (keyed digests of the asked values' shadow names)
-        keeps the value the user kept out of the forget shadow (`_shadow`).
+        keeps the value the user kept out of the forget shadow (`_shadow`). ``requests``
+        names the forget requests the intent is run for (``ForgetIntentV1.requests``).
 
         Raises:
             QuoteMemError: ``scope_denied`` for an absent or other-scope memory,
@@ -655,6 +708,7 @@ class ForgetOwner:
                 rewordings=tuple(rewordings)[:MAX_REWORDINGS] if self._complete() else (),
                 asked=tuple(sorted(set(asked)))[:MAX_KEYWORDS] if self._complete() else (),
                 name_asked=name_asked and self._complete(),
+                requests=tuple(dict.fromkeys(requests)),
             )
             control = writer.materialize_control(key, value.model_dump(mode="json"), 0, now)
             _, plan = writer.plan_rows(
@@ -668,16 +722,18 @@ class ForgetOwner:
         self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str,
         spans: Sequence[QuoteSpanV1], seed: ForgetSeedV1, enforces: int | None = None,
         rewordings: Sequence[ForgetRewordV1] = (),
+        requests: Sequence[ContentBindingDigest] = (),
     ) -> SpansPrepared:
         """`_prepare_spans` in the scope's erasure turn, as `prepare` runs `_prepare`."""
         return self._in_turn(scope, enforces is None, lambda: self._prepare_spans(
             scope, grant, session_id=session_id, spans=spans, seed=seed, enforces=enforces,
-            rewordings=rewordings))
+            rewordings=rewordings, requests=requests))
 
     def _prepare_spans(
         self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str,
         spans: Sequence[QuoteSpanV1], seed: ForgetSeedV1, enforces: int | None = None,
         rewordings: Sequence[ForgetRewordV1] = (),
+        requests: Sequence[ContentBindingDigest] = (),
     ) -> SpansPrepared:
         """Issue one bounded intent that forgets sentences no memory states.
 
@@ -685,7 +741,7 @@ class ForgetOwner:
         asked to forget; ``seed`` is that fact in the user's words with its vector, the
         forget's one tombstone. The intent binds the sentences, the seed and the scope's
         ``erase_epoch``; admission refuses it when the epoch moved (``operation_conflict``).
-        ``enforces`` and ``rewordings`` are as `prepare`'s.
+        ``enforces``, ``rewordings`` and ``requests`` are as `prepare`'s.
 
         Raises:
             QuoteMemError: ``reference_missing`` for a sentence outside the scope's active
@@ -715,6 +771,7 @@ class ForgetOwner:
                 expires_at=now + INTENT_TTL_MS, restating_spans=selected, seed=seed,
                 enforces=enforces,
                 rewordings=tuple(rewordings)[:MAX_REWORDINGS] if self._complete() else (),
+                requests=tuple(dict.fromkeys(requests)),
             )
             control = writer.materialize_control(key, value.model_dump(mode="json"), 0, now)
             _, plan = writer.plan_rows(
@@ -723,10 +780,73 @@ class ForgetOwner:
             writer.write_plan(plan)
         return SpansPrepared(key, value.expires_at)
 
+    def prepare_seed(
+        self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str, seed: ForgetSeedV1,
+        sources: Sequence[str], requests: Sequence[ContentBindingDigest] = (),
+    ) -> SpansPrepared:
+        """`_prepare_seed` in the scope's erasure turn, as `prepare` runs `_prepare`."""
+        return self._in_turn(scope, True, lambda: self._prepare_seed(
+            scope, grant, session_id=session_id, seed=seed, sources=sources,
+            requests=requests))
+
+    def _prepare_seed(
+        self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str, seed: ForgetSeedV1,
+        sources: Sequence[str], requests: Sequence[ContentBindingDigest] = (),
+    ) -> SpansPrepared:
+        """Issue one bounded intent that writes ``seed``'s tombstone alone
+        (``ForgetIntentV1.seed_only``): no sentence and no memory, so nothing readable changes.
+        A complete confirmation writes it for a fact its plan forgets whose target another
+        forget took first under another tombstone. The tombstone cites ``sources``, Evidence
+        rows of the scope where the fact's target was told. It binds the seed, the sources and
+        the scope's ``erase_epoch``; `forget_spans` runs it, and its admission writes no
+        tombstone a stored one of the seed's entity and statement already is. ``requests`` is
+        as `prepare`'s.
+
+        Raises:
+            QuoteMemError: ``reference_missing`` for a source outside the scope's Evidence or
+                none, ``erasure_in_progress`` while a fence holds the scope.
+        """
+        writer = self._writer
+        session = self._session_token(scope, session_id)
+        cited = tuple(sorted(set(sources)))[:MAX_TOMBSTONE_SOURCES]
+        with writer.write_scope():
+            now = self._clock()
+            check_add_grant(grant, scope, now)
+            self._refuse_fenced(scope)
+            rows = [writer.get_row("evidence", evidence_id) for evidence_id in cited]
+            if not rows or any(row is None or (row["scope_kind"], row["scope_id"]) != (
+                    scope.scope_kind, scope.scope_id) for row in rows):
+                raise QuoteMemError("reference_missing",
+                                    "A seed's source lies in no Evidence here")
+            erase_epoch = writer.get_counter(f"erase_epoch:{scope.scope_id}")
+            binding = self._bind_seed_selection(scope, grant.principal_id, session, seed,
+                                                cited, erase_epoch)
+            key = intent_key(scope.scope_id, grant.principal_id, str(binding), new_ulid())
+            value = ForgetIntentV1(
+                state="active", scope_id=scope.scope_id, principal_id=grant.principal_id,
+                session_token=session, memory_id=None, expected_revision_id=None,
+                selection_digest=binding, erase_epoch=erase_epoch, issued_at=now,
+                expires_at=now + INTENT_TTL_MS, seed=seed, seed_only=True, sources=cited,
+                requests=tuple(dict.fromkeys(requests)),
+            )
+            control = writer.materialize_control(key, value.model_dump(mode="json"), 0, now)
+            _, plan = writer.plan_rows([RowWrite("control", control)], None)
+            writer.write_plan(plan)
+        return SpansPrepared(key, value.expires_at)
+
+    def tombstone_stated(self, scope: ScopeV1, statement: str) -> bool:
+        """Whether a tombstone of the scope states ``statement`` (a canonical statement),
+        under any entity."""
+        with self._writer.write_scope():
+            return next(iter(self._pages(TombstoneRows(
+                scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                statement_digest=statement_digest(statement)))), None) is not None
+
     def forget_spans(
         self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str, intent: str,
     ) -> ForgetOutcome:
-        """Admit a forget of sentences (`prepare_spans`), run its phases, return its receipt.
+        """Admit a forget of sentences (`prepare_spans`), or of a seed alone
+        (`prepare_seed`), run its phases, return its receipt.
 
         Reads withhold the sentences from the moment the confirmation is received with a
         current intent until it ends (`quotemem.store.erasure_gate`), also while it waits."""
@@ -1426,7 +1546,10 @@ class ForgetOwner:
         """What admitting ``value`` forgets and withholds at the scope's current rows: the
         chain, D, the entities and S (``plan_stating_spans``), as admission part (a) installs them
         in the fence; with no ``head``, a forget of sentences under the intent's seed. Writes
-        nothing: ``_prefill`` reads it ahead of the admission."""
+        nothing: ``_prefill`` reads it ahead of the admission. A seed alone plans nothing but
+        its tombstone (``ForgetIntentV1.seed_only``)."""
+        if value.seed_only:
+            return _AdmissionPlan((), (), (), (), (), False, (), True)
         return self._plan_of(
             scope, txn, head, restating=value.restating_spans, seed=value.seed,
             words=() if value.seed is None else (value.seed.statement,),
@@ -1774,15 +1897,19 @@ class ForgetOwner:
                     # hide nothing more (a memory the forget kept stays found).
                     shadowed = None
                 # The selection is recomputed at the epoch the intent was issued at: the same
-                # sentences, the same seed, the same session, or a conflict.
-                if self._bind_span_selection(
+                # sentences (a seed alone: the same sources), the same seed, the same session,
+                # or a conflict.
+                if (self._bind_seed_selection(
+                        scope, grant.principal_id, session, seed, value.sources,
+                        value.erase_epoch) if value.seed_only else self._bind_span_selection(
                         scope, grant.principal_id, session, selected, seed,
-                        value.erase_epoch) != value.selection_digest:
+                        value.erase_epoch)) != value.selection_digest:
                     raise QuoteMemError("operation_conflict",
                                         "The scope changed since the selection")
                 planned = self._admission_plan(scope, self._open_txn(scope, None, now), value, None)
-                if erase_epoch != value.erase_epoch and not self._intent_exact(
-                        scope, value, planned):
+                # A seed alone changes nothing readable: no later change makes it inexact.
+                if erase_epoch != value.erase_epoch and not value.seed_only and not (
+                        self._intent_exact(scope, value, planned)):
                     raise QuoteMemError("operation_conflict",
                                         "The scope changed since the selection")
             else:
@@ -1854,6 +1981,7 @@ class ForgetOwner:
                 cancelled_owner_run_id=None if live is None else live[1]["object_id"],
                 trim_dependents=not sensitive, seed=seed, any_script=any_script,
                 rewordings=value.rewordings, name_asked=value.name_asked, asked=value.asked,
+                seed_only=value.seed_only, sources=value.sources,
             )
             # The fence carries the seed now; the consumed intent keeps only its digest
             # (``selection_digest``), so no second copy of the forgotten words remains.
@@ -2106,17 +2234,20 @@ class ForgetOwner:
             return self._resume(scope, controller_id)
 
     def _resume(self, scope: ScopeV1, controller_id: str) -> ForgetOutcome:
+        stones: tuple[str, ...] = ()
         while True:
             control = self._writer.get_control(fence_key(scope.scope_id, controller_id))
             if control is None:
-                return self._outcome(controller_id)
+                return replace(self._outcome(controller_id), tombstone_ids=stones)
             fence = ErasureFenceV1.model_validate(control["value"])
+            stones = tuple(fence.tombstone_ids)
             step: dict[ErasurePhase, Callable[[ScopeV1, ErasureFenceV1, Row], None]] = {
                 "admitting": self._apply_effects,
                 "admitted": self._delete,
                 "deleted": self._purge,
                 "purged": self._scan,
-                "scanned": self._write_receipts,
+                "scanned": self._scrub,
+                "scrubbed": self._write_receipts,
                 "receipted": self._release,
             }
             step[fence.phase](scope, fence, control)
@@ -2142,12 +2273,13 @@ class ForgetOwner:
                      for row in versions}
             if (fence.seed.entity_id, statement_digest(fence.seed.statement)) not in pairs and (
                     self._seed_stored(scope, fence.seed) is None):
-                txn.put("tombstone", self._seed_row(scope, fence, now, created[-1]))
+                txn.put("tombstone", sealed_tombstone(
+                    writer.withheld_seal(), self._seed_row(scope, fence, now, created[-1])))
                 created.pop()
                 written += 1
         for version, tombstone_id in self._creations(scope, versions, created):
             snapshot = version["snapshot"]
-            txn.put("tombstone", TombstoneRowV1.model_validate({
+            stone = TombstoneRowV1.model_validate({
                 "object_id": tombstone_id, "scope_kind": scope.scope_kind,
                 "scope_id": scope.scope_id, "entity_id": snapshot["entity_id"],
                 "about_entity_ids": snapshot["about_entity_ids"],
@@ -2161,7 +2293,8 @@ class ForgetOwner:
                 "source_evidence_ids": version["evidence_ids"],
                 "tombstone_seq": writer.get_counter(f"tombstone_seq:{scope.scope_id}") + 1,
                 "forget_run_id": fence.worker_run_id, "created_at": now,
-            }).model_dump(mode="json"))
+            }).model_dump(mode="json")
+            txn.put("tombstone", sealed_tombstone(writer.withheld_seal(), stone))
             written += 1
         first = fence.spans[:_SPAN_BATCH]
         touched = withhold_spans(txn, first, reason="forgotten", run_id=fence.worker_run_id)
@@ -2177,7 +2310,8 @@ class ForgetOwner:
         self, scope: ScopeV1, fence: ErasureFenceV1, now: int, tombstone_id: str,
     ) -> dict[str, Any]:
         """The tombstone row of a forget's seed (``ForgetSeedV1``): a forget of sentences', or
-        a bundled memory's, under the head's primary entity."""
+        a bundled memory's, under the head's primary entity; a seed alone's cites its sources
+        (``ErasureFenceV1.sources``)."""
         seed = fence.seed
         assert seed is not None
         return TombstoneRowV1.model_validate({
@@ -2187,7 +2321,7 @@ class ForgetOwner:
             "kind": "state", "valid_from": None, "valid_to": None,
             "time_granularity": "unanchored", "embedding": list(seed.embedding),
             "embedding_space": seed.embedding_space,
-            "source_evidence_ids": sorted(fence.evidence_ids),
+            "source_evidence_ids": sorted(fence.evidence_ids | set(fence.sources)),
             "tombstone_seq": self._writer.get_counter(f"tombstone_seq:{scope.scope_id}") + 1,
             "forget_run_id": fence.worker_run_id, "created_at": now,
         }).model_dump(mode="json")
@@ -2594,7 +2728,7 @@ class ForgetOwner:
         found: list[str] = []
         kept = _wording_digests(fence)
         for tombstone_id in fence.tombstone_ids:
-            tombstone = txn.get("tombstone", tombstone_id)
+            tombstone = opened_tombstone(self._writer, txn.get("tombstone", tombstone_id))
             if tombstone is not None and tombstone["statement"] and (
                     tombstone["statement_digest"] not in kept):
                 found.append(tombstone["statement"])
@@ -2934,7 +3068,7 @@ class ForgetOwner:
         vectors: list[tuple[tuple[float, ...], str]] = []
         kept = _wording_digests(fence)
         for tombstone_id in fence.tombstone_ids:
-            tombstone = txn.get("tombstone", tombstone_id)
+            tombstone = opened_tombstone(self._writer, txn.get("tombstone", tombstone_id))
             if tombstone is None:
                 return None
             if tombstone["statement_digest"] in kept:
@@ -3314,7 +3448,7 @@ class ForgetOwner:
     def _span_text(self, span: QuoteSpanV1) -> str | None:
         """The words of one span of an Evidence row, withheld or not; None when the row is
         gone."""
-        row = self._writer.get_row("evidence", span.evidence_id)
+        row = original_row(self._writer, self._writer.get_row("evidence", span.evidence_id))
         if row is None:
             return None
         raw = row["text"].encode("utf-8")
@@ -4249,6 +4383,55 @@ class ForgetOwner:
         })
         self._write_progress(scope, fence, control, "scanned", fence.counts, scan_digest=digest)
 
+    def _scrub(self, scope: ScopeV1, fence: ErasureFenceV1, control: Row) -> None:
+        """Fill and seal the withheld bytes of the Evidence parts this forget withheld (the
+        parts of S, ``store.withheld_bytes.filled_row``), ``SCRUB_BATCH`` parts a batch in id
+        order after the fence's cursor; then store sealed the earlier versions this forget
+        changed (`_unsealed_versions`, ``store.sealed_rows``), ``SCRUB_BATCH`` versions a
+        batch. The step that finds nothing left in storage moves the fence to ``scrubbed``. A
+        part already filled and a version already sealed are skipped, so a resumed step redoes
+        nothing. An earlier forget, and an Add that withheld a restated forgotten fact, filled
+        their own parts when they withheld them."""
+        writer = self._writer
+        seal = writer.withheld_seal()
+        parts = sorted(fence.evidence_ids)
+        if fence.scrub_after is not None:
+            parts = [part for part in parts if part > fence.scrub_after]
+        batch, rest = parts[:SCRUB_BATCH], parts[SCRUB_BATCH:]
+        txn = self._open_txn(scope, fence.worker_run_id, self._clock())
+        for row in writer.get_rows("evidence", batch):
+            filled = None if row is None else filled_row(seal, row)
+            if filled is not None:
+                txn.put("evidence", filled)
+        if rest:
+            self._commit(scope, writer.issue_ticket(fence.worker_run_id), txn, fence, control,
+                         "scanned", fence.counts, scrub_after=batch[-1])
+            return
+        versions = self._unsealed_versions(fence)
+        if txn.written:
+            self._commit(scope, writer.issue_ticket(fence.worker_run_id), txn, fence, control,
+                         "scanned" if versions else "scrubbed", fence.counts,
+                         scrub_after=batch[-1] if versions else None)
+            return
+        if not versions:
+            self._write_progress(scope, fence, control, "scrubbed", fence.counts,
+                                 scrub_after=None)
+            return
+        with writer.write_scope():
+            if writer.get_control(cast(str, control["key"])) != control:
+                raise QuoteMemError("binding_mismatch", "The erasure fence changed under its owner")
+            writer.commit_reseals(
+                writer.issue_ticket(fence.worker_run_id),
+                [("revision", revision) for revision in versions[:SCRUB_BATCH]],
+                progress=[self._fence_row(fence, control, "scanned", fence.counts,
+                                          self._clock())])
+
+    def _unsealed_versions(self, fence: ErasureFenceV1) -> list[str]:
+        """The earlier versions this forget changed that storage still keeps unsealed
+        (``store.privacy_compensation.unsealed_earlier_versions`` of its worker and of the
+        memories a forgotten correction reworded)."""
+        return unsealed_earlier_versions(self._writer, fence.worker_run_id, fence.reworded_ids)
+
     # Release -------------------------------------------------------------------------------
     def _write_receipts(self, scope: ScopeV1, fence: ErasureFenceV1, control: Row) -> None:
         writer = self._writer
@@ -4289,11 +4472,23 @@ class ForgetOwner:
                 if run_id == fence.controller_run_id:
                     run["result_ref"] = fence.index_ref
                 rows.append(RowWrite("run", writer.parse_row("run", run)))
+            # The records of ended Adds that showed what this forget took are deleted in the
+            # background after the release (``store.records_scrub``).
+            rows += pending_rows(writer, scope.scope_id, since_ms=self._scrub_since(fence),
+                                 now=now)
             _, plan = writer.plan_rows(rows, None)
             writer.plan_deletes(plan, [("control", dict(control))])
             writer.write_plan(plan)
             publisher.publish_erasure(writer, scope, None, writer.get_counter("commit_seq"),
                                       active=False)
+        records_nudge(writer)
+
+    def _scrub_since(self, fence: ErasureFenceV1) -> int:
+        """The earliest time the content this forget took existed, less `SCRUB_SINCE_MARGIN_MS`:
+        an Add owner created before it showed none of it."""
+        received = [row["ingested_at"] for row in self._writer.get_rows(
+            "evidence", sorted(fence.evidence_ids)) if row is not None]
+        return max(0, min(received) - SCRUB_SINCE_MARGIN_MS) if received else 0
 
     # Shared ---------------------------------------------------------------------------
     def _receipt_pair(
@@ -4560,12 +4755,24 @@ class ForgetOwner:
     @contextmanager
     def _turn(self, scope: ScopeV1, user: bool, *, patient: bool = False) -> Iterator[float]:
         """Hold the scope's erasure turn (`quotemem.store.erasure_gate`, rules 2 and 5); yield the
-        end of this request's wait. The turn is never waited for under the Writer mutex."""
+        end of this request's wait. The turn is never waited for under the Writer mutex.
+
+        When the thread's outermost turn ends, the store's write-ahead log is emptied
+        (`quotemem.store.log_checkpoint`): its older page images may still hold what the
+        operation in the turn deleted. A coroutine leaves that to the background."""
         deadline = patient_deadline() if patient else wait_deadline(FORGET_WAIT_SECONDS)
         held = self._writer.mutex._is_owned()  # pyright: ignore[reportPrivateUsage]
         with gate_for(self._writer).turn(scope.scope_id, user=user, deadline=deadline,
                                          mutex_held=held):
-            yield deadline
+            depth: int = getattr(self._turns, "depth", 0)
+            self._turns.depth = depth + 1
+            try:
+                yield deadline
+            finally:
+                self._turns.depth = depth
+                log = self._writer.runtime.log
+                if depth == 0 and log is not None:
+                    log.request(wait=not on_event_loop())
 
     def _admit_in_turn[T](self, scope: ScopeV1, deadline: float, admit: Callable[[], T]) -> T:
         """Run ``admit`` in the turn; behind a fence no turn holds (one left by a failed run)
@@ -4684,6 +4891,17 @@ class ForgetOwner:
             "scope": scope.scope_id, "principal": principal_id, "session": session,
             "spans": [span.model_dump(mode="json") for span in spans],
             "seed": seed.model_dump(mode="json"), "erase_epoch": erase_epoch,
+        })
+
+    def _bind_seed_selection(
+        self, scope: ScopeV1, principal_id: str, session: str, seed: ForgetSeedV1,
+        sources: Sequence[str], erase_epoch: int,
+    ) -> ContentBindingDigest:
+        """A forget of a seed alone's selection: its seed, its sources and the scope's epoch."""
+        return self._writer.bind_content("forget-seed-selection", {
+            "scope": scope.scope_id, "principal": principal_id, "session": session,
+            "seed": seed.model_dump(mode="json"), "sources": sorted(sources),
+            "erase_epoch": erase_epoch,
         })
 
     def _seed_tombstone(
@@ -5335,7 +5553,7 @@ def _withheld_runs(txn: TxnRows, read: Readability, spans: Sequence[QuoteSpanV1]
     found: set[str] = set()
     for span in spans:
         header = read.evidence(span.evidence_id)
-        row = txn.get("evidence", span.evidence_id)
+        row = original_row(lambda: txn.writer, txn.get("evidence", span.evidence_id))
         if header is None or row is None:
             continue
         data = str(row["text"]).encode("utf-8")
@@ -5350,7 +5568,7 @@ def _withheld_runs(txn: TxnRows, read: Readability, spans: Sequence[QuoteSpanV1]
 
 def _quoted_text(txn: TxnRows, span: QuoteSpanV1) -> str | None:
     """The text a span quotes, or None when its Evidence cannot show it."""
-    row = txn.get("evidence", span.evidence_id)
+    row = original_row(lambda: txn.writer, txn.get("evidence", span.evidence_id))
     if row is None:
         return None
     data = str(row["text"]).encode("utf-8")

@@ -30,6 +30,7 @@ from quotemem.core.readability import (
 from quotemem.core.recall_corpora import MemoryDocument, memory_corpus
 from quotemem.core.recall_snapshot import RecallSnapshot, SourceRowV2
 from quotemem.core.semantic import SecurityLevel, TimeGranularity, TrustTier
+from quotemem.core.time_zone import wall_clock, window_label
 
 _RETURNED: TypeAdapter[ReturnedItemV1] = TypeAdapter(ReturnedItemV1)
 
@@ -154,6 +155,21 @@ class QuoteSource(EvidencePart, Protocol):
     @property
     def time_granularity(self) -> TimeGranularity: ...
 
+    @property
+    def utc_offset_minutes(self) -> int | None: ...
+
+
+def said_time(source: QuoteSource) -> int | None:
+    """When a source was said on its sender's clock, for showing its date.
+
+    Returns:
+        ``source_observed_at`` moved by the message's stated UTC offset
+        (`quotemem.core.time_zone`), so its date is the sender's day; None when
+        the source has no time.
+    """
+    observed = source.source_observed_at
+    return None if observed is None else wall_clock(observed, source.utc_offset_minutes)
+
 
 @dataclass(frozen=True, slots=True)
 class RenderedQuote:
@@ -228,7 +244,7 @@ def format_date(value: int | None, granularity: TimeGranularity) -> str:
 
 
 def said_on(sources: Sequence[QuoteSource]) -> date | None:
-    """The one UTC day all of these sources were said on, or None.
+    """The one day, on their senders' clocks, all of these sources were said on, or None.
 
     Relative words in text taken from them ("yesterday", "last week") are read
     against that day. Sources without a day-precise source time, or spread over
@@ -236,7 +252,7 @@ def said_on(sources: Sequence[QuoteSource]) -> date | None:
     """
     days: set[date] = set()
     for source in sources:
-        observed = source.source_observed_at
+        observed = said_time(source)
         moment = None if observed is None else instant(observed)
         if moment is None or source.time_granularity not in {"DAY", "HOUR"}:
             return None
@@ -355,7 +371,7 @@ def rendered_quotes(
         text = (
             f"Quote {number} ({source.role or 'not provided'}; "
             f"speaker: {canonical_json(speakers.get(key))}; "
-            f"source date: {format_date(source.source_observed_at, source.time_granularity)}): "
+            f"source date: {format_date(said_time(source), source.time_granularity)}): "
             f"{canonical_json(quote)}"
         )
         lines.append(RenderedQuote(text, *key, role=source.role, speaker=speakers.get(key),
@@ -576,20 +592,27 @@ def delivery_projections(
                 raise QuoteMemError("delivery_stale", "World memory lost its interval")
             # World visibility returns the canonical interval order, including corrected targets.
             end = visible[0].end
-        valid_to = format_date(version.valid_to, version.time_granularity)
+        # Dates are shown on the sender's calendar: an HOUR bound moves by its offset.
+        offset = version.anchored_from.utc_offset_minutes
+        shown_from, shown_to = (
+            None if value is None else window_label(value, version.time_granularity, offset)
+            for value in (version.valid_from, version.valid_to)
+        )
+        valid_to = format_date(shown_to, version.time_granularity)
         end_at = version.valid_to
         last = None
         if end is None:
-            if version.valid_to is not None:
-                last = format_last_unit(version.valid_to, version.time_granularity)
+            if shown_to is not None:
+                last = format_last_unit(shown_to, version.time_granularity)
         else:
             end_at = end.at
+            shown_end = window_label(end.at, end.granularity, end.utc_offset_minutes)
             valid_to = (
                 "no later than " if end.basis == "source_observed_at" else ""
-            ) + format_date(end.at, end.granularity)
+            ) + format_date(shown_end, end.granularity)
             # A witness ends a state at another fact's time; only an event's own end is a unit.
             if end.source != "witness":
-                last = format_last_unit(end.at, end.granularity)
+                last = format_last_unit(shown_end, end.granularity)
         if last is not None:
             valid_to = last
         usable = read.p_quote(version)
@@ -613,7 +636,7 @@ def delivery_projections(
                 target,
                 memory=MemoryPresentation(
                     version.statement,
-                    format_date(version.valid_from, version.time_granularity),
+                    format_date(shown_from, version.time_granularity),
                     valid_to,
                     end_at,
                     quotes,
@@ -621,7 +644,7 @@ def delivery_projections(
                     version.valid_from,
                     None
                     if newest is None
-                    else format_date(newest.source_observed_at, newest.time_granularity),
+                    else format_date(said_time(newest), newest.time_granularity),
                     max(source.ingested_commit_seq for source in support),
                     said_on(support),
                     last is not None,
