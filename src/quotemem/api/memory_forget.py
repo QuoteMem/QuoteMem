@@ -47,6 +47,11 @@ from quotemem.core.technical_types import (
     Timestamp,
 )
 from quotemem.service.lifecycle import ServiceLifetime, ServiceUnavailable
+from quotemem.service.request_key import (
+    MAX_REMAINS,
+    ForgetRemainV1,
+    MemoryForgetResponseV3,
+)
 from quotemem.store.metadata import StrictModel
 
 
@@ -420,6 +425,10 @@ class MemoryForgetStatementResponseV1(StrictModel):
     affected: Annotated[list[ForgetStatementAffectedV1],
                         Field(exclude_if=lambda value: not value)] = []
     """Memories the plan kept that this confirmation changed all the same (``agent`` mode)."""
+    remains: Annotated[list[ForgetRemainV1], Field(max_length=MAX_REMAINS,
+                                                   exclude_if=lambda value: not value)] = []
+    """What a hook that stopped the forget said remains (``incomplete``): surfaces, rows, kinds
+    and counts, never text."""
 
 
 class MemoryForgetOperations(Protocol):
@@ -429,7 +438,9 @@ class MemoryForgetOperations(Protocol):
         self, request: MemoryForgetPrepareRequestV1,
     ) -> MemoryForgetPreparedV2: ...
 
-    def forget_memory(self, request: MemoryForgetRequestV1) -> MemoryForgetResponseV2: ...
+    def forget_memory(
+        self, request: MemoryForgetRequestV1,
+    ) -> MemoryForgetResponseV2 | MemoryForgetResponseV3: ...
 
 
 @runtime_checkable
@@ -480,7 +491,9 @@ class MemoryForgetService:
         except ServiceUnavailable:
             raise QuoteMemError("service_unhealthy", "Memory forget is unavailable") from None
 
-    def forget_memory(self, request: MemoryForgetRequestV1) -> MemoryForgetResponseV2:
+    def forget_memory(
+        self, request: MemoryForgetRequestV1,
+    ) -> MemoryForgetResponseV2 | MemoryForgetResponseV3:
         try:
             with self._lifetime.admission():
                 return self._operations.forget_memory(

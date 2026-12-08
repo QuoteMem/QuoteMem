@@ -783,6 +783,17 @@ class EarlyParts:
         return found
 
     # Search ----------------------------------------------------------------------------
+    def shown_texts(self, scope_id: str) -> list[tuple[str, str]]:
+        """(part id, text) of every part the scope's prepared Adds would show a Search, read
+        under the registry's lock whatever the fences say (the forget path's check of what
+        early Search may still show)."""
+        with self._lock:
+            state = self._scopes.get(scope_id)
+            if state is None:
+                return []
+            return [(row.object_id, row.text) for receipt in state.receipts.values()
+                    if receipt.entry is not None for row in receipt.entry.shown]
+
     def readable(
         self, scope_id: str, *, fence: ScopeFence, stamp: Callable[[], ForgetStamp], token: str,
         now_ms: int, stored: Callable[[str], bool],

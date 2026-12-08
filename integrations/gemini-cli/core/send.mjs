@@ -8,7 +8,7 @@
 // without a second extraction: 200 with the result once it is stored, 202
 // while it is still pending. An older service ignores the preference and
 // answers 200 when the batch is stored, as before.
-import { SECRETS_HEADER } from './secrets.mjs';
+import { SECRETS_HEADER, maskForgotten } from './secrets.mjs';
 import { MAX_ID_CHARS } from './config.mjs';
 import { LOST_EFFECTS, effectCounts, memoryKey, requestKey } from './forget.mjs';
 import { codeOf, errKind, postJson, retryAfterMs, retryable } from './http.mjs';
@@ -34,6 +34,9 @@ const POLL_HINT_MAX_MS = 60_000;
  *   `stored`: `forgets` is what the service's in-chat forget did for a
  *   request in the batch (chatForgetsOf: counts only, no words); `asked`,
  *   how many requests to forget it read in the batch, whatever their outcome.
+ *   The kept values the in-chat forget removed (`forgotten_value_digests`,
+ *   `forgotten_value_windows`) are masked in this owner's own files first
+ *   (maskForgotten).
  *   `pending`: the service saved the batch and completes it by itself; send
  *   the job again unchanged after `delay` (the service's Retry-After), else
  *   pollDelayMs later, to read the result.
@@ -65,6 +68,7 @@ export async function sendAdd(settings, job, signal) {
       : '';
     // `asked`: the requests to forget the service read in the batch, any outcome.
     const asked = Array.isArray(data?.agent?.forgets) ? data.agent.forgets.length : 0;
+    maskForgotten(settings, data?.forgotten_value_digests, data?.forgotten_value_windows);
     return { kind: 'stored', outcome, forgets: chatForgetsOf(data), asked };
   }
   // The agent service's daily spend cap: the batch is kept until the reset.

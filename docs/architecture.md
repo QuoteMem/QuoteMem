@@ -708,7 +708,14 @@ forgotten memory id.
 
 ## Forgetting
 
-A forget has two steps.
+A forget has two steps. Each plan keeps its own record. Any number of plans can wait
+to be confirmed. See [Forgetting](forgetting.md) for the user-facing results.
+
+The `agent` Add mode stores identity records on the entity and name rows it writes.
+An entity row can record whom the entity was kept apart from, why, where a quote
+shows the separate spelling, and which memory versions the write replaced. A name
+row can record where the quote contains the exact name. A forget can follow the
+entity links to find facts written under a separate spelling.
 
 **Prepare** (`POST /memory/forget/prepare`) finds what to forget. It changes
 no memory and no message. For a forget by statement, it searches the user's
@@ -781,10 +788,8 @@ changes (`affected`: reworded, unreadable or forgotten), and the notice
   shows its earlier versions redacted;
 - checks that the forgotten memories and sentences are no longer readable,
   and writes a receipt;
-- checks the memories stored and the messages saved after the prepare read
-  the scope against the tombstones it enforces, as the check after every Add
-  does, and forgets what states the fact again; it answers only once that
-  check is done;
+- checks memories and messages saved between prepare and the start of confirmation
+  against the forgotten fact and withholds matching text.
 - for a forget by statement, checks what it left, and answers `incomplete`,
   with a last `left_readable` outcome that names no memory, when one of these
   checks finds something: a sentence the prepare listed is still wholly
@@ -866,13 +871,14 @@ or refused unless the user's own words give the name (**Names** above).
 [Forgetting](forgetting.md) gives the exact rule. The old messages stay
 withheld.
 
-**Inside a chat.** A plugin turns "forget ..." into the two steps. A forget
-request inside an Add's messages is also carried out with that Add, and the
-`agent` object's `forgets` says what it did. What is stored while that forget
-runs is checked against its tombstones before the Add answers. When another forget of the same
-user is running, it waits for its turn, up to 60 seconds. Once it has started
-erasing, it runs to the end even if its Add has already answered and asked to
-be retried; the retry then finds nothing left to do.
+**Inside a chat.** A plugin can send a forget request through the two HTTP steps.
+The service also reads possible requests in saved conversations in the `agent` Add mode.
+The Add's `agent.forgets` reports the request's status and counts.
+
+Before it returns `verified`, a confirmation also scans readable text for copies of
+what it removed. The checks for the request and the scan must both pass. A bundled
+memory can go whole even when the answer is `incomplete`. The answer's `remains`
+entries report what the checks found by reference and count.
 
 ## Export, rebuild and deleting a user
 

@@ -53,6 +53,7 @@ from quotemem.core.identity import (
     new_ulid,
 )
 from quotemem.core.inference import DEFAULT_PROVIDER_TIMEOUT_MS, default_retry_policy
+from quotemem.core.model_identity import ChatModelProfile
 from quotemem.core.platform_files import ensure_private_directory, open_private_file
 from quotemem.core.platform_files import exclusive_owner as _exclusive_owner
 from quotemem.core.platform_files import sync_directory as _sync_directory
@@ -700,17 +701,19 @@ RecoveryStepName = Literal[
     "store_scrub",
     "entity_name_audit",
     "tombstone_index_cold_build",
+    "armed_values_rearm",
     "recall_snapshot_cold_build",
 ]
 RECOVERY_STEPS: Final[tuple[RecoveryStepName, ...]] = get_args(RecoveryStepName)
-"""Boot recovery steps 13-17 in order. Step 17 runs as its three parts, in this order.
+"""Boot recovery steps 13-17 in order. Step 17 runs as its four parts, in this order.
 
 Each step adds its implementation to ``_RECOVERY``:
 forget recovery (13), owner settlement and cold
 adoption (14), privacy recovery and admission (15), inputless Add
 recovery (16) and, once per store, the scrub of what an earlier version's forgets
 left (``store_scrub``, with step 16), the ``entity_name`` audit, the TombstoneIndex cold
-build, and the RecallSnapshot cold build.
+build, the armed values of forgets armed again (``armed_values_rearm``), and the
+RecallSnapshot cold build.
 """
 
 
@@ -892,6 +895,14 @@ def _audit_entity_names(context: BootRecovery) -> None:
         context.hook("entity_name_audit", "names_verified", context.writer)
 
 
+
+def _rearm_armed_values(context: BootRecovery) -> None:
+    """Step 17, after the TombstoneIndex: arm again the values of the forgets the store keeps
+    armed (``store.forgotten_needles.rearm``), before any Add resumes."""
+    from quotemem.store.forgotten_needles import rearm
+
+    rearm(context.writer)
+
 _RECOVERY: Mapping[RecoveryStepName, RecoveryStep] = MappingProxyType({
     "forget_recovery": _recover_forgets,
     "owner_settlement": _settle_released_owners,
@@ -900,6 +911,7 @@ _RECOVERY: Mapping[RecoveryStepName, RecoveryStep] = MappingProxyType({
     "store_scrub": _scrub_store,
     "entity_name_audit": _audit_entity_names,
     "tombstone_index_cold_build": _cold_build_tombstone_index,
+    "armed_values_rearm": _rearm_armed_values,
     "recall_snapshot_cold_build": _cold_build_recall_snapshot,
 })
 """The recovery steps that have landed. A step whose owner has not landed is absent:
@@ -995,8 +1007,9 @@ def open_initialized_workspace(
     from quotemem.store.schemas import schema_fingerprint
 
     # Boot steps 1-12 in order (`BOOT_STEPS`), then the recovery steps 13-17.
-    # 1. Validate the endpoint and load credentials, before any filesystem effect.
-    config.validate_inference_endpoint()
+    # 1. Validate the chat model settings and load credentials, before any filesystem effect.
+    ChatModelProfile.from_environment(environment)
+    ChatModelProfile.from_environment(environment, "judge")
     credentials = load_credentials(config, environment)
     root = root.parent.resolve() / root.name
     acquired = resources if resources is not None else WorkspaceBootstrapResources()
@@ -1043,6 +1056,7 @@ def open_initialized_workspace(
                 async_client_factory if async_client_factory is not None
                 else httpx.AsyncClient if client is None else None
             ),
+            environment=environment,
         )
         # 7. Open the HB runtime.
         runtime = open_runtime(

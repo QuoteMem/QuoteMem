@@ -1,0 +1,81 @@
+"""The reply of one parse vote and its strict provider schema (``forget-parse-reply-v1``).
+
+The parse (``forget/parse.py``) reads these replies; the provider output registry
+(``providers/contracts.py``, ``core/inference.py``) names them. This module imports only core
+types, so the registry can name the reply without the parse.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Final, Literal, cast, get_args
+
+from quotemem.core.errors import QuoteMemError
+from quotemem.core.extraction_output import AdvertisedRequest
+from quotemem.store.metadata import StrictModel
+
+RequestAnswer = Literal["yes", "no", "unsure"]
+KindAnswer = Literal["entity", "names", "tie", "attribute", "value", "fact", "none", "unsure"]
+AboutAnswer = Literal["user", "other", "unclear", "none"]
+NoneAnswer = Literal["dismissal", "reminder", "question", "instruction", "plan", "report", "none",
+                     "not_applicable"]
+"""The answers a vote's reply may give (`ParseReplyV1`)."""
+
+PARSE_SCHEMA_ID: Final = "forget-parse-reply-v1"
+PREVIOUS: Final = "previous"
+"""The id of the previous user message among a parse's quoted texts."""
+
+
+class QuoteV1(StrictModel):
+    """Words of a reply, copied from one offered text (a sentence id or ``previous``)."""
+
+    source: str
+    text: str
+
+
+class ParseReplyV1(StrictModel):
+    """One vote's reply about the target sentence (the prompt file defines each field)."""
+
+    request: RequestAnswer
+    kind: KindAnswer
+    about: AboutAnswer
+    asked: list[QuoteV1]
+    scope: list[QuoteV1]
+    replacement: QuoteV1 | None
+    none_reason: NoneAnswer
+
+
+def _closed(properties: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "object", "additionalProperties": False, "required": list(properties),
+            "properties": properties}
+
+
+def _choices(answer: object) -> dict[str, Any]:
+    return {"type": "string", "enum": list(get_args(answer))}
+
+
+def advertise_forget_parse(request: AdvertisedRequest) -> dict[str, Any]:
+    """The strict ``forget-parse-reply-v1`` schema of one request: a quote may cite only the
+    sentences the request offers, or the previous message.
+
+    Raises:
+        QuoteMemError: ``binding_mismatch`` for a request that lost its sentences.
+    """
+    try:
+        payload = cast(dict[str, object], json.loads(request.messages[-1].content))
+        rows = cast(list[dict[str, object]], payload["sentences"])
+        offered = [str(row["id"]) for row in rows]
+    except (IndexError, KeyError, TypeError, ValueError):
+        raise QuoteMemError("binding_mismatch", "A forget parse request lost its sentences") \
+            from None
+    if not offered or len(set(offered)) != len(offered):
+        raise QuoteMemError("binding_mismatch", "A forget parse request repeats a sentence")
+    quote = _closed({"source": {"type": "string", "enum": [*offered, PREVIOUS]},
+                     "text": {"type": "string", "minLength": 1}})
+    return _closed({
+        "request": _choices(RequestAnswer), "kind": _choices(KindAnswer),
+        "about": _choices(AboutAnswer), "asked": {"type": "array", "items": quote},
+        "scope": {"type": "array", "items": quote},
+        "replacement": {"anyOf": [quote, {"type": "null"}]},
+        "none_reason": _choices(NoneAnswer),
+    })

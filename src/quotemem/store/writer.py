@@ -11,6 +11,7 @@ import functools
 import hashlib
 import itertools
 import json
+import logging
 import math
 import threading
 import time
@@ -50,6 +51,7 @@ from quotemem.core.controls import (
 )
 from quotemem.core.entities import VERDICT_REF, is_sealed_statement
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forgotten_values import PORT_MARKER, ForgottenValues, require_port
 from quotemem.core.gc_safe import IdentityMemo
 from quotemem.core.identity import (
     ArtifactId,
@@ -67,8 +69,25 @@ from quotemem.core.identity import (
 from quotemem.core.references import ReferenceProjectionV1
 from quotemem.core.semantic import SystemTimestamp
 from quotemem.providers.canary import CANARY_TEXT_VERSION
-from quotemem.providers.config import EMBEDDING_MODEL, AddTiersV1, ProviderConfig
+from quotemem.providers.config import (
+    DEFAULT_ADD_MODE,
+    EMBEDDING_MODEL,
+    AddTiersV1,
+    ProviderConfig,
+)
 from quotemem.providers.keyring import ContentArrayBinding
+from quotemem.service.forget_hooks import (
+    HOOKS,
+    AnchorSlot,
+    CommitFieldsInput,
+    CommitFilterInput,
+    FilterMessage,
+    RowRef,
+    SpanRef,
+    commit_fields,
+    commit_filtered,
+    component_candidates,
+)
 from quotemem.service.request_measurement import resource_session_event
 from quotemem.store.catalog_ledger import (
     CLEAN,
@@ -90,6 +109,7 @@ from quotemem.store.entities import register_schemas
 from quotemem.store.failures import constraint_violation
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.hb_runtime import HBRuntime
+from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows
 from quotemem.store.metadata import StrictModel
 from quotemem.store.pending_recall import (
     PendingRecallReferenceRegistry,
@@ -132,7 +152,12 @@ from quotemem.store.sealed_rows import (
     register_seal,
     seal_version,
 )
-from quotemem.store.withheld_bytes import WithheldSeal, restore, sealed_tombstone
+from quotemem.store.withheld_bytes import (
+    WithheldSeal,
+    restore,
+    sealed_of,
+    sealed_tombstone,
+)
 from quotemem.store.writer_mutex import WriterMutex
 
 _T = TypeVar("_T")
@@ -214,6 +239,8 @@ _SCOPE_SEQ_KINDS = frozenset({
 })
 """Writing or deleting a row of these kinds advances ``scope_seq:{s}``."""
 _ROW_BOOKKEEPING = {"run", "recall", "control"}
+_ERASURE_RUN_KINDS = frozenset({"forget", "erasure_controller"})
+"""The Runs of an erasure: a scope's quarantine never refuses their tickets."""
 _DIRECT_SCOPE_KINDS = frozenset({
     "item", "link", "evidence", "candidate", "entity", "entity_name", "tombstone", "run",
     "recall", "artifact",
@@ -703,6 +730,10 @@ class Writer:
     # Placeholder artifact addresses of the sizing build in progress (count_commit_rowops only).
     _sizing_refs: frozenset[str] = frozenset()
     _withheld_seal: WithheldSeal | None = None
+    forgotten_values: ForgottenValues | None = None
+    """The forgotten values every commit of user text checks (``core.forgotten_values``):
+    set by the agent service of a store that keeps or kept secrets, before it serves."""
+    _port_required: bool | None = None
 
     def __init__(
         self,
@@ -2062,6 +2093,11 @@ class Writer:
         # minutes, every one returning no row).
         existing = self.get_rows("evidence", [row.object_id for row in evidence])
         for part, row, present in zip(parts, evidence, existing, strict=True):
+            # A part the commit filters withheld is filled and sealed already
+            # (`_hooked_rows`): its original bytes are the source's.
+            dumped = row.model_dump()
+            text = row.text if sealed_of(dumped) is None else restore(
+                self.withheld_seal(), dumped)
             if (
                 row.session_id != request.session_id
                 or row.request_id != request.request_id
@@ -2069,7 +2105,7 @@ class Writer:
                 or row.scope_kind != ticket.scope_kind
                 or row.ordinal != part.ordinal
                 or row.part_no != part.part_no
-                or row.text != part.text
+                or text != part.text
                 or row.byte_start != part.byte_start
                 or row.byte_end != part.byte_end
                 or row.role != part.role
@@ -2475,6 +2511,8 @@ class Writer:
         from quotemem.ingestion.inventory import freeze_source_coordinates, source_coordinate
         from quotemem.store.input_fence import require_input_mutation_allowed
 
+        if (HOOKS.commit_filters or HOOKS.commit_fields) and ticket.scope_id is not None:
+            evidence = _hooked_evidence(self, ticket.scope_id, evidence, ticket.run_id)
         prepared = self._prepare_add_commit(
             ticket,
             request,
@@ -2569,6 +2607,12 @@ class Writer:
             source_rows = [
                 cast(EvidenceRowV1, item.row).model_copy(update=stamp) for item in validated
             ]
+            port = self._forgotten_values_port()
+            if port is not None and port.active(cast(str, ticket.scope_id)):
+                received = (reception.received_at if reception.received_at is not None
+                            else cast(int | None, run.get("created_at")))
+                source_rows = self._withhold_forgotten_values(
+                    port, ticket, received, source_rows)
             recent = dict(value.recent)
             if prepared.overflow is not None:
                 reference = self.put_artifact(
@@ -2654,6 +2698,9 @@ class Writer:
                 ]
             )
             self.write_plan(plan)
+            if self.runtime.log is not None and any(row.withheld_spans for row in source_rows):
+                # The log's older pages may hold the received bytes a part now withholds.
+                self.runtime.log.request(wait=False)
             if profile == "bench":
                 resource_session_event(
                     "reception", scope_id=run["scope_id"], run_id=run["object_id"],
@@ -2666,6 +2713,44 @@ class Writer:
             if checkpoint is not None:
                 checkpoint("root_published")
             return reference
+
+    def _forgotten_values_port(self) -> ForgottenValues | None:
+        """The store's forgotten-values port; a store that kept secrets has to have it.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` for a store that kept secrets opened without
+                its port (``core.forgotten_values.require_port``).
+        """
+        port = self.forgotten_values
+        if port is None:
+            if self._port_required is None:
+                self._port_required = (self.runtime.root / PORT_MARKER).exists()
+            if self._port_required:
+                require_port(self.runtime.root, None)
+        return port
+
+    def _withhold_forgotten_values(
+        self, port: ForgottenValues, ticket: WriteTicket, received_at: int | None,
+        rows: Sequence[EvidenceRowV1],
+    ) -> list[EvidenceRowV1]:
+        """``rows`` (one Add's Evidence, being ordered) with every occurrence of a marked
+        value the Add said before its mark withheld beside what each part withholds already
+        (a commit hook's ranges), filled and sealed with them (``core.forgotten_values``,
+        ``memory_commit.withheld_row``)."""
+        from quotemem.store.memory_commit import withheld_row
+
+        ranges = port.evidence(cast(str, ticket.scope_id), received_at,
+                               [row.model_dump(mode="json") for row in rows])
+        if not ranges:
+            return list(rows)
+        result: list[EvidenceRowV1] = []
+        for row in rows:
+            found = ranges.get(row.object_id)
+            written = None if not found else withheld_row(
+                row.model_dump(mode="json"), found, reason="forgotten_value",
+                run_id=cast(str, ticket.run_id), seal=self.withheld_seal)
+            result.append(row if written is None else EvidenceRowV1.model_validate(written))
+        return result
 
     def validate_storage_owner(self) -> None:
         """Recheck process storage ownership under the already-held Writer mutex.
@@ -3821,6 +3906,30 @@ class Writer:
         """Read a Control by its canonical namespace identity."""
         return self.get_row("control", control_id(key))
 
+    def delete_controls(self, keys: Sequence[str]) -> int:
+        """Remove the stored Controls of ``keys`` in one write (an absent one is skipped): the
+        rows of the forget plan ledger only (``store.forget_ledger``), which collects a plan's
+        rows after its receipt time. How many rows were removed.
+
+        Raises:
+            QuoteMemError: ``invalid_write_mode`` for a key of another family.
+        """
+        from quotemem.store.forget_ledger import CONTROL_FAMILIES, KEPT_FAMILY
+
+        families = {*CONTROL_FAMILIES, KEPT_FAMILY}
+        if any(key.split(":", 1)[0] not in families for key in keys):
+            raise QuoteMemError("invalid_write_mode", "Only the plan ledger's rows are removed")
+        with self.write_scope():
+            removed = [("control", row) for key in dict.fromkeys(keys)
+                       if (row := self.get_control(key)) is not None]
+            if not removed:
+                return 0
+            plan = self._ws._writer.prepare_upsert_rows([], overwrite=True, catalog_mode="merge")
+            plan.entity_ops.setdefault("main", [])
+            self.plan_deletes(plan, removed)
+            self.write_plan(plan)
+        return len(removed)
+
     def get_counter(self, key: str) -> int:
         """Read a required nonnegative Control counter; absence is not zero."""
         row = self.get_control(key)
@@ -3916,6 +4025,15 @@ class Writer:
         if self._provider_config_json is None:
             return None
         return ProviderConfig.model_validate_json(self._provider_config_json).add_tiers
+
+    @property
+    def add_mode(self) -> str | None:
+        """The workspace's Add mode (``ProviderConfig.add_mode`` or its default); None without
+        a configuration."""
+        if self._provider_config_json is None:
+            return None
+        mode = ProviderConfig.model_validate_json(self._provider_config_json).add_mode
+        return mode or DEFAULT_ADD_MODE
 
     def _bench_job_bindings(self) -> JobProviderBindingsV1:
         """Resolve bootstrap-owned configuration and the actual retained policy."""
@@ -5798,12 +5916,16 @@ class Writer:
     def check_ticket(
         self, ticket: WriteTicket, *, capture_finalize: bool = False,
     ) -> FinalizeLeaseTicket | None:
-        if ticket.scope_id is not None and self.is_scope_quarantined(ticket.scope_id):
+        run = self.get_row("run", ticket.run_id) if ticket.run_id is not None else None
+        # A quarantine fences the scope's Add work until its repair, never an erasure: a
+        # forget admitted on the scope, or whose scope a failed Add quarantined while it
+        # ran, still erases and releases its fence, so it never holds the scope's reads.
+        if ticket.scope_id is not None and self.is_scope_quarantined(ticket.scope_id) and (
+                run is None or run["run_kind"] not in _ERASURE_RUN_KINDS):
             raise QuoteMemError("scope_quarantined", "The scope requires explicit recovery repair")
         lease = self.get_control("lease:writer")
         if lease is None or lease["value"]["writer_epoch"] != ticket.writer_epoch:
             raise QuoteMemError("lease_lost", "Writer epoch no longer matches the captured ticket")
-        run = self.get_row("run", ticket.run_id) if ticket.run_id is not None else None
         if ticket.run_id is not None:
             if run is None or run["writer_epoch"] != ticket.writer_epoch:
                 raise QuoteMemError("lease_lost", "Run does not belong to the active Writer epoch")
@@ -6608,7 +6730,7 @@ class Writer:
                 for span in old["withheld_spans"]}
             found.update(
                 span["run_id"] for span in row["withheld_spans"]
-                if span["reason"] == "restated_forgotten" and (
+                if span["reason"] in {"restated_forgotten", "forgotten_value"} and (
                     span["byte_start"], span["byte_end"], span["reason"], span["run_id"],
                 ) not in before)
         return found
@@ -7761,6 +7883,8 @@ class Writer:
                 "invalid_write_mode",
                 "Only the erasure fence and its outliving holds record transaction progress",
             )
+        if HOOKS.commit_fields or HOOKS.commit_filters:
+            rows = _hooked_rows(self, ticket.scope_id, rows, ticket.run_id)
         tombstones = any(item.kind == "tombstone" for item in (*rows, *deletes))
         if not bumps <= _TOMBSTONE_BUMPS or tombstones and bumps != _TOMBSTONE_BUMPS:
             raise QuoteMemError(
@@ -9459,3 +9583,153 @@ class Writer:
         from quotemem.store.source_labels import finish
 
         return finish(self, child_run_id, prepared)
+
+
+# The commit hooks (``service/forget_hooks.py``) ----------------------------------------------
+def _row_ref(item: RowWrite) -> str:
+    return f"{item.kind}:{item.row.model_dump().get('object_id', '')}"
+
+
+def _updated[R: StrictModel](row: R, values: Mapping[str, object]) -> R:
+    return type(row).model_validate({**row.model_dump(), **values})
+
+
+def _filter_input(writer: Writer, scope_id: str, evidence: Sequence[EvidenceRowV1],
+                  refs: Sequence[str], run_id: str,
+                  received_at: int | None = None) -> CommitFilterInput:
+    """The user text of ``evidence`` by row and by whole message (parts joined in order),
+    with the Add's mode and run. ``received_at`` stands for the rows' own receipt time when
+    they are not stamped yet (an Add's Evidence before its commit stamps it)."""
+    messages: dict[tuple[str, str, int], list[tuple[int, str, EvidenceRowV1]]] = {}
+    for ref, row in zip(refs, evidence, strict=True):
+        messages.setdefault((row.session_id, row.request_id, row.ordinal), []).append(
+            (row.part_no, ref, row))
+    whole = tuple(FilterMessage(
+        row_refs=tuple(ref for _, ref, _ in parts), text="".join(row.text for *_, row in parts),
+        role=parts[0][2].role or "",
+        received_at=parts[0][2].ingested_at if received_at is None else received_at,
+        message_date=parts[0][2].source_observed_at, byte_start=parts[0][2].byte_start,
+        part_bytes=tuple((row.byte_start, row.byte_end) for *_, row in parts))
+        for parts in (sorted(found, key=lambda part: part[0]) for found in messages.values()))
+    from quotemem.service.forget_sequence import WriterStore
+
+    return CommitFilterInput(
+        scope_id, {ref: row.text for ref, row in zip(refs, evidence, strict=True)}, whole,
+        add_mode=writer.add_mode, run_id=run_id,
+        store=WriterStore(writer, lambda: time.time_ns() // 1_000_000))
+
+
+def _filtered[R: StrictModel](writer: Writer, row: R, ranges: Sequence[tuple[int, int]],
+                              run_id: str) -> R:
+    """``row``, an Evidence part, with the message bytes ``ranges`` give inside it withheld as
+    ``restated_forgotten`` under ``run_id`` beside its own withheld ranges, filled and sealed
+    (``memory_commit.withheld_row``); a range outside the part is cut to it."""
+    from quotemem.store.memory_commit import withheld_row
+
+    data = row.model_dump()
+    start, end = int(data["byte_start"]), int(data["byte_end"])
+    inside = [(max(low, start), min(high, end)) for low, high in ranges
+              if min(high, end) > max(low, start)]
+    if data["state"] != "active" or not inside:
+        return row
+    written = withheld_row(data, inside, reason="restated_forgotten", run_id=run_id,
+                           seal=writer.withheld_seal)
+    return row if written is None else type(row).model_validate(written)
+
+
+def _part_text(row: Mapping[str, Any], byte_start: int, byte_end: int) -> str:
+    """The text of the message bytes ``[byte_start, byte_end)`` one part holds: the part's
+    text starts at its own ``byte_start`` in the message."""
+    base = int(row["byte_start"])
+    data = str(row["text"]).encode("utf-8")
+    return data[max(byte_start - base, 0):max(byte_end - base, 0)].decode(
+        "utf-8", errors="replace")
+
+
+def _fields_input(writer: Writer, scope_id: str, rows: Sequence[RowWrite]) -> CommitFieldsInput:
+    """What a field builder reads of ``rows``: their refs and each anchor slot's entity."""
+    anchors: list[AnchorSlot] = []
+    for item in rows:
+        if item.kind == "revision":
+            snapshot = item.row.model_dump()["snapshot"]
+            anchors.append(AnchorSlot(_row_ref(item), "entity_id", snapshot["entity_id"] or None))
+            anchors += [AnchorSlot(_row_ref(item), "about_entity_ids", entity_id)
+                        for entity_id in snapshot.get("about_entity_ids", ())]
+
+    def quote_text(span: SpanRef) -> str:
+        from quotemem.store.withheld_bytes import original_row
+
+        row = original_row(writer, writer.get_row("evidence", span.evidence_id))
+        if row is None:
+            return ""
+        return _part_text(row, span.byte_start, span.byte_end)
+
+    def user_names() -> tuple[str, ...]:
+        query = EntityNameRows(scope_kind="user", scope_id=scope_id, entity_id="user")
+        names: list[str] = []
+        after: str | None = None
+        while True:
+            page = writer.indexed_reader().page(query, after=after, limit=MAX_PAGE_SIZE)
+            names += [str(row["name"]) for row in page]
+            if len(page) < MAX_PAGE_SIZE:
+                return tuple(names)
+            after = str(page[-1]["object_id"])
+
+    candidates = {str(row["object_id"]): (str(row["owner_run_id"]), int(row["unit_no"]),
+                                          int(row["position"]))
+                  for row in (item.row.model_dump() for item in rows if item.kind == "candidate")}
+    positions = {_row_ref(item): candidates[source] for item in rows if item.kind == "revision"
+                 and (source := item.row.model_dump().get("source_candidate_id")) in candidates}
+    from quotemem.service.forget_sequence import WriterStore
+
+    return CommitFieldsInput(
+        scope_id, tuple(RowRef(item.kind, _row_ref(item).split(":", 1)[1], 0) for item in rows),
+        tuple(anchors), quote_text, user_names, component_candidates(), positions,
+        tuple((item.kind, item.row.model_dump(mode="json")) for item in rows),
+        WriterStore(writer, lambda: time.time_ns() // 1_000_000))
+
+
+def _hooked_rows(writer: Writer, scope_id: str, rows: Sequence[RowWrite],
+                 run_id: str | None, received_at: int | None = None) -> list[RowWrite]:
+    """``rows`` with what the commit hooks give: the Evidence bytes the filters withhold, under
+    ``run_id`` (`_filtered`), and the builders' field values. A withholding the row's model
+    refuses stops the write; a builder's refused values are dropped."""
+    out = list(rows)
+    if HOOKS.commit_filters:
+        index = [i for i, item in enumerate(out) if item.kind == "evidence"]
+        if index:
+            if run_id is None:
+                raise QuoteMemError("invalid_request",
+                                    "A commit of user text withholds only under its Add's run")
+            refs = [_row_ref(out[i]) for i in index]
+            found = commit_filtered(_filter_input(
+                writer, scope_id, [cast(EvidenceRowV1, out[i].row) for i in index], refs,
+                run_id, received_at))
+            for i, ref in zip(index, refs, strict=True):
+                if ref in found:
+                    out[i] = RowWrite(out[i].kind,
+                                      _filtered(writer, out[i].row, found[ref], run_id))
+    if HOOKS.commit_fields:
+        built = commit_fields(_fields_input(writer, scope_id, out))
+        for i, item in enumerate(out):
+            values = built.get(_row_ref(item))
+            if not values:
+                continue
+            try:
+                out[i] = RowWrite(item.kind, _updated(item.row, values))
+            except ValidationError:
+                _log.warning("Commit fields of a %s row were refused and dropped", item.kind)
+    return out
+
+
+def _hooked_evidence(writer: Writer, scope_id: str, evidence: Sequence[EvidenceRowV1],
+                     run_id: str | None) -> list[EvidenceRowV1]:
+    """An Add's ``evidence`` after the commit hooks (`_hooked_rows`). The rows are not
+    stamped yet (their ``ingested_at`` is the reception's placeholder), so the filters read
+    the time they are ordered as their receipt."""
+    return [cast(EvidenceRowV1, item.row) for item in _hooked_rows(
+        writer, scope_id, [RowWrite("evidence", row) for row in evidence], run_id,
+        time.time_ns() // 1_000_000)]
+
+
+_log = logging.getLogger(__name__)

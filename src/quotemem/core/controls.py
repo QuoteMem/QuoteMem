@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Annotated, Final, Literal, Self, cast
 
 from pydantic import (
@@ -56,6 +57,17 @@ from quotemem.core.technical_types import (
     SessionHash,
     Timestamp,
 )
+from quotemem.forget.hidden import ForgetRequestHiddenV1
+from quotemem.forget_kernel.api import NeedleSetV1
+from quotemem.store.forget_ledger import CONTROL_FAMILIES as LEDGER_FAMILIES
+from quotemem.store.forget_ledger import (
+    KEPT_FAMILY,
+    ForgetCheckV1,
+    ForgetPlanItemV1,
+    ForgetPlanV2,
+    ReferenceSetV1,
+)
+from quotemem.store.forgotten_needles import ARMED_FAMILY, ArmedValuesV1
 from quotemem.store.metadata import DerivedSpec, OpaqueIdSpec, RefSpec, StrictModel
 
 CanaryRef = Annotated[
@@ -454,8 +466,6 @@ class ForgetAddV1(StrictModel):
 
 MAX_FORGET_KEPT: Final = 64
 """Complete forgets one scope's judged-and-kept record keeps; the oldest go first."""
-MAX_FORGET_KEPT_PLANS: Final = 64
-"""Prepared plans awaiting confirmation the record keeps; the oldest go first."""
 MAX_FORGET_KEPT_HITS: Final = 512
 """Memories, and Evidence parts, one forget's record keeps."""
 
@@ -619,14 +629,6 @@ class ForgetKeptV1(StrictModel):
     """
 
     entries: Annotated[list[ForgetKeptEntryV1], Field(max_length=MAX_FORGET_KEPT)] = []
-    plans: Annotated[list[ForgetKeptPlanV1], Field(max_length=MAX_FORGET_KEPT_PLANS)] = []
-
-    @model_validator(mode="after")
-    def validate_kept(self) -> Self:
-        """Require each plan once."""
-        if len({plan.plan for plan in self.plans}) != len(self.plans):
-            raise ValueError("Kept plans are unique")
-        return self
 
 
 class ForgetHandledV1(StrictModel):
@@ -975,6 +977,7 @@ ControlValue = (
     | ForgetHandledV1
     | ForgetAddV1
     | ForgetKeptV1
+    | ForgetKeptPlanV1
     | ForgottenBaseV1
     | ScrubPendingV1
     | ScrubQueueV1
@@ -983,6 +986,13 @@ ControlValue = (
     | PrivacyEraseProgressV1
     | ForgetIntentV1
     | ErasureFenceV1
+    | ForgetPlanV2
+    | ForgetPlanItemV1
+    | ForgetCheckV1
+    | ReferenceSetV1
+    | NeedleSetV1
+    | ForgetRequestHiddenV1
+    | ArmedValuesV1
 )
 type PolicyTier = Literal["fast"]
 """A per-user Add tier with its own released extraction policy (``ProviderConfig.add_tiers``);
@@ -1009,6 +1019,18 @@ def policy_pointer_key(kind: Literal["recall", "extraction"], tier: PolicyTier |
         if selected == (kind, tier):
             return key
     raise QuoteMemError("unsupported_variant", "Only the extraction policy has a fast tier")
+
+
+HOOK_CONTROL_FAMILIES: Final[Mapping[str, tuple[type[StrictModel], int]]] = MappingProxyType({
+    **LEDGER_FAMILIES,
+    "forget_needles": (NeedleSetV1, 2),
+    KEPT_FAMILY: (ForgetKeptPlanV1, 2),
+    "forget_hidden": (ForgetRequestHiddenV1, 2),
+    ARMED_FAMILY: (ArmedValuesV1, 2),
+})
+"""The Control families of the forget path's modules: each family's value model and how many
+colon-separated coordinates follow it (the scope first, then opaque ids of at most 256
+characters). A forget hook writes only these (``service/forget_hooks.py``)."""
 
 
 CONTROL_MODELS: dict[str, type[StrictModel]] = {
@@ -1058,6 +1080,8 @@ CONTROL_MODELS: dict[str, type[StrictModel]] = {
     "scrub:queue": ScrubQueueV1,
     "scrub:v1": ScrubDoneV1,
     "scrub:records": ScrubRecordsV1,
+    # The forget path's families (`HOOK_CONTROL_FAMILIES`).
+    **{family: model for family, (model, _) in HOOK_CONTROL_FAMILIES.items()},
 }
 
 
@@ -1249,6 +1273,18 @@ def _control_key_parts(key: object) -> tuple[str, str | None]:
             raise QuoteMemError("schema_invalid",
                                 "Extraction call key has a noncanonical unit or call")
         return prefix, scope
+    family = key.split(":", 1)[0]
+    if family in HOOK_CONTROL_FAMILIES:
+        parts = key.split(":")
+        if len(parts) != 1 + HOOK_CONTROL_FAMILIES[family][1]:
+            raise QuoteMemError("schema_invalid", "Control key has invalid family coordinates")
+        try:
+            scope = _SCOPE_KEY_ADAPTER.validate_python(parts[1])
+        except ValidationError as error:
+            raise QuoteMemError("schema_invalid", "Control key has a noncanonical scope") from error
+        if any(not part or len(part) > 256 for part in parts[2:]):
+            raise QuoteMemError("schema_invalid", "Control key has an empty or long coordinate")
+        return family, scope
     for prefix, has_session in (
         ("scope_seq", False),
         ("tombstone_seq", False),

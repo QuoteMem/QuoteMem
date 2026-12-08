@@ -144,6 +144,16 @@ class ForgetRewordV1(StrictModel):
     keywords: Annotated[tuple[Annotated[str, Field(min_length=1, max_length=MAX_KEYWORD_CHARS)],
                               ...], Field(max_length=MAX_KEYWORDS), BeforeValidator(_array)] = ()
     tie: Annotated[str | None, Field(max_length=256, exclude_if=lambda value: value is None)] = None
+    substitution: Annotated[
+        tuple[Annotated[tuple[Annotated[int, Field(ge=0, le=MAX_STATEMENT_CHARS)],
+                              Annotated[int, Field(ge=0, le=MAX_STATEMENT_CHARS)],
+                              Annotated[str, Field(min_length=1, max_length=64)]],
+                        BeforeValidator(_array)], ...] | None,
+        Field(max_length=64, exclude_if=lambda value: value is None), BeforeValidator(_array),
+    ] = None
+    """A rewording by span substitution (``forget/substitute.py``): the head statement's
+    replaced character ranges and their placeholder keys. The Writer recomputes it from the
+    head and admits the rewording only when it equals ``statement``."""
 
     @model_validator(mode="after")
     def canonical(self) -> Self:
@@ -177,6 +187,12 @@ class ForgetIntentV1(StrictModel):
     expected_revision_id: _Local | None
     selection_digest: ContentDigest
     erase_epoch: NonNegativeInt
+    read_seq: Annotated[NonNegativeInt | None,
+                        Field(exclude_if=lambda value: value is None)] = None
+    """The ``commit_seq`` read with ``erase_epoch``, before the selection was read."""
+    read_tombstone_seq: Annotated[NonNegativeInt | None,
+                                  Field(exclude_if=lambda value: value is None)] = None
+    """The scope's ``tombstone_seq`` read with ``erase_epoch``."""
     issued_at: Timestamp
     expires_at: Timestamp
     controller_run_id: _Local | None = None

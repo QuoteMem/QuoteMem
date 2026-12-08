@@ -83,6 +83,7 @@ from quotemem.core.errors import QuoteMemError
 
 if TYPE_CHECKING:
     from quotemem.agent.gateway import AgentGateway
+    from quotemem.agent.provider_settings import ProviderSettings
 
 STATIC_DIR: Final = Path(__file__).with_name("static")
 """The console page's files in the package."""
@@ -126,7 +127,8 @@ API_ROUTES: Final[Mapping[str, str]] = {
     "session": "POST", "logout": "POST", "overview": "GET", "clients": "GET",
     "activity": "GET", "users": "GET", "memories": "POST", "history": "POST",
     "provenance": "POST", "search": "POST", "add": "POST", "forget/prepare": "POST",
-    "forget/confirm": "POST", "delete-user": "POST", "tray": "POST", "graph": "POST",
+    "forget/confirm": "POST", "delete-user": "POST", "tray": "POST", "providers": "GET",
+    "providers/change": "POST", "graph": "POST",
     "graph_mark": "POST",
     **{f"cloud/{action}": method for action, method in CLOUD_ACTIONS.items()},
 }
@@ -136,7 +138,8 @@ GRAPH_ROUTES: Final[Mapping[str, str]] = {
 """The memory universe page's reads and the service routes whose body they pass on unchanged:
 a user's memories and their entities, and the short mark that changes with each forget."""
 INFO_FIELDS: Final = ("url", "data_dir", "pid", "default_user_id", "add_mode", "review",
-                      "chat_model", "embedding_model", "chat_host", "embedding_host")
+                      "chat_model", "embedding_model", "chat_host", "embedding_host",
+                      "judge_model")
 """The ``console`` section of ``overview``: nonsecret facts of the running service."""
 
 
@@ -256,6 +259,8 @@ class ConsoleApp:
         tray: The tray icon, None without one; the service may set ``tray`` later.
         peer_uid: The uid owning the client's end of a connection, given the client's and
             the server's address and port; None when it cannot be told (`peer.peer_uid`).
+        providers: The provider settings the Settings view shows and changes; None without
+            them (`quotemem.agent.provider_settings`).
     """
 
     def __init__(
@@ -263,8 +268,10 @@ class ConsoleApp:
         static_dir: Path, *, info: Callable[[], Mapping[str, object]],
         tray: TrayLike | None = None,
         peer_uid: Callable[[tuple[str, int], tuple[str, int]], int | None] = peer.peer_uid,
+        providers: ProviderSettings | None = None,
     ) -> None:
         self.gateway = gateway
+        self.providers = providers
         self.auth = auth
         self.tracker = tracker
         self.info = info
@@ -468,6 +475,11 @@ class ConsoleApp:
         elif route == "clients":
             await self._answer(send, 200, {"now_ms": now, "active_window_ms": ACTIVE_WINDOW_MS,
                                            "clients": self.tracker.clients()})
+        elif route == "providers":
+            if self.providers is None:
+                await self._error(send, 404, "not_found", "Not found")
+                return
+            await self._answer(send, 200, await asyncio.to_thread(self.providers.view))
         elif route == "activity":
             query = parse_qs(cast(bytes, scope.get("query_string", b"")).decode("latin-1"))
             after, limit = _integer(query, "after", 0), _integer(query, "limit", 100)
@@ -556,6 +568,9 @@ class ConsoleApp:
         if route == "memories":
             await self._relay(scope, send, "/memory/list", request)
             return
+        if route == "providers/change":
+            await self._providers(send, request)
+            return
         user = request.get("user_id")
         memory = request.get("memory_id")
         if not isinstance(user, str) or not user:
@@ -596,6 +611,25 @@ class ConsoleApp:
         else:
             await self._relay(scope, send, "/agent/admin/delete-user", {
                 "user_id": user, "confirm": request.get("confirm")})
+
+    async def _providers(self, send: Send, request: dict[str, object]) -> None:
+        """Change the provider settings; a refusal names its code and the setting, never a
+        value (`ProviderSettings.change`)."""
+        if self.providers is None:
+            await self._error(send, 404, "not_found", "Not found")
+            return
+        try:
+            answer = await asyncio.to_thread(self.providers.change, request)
+        except QuoteMemError as error:
+            await self._error(send, 400, error.code, str(error))
+            return
+        except OSError as error:
+            await self._error(send, 500, "settings_not_saved",
+                              f"The settings file could not be written ({type(error).__name__})")
+            return
+        self.gateway.log({"event": "provider_settings", "ok": True,
+                          "saved": answer.get("saved")})
+        await self._answer(send, 200, answer)
 
     async def _add(self, scope: Scope, send: Send, user: str,
                    request: dict[str, object]) -> None:

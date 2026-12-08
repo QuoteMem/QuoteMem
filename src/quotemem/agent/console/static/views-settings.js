@@ -15,7 +15,7 @@
     QM.on("prefs", function () { if (!root.hidden) { render(true); } });
     QM.on("users", function () { if (!root.hidden) { render(true); } });
   };
-  view.show = function () { render(true); };
+  view.show = function () { QM.state.providers = null; render(true); };
 
   function kv(rows) {
     var dl = el("dl.kv");
@@ -66,6 +66,105 @@
       descKey ? el("div.setting-desc", { text: t(descKey, descVars) }) : null), control);
   }
 
+  /* Models and providers: each role's provider, model, base URL and key (never shown; an
+     empty key field keeps the saved one). The service checks a change with one call to each
+     new endpoint before it saves it; another embedding model is refused (the store holds its
+     vectors). */
+  var ROLES = ["chat", "judge", "embed"];
+  var FIELDS = ["provider", "model", "base_url", "api_key", "model_pattern"];
+
+  function loadProviders() {
+    return QM.api.providers().then(function (doc) {
+      QM.state.providers = doc;
+      if (!dom.root.hidden) { render(true); }
+    }, function (error) { QM.state.providers = { error: error }; });
+  }
+
+  function roleForm(role, info, catalogDoc, follows) {
+    var inputs = {};
+    var models = (catalogDoc.models || []).filter(function (m) { return m.kind === (role === "embed" ? "embed" : "chat"); });
+    var listId = "qm-models-" + role;
+    var datalist = el("datalist", { id: listId });
+    models.forEach(function (m) { datalist.appendChild(el("option", { value: m.model })); });
+    var provider = el("select.select", { "aria-label": t("settings.provider") });
+    (catalogDoc.providers || []).forEach(function (p) { provider.appendChild(el("option", { value: p.provider, text: p.provider })); });
+    provider.value = info.provider || "dashscope";
+    inputs.provider = provider;
+    inputs.model = el("input.input", { type: "text", autocomplete: "off", spellcheck: "false", list: listId,
+      value: info.model || "", "aria-label": t("settings.model"), readonly: role === "embed" });
+    inputs.base_url = el("input.input", { type: "url", autocomplete: "off", spellcheck: "false",
+      value: info.base_url || "", "aria-label": t("settings.base_url") });
+    inputs.api_key = el("input.input", { type: "password", autocomplete: "off",
+      placeholder: t(info.api_key === "set" ? "settings.key_set" : "settings.key_missing"), "aria-label": t("settings.api_key") });
+    inputs.model_pattern = el("input.input", { type: "text", autocomplete: "off", spellcheck: "false",
+      value: info.model_pattern || "", placeholder: t("settings.pattern_default"), "aria-label": t("settings.model_pattern") });
+    var body = el("div.role-fields",
+      el("label.field", el("span.field-label", { text: t("settings.provider") }), provider),
+      el("label.field", el("span.field-label", { text: t("settings.model") }), inputs.model, datalist),
+      el("label.field", el("span.field-label", { text: t("settings.base_url") }), inputs.base_url),
+      el("label.field", el("span.field-label", { text: t("settings.api_key") }), inputs.api_key),
+      role === "embed" ? null : el("label.field", el("span.field-label", { text: t("settings.model_pattern") }), inputs.model_pattern),
+      role === "chat" && info.resolved_model ? el("p.tiny.muted", { text: t("settings.resolved", { model: info.resolved_model }) }) : null,
+      role === "embed" ? el("p.tiny.muted", { text: t("settings.embed_bound") }) : null);
+    var same = null;
+    if (role === "judge") {
+      same = el("input", { type: "checkbox", checked: follows });
+      body.hidden = follows;
+      same.addEventListener("change", function () { body.hidden = same.checked; });
+    }
+    return { role: role, inputs: inputs, info: info, same: same,
+      node: el("fieldset.role-form", el("legend", { text: t("settings.role_" + role) }),
+        same ? el("label.check", same, el("span", { text: t("settings.judge_same") })) : null, body) };
+  }
+
+  function changesOf(forms) {
+    var body = {};
+    forms.forEach(function (form) {
+      var out = {};
+      if (form.same && form.same.checked) {
+        if (!form.info.follows_chat) { FIELDS.forEach(function (f) { if (f !== "api_key") { out[f] = ""; } }); }
+      } else {
+        FIELDS.forEach(function (f) {
+          var input = form.inputs[f];
+          if (!input) { return; }
+          var value = input.value.trim();
+          if (f === "api_key") { if (value) { out[f] = value; } return; }
+          var before = form.info[f] === null || form.info[f] === undefined ? "" : String(form.info[f]);
+          if (value !== before) { out[f] = value; }
+        });
+      }
+      if (Object.keys(out).length) { body[form.role] = out; }
+    });
+    return body;
+  }
+
+  function modelsCard() {
+    var doc = QM.state.providers;
+    if (!doc) { loadProviders(); return card("chip", "settings.models", QM.skeletonLines(4)); }
+    if (doc.error) { return card("chip", "settings.models", el("p.small.muted", { text: t("settings.models_unavailable") })); }
+    var roles = doc.roles || {};
+    var forms = ROLES.map(function (role) {
+      var info = Object.assign({}, roles[role] || {});
+      if (role === "judge") { info.follows_chat = doc.judge_follows_chat; }
+      return roleForm(role, info, doc.catalog || {}, role === "judge" && doc.judge_follows_chat);
+    });
+    var save = el("button.btn.btn-primary.btn-sm", { type: "button" }, el("span", { text: t("settings.models_save") }));
+    save.addEventListener("click", function () {
+      var body = changesOf(forms);
+      if (!Object.keys(body).length) { QM.toast("ok", t("settings.models_unchanged")); return; }
+      save.disabled = true;
+      QM.api.changeProviders(body).then(function (res) {
+        QM.state.providers = res;
+        QM.toast("ok", t(res && res.saved ? "settings.models_saved" : "settings.models_applied"));
+        render(true);
+      }, function (error) { save.disabled = false; QM.errorToast(error, "settings.models_failed"); });
+    });
+    return card("chip", "settings.models", el("div",
+      forms.map(function (form) { return form.node; }),
+      el("div.form-actions.section-gap", save),
+      el("p.tiny.muted.section-gap", { text: t(doc.saved_to ? "settings.models_note" : "settings.models_note_unsaved", { file: doc.saved_to || "" }) })));
+  }
+
   function render(force) {
     var doc = QM.state.overview;
     var sig = JSON.stringify([doc && doc.console, doc && doc.tray, doc && doc.spend && doc.spend.spent_usd, doc && doc.controls, doc && doc.version]);
@@ -92,13 +191,7 @@
       ["settings.review", info.review || store.review],
     ])));
 
-    var providers = doc.providers || {};
-    grid.appendChild(card("chip", "settings.models", kv([
-      ["settings.chat_model", info.chat_model || (providers.chat && providers.chat.model)],
-      ["settings.chat_host", info.chat_host || QM.hostOf(providers.chat && providers.chat.base_url)],
-      ["settings.embedding_model", info.embedding_model || (providers.embedding && providers.embedding.model)],
-      ["settings.embedding_host", info.embedding_host || QM.hostOf(providers.embedding && providers.embedding.base_url)],
-    ]), el("p.tiny.muted.section-gap", { text: t("settings.models_note") })));
+    grid.appendChild(modelsCard());
 
     var spend = doc.spend;
     var spendBody;

@@ -33,7 +33,7 @@ from quotemem.core.judge_timeout import (
     JUDGE_NON_READ_TIMEOUT_MS,
     judge_owner_wait_ms,
 )
-from quotemem.core.model_identity import DEEPSEEK_FLASH_MODEL, admits_inference_model
+from quotemem.core.model_identity import PIPELINE_CHAT_MODEL, ChatModelProfile, ChatRole
 from quotemem.core.provider_budget import (
     EXTRACTION_REQUEST_CAP,
     JudgeTimeShortfall,
@@ -71,6 +71,7 @@ from quotemem.providers.deadline_transport import (
     wait_backoff,
 )
 from quotemem.service.cost_attribution import CostOperation, cost_span, current_cost_attribution
+from quotemem.service.forget_hooks import HOOKS, egress
 from quotemem.service.request_measurement import current_resource_context
 from quotemem.service.resource_observer import ProviderInvocation, ProviderOutcome, ResourceUsage
 
@@ -504,6 +505,8 @@ class JsonTransport:
         if retry_output_schema and (call_budget is None or accept_response is None):
             raise QuoteMemError("binding_mismatch",
                                 "Output-schema retry requires bounded validation")
+        if HOOKS.egress_filters:
+            payload = cast(dict[str, Any], egress(path, cast(dict[str, object], payload)))
         request_url = self._base_url + path
         delay = float(policy.initial_backoff_ms)
         budget = current_budget()
@@ -815,6 +818,7 @@ class ChatCompletionsInference:
     def __init__(
         self, transport: JsonTransport, provider: ProviderName,
         *, extract_effort: ExtractRequestEffort | None = None,
+        profile: Callable[[ChatRole], ChatModelProfile] = lambda _role: ChatModelProfile(),
     ) -> None:
         """Bind the gateway transport.
 
@@ -823,6 +827,11 @@ class ChatCompletionsInference:
             provider: The selected inference provider; only ``openai``.
             extract_effort: The sent effort of main extraction calls
                 (``extract_request_effort``); None sends each request's own.
+            profile: The configured model of each role, read when a call starts: a call
+                whose binding names the logical model (``PIPELINE_CHAT_MODEL``) is sent to
+                its role's model (``judge`` for a memory judge attempt, else ``chat``), and
+                its reply must report that model. A binding naming another model calls it
+                by that name.
         """
         if provider != "openai":
             raise QuoteMemError(
@@ -831,6 +840,7 @@ class ChatCompletionsInference:
         self._transport = transport
         self._provider: ProviderName = provider
         self._extract_effort = extract_effort
+        self._profile = profile
 
     def infer(self, request: InferenceRequest) -> InferenceResult:
         """Validate schema identity, invoke strict JSON output, and parse semantic data.
@@ -844,17 +854,21 @@ class ChatCompletionsInference:
         if request.provider != self._provider:
             raise QuoteMemError("binding_mismatch",
                                 "Request provider differs from the selected adapter")
-        deepseek = request.requested_model == DEEPSEEK_FLASH_MODEL
+        pipeline_call = request.requested_model == PIPELINE_CHAT_MODEL
         if request.prompt_version in CURRENT_EXTRACTION_PIPELINES and (
-            not deepseek or request.purpose != "extract"
+            not pipeline_call or request.purpose != "extract"
         ):
             raise QuoteMemError("binding_mismatch",
-                                "DeepSeek extraction differs from its frozen model")
-        if deepseek and request.reasoning_effort is None:
-            raise QuoteMemError("binding_mismatch", "A DeepSeek call binds its reasoning effort")
+                                "Pipeline extraction differs from its frozen binding")
+        if pipeline_call and request.reasoning_effort is None:
+            raise QuoteMemError("binding_mismatch", "A pipeline call binds its reasoning effort")
+        # The logical pipeline model is the configured model of the call's role: the judge's for
+        # a memory judge attempt, else chat's. A binding naming any other model calls it.
+        chat = self._profile("chat" if request.judge_attempt is None else "judge") if (
+            pipeline_call) else ChatModelProfile(request.requested_model, None)
         contract = output_contract(request.purpose, request.schema_id)
         payload: dict[str, Any] = {
-            "model": request.requested_model,
+            "model": chat.model,
             "messages": [message.model_dump(mode="json") for message in request.messages],
             "stream": False,
             "response_format": {
@@ -934,11 +948,9 @@ class ChatCompletionsInference:
                 # output, so each recorded attempt, a schema refusal included,
                 # carries actual usage from a verified model identity.
                 observation.response(raw, generation=True)
-                if not admits_inference_model(
-                    request.provider, request.requested_model, raw.get("model"),
-                ):
+                if not chat.admits(raw.get("model")):
                     raise QuoteMemError(
-                        "binding_mismatch", "Gateway returned a different model identity",
+                        "binding_mismatch", "The provider answered as another model",
                     )
                 resolved = _model(raw)
                 usage = _usage(raw, generation=True)

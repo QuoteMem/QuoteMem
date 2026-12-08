@@ -23,6 +23,14 @@ from pydantic import Field, StringConstraints, ValidationError, model_validator
 
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_bounds import OUTPUT_CANONICAL_CHARS, canonical_limit
+from quotemem.core.extraction_structure import (
+    extend_schema,
+    observe_decode,
+    requests_structure,
+    split_reply,
+    stash,
+    structure_enabled,
+)
 from quotemem.core.extraction_template_agent import (
     WORKFLOW_EXTRACTION_TEMPLATE_AGENT_V1,
     WORKFLOW_TEMPLATE_AGENT_V1_DIGEST,
@@ -450,6 +458,9 @@ def advertise_extract_v12(request: AdvertisedRequest) -> dict[str, Any]:
     Returns:
         dict[str, Any]: The request's strict schema.
 
+    A request whose system message asks for the extraction structure
+    (``core/extraction_structure.requests_structure``) gets the structure arrays on each fact.
+
     Raises:
         QuoteMemError: binding_mismatch if the user message is not an ``ExtractRequestV12``.
     """
@@ -458,7 +469,12 @@ def advertise_extract_v12(request: AdvertisedRequest) -> dict[str, Any]:
     except (IndexError, ValidationError) as error:
         raise QuoteMemError("binding_mismatch",
                             "Extraction request lost its issued handles") from error
-    return extract_schema(payload.issued())
+    issued = payload.issued()
+    schema = extract_schema(issued)
+    if len(request.messages) > 1 and requests_structure(request.messages[0].content):
+        return extend_schema(schema, [*issued.entity_handles, *NEW_ENTITY_HANDLES,
+                                      *UNRESOLVED_HANDLES])
+    return schema
 
 
 class NewEntityV12(StrictModel):
@@ -652,12 +668,28 @@ def decode_extract_reply(content: str) -> ExtractOutputV12:
     Returns:
         ExtractOutputV12: The structurally valid verbatim reply.
 
+    Under ``QUOTEMEM_EXTRACT_STRUCTURE=on`` each fact's structure arrays are taken off before
+    any check and stashed beside the decoded reply (``core/extraction_structure.py``), and the
+    decode's outcome is recorded; the returned reply has the extract-v12 shape either way.
+
     Raises:
         ExtractReplyRefused: ``provider_schema_invalid`` for content that is not
             standard JSON, repeats an object key or has the wrong structure;
             ``output_bound`` for a top-level array beyond its bound or a canonical
             form over 200,000 characters.
     """
+    if not structure_enabled():
+        return _decode_extract_reply(content)
+    try:
+        output = _decode_extract_reply(content, structured=True)
+    except ExtractReplyRefused as refused:
+        observe_decode(refused.fault)
+        raise
+    observe_decode("ok")
+    return output
+
+
+def _decode_extract_reply(content: str, *, structured: bool = False) -> ExtractOutputV12:
     try:
         raw: object = json.loads(
             content, object_pairs_hook=_distinct_keys, parse_constant=_finite_only,
@@ -666,6 +698,9 @@ def decode_extract_reply(content: str) -> ExtractOutputV12:
         raise ExtractReplyRefused(
             "provider_schema_invalid", "Extraction reply is not standard JSON with distinct keys",
         ) from error
+    structures = None
+    if structured:
+        raw, structures = split_reply(raw)
     if _beyond_output_bound(raw):
         raise ExtractReplyRefused("output_bound", "Extraction reply exceeds its output bound")
     if isinstance(raw, dict) and not _RECORDED.isdisjoint(cast(dict[str, object], raw)):
@@ -673,8 +708,11 @@ def decode_extract_reply(content: str) -> ExtractOutputV12:
             "provider_schema_invalid", "Extraction reply has the wrong structure",
         )
     try:
-        return ExtractOutputV12.model_validate(raw)
+        output = ExtractOutputV12.model_validate(raw)
     except ValidationError as error:
         raise ExtractReplyRefused(
             "provider_schema_invalid", "Extraction reply has the wrong structure",
         ) from error
+    if structures is not None:
+        stash(canonical_json(output), structures)
+    return output

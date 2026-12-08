@@ -32,8 +32,10 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StringConstraints,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -78,6 +80,7 @@ from quotemem.core.statement import (
     token_contained,
 )
 from quotemem.store.metadata import OpaqueIdSpec, RefSpec, StrictModel
+from quotemem.structure.records import MemoryStructureV1
 
 MemoryLifecycle = Literal["active", "superseded", "corrected", "retracted", "historical", "erased"]
 ActivationMode = Literal["contextual", "on_demand"]
@@ -129,7 +132,7 @@ ReasonCode = Literal[
 Rejudge = Literal["no", "yes", "explicit"]
 EntityState = Literal["active", "erased"]
 NameKind = Literal["name", "alias", "former"]
-WithheldReason = Literal["forgotten", "restated_forgotten"]
+WithheldReason = Literal["forgotten", "restated_forgotten", "forgotten_value"]
 EntityChoiceKind = Literal["user", "participant", "existing", "new", "unresolved"]
 SensitivityBasis = Literal["explicit_source", "policy_classification"]
 
@@ -499,6 +502,18 @@ class MemorySnapshotV2(StrictModel):
     embedding_input_digest: Annotated[HexDigest, OpaqueIdSpec("digest")]
     pipeline_version: Annotated[str, Field(min_length=1, max_length=1024)]
     verdict_ref: Annotated[ArtifactId, VERDICT_REF] | None
+    structure: MemoryStructureV1 | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_structure(self, handler: SerializerFunctionWrapHandler) -> object:
+        """Leave ``structure`` out of every dump when it is absent, so a snapshot without it
+        keeps the bytes, digests and ``content_hash`` it had before the field existed."""
+        dumped: object = handler(self)
+        if self.structure is None and isinstance(dumped, dict):
+            body = cast(dict[str, object], dumped)
+            body.pop("structure", None)
+            return body
+        return dumped
 
     @property
     def erased(self) -> bool:
@@ -523,8 +538,10 @@ class MemorySnapshotV2(StrictModel):
             MemorySnapshotV2: The erased snapshot, with a zero vector of the same
                 dimension.
         """
+        kept = self.model_dump(mode="json")
+        kept.pop("structure", None)
         return MemorySnapshotV2.model_validate({
-            **self.model_dump(mode="json"),
+            **kept,
             **_ERASED_VALUES,
             "statement": "",
             "embedding": [0.0] * len(self.embedding),
@@ -540,6 +557,7 @@ class MemorySnapshotV2(StrictModel):
             if (
                 self.model_dump(mode="json", include=set(_ERASED_VALUES)) != _ERASED_VALUES
                 or any(self.embedding)
+                or self.structure is not None
             ):
                 raise ValueError("An erased snapshot keeps no statement, support or vector")
             return self

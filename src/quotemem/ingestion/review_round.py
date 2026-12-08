@@ -7,6 +7,8 @@ The owner loop calls this module once per round, around
    statement embeddings and extraction contexts at the round's pin, dropping
    every support group that is no longer usable, puts them
    in canonical order and gives each its siblings and the round's new-entity declarations.
+   A member that expires at this rebuild takes no part: no usable group left, or, under
+   the ``user-role-v1`` rule, a re-entered identity wait that is over (`identity_expiring`).
 2. `prepare_round` nominates every member with one `NominationIndex` of the
    round's pin, derives its cited-turn attribution once for both its judge input
    and its wake key, records its ``NeighborSnapshotV1``, and
@@ -29,7 +31,7 @@ Nothing here writes; every durable write is the commit stage's.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Protocol, get_args, runtime_checkable
 
@@ -408,8 +410,32 @@ def member_declarations(
     return tuple(sorted(found.values(), key=lambda item: (item.order, item.mint_key)))
 
 
+def identity_expiring(
+    pending: Mapping[PositionKey, PendingCandidateV1], *, self_identity: bool,
+) -> frozenset[PositionKey]:
+    """The re-entered members whose identity wait is over at this selection.
+
+    Under the ``user-role-v1`` rule (``self_identity``) such a member expires
+    (`prepare_member`), so the round is loaded without it (`load_members`'
+    ``expiring``): resolution never sees an expired member, and a sibling it
+    was issued would name a position the round does not resolve.
+
+    Args:
+        pending (Mapping[PositionKey, PendingCandidateV1]): The selected rows of the
+            round's re-entered members.
+        self_identity (bool): The owner's policy has the ``user-role-v1`` rule.
+
+    Returns:
+        frozenset[PositionKey]: Their positions; empty without the rule.
+    """
+    if not self_identity:
+        return frozenset()
+    return frozenset(key for key, row in pending.items() if row.identity_expires)
+
+
 def load_members(
     proposal_refs: Iterable[str], view: AddReadView, *, reader: LogicalReader, round: Round,
+    expiring: Set[PositionKey] = frozenset(),
 ) -> tuple[LoadedMemberV1, ...]:
     """Rebuild one round's members from their stored proposals.
 
@@ -419,13 +445,16 @@ def load_members(
         view (AddReadView): The round's pin.
         reader (LogicalReader): The artifact reader.
         round (Round): The review round.
+        expiring (Set[PositionKey]): Re-entered members that expire at this selection
+            however their groups read (`identity_expiring`).
 
     Returns:
         tuple[LoadedMemberV1, ...]: The members in canonical order ``(σ,
             position_key)``, each with the round's declarations and every
             earlier member as a sibling. A member without a usable group at
-            the pin, which expires or is refused (`prepare_member`), takes no
-            part: it is no one's sibling, declares nothing and has no siblings.
+            the pin, which expires or is refused (`prepare_member`), or one in
+            ``expiring``, takes no part: it is no one's sibling, declares
+            nothing and has no siblings.
     """
     read: dict[PositionKey, tuple[str, ProposalV2]] = {}
     for reference in proposal_refs:
@@ -441,7 +470,8 @@ def load_members(
         member, statement = member_from_proposal(
             proposal, view, reader=reader, round=round, spellings=dict(units.get(key[:2], ())))
         loaded[key] = (reference, proposal, member, statement)
-    taking = {key for key, item in loaded.items() if usable(item[2], view)}
+    taking = {key for key, item in loaded.items()
+              if key not in expiring and usable(item[2], view)}
     declarations = member_declarations((item[2].position_key, item[2].sigma, item[1].anchors)
                                        for key, item in loaded.items() if key in taking)
     ordered = sorted((

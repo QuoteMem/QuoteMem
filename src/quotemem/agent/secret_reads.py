@@ -13,20 +13,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Set
+from collections.abc import Callable
 from typing import Any, Final, cast
 
-from quotemem.agent.secrets import (
-    REDACTION,
-    SecretMatcher,
-    is_short,
-    kind_class,
-    match_tokens,
-    merge,
-    secret_spans,
-    span_values,
-    value_if,
-)
+from quotemem.agent.secrets import REDACTION, SecretMatcher, span_values
 
 _ID_SUFFIXES: Final = ("_id", "_ids", "_digest", "_hash", "_ref", "_key", "_binding",
                        "_handle", "_handles", "_intent", "cursor", "_at", "_ms")
@@ -119,60 +109,6 @@ def described(matcher: SecretMatcher) -> Callable[[str], str]:
 def hidden(matcher: SecretMatcher) -> Callable[[str], str]:
     """A mask that writes ``[redacted credential]`` over each value."""
     return lambda text: matcher.mask(text, REDACTION)
-
-
-type Values = Mapping[str, Set[str]]
-"""Normalized kept values, each with the kinds of label it had (`kind_class`)."""
-
-
-def value_finder(values: Values) -> Callable[[str], list[tuple[int, int]]]:
-    """The spans of a text that hold one of ``values`` (`match_tokens`): any token of a
-    value that is not short (`is_short`), and a short value only as the value of a label of
-    its kind (a four-digit code never takes an unrelated number or another kind of code)."""
-    def find(text: str) -> list[tuple[int, int]]:
-        if not values or not text:
-            return []
-        found: list[tuple[str, int, int]] = []
-        for start, end in match_tokens(text):
-            value = value_if(text[start:end], values.__contains__)
-            if value is not None and not is_short(value):
-                found.append(("value", start, end))
-        for kind, start, end in secret_spans(text):
-            piece = text[start:end]
-            for low, high in match_tokens(piece):
-                value = value_if(piece[low:high], values.__contains__)
-                if value is not None and kind_class(kind) in values.get(value, ()):
-                    found.append(("value", start + low, start + high))
-        return [(start, end) for _, start, end in merge(found)]
-
-    return find
-
-
-def without_values(text: str, find: Callable[[str], list[tuple[int, int]]],
-                   matcher: SecretMatcher) -> str:
-    """``text`` with every place ``find`` finds (`value_finder`) and every kept value
-    ``matcher`` finds written as ``[redacted credential]``."""
-    spans = merge([*(("value", start, end) for start, end in find(text)),
-                   *matcher.spans(text)])
-    if not spans:
-        return text
-    pieces: list[str] = []
-    cursor = 0
-    for _, start, end in spans:
-        pieces.extend((text[cursor:start], REDACTION))
-        cursor = end
-    pieces.append(text[cursor:])
-    return "".join(pieces)
-
-
-def found_values(texts: list[str], matcher: SecretMatcher) -> dict[str, set[str]]:
-    """The normalized kept values in ``texts``, each with the kinds of label it had; a
-    value found by its registered digest alone counts as a ``secret``."""
-    values: dict[str, set[str]] = {}
-    for text in texts:
-        for kind, value in matcher.values(text):
-            values.setdefault(value, set()).add(kind_class(kind))
-    return values
 
 
 def header(scope: dict[str, Any] | Any, name: bytes) -> bytes | None:

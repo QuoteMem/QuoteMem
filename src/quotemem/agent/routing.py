@@ -1,10 +1,9 @@
 """Route the core's provider calls to generic OpenAI-compatible endpoints.
 
 An agent workspace names two fixed endpoints (``CANONICAL_CHAT_BASE_URL`` and
-``CANONICAL_EMBEDDING_BASE_URL``) and the core's frozen model names. The routing
-clients here are ordinary ``httpx`` clients handed to the bench composition; each
-request to a canonical endpoint is rewritten for the configured endpoint before it
-leaves the process:
+``CANONICAL_EMBEDDING_BASE_URL``). The routing clients here are ordinary ``httpx``
+clients handed to the bench composition; each request to a canonical endpoint is
+rewritten for the configured endpoint before it leaves the process:
 
 - the URL and bearer key become the configured ones, and the core's
   ``x-aml-deadline-ms`` gateway header is dropped;
@@ -13,16 +12,16 @@ leaves the process:
   schema is then stated in a system message, and the core still validates every
   reply against it), and reasoning parameters are sent only as configured. The
   default, ``off``, asks for no extended thinking on every call: a model that thinks
-  by default (deepseek-v4.1-flash on the Volcano gateway) otherwise reasons at its own
+  by default (deepseek-v4.1-flash on the Volcano gateway, Qwen3.7 on DashScope) reasons at its own
   effort, 6,000 to 28,000 reasoning tokens a call, and a memory judge reply then runs
   out of its output bound (reasoning counts toward ``max_tokens``) and loses its
   member (seen in an end-to-end test); the same calls answer in seconds without it. A
   provider that answers 400 naming ``thinking`` gets the call again without it, and
   every later call goes without it (``thinking_refused``);
 - chat under ``high``: every call asks for thinking (``thinking: {"type": "enabled"}``)
-  and requests ``reasoning_effort: "high"``. DashScope's compatible mode accepts both for
-  DeepSeek v4.1 flash and validates the effort's value, but no effect of the effort was
-  measurable there (``none``, ``low`` and ``high`` reasoned alike); the
+  and requests ``reasoning_effort: "high"``. DashScope's compatible mode accepts both
+  and validates the effort's value, but no effect of the effort was measurable there
+  (``none``, ``low`` and ``high`` reasoned alike); the
   thinking itself comes from ``thinking: enabled`` and the model's default. Reasoning
   counts toward ``max_tokens``, so the call's output bound gets the endpoint's
   ``reasoning_room`` on top of the core's own (``REASONING_ANSWER_TOKENS`` stands in
@@ -41,9 +40,11 @@ leaves the process:
 - embeddings: ``dimensions`` is omitted when configured.
 
 A successful reply is checked against the configured model (the configured name, or
-it with a date suffix, or a configured pattern) and then reported under the core's
-model identity, so the core's identity checks hold. A reply from any other model
-keeps its reported name, which the core refuses. Embedding vectors shorter than the
+it with a date suffix, or a configured pattern; ``quotemem.core.model_identity``). A
+chat reply keeps the name it reported, which the core admits under the same configuration
+and stores as the reply's model; an embedding reply is reported under the store's bound
+model. A reply from any other model keeps its reported name, which the core refuses.
+Embedding vectors shorter than the
 store's dimension are zero-padded, which keeps every cosine similarity exactly;
 missing ``index`` fields are filled by position. A reply without usage (embeddings or
 chat) gets an estimate of four characters per token, and the reply is counted in
@@ -88,7 +89,6 @@ import asyncio
 import inspect
 import json
 import math
-import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -111,7 +111,7 @@ from quotemem.agent.settings import (
     EmbeddingEndpoint,
 )
 from quotemem.core.identity import canonical_json
-from quotemem.core.model_identity import current_inference_model
+from quotemem.core.model_identity import ChatModelProfile
 
 if TYPE_CHECKING:
     from quotemem.agent.spend import CheckSpend, SpendGuard
@@ -123,7 +123,6 @@ SCHEMA_INSTRUCTION = (
     "JSON Schema:\n"
 )
 """The system message that carries the output schema in ``json_object`` mode."""
-_DATE_SUFFIX = re.compile(r"-(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4,8})")
 _DROPPED_REQUEST_HEADERS = frozenset({
     "authorization", "x-aml-deadline-ms", "content-length", "host", "x-api-key",
 })
@@ -142,31 +141,6 @@ REASONING_ANSWER_TOKENS: Final = 8_192
 An unbounded reasoning reply would wait as long as the model thinks; with this room plus
 the endpoint's reasoning room the reasoning attempt is bounded, and a reply that needs more
 goes again without thinking and without a bound, as under ``off``."""
-
-
-def admits_model(configured: str, pattern: re.Pattern[str] | None, reported: object) -> bool:
-    """Whether a reply's ``model`` is the configured model.
-
-    Args:
-        configured: The configured wire model name.
-        pattern: A configured full-match pattern, which replaces the default rule.
-        reported: The reply's ``model`` value.
-
-    Returns:
-        With a pattern, whether it fully matches. Otherwise whether the reply names
-        the configured model exactly, or followed by one date-like suffix
-        (``-2024-07-18``, ``-0613``, ``-261017``), as OpenAI-compatible services
-        report dated snapshots.
-    """
-    if not isinstance(reported, str) or not reported:
-        return False
-    if pattern is not None:
-        return pattern.fullmatch(reported) is not None
-    if reported == configured:
-        return True
-    return reported.startswith(configured) and (
-        _DATE_SUFFIX.fullmatch(reported[len(configured):]) is not None
-    )
 
 
 @dataclass
@@ -193,6 +167,10 @@ class RoleHealth:
     reasoning_timeouts: int = 0
     reasoning_skips: int = 0
     cancelled: int = 0
+    resolved_model: str | None = None
+    """The model the latest admitted reply named."""
+    judge_resolved_model: str | None = None
+    """The model the latest admitted reply from the judge's own endpoint named."""
 
 
 SECRET_COUNTERS: Final = ("scrubbed_secrets", "secret_binding_refused")
@@ -217,13 +195,20 @@ class ProviderHealth:
         "embedding": dict.fromkeys(SECRET_COUNTERS, 0)})
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def record(self, role: Role, *, failure: str | None = None, **counts: int) -> None:
-        """Record one finished call; ``counts`` add to the role's named counters."""
+    def record(self, role: Role, *, failure: str | None = None, resolved: str | None = None,
+               judge_resolved: str | None = None, **counts: int) -> None:
+        """Record one finished call; ``counts`` add to the role's named counters, and
+        ``resolved`` (``judge_resolved`` for the judge's own endpoint) names the model an
+        admitted reply reported."""
         with self._lock:
             health = self._roles[role]
             health.calls += 1
             for name, value in counts.items():
                 setattr(health, name, getattr(health, name) + value)
+            if resolved is not None:
+                health.resolved_model = resolved
+            if judge_resolved is not None:
+                health.judge_resolved_model = judge_resolved
             if failure is None:
                 health.consecutive_failures = 0
                 health.last_success_ms = self.clock_ms()
@@ -297,8 +282,29 @@ class ProviderRoutes:
     scrub: bool = False
     secrets: Callable[[], SecretMatcher] | None = None
     strict_thinking: bool = False
+    judge: ChatEndpoint | None = None
+    """The memory judge's own endpoint; None sends judge attempts to ``chat``."""
     _thinking_refused: threading.Event = field(default_factory=threading.Event, repr=False)
     """Set once the chat provider refused ``thinking`` (``off``); later calls omit it."""
+
+    def use_endpoints(self, chat: ChatEndpoint, embedding: EmbeddingEndpoint,
+                      judge: ChatEndpoint | None = None) -> None:
+        """Send later calls to these endpoints (the console's provider settings).
+
+        A reply to a call routed before the change is checked against the new chat model
+        and may count as a ``model_mismatch``. The embedding model and the store's
+        dimension never change here (``agent/provider_settings.py``).
+        """
+        object.__setattr__(self, "chat", chat)
+        object.__setattr__(self, "embedding", embedding)
+        object.__setattr__(self, "judge", judge)
+
+    def chat_endpoint(self, request: httpx.Request) -> ChatEndpoint:
+        """The endpoint of one chat call: the judge's for a memory judge attempt (its
+        ``aml_judge_attempt`` extension) when the judge has its own, else chat's."""
+        if self.judge is not None and request.extensions.get("aml_judge_attempt") is not None:
+            return self.judge
+        return self.chat
 
     def thinking_refused(self) -> bool:
         """Whether the chat provider refused the ``thinking`` parameter."""
@@ -356,15 +362,16 @@ class ProviderRoutes:
                 thinking = False
                 self.health.add(role, reasoning_skips=1)
         if role == "chat":
-            endpoint: ChatEndpoint | EmbeddingEndpoint = self.chat
-            base, canonical = self.chat.base_url, CANONICAL_CHAT_BASE_URL
+            chat = self.chat_endpoint(request)
+            endpoint: ChatEndpoint | EmbeddingEndpoint = chat
+            base, canonical = chat.base_url, CANONICAL_CHAT_BASE_URL
             if matcher is not None:
                 hidden = SecretScrubbing(matcher)
                 extraction = _scrub_secret_messages(payload, hidden)
                 secret_count = hidden.replaced
             if scrubbing is not None:
                 _scrub_messages(payload, scrubbing)
-            payload = self._chat_payload(payload, thinking=thinking)
+            payload = self._chat_payload(payload, thinking=thinking, endpoint=chat)
         else:
             endpoint = self.embedding
             base, canonical = self.embedding.base_url, CANONICAL_EMBEDDING_BASE_URL
@@ -414,8 +421,9 @@ class ProviderRoutes:
             "code": "spend_cap_reached", "message": "The daily provider spend cap is reached",
         }}, headers={"retry-after": str(self.spend.retry_after_seconds())}, request=request)
 
-    def _chat_payload(self, payload: dict[str, Any], *, thinking: bool = True) -> dict[str, Any]:
-        payload["model"] = self.chat.model
+    def _chat_payload(self, payload: dict[str, Any], *, thinking: bool = True,
+                      endpoint: ChatEndpoint | None = None) -> dict[str, Any]:
+        payload["model"] = (self.chat if endpoint is None else endpoint).model
         response_format = payload.get("response_format")
         if self.chat.structured_output == "json_object" and isinstance(response_format, dict):
             described = cast(dict[str, Any], response_format)
@@ -545,17 +553,18 @@ class ProviderRoutes:
             return response
         values = cast(dict[str, Any], raw)
         counts: dict[str, int] = {}
-        endpoint: ChatEndpoint | EmbeddingEndpoint = self.chat if role == "chat" else self.embedding
+        endpoint: ChatEndpoint | EmbeddingEndpoint = (
+            self.chat_endpoint(request) if role == "chat" else self.embedding)
         reported = values.get("model")
         if reported is None or reported == "":
             # Some local servers omit it; the request went only to this endpoint.
             reported = endpoint.model
             counts["unreported_model"] = 1
         failure: str | None = None
-        if admits_model(endpoint.model, endpoint.model_pattern, reported):
-            values["model"] = (
-                current_inference_model("openai", logical) if role == "chat" else logical
-            )
+        if ChatModelProfile(endpoint.model, endpoint.model_pattern).admits(reported):
+            # A chat reply keeps the model it reported, which the core admits under the same
+            # configuration and stores; an embedding reply names the store's bound model.
+            values["model"] = reported if role == "chat" else logical
         else:
             values["model"] = reported
             counts["model_mismatch"] = 1
@@ -573,7 +582,11 @@ class ProviderRoutes:
         counts.update(_usage(role, values, request))
         if self.spend is not None:
             self.spend.charge(role, values.get("usage"))
-        self.health.record(role, failure=failure, **counts)
+        # A judge reply on its own endpoint does not stand for the chat model.
+        named = None if failure is not None else cast(str, reported)
+        judged = endpoint is self.judge
+        self.health.record(role, failure=failure, resolved=None if judged else named,
+                           judge_resolved=named if judged else None, **counts)
         headers = [
             (name, value) for name, value in response.headers.multi_items()
             if name.lower() not in _DROPPED_RESPONSE_HEADERS

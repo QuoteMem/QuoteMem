@@ -189,40 +189,21 @@ from quotemem.core.controls import (
     HANDLED_PURPOSE,
     MAX_FORGET_ADD_REQUESTS,
     MAX_FORGET_ADDS,
-    MAX_FORGET_HANDLED,
-    MAX_FORGET_KEPT,
-    MAX_FORGET_KEPT_HITS,
-    MAX_FORGET_KEPT_PLANS,
     MAX_FORGET_MARKS,
     MAX_FORGET_WITHDRAWN,
-    MAX_HANDLED_ASKED,
-    STONE_PURPOSE,
     ForgetAddEntryV1,
     ForgetAddRequestV1,
     ForgetAddV1,
-    ForgetHandledEntryV1,
-    ForgetHandledV1,
-    ForgetKeptEntryV1,
-    ForgetKeptPlanV1,
     ForgetKeptV1,
     ForgetMarksV1,
     ForgetPlanWordsV1,
     ForgetRewordPlanV1,
     ForgetShadowV1,
     ForgetWithdrawnV1,
-    HandledInChat,
-    HandledStatement,
 )
-from quotemem.core.entities import (
-    USER,
-    ExistingChoiceV1,
-    MemorySnapshotV2,
-    QuoteSpanV1,
-    UnresolvedChoiceV1,
-)
+from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import CHAT_FORGET_COMPLETE, extraction_pipeline
-from quotemem.core.forget import ForgetReceiptV3
 from quotemem.core.forget_detail import (
     DetailRequest,
     attribute,
@@ -243,18 +224,11 @@ from quotemem.core.forget_left import (
     FACT_NAME_PURPOSE,
     FACT_VERB_PURPOSE,
     bare_fact,
-    date_or_amount,
     fact_names,
     fact_verbs,
-    part_shown,
     reads_kept,
     request_values,
-    restates_fact,
-    taken_codes,
-    user_verb,
-    value_candidates,
     value_key,
-    value_shown,
 )
 from quotemem.core.forget_match import (
     LINKED,
@@ -300,7 +274,6 @@ from quotemem.core.forget_pick import (
     pick_targets,
     tells,
 )
-from quotemem.core.forget_receipts import ErasureReceiptResultIndexV1
 from quotemem.core.forget_remainder import readable_text, stored_remainder
 from quotemem.core.forget_reword import (
     MAX_REWORDINGS,
@@ -329,10 +302,8 @@ from quotemem.core.forget_reword import (
 )
 from quotemem.core.forget_state import (
     INTENT_TTL_MS,
-    MAX_FORGET_KEPT_LISTED,
     MAX_INTENT_REQUESTS,
     MAX_RESTATING_SPANS,
-    ForgetIntentV1,
     ForgetRewordV1,
     ForgetSeedV1,
 )
@@ -350,7 +321,6 @@ from quotemem.core.privacy import (
     shown_terms,
     support_words,
 )
-from quotemem.core.proposal import ProposalV2
 from quotemem.core.query import ScopeV1
 from quotemem.core.readmission import admitted_request_ids
 from quotemem.core.recall import SUMMARY_ONLY_ORIGINS
@@ -362,9 +332,7 @@ from quotemem.core.recall_agent import (
     content_terms,
     content_words,
     forget_shadowed,
-    may_request,
     replacement_ranges,
-    request_ranges,
     request_sentences,
     shadow_terms,
     surviving_names,
@@ -376,7 +344,6 @@ from quotemem.core.relearn import told as told_quote
 from quotemem.core.retained_policy import read_released_extraction_config
 from quotemem.core.session_rollup import RESTATED_SHARE
 from quotemem.core.statement import (
-    MAX_KEYWORDS,
     canonical_statement,
     declaration_keys,
     name_norm,
@@ -386,16 +353,7 @@ from quotemem.core.statement import (
     token_seq,
 )
 from quotemem.core.vector_score import UnitVector, cosine, unit_vector
-from quotemem.core.written_names import (
-    COMMON_WORDS,
-    fold,
-    kept_as_written,
-    latin_words,
-    near_either,
-    spelled_apart,
-    written_keys,
-    written_name,
-)
+from quotemem.forget.view import hybrid_plans
 from quotemem.ingestion.forget_requests import (
     asked_part,
     bears_title,
@@ -420,7 +378,18 @@ from quotemem.providers.contracts import (
     Message,
     StructuredInferenceProvider,
 )
-from quotemem.store.entity_ops import TxnRows, requoted_from
+from quotemem.service import forget_hooks
+from quotemem.service.forget_hooks import (
+    HOOKS,
+    PlanInput,
+    RemainRef,
+    VerdictInput,
+    Veto,
+    parsed,
+    verdict,
+)
+from quotemem.service.forget_sequence import WriterStore, apply_plan, arm_in_turn, prepare_facts
+from quotemem.store.entity_ops import TxnRows
 from quotemem.store.erasure_gate import background, gate_for, hold_generation
 from quotemem.store.forget_admission import (
     asks_modifier,
@@ -437,7 +406,6 @@ from quotemem.store.forget_run import (
     ForgetOutcome,
     ForgetOwner,
     ForgottenFact,
-    admitted_worker,
     asks_everything,
     bare_name_stays,
     names_tied,
@@ -445,15 +413,11 @@ from quotemem.store.forget_run import (
     workspace_embedding,
 )
 from quotemem.store.indexed import (
-    MAX_PAGE_SIZE,
     CandidateRows,
-    EntityNameRows,
     EvidenceRows,
-    ForgetTombstoneRows,
     LinkTargetRows,
     MemoryTableRows,
     RevisionRows,
-    ScopedRunRows,
     TombstoneRows,
 )
 from quotemem.store.memory_commit import readability
@@ -496,7 +460,7 @@ after every sentence sharing terms, before the cap of ``CHAT_SCAN_CHUNKS`` picks
 CASCADE_ROUNDS = 3
 """Passes that forget the memories a forget left without readable support
 (`StatementForget._cascade`); one usually leaves none."""
-_FORGET_REASONS = frozenset({"forgotten", "restated_forgotten"})
+_FORGET_REASONS = frozenset({"forgotten", "restated_forgotten", "forgotten_value"})
 """Withheld-span reasons a forget writes: a forget's own spans and a denied restatement's."""
 _VOTE_ERRORS = frozenset({"provider_unavailable", "schema_invalid"})
 """Call failures that leave one vote unanswered; any other error propagates."""
@@ -529,9 +493,6 @@ finished while it was built."""
 PHRASE_CACHE = 64
 """Prepared plans whose rewordings' vectors a complete prepare keeps for the confirmation, in
 this process only."""
-_LEFT: Final = ForgetStatementOutcomeV1(memory_id=None, outcome="left_readable")
-"""The last outcome of a confirmation that left readable something it forgot (`_checked`)."""
-
 
 def _evidence(writer: Writer, evidence_id: str) -> dict[str, Any] | None:
     """An Evidence part as a forget reads it: its sealed bytes put back
@@ -601,8 +562,6 @@ _Link = tuple[frozenset[str], str | None]
 entities it held the fact apart from, and the name the fact was stored under: the name its
 mention wrote, or for a fact held apart from the entity the extraction named the spelling of
 that entity's name its words write; None without one (`StatementForget._held_apart`)."""
-_LATIN_RUN: Final = re.compile(r"[A-Za-zß-ɏ]+")
-"""A run of Latin letters, also inside Han text ("把Jhon忘掉")."""
 _KEPT_APART: Final = " because the store could not tell if the user meant them.]"
 """How a pick request ends the note on a memory an Add held apart (`_pick_statement`)."""
 
@@ -736,7 +695,8 @@ and text), its text, unit vector and space, and what it says as the user's own s
 @dataclass(frozen=True)
 class _Since:
     """When a forget read the scope: the commit it read (``seq``), or, without one, its
-    clock (``at``) and ``erase_epoch``, read as `ForgetOwner.plan_still_exact` reads them."""
+    clock (``at``) and ``erase_epoch``: the read point the fence's
+    ``forget_kernel.fence.unchanged_since`` checks a plan against."""
 
     seq: int | None
     at: int = 0
@@ -792,12 +752,15 @@ class StatementConfirmed:
             the targets' own quotes, which each receipt's ``evidence_spans_withheld`` counts
             with the rest of what that memory's forget withheld.
         affected: The memories the plan kept that it changed all the same.
+        remains: What a verdict hook that stopped the confirmation said remains (with what
+            its apply transactions returned, `forget_hooks.verdict`).
     """
 
     outcomes: tuple[ForgetStatementOutcomeV1, ...]
     forgotten: int | None = None
     withheld: int | None = None
     affected: tuple[ForgetStatementAffectedV1, ...] = ()
+    remains: tuple[RemainRef, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -825,6 +788,8 @@ class ChatForgetOutcome:
     affected: int = 0
     requests: tuple[ChatForgetRequest, ...] = ()
     taken: int = 0
+    veto: Veto | None = None
+    """A verdict hook's veto of what the forget did (``in_chat``): the forget is not complete."""
 
 
 type ChatForgetStatus = Literal["forgotten", "nothing_matched", "pending"]
@@ -911,36 +876,7 @@ def _words(statement: str) -> str:
     return " ".join(token_seq(statement))
 
 
-_SENTENCE_MARKS: Final = frozenset(
-    ".,!?;:'\"()[]{}-"
-    "\u2013\u2014\u2026\u3001\u3002\uff0c\uff01\uff1f\uff1b\uff1a\uff08\uff09"
-    "\u201c\u201d\u2018\u2019\u300a\u300b\u300c\u300d")
-"""Punctuation that only marks a sentence, which a request's key does not read."""
 
-
-def _symbol(char: str) -> bool:
-    """Whether a character is a symbol of a request's key: no letter, digit, combining mark,
-    underscore or space, and no mark that only ends a sentence (`_SENTENCE_MARKS`)."""
-    return not (char.isspace() or char == "_" or char in _SENTENCE_MARKS
-                or unicodedata.category(char)[0] in "LNM")
-
-
-def _symbol_runs(statement: str) -> list[tuple[int, str]]:
-    """Each run of symbols in a statement (`_symbol`) with its place: how many of its tokens
-    (`token_seq`) come before it, so the "+" after "a" and the "+" after "b" are told apart,
-    as are "C++" and "C#"; `_words` leaves them all out."""
-    runs: list[tuple[int, str]] = []
-    index = 0
-    while index < len(statement):
-        if not _symbol(statement[index]):
-            index += 1
-            continue
-        end = index
-        while end < len(statement) and _symbol(statement[end]):
-            end += 1
-        runs.append((len(token_seq(statement[:index])), statement[index:end]))
-        index = end
-    return runs
 
 
 _PLUGIN_TRAILING: Final = re.compile(r"[^\w]+$")
@@ -1021,13 +957,6 @@ _EX_WORD = re.compile(r"\bex\b|\bex-|前男友|前女友|前夫|前妻|前任")
 """An ex of the user's, by the words of a memory ("Jordan is the user's ex-boyfriend.", "The
 user's ex-boyfriend Jordan moved to Seattle.") and of a request ("my ex", "我前男友")."""
 
-
-def _asked_words(statements: Sequence[str]) -> frozenset[str]:
-    """The Latin words a request writes, in any case and also inside Han text, folded, but the
-    common words (``written_names.COMMON_WORDS``): "jhon" of "Forget Jhon from your memory."
-    and of "把Jhon忘掉"."""
-    return frozenset(fold(word) for statement in statements
-                     for word in _LATIN_RUN.findall(statement)) - COMMON_WORDS
 
 
 def _readable_names(heads: Mapping[str, MemorySnapshotV2]) -> dict[str, list[str]]:
@@ -1511,66 +1440,11 @@ def _unheld_pieces(part: Mapping[str, object],
     return [piece for piece in pieces if piece.strip()]
 
 
-def _search_asked(text: str) -> tuple[str, ...]:
-    """What a text, read as one user message, asks to forget, as Search's request finder reads
-    it (``api/bench_search._asked``)."""
-    return tuple(asked_part(statement) for statement in requested(text, complete=True))
 
 
-def _search_reach(sentence: str) -> int | None:
-    """Where the request of a request sentence ends, as Search reads it (``api/bench_search.
-    _reach``)."""
-    return request_reach(sentence, complete=True)
 
 
-def _search_pieces(part: Mapping[str, object]) -> list[str]:
-    """The pieces of an Evidence part's text that Search delivers: its readable pieces
-    (`_unheld_pieces`), less the words of a forget request a user's part makes, which an agent
-    read withholds as Search reads them (``core/recall_agent.request_ranges``, gated by
-    ``may_request``): a forget request no finder reads stays delivered, and read."""
-    text = cast(str, part["text"])
-    if part["role"] == "assistant" or not may_request(text):
-        return _unheld_pieces(part)
-    ranges, _ = request_ranges(text, _search_asked, _search_reach)
-    return _unheld_pieces(part, ranges)
 
-
-_SQUEEZE: Final = re.compile("[\\s\\-·•.]")
-"""What a code may be written apart with, left out of a text before a probe reads it."""
-_FIGURED: Final = re.compile("\\d|[一二两三四五六七八九十百千万]")
-"""What every text showing a date or an amount holds (`forget_left.value_shown`): a digit, or a
-Han numeral."""
-
-
-def _folded(text: str) -> str:
-    """A text in any case, its curly apostrophes straight, as `_probe` reads it."""
-    return text.casefold().replace("’", "'")
-
-
-def _han_pieces(text: str) -> list[str]:
-    """Every piece of two to sixteen characters of a text's Han runs: a Han name a request
-    gives may be any piece of a run of a text the forget took (a firm inside "the user works at
-    the firm" written as one run)."""
-    return [run[start:end] for run in _HAN_RUN.findall(text) for start in range(len(run))
-            for end in range(start + 2, min(len(run), start + 16) + 1)]
-
-
-def _probe(value: str) -> str:
-    """Characters every text showing ``value`` holds in any case (`_folded`), its spaces,
-    hyphens and dots aside (`_SQUEEZE`): a code's last four (each of its forms ends with them),
-    an e-mail address whole, a name's first word, a Han value's first character; none for a
-    date or an amount (`forget_left.date_or_amount`), which another text may write in another
-    form: a text holding a digit or a Han numeral (`_FIGURED`) is read for it."""
-    folded = _folded(value)
-    if "@" in folded:
-        return folded
-    if date_or_amount(value):
-        return ""
-    squeezed = _SQUEEZE.sub("", folded)
-    if any(char.isdigit() for char in squeezed):
-        return squeezed[-4:]
-    han = next((char for char in folded if "㐀" <= char <= "鿿"), None)
-    return han if han is not None else folded.split()[0]
 
 
 def _code_located(values: Sequence[str], texts: Sequence[str]) -> list[str]:
@@ -3065,53 +2939,10 @@ def _fact_values(fact: str, part: str, *, shorter: bool = False) -> list[str]:
     return found
 
 
-_DWELLS: Final = (
-    r"\b(?:(?:live[sd]?|living|reside[sd]?|residing|stay(?:s|ed|ing)?|grew\s+up|born|based|"
-    r"located|move[sd]?|moving)(?:\s+back)?\s+(?:in|at|on|to|into|from|near)"
-    rf"|(?:is|are|was|were|comes?|came)\s+from)\s+(?:the\s+)?{_PLACE_TITLE}{{value}}")
-"""A place given as where someone lives, stays or comes from ("lives in Brackenmoor", "used to
-live in Brackenmoor", "moved to Ostrava", "lives at St. Ives Lane")."""
 
 
-def _dwelling_places(statement: str) -> set[str]:
-    """The places a statement gives as where someone lives, stays or comes from (`_DWELLS`):
-    "Brackenmoor" of "The user lives in Brackenmoor." and of "The user used to live in
-    Brackenmoor.", "Ives Lane" of "The user's sister lives at St. Ives Lane."."""
-    return {value for found in forgotten_values(statement, [statement])
-            if (value := _untitled(found))
-            and re.search(_DWELLS.format(value=re.escape(value)), statement, re.IGNORECASE)}
 
 
-def _located_places(statement: str) -> set[str]:
-    """The places a statement gives after "in", "at" or "from" ("Corebody Gym" of "The user
-    trains in Corebody Gym on Mondays.", "Xuhui" of "... at a club in Xuhui."), each without
-    its title; no day or month."""
-    return {value for found in forgotten_values(statement, [statement])
-            if (value := _untitled(found)) and value.casefold() not in _NOT_VALUES
-            and value.casefold().removesuffix("s") not in _WHEN and re.search(
-                rf"\b(?:in|at|from)\s+(?:the\s+)?{_PLACE_TITLE}{re.escape(value)}", statement,
-                re.IGNORECASE)}
-
-
-def _shares_taken(statement: str, took: Sequence[str]) -> bool:
-    """Whether an older memory's statement and what a plan took (``took``: the statements it
-    forgot and the sentences it withheld) share a name, value, number or code: one of theirs
-    the statement shows (`_named_values`), or one of the statement's own or a place it gives
-    as where someone lives (`_dwelling_places`) that they show (`_value_shown`). "The user's
-    locker code is 4471." beside a withheld "My locker code is 4471." and "The user lives in
-    莲塘." beside a withheld "我在莲塘住。" share one; "The user lives in Haidian District,
-    Beijing." beside a forgotten "The user moved to Xihu District, Hangzhou last month." shares
-    none, and so does "The user's GP is Dr. Moran." beside a forgotten "The user's dentist is
-    Dr. Lee.": a title is no name."""
-    own = _named_values([statement], statement) | _dwelling_places(statement)
-    return any(_named_values([statement], text)
-               or any(_value_shown(value, text) for value in own) for text in took)
-
-
-_ASK_VERB: Final = re.compile(
-    r"\s*(?:please\s+)?(?:forget|delete|erase|remove)(?:\s+about)?\s+"
-    r"|\s*请?(?:忘掉|忘记|删掉|删除)", re.IGNORECASE)
-"""The words a request opens with that ask to forget what follows."""
 def _names_forgotten(text: str, fact: str) -> bool:
     """Whether a text names a name, value or number of a forgotten fact's statement as not,
     or no longer, the case (`_named_values`): in a contrast (`_contrast_parts`) or in a part
@@ -3150,8 +2981,6 @@ def _ended_values(text: str, fact: str, *, loose: bool = False) -> set[str]:
                                        shorter=loose)
     return found
 
-
-_LATIN_LETTER: Final = re.compile(r"[A-Za-z]")
 
 
 def _contrast_spans(quote: QuoteSpanV1, text: str, sources: Sequence[str], *,
@@ -3525,7 +3354,15 @@ def _asked_of(request: MemoryForgetStatementRequestV1) -> _Asked:
     return request.client_session_id, request.request_id, request.plan_binding
 
 
-class StatementForget:
+# The method groups that live in their own modules; they import this module's helpers
+# back, so they are imported here, after those helpers and before the class.
+from quotemem.service.forget_apply import StatementApply  # noqa: E402
+from quotemem.service.forget_confirm import StatementConfirm  # noqa: E402
+from quotemem.service.forget_identity import StatementIdentity  # noqa: E402
+from quotemem.service.forget_kept import StatementKept  # noqa: E402
+
+
+class StatementForget(StatementConfirm, StatementIdentity, StatementKept, StatementApply):
     """Prepare and confirm forget by statement for one workspace.
 
     Args:
@@ -3581,7 +3418,8 @@ class StatementForget:
         if self._search is None or self._provider is None:
             raise QuoteMemError("service_unhealthy", "Forget by statement has no Search or judge")
         if self._complete():
-            asked = requested(request.statement, complete=True)
+            asked = parsed(request.statement, requested(request.statement, complete=True),
+                           store=WriterStore(self._writer, self._clock))
             if _old_car(asked[0] if len(asked) == 1 else request.statement, request.statement):
                 # A plain request for an old car matches nothing: a car is told in several
                 # memories and sentences (its make, its colour, its sale, the one that replaced
@@ -3723,8 +3561,15 @@ class StatementForget:
         # A request sentence sent as it was said ("Forget my old address, I live at 27 Birch
         # Lane now.") is read as the in-chat forget reads it: its words of the
         # fact, without the asking words or a clear replacement after them.
-        asked = requested(request.statement, complete=True)
+        asked = parsed(request.statement, requested(request.statement, complete=True),
+                       store=WriterStore(self._writer, self._clock))
         statement = asked[0] if len(asked) == 1 else request.statement
+        if HOOKS.plan_override and HOOKS.plan_executor:
+            # A planner's plan is kept for the confirmation (`forget_hooks.plan_for`); the
+            # answer listed here stays the old path's.
+            forget_hooks.planned(PlanInput(scope.scope_id, "statement",
+                              f"{request.client_session_id}:{request.request_id}",
+                              self._commit_seq(), (request.statement,)))
         sender = self._pick_sender()
         handled = self._handled_key(scope, request.client_session_id, statement)
         # A prepare that joined an in-chat request ending in a symbol under its plugin reading
@@ -3869,6 +3714,10 @@ class StatementForget:
         bundled = {index for index in picked if index in roles
                    and any(role in _PARTS for role in roles[index])
                    and "unrelated" in roles[index]}
+        # The memories the judge found holding another fact beside the asked one (part and
+        # unrelated), before nominated, past and residual rows join the bundles: the plan's
+        # part-marked memories (`PrepareFacts.part_marked`).
+        judged_parts = {candidates[index].memory_id for index in bundled}
         for row in later[0]:
             targets.setdefault(row.memory_id, row)
         spans, judged = _merged_sentences(first, later, [span for row in targets.values()
@@ -4511,6 +4360,14 @@ class StatementForget:
                 embedding_space=None if phrase is None else phrase.space))
         self._record_handled(scope, handled, statement="prepared", statement_seq=read_seq,
                              asked=(request.client_session_id, request.request_id, binding))
+        if forget_hooks.wants_facts():
+            forget_hooks.prepared(prepare_facts(
+                self._writer, scope, clock=self._clock, route="statement", plan_ref=str(binding),
+                read_seq=read_seq, take=[(target.memory_id, target.expected_revision_id)
+                                         for target in planned],
+                withheld=spans, kept=read_ids,
+                part_marked=[memory_id for memory_id in bundles if memory_id in judged_parts],
+                requests=[request.statement]))
         return MemoryForgetStatementPreparedV1(
             status="confirmation_required", confirmation=confirmation, expires_at=expires_at,
             candidates=rows, decision=decision, spans=sentences,
@@ -5407,6 +5264,9 @@ class StatementForget:
         embedder, or when the call fails, only those are kept (fail closed). The support and
         keywords a plan records are kept."""
         heads = self._heads(scope, list(plans))
+        # The structure_reword switch: a rewording whose left-out names are confirmed mentions
+        # is their span substitution, which the Writer recomputes (forget/view.hybrid_plans).
+        plans, substitutions = hybrid_plans(plans, heads, self._writer)
         fresh = [plan for memory_id, plan in plans.items()
                  if memory_id in heads and heads[memory_id].statement != plan.statement]
         try:
@@ -5430,7 +5290,7 @@ class StatementForget:
                 memory_id=memory_id, base_digest=plan.base_digest, statement=plan.statement,
                 embedding=vector, embedding_space=space, tie=plan.tie,
                 support=tuple(tuple(group) for group in plan.support),
-                keywords=tuple(plan.keywords))
+                keywords=tuple(plan.keywords), substitution=substitutions.get(memory_id))
         return found, calls
 
     @staticmethod
@@ -6139,73 +5999,6 @@ class StatementForget:
                     taken.setdefault(row.memory_id, row)
         return list(taken.values()), frozenset(resolved)
 
-    def _held_due(self, scope: ScopeV1, statements: Sequence[str], resolved: Set[str], *,
-                  recorded: Set[str] | None = None,
-                  ) -> tuple[frozenset[str], list[_Candidate]]:
-        """The entities an ``agent`` Add minted to hold facts apart that a request takes by the
-        link it recorded, with their current memories (``agent`` mode; no word list).
-
-        They are those whose stored name (`_held_apart`) is, folded, a Latin word the request
-        writes in any case (`_asked_words`: "Forget Jhon from your memory.", "forget jhon",
-        "把Jhon忘掉"), whoever else bears that word, and those held apart from one of them or from
-        an entity the whole-person rule resolves the request to (``resolved``, `_whole_of`:
-        "everything about John", "everything about my brother"), transitively. Every current
-        memory anchoring one of them goes, whoever else it anchors. A confirmation passes the
-        ids its prepare recorded (``recorded``): they are kept, joined by what is held apart from
-        them since, never read again from the request. Nothing a memory says is read."""
-        heads = self._current_heads(scope)
-        anchored = {entity for snapshot in heads.values()
-                    for entity in (snapshot.entity_id, *snapshot.about_entity_ids)} - {USER}
-        held = self._held_apart(scope, anchored)
-        if recorded is not None:
-            due = set(recorded)
-        else:
-            words = _asked_words(statements)
-            due = {entity for entity, (_sources, written) in held.items()
-                   if written is not None and fold(written) in words}
-        due |= self._apart_from(held, set(resolved) | due)
-        if not due:
-            return frozenset(), []
-        return frozenset(due), self._rows(scope, sorted(
-            memory_id for memory_id, snapshot in heads.items()
-            if {snapshot.entity_id, *snapshot.about_entity_ids} & due))
-
-    def _held_offered(self, scope: ScopeV1, statements: Sequence[str], due: Set[str],
-                      known: Collection[str]) -> list[_Candidate]:
-        """The memories an ``agent`` Add held apart from someone a request names, which the
-        forget's pick reads beside its own candidates (``agent`` mode).
-
-        A held-apart entity the request does not take by its link (``due``, `_held_due`) is
-        offered when a Latin word the request writes (`_asked_words`) is, or spells a letter or
-        two off (``written_names.near_either``), the name it was stored under or a word of a
-        readable name of an entity it was held apart from ("Forget that John is a chef.",
-        "forget max"). Its current memories not among ``known`` go, at most
-        ``MAX_FORGET_CANDIDATES``, by memory id; the pick decides each as it decides any
-        memory."""
-        words = _asked_words(statements)
-        if not words:
-            return []
-        heads = self._current_heads(scope)
-        anchored = {entity for snapshot in heads.values()
-                    for entity in (snapshot.entity_id, *snapshot.about_entity_ids)} - {USER}
-        held = self._held_apart(scope, anchored)
-        if not held:
-            return []
-        names_of = _readable_names(heads)
-
-        def names(word: str) -> bool:
-            return any(word == asked or near_either(word, asked) for asked in words)
-
-        offered = {entity for entity, (sources, written) in held.items() if entity not in due
-                   and ((written is not None and names(fold(written))) or any(
-                       names(fold(part)) for other in sources
-                       for name in names_of.get(other, ()) for part in latin_words(name)))}
-        known = set(known)
-        return self._rows(scope, sorted(
-            memory_id for memory_id, snapshot in heads.items() if memory_id not in known
-            and {snapshot.entity_id, *snapshot.about_entity_ids} & offered
-        )[:MAX_FORGET_CANDIDATES])
-
     def _pick_statements(self, scope: ScopeV1, rows: Sequence[_Candidate]) -> list[str]:
         """The statements a pick request shows for ``rows`` (`_pick_statement`)."""
         if not rows:
@@ -6318,25 +6111,6 @@ class StatementForget:
         targets.update((row.memory_id, row) for row in added)
         return added
 
-    def _held_left(self, scope: ScopeV1,
-                   before: Mapping[str, MemorySnapshotV2]) -> list[_Candidate]:
-        """The current memories an ``agent`` Add held apart from someone or something a forget
-        took as a whole or took the name of (`_held_with`): ``before`` holds the current
-        memories' heads before the forget, and every memory about that one, or every memory
-        giving them a name, is gone since. A confirmation that leaves one answers
-        ``incomplete``, never ``verified``; the in-chat forget takes them after its cascade."""
-        heads = self._current_heads(scope)
-        people, named = self._people(heads)
-        people_before, named_before = self._people(before)
-        gone = {entity for entity, ids in people_before.items() if ids and not people.get(entity)}
-        gone |= {entity for entity, ids in named_before.items() if ids and not named.get(entity)}
-        if not gone:
-            return []
-        written = self._apart_from(self._held_apart(scope, people), gone)
-        return self._rows(scope, sorted(
-            memory_id for memory_id, snapshot in heads.items()
-            if {snapshot.entity_id, *snapshot.about_entity_ids} & written))
-
     def _held_apart(self, scope: ScopeV1, entities: Collection[str],
                     ) -> dict[str, _Link]:
         """The entities of ``entities`` an ``agent`` Add minted to store a fact apart from stored
@@ -6407,40 +6181,6 @@ class StatementForget:
                     return None
                 if (found := self._minted_link(txn, candidate, key)) is not None:
                     return found
-        return None
-
-    def _minted_link(self, txn: TxnRows, candidate: Mapping[str, Any], key: str,
-                     ) -> _Link | None:
-        """The link a candidate's position recorded at a slot held apart under ``key``, or None
-        when no slot of it was: a mention kept as written, whose ``as_written_key`` is that of
-        the unit, its candidates and the first position of the unit that writes its name, or a
-        stored entity the extraction bound, whose key is that of the unit, that entity and the
-        first position that writes the spelling (a fact review stored apart from it). Every first
-        position up to the candidate's own counts, and so does the position's own key
-        (``written_names.written_keys``)."""
-        owner, unit, position = (candidate["owner_run_id"], candidate["unit_no"],
-                                 candidate["position"])
-        writer = self._writer
-        if writer.get_row("artifact", candidate["proposal_ref"]) is None:
-            return None
-        proposal = writer.read_logical(candidate["proposal_ref"], "proposal_snapshot")
-        if not isinstance(proposal, ProposalV2):
-            return None
-        for slot, choice in enumerate(proposal.anchors):
-            if kept_as_written(choice):
-                mention = cast(UnresolvedChoiceV1, choice)
-                held = tuple(sorted({other for other in mention.candidates
-                                     if isinstance(other, str)}))
-                if key in written_keys(owner, unit, position, slot, held):
-                    return frozenset(held) - {USER}, written_name(mention.mention)
-            elif isinstance(choice, ExistingChoiceV1) and key in written_keys(
-                    owner, unit, position, slot, (choice.entity_id,)):
-                names = [found["name"] for found in txn.pages(EntityNameRows(
-                    scope_kind=txn.scope_kind, scope_id=txn.scope_id,
-                    entity_id=choice.entity_id))]
-                written = sorted(spelled_apart(
-                    [proposal.statement, *self._quote_texts(proposal.quote_spans)], names))
-                return frozenset({choice.entity_id}), written[0] if written else None
         return None
 
     def _ambiguous(self, scope: ScopeV1) -> frozenset[str]:
@@ -7342,39 +7082,6 @@ class StatementForget:
                                   hedge_seconds=AGENT_PICK_HEDGE_SECONDS)
 
     # Both paths of one request ------------------------------------------
-    def _handled_key(self, scope: ScopeV1, session_id: str, statement: str) -> str:
-        """The keyed digest naming one request of one session in ``forget_handled:{s}``: its
-        words without case, punctuation or pointing words (`forget_match.probe`), and without
-        the asking words a plugin's forget by statement may still carry ("请忘掉我的猫的名字",
-        "forget my cat's name"): what the Add's in-chat forget reads of the same turn
-        ("我的猫的名字", "my cat's name", `forget_requests.requested`), so both paths name it
-        alike.
-
-        Order and uniqueness: the key is the scope, the session and the words, with each run
-        of symbols (`_symbol_runs`: a character that is no letter, digit, combining mark,
-        underscore or space and no sentence mark) attached at its place, after the token it
-        follows or before the first one. Two requests told apart only by a symbol or its
-        place are two requests. A request with no symbol keeps, byte for byte, the
-        words-only key the records of 0.3.x have.
-
-        The handled record (``forget_handled:{s}``) is read and written only under a
-        request's own exact key, never under another: a record this version writes for
-        words without a symbol never answers a request with one. A record 0.3.x wrote for a
-        request with a symbol (whose words it read without the symbol) is not found by that
-        request after the upgrade, so it runs once more and forgets nothing new; the same
-        words without the symbol, in the same session, still find that record, as on 0.3.x,
-        and read only what changed after it, so they forget nothing taught before it. The
-        same key names the request's
-        running operation (`ErasureGate.operation`); an in-chat request ending in a symbol
-        is also joined there as the released plugins send it (`chat_forget`)."""
-        asked = requested(statement, complete=True)
-        words = probe(asked[0] if len(asked) == 1 else statement)
-        named: dict[str, object] = {"scope": scope.scope_id, "session": session_id,
-                                    "words": _words(words)}
-        if runs := _symbol_runs(words):
-            named["symbols"] = [[place, run] for place, run in runs]
-        return self._writer.bind_content(HANDLED_PURPOSE, named)
-
     def _asked_key(self, scope: ScopeV1, asked: _Asked) -> str:
         """The keyed digest of one prepared plan of a forget by statement: its session, its
         ``request_id`` and its plan binding. A confirmation finds only the request its own
@@ -7385,111 +7092,11 @@ class StatementForget:
             "scope": scope.scope_id, "session": session_id, "request": request_id,
             "plan": binding})
 
-    def _alias_key(self, scope: ScopeV1, asked: str) -> str:
-        """The ``request`` of the alias entry that leads an earlier plan's digest (``asked``)
-        to its request (`_record_handled`)."""
-        return self._writer.bind_content(HANDLED_PURPOSE, {
-            "scope": scope.scope_id, "plan_of": asked})
-
-    def _handled_entries(self, scope: ScopeV1) -> list[ForgetHandledEntryV1]:
-        stored = self._writer.get_control(f"forget_handled:{scope.scope_id}")
-        return [] if stored is None else list(
-            ForgetHandledV1.model_validate(stored["value"]).entries)
-
-    def _entry(self, scope: ScopeV1, *, key: str | None = None,
-               asked: _Asked | None = None) -> ForgetHandledEntryV1 | None:
-        """The handled record of a request, by its words' key or by any plan prepared for it
-        (``asked``: the latest one's digest is the entry's ``asked``, an earlier one's leads to
-        it through its alias entry)."""
-        entries = self._handled_entries(scope)
-        if asked is not None:
-            wanted = self._asked_key(scope, asked)
-            alias = self._alias_key(scope, wanted)
-            found = next((entry for entry in reversed(entries)
-                          if entry.asked == wanted or entry.request == alias), None)
-            if found is None:
-                return None
-            key = found.request if found.request != alias else found.asked
-        return next((entry for entry in reversed(entries) if entry.request == key), None)
-
-    def _earlier(self, scope: ScopeV1, key: str | None = None, *,
-                 asked: _Asked | None = None) -> ForgetStatementEarlierV1 | None:
-        """What both paths did for a request, as a response reports it (complete only)."""
-        if not self._complete():
-            return None
-        entry = self._entry(scope, key=key, asked=asked)
-        return None if entry is None else ForgetStatementEarlierV1(
-            statement=entry.statement, in_chat=entry.in_chat, forgotten=entry.forgotten,
-            withheld=entry.withheld, at=entry.at)
-
     def earlier(self, scope: ScopeV1,
                 request: MemoryForgetStatementRequestV1) -> ForgetStatementEarlierV1 | None:
         """Both paths' record of the request a confirmation's plan was prepared for
         (``agent`` mode)."""
         return self._earlier(scope, asked=_asked_of(request))
-
-    def _record_handled(
-        self, scope: ScopeV1, key: str, *, statement_seq: int | None = None,
-        chat_seq: int | None = None, statement: HandledStatement | None = None,
-        in_chat: HandledInChat | None = None, asked: _Asked | None = None,
-        forgotten: int = 0,
-        withheld: int = 0,
-    ) -> None:
-        """Record what a path did for one request (complete forgets only): a prepare's or a
-        confirmation's result and the commit it read, an in-chat forget's forgets."""
-        if not self._complete():
-            return
-        writer = self._writer
-        control_key = f"forget_handled:{scope.scope_id}"
-        with writer.write_scope():
-            stored = writer.get_control(control_key)
-            entries = [] if stored is None else list(
-                ForgetHandledV1.model_validate(stored["value"]).entries)
-            found = next((row for row in entries if row.request == key), None)
-            now = self._clock()
-            update: dict[str, object] = {
-                "at": now, "forgotten": (0 if found is None else found.forgotten) + forgotten,
-                "withheld": (0 if found is None else found.withheld) + withheld}
-            if found is not None and found.statement == "forgotten" and statement != "forgotten":
-                # A forgotten request stays forgotten, at its confirmation's time;
-                # a later prepare finding nothing more says nothing new.
-                update["at"], statement = found.at, None
-            if found is not None and found.in_chat == "forgotten":
-                in_chat = None
-            for field_name, value in (("statement", statement), ("in_chat", in_chat),
-                                      ("statement_seq", statement_seq),
-                                      ("chat_seq", chat_seq)):
-                if value is not None:
-                    update[field_name] = value
-            aliases: list[ForgetHandledEntryV1] = []
-            if asked is not None:
-                digest = self._asked_key(scope, asked)
-                update["asked"] = digest
-                if found is not None and found.asked is not None and found.asked != digest:
-                    # Each plan the request was prepared under still finds it: the earlier
-                    # plan's digest becomes an alias entry naming the request in ``asked``,
-                    # a shape the released record already reads (no new field).
-                    aliases.append(ForgetHandledEntryV1.model_validate({
-                        "request": self._alias_key(scope, found.asked), "asked": key,
-                        "at": now}))
-            row = (ForgetHandledEntryV1.model_validate({"request": key, **update})
-                   if found is None else found.model_copy(update=update))
-            replaced = {row.request, *(alias.request for alias in aliases)}
-            kept = [other for other in entries if other.request not in replaced]
-            # At most `MAX_HANDLED_ASKED` plans find one request: its latest and the newest
-            # alias entries leading to it.
-            linked = [*(other for other in kept if other.asked == key and other.request != key),
-                      *aliases]
-            dropped = {other.request for other in linked[:-(MAX_HANDLED_ASKED - 1)]}
-            kept = [other for other in kept if other.request not in dropped]
-            aliases = [alias for alias in aliases if alias.request not in dropped]
-            value = ForgetHandledV1(entries=[*kept, *aliases, row][-MAX_FORGET_HANDLED:])
-            control = writer.materialize_control(
-                control_key, value.model_dump(mode="json"),
-                0 if stored is None else stored["version"] + 1, now)
-            _, plan = writer.plan_rows(
-                [RowWrite("control", control)], None)
-            writer.write_plan(plan)
 
     def _created_by(self, scope: ScopeV1, request_id: str) -> set[str]:
         """The memories the Add ``request_id`` made: created since its Evidence was
@@ -7668,114 +7275,12 @@ class StatementForget:
                 writer.write_plan(plan)
         return merged, taken
 
-    def _write_kept(self, scope: ScopeV1, change: Callable[[ForgetKeptV1], ForgetKeptV1]) -> None:
-        """Rewrite the scope's judged-and-kept record (``forget_kept:{s}``) by ``change``,
-        expired plans dropped; nothing is written when it is unchanged."""
-        writer = self._writer
-        control_key = f"forget_kept:{scope.scope_id}"
-        with writer.write_scope():
-            stored = writer.get_control(control_key)
-            current = ForgetKeptV1() if stored is None else ForgetKeptV1.model_validate(
-                stored["value"])
-            now = self._clock()
-            value = change(current.model_copy(update={
-                "plans": [plan for plan in current.plans if plan.expires_at > now]}))
-            if value == current:
-                return
-            control = writer.materialize_control(
-                control_key, value.model_dump(mode="json"),
-                0 if stored is None else stored["version"] + 1, now)
-            _, plan = writer.plan_rows(
-                [RowWrite("control", control)], None)
-            writer.write_plan(plan)
-
     def _modifier(self, words: Sequence[str]) -> bool:
         """Whether the user's ``words`` ask to forget only a modifier of a thing of theirs
         (``asks_modifier``: "忘掉我的猫是橘猫"), in a workspace that forgets completely: only
         then does the plan keep a survivor about that thing (``ForgetIntentV1.modifier_only``);
         any other forget of "The user has an orange cat." forgets the possession."""
         return self._owner.forgets_completely() and asks_modifier(words)
-
-    def _remember_kept(
-        self, scope: ScopeV1, plan: ContentBindingDigest, expires_at: int, memories: Set[str],
-        judged: Sequence[_Judged], *, listed: Set[str] = frozenset(),
-        past: Set[str] = frozenset(), allowed: Set[str] = frozenset(), nickname: bool = False,
-        residue: Set[str] = frozenset(), modifier: bool = False, name_or_all: bool = False,
-        rewordings: Sequence[ForgetRewordPlanV1] = (),
-        asked: Set[ContentBindingDigest] = frozenset(), name_asked: bool = False,
-        named: Set[ContentBindingDigest] = frozenset(),
-        told: Set[ContentBindingDigest] = frozenset(), read_seq: int | None = None,
-        stones: Set[ContentBindingDigest] = frozenset(), held_due: Set[str] = frozenset(),
-        words: ForgetPlanWordsV1 | None = None,
-    ) -> None:
-        """Keep what a complete prepare judged and did not take until its plan is confirmed
-        (``forget_kept:{s}``'s ``plans``): its confirmation records it (`_record_kept`), takes
-        no memory outside ``listed`` (`_cascade`, ``ForgetOwner.prepare``), beyond the base
-        links only what the judge confirmed (``allowed``), of the bare names only its
-        ``residue`` (with the memories still showing them when its words ask a name or
-        everything about someone, ``name_or_all``), forgets a modifier alone when the prepare
-        did (``modifier``, `_modifier`), lets only a target in ``past`` be past
-        (`_check_unchanged`), rewords the ``rewordings``' memories (keeping the user's
-        ``asked`` values out of the shadow) and checks that no read shows a value its words
-        name (``named``) or the fact they state (``told``, `_left_named`). A forget by memory
-        id also keeps the commit its prepare read before it read the scope (``read_seq``) and
-        the keyed digests of the facts it tombstones (``stones``), by which its confirmation
-        checks what was stored after that read (`memory_swept`); a forget by statement, the
-        user's words sealed with their vector (``words``, `_plan_words`). Every plan is kept,
-        empty or not, so its confirmation knows a record is gone (``confirm_report``).
-
-        Raises:
-            QuoteMemError: ``budget_exceeded`` when the plan names more than
-                ``MAX_FORGET_KEPT_HITS`` memories, which the record would cut.
-        """
-        spans = sorted({(entry.span.evidence_id, entry.span.byte_start, entry.span.byte_end):
-                        entry.span for entry in judged
-                        if entry.role is not None and not entry.target}.items())
-        if max(len(listed), len(past), len(allowed), len(residue),
-               len(held_due)) > MAX_FORGET_KEPT_HITS:
-            # Cut, the record would let the confirmation take less than the plan names.
-            raise QuoteMemError("budget_exceeded", "The forget plan names too many memories")
-        entry = ForgetKeptPlanV1(
-            plan=plan, expires_at=expires_at,
-            memories=sorted(memories)[:MAX_FORGET_KEPT_HITS],
-            spans=[span for _, span in spans][:MAX_FORGET_KEPT_HITS],
-            listed=sorted(listed)[:MAX_FORGET_KEPT_HITS],
-            past=sorted(past)[:MAX_FORGET_KEPT_HITS],
-            allowed=sorted(allowed)[:MAX_FORGET_KEPT_HITS], nickname=nickname,
-            residue=sorted(residue)[:MAX_FORGET_KEPT_HITS], modifier=modifier,
-            name_or_all=name_or_all, rewordings=list(rewordings)[:MAX_REWORDINGS],
-            asked=sorted(asked)[:MAX_KEYWORDS], name_asked=name_asked,
-            named=sorted(named)[:MAX_KEYWORDS], told=sorted(told)[:MAX_KEYWORDS],
-            read_seq=read_seq, stones=sorted(stones)[:MAX_FORGET_KEPT_HITS],
-            held_due=sorted(held_due), words=words)
-        self._write_kept(scope, lambda value: value.model_copy(update={"plans": [
-            *(other for other in value.plans if other.plan != plan), entry,
-        ][-MAX_FORGET_KEPT_PLANS:]}))
-
-    def _planned(self, scope: ScopeV1, plan: ContentBindingDigest) -> _PlanRecord:
-        """What a complete prepare recorded of its plan (`_remember_kept`): the memories it
-        named and the targets it read past; none once the record is gone."""
-        writer = self._writer
-        with writer.write_scope():
-            stored = writer.get_control(f"forget_kept:{scope.scope_id}")
-        rows = [] if stored is None else [
-            row for row in ForgetKeptV1.model_validate(stored["value"]).plans if row.plan == plan]
-        return _PlanRecord(frozenset(memory_id for row in rows for memory_id in row.listed),
-                           frozenset(memory_id for row in rows for memory_id in row.past),
-                           frozenset(memory_id for row in rows for memory_id in row.allowed),
-                           bool(rows), any(row.nickname for row in rows),
-                           frozenset(memory_id for row in rows for memory_id in row.residue),
-                           any(row.modifier for row in rows), any(row.name_or_all for row in rows),
-                           tuple(plan for row in rows for plan in row.rewordings),
-                           frozenset(digest for row in rows for digest in row.asked),
-                           any(row.name_asked for row in rows),
-                           frozenset(digest for row in rows for digest in row.named),
-                           frozenset(digest for row in rows for digest in row.told),
-                           min((row.read_seq for row in rows if row.read_seq is not None),
-                               default=None),
-                           frozenset(digest for row in rows for digest in row.stones),
-                           frozenset(entity for row in rows for entity in row.held_due),
-                           next((row.words for row in rows if row.words is not None), None))
 
     def _witnesses(self, scope: ScopeV1, past: Collection[str] = (), *,
                    later: Collection[str] = ()) -> dict[str, frozenset[str]]:
@@ -7831,163 +7336,6 @@ class StatementForget:
                     and (item["scope_kind"], item["scope_id"]) == (
                         scope.scope_kind, scope.scope_id)
                     and item["lifecycle_state"] != "active"}
-
-    def _record_kept(
-        self, scope: ScopeV1, start: int, *, plan: ContentBindingDigest | None = None,
-        memories: Set[str] = frozenset(), judged: Sequence[_Judged] = (),
-        cover: Sequence[QuoteSpanV1] = (), ours: Set[str] | None = None,
-        held: Mapping[str, Sequence[tuple[int, int]]] | None = None, write: bool = True,
-    ) -> tuple[frozenset[str], frozenset[str]]:
-        """Record what a complete forget that began at ``start`` judged and kept, so the
-        names it stamped do not hide it from the interactive Search; the names it
-        stamped (keys) and the memories recorded kept, which the caller reports from
-        (`_hidden`). A prepare foresees them (`_foreseen_hidden`): given the names its forgets
-        will stamp (``ours``) and the ranges its plan withholds (``held``), it records
-        nothing (``write`` False).
-
-        The forget's names are the shadow names stamped since ``start``. A kept memory is
-        recorded when each of its quotes naming one of them lies in a sentence the forget
-        judged and kept, or is the readable rest of a quote of its targets (``cover``) that
-        the forget's own cut left readable for it and that shows no stamped name but the names
-        of what the memory is about ("My daughter Ruby" of a forgotten "My daughter Ruby goes
-        to Maple Grove Elementary." for "The user's daughter is named Ruby."); a part holding a
-        kept sentence when each of its readable sentences naming one of them is such a
-        sentence. Anything else naming them stays hidden: the forget never read it (an older
-        message naming the forgotten pet). A confirmation reads its prepare's judgments from
-        ``plan`` (`_remember_kept`).
-        """
-        writer = self._writer
-        found: list[ForgetKeptPlanV1] = []
-        if plan is not None:
-            with writer.write_scope():
-                stored_kept = writer.get_control(f"forget_kept:{scope.scope_id}")
-            found = [] if stored_kept is None else [
-                row for row in ForgetKeptV1.model_validate(stored_kept["value"]).plans
-                if row.plan == plan]
-            memories = set(memories) | {memory_id for row in found for memory_id in row.memories}
-            spans = [span for row in found for span in row.spans]
-        else:
-            spans = [entry.span for entry in judged if entry.role is not None
-                     and not entry.target]
-        end = self._clock()
-        if ours is None:
-            with writer.write_scope():
-                stored = writer.get_control(f"forget_shadow:{scope.scope_id}")
-            shadow = None if stored is None else ForgetShadowV1.model_validate(stored["value"])
-            ours = set[str]() if shadow is None else {
-                name for name, at in zip(shadow.names, shadow.name_times, strict=False)
-                if start <= at <= end}
-        planned = held or {}
-        kept_memories: list[str] = []
-        kept_parts: list[str] = []
-        if ours and (memories or spans):
-            keys = {(span.evidence_id, span.byte_start, span.byte_end) for span in spans}
-
-            def naming(text: str) -> bool:
-                return any(writer.bind_content(SHADOW_PURPOSE, term) in ours
-                           for term in sparse_terms(text))
-
-            def within(span: QuoteSpanV1, others: Sequence[QuoteSpanV1]) -> bool:
-                return any(span.evidence_id == other.evidence_id
-                           and other.byte_start <= span.byte_start
-                           and span.byte_end <= other.byte_end for other in others)
-
-            def meets(span: QuoteSpanV1, others: Sequence[QuoteSpanV1]) -> bool:
-                return any(span.evidence_id == other.evidence_id
-                           and other.byte_start < span.byte_end
-                           and span.byte_start < other.byte_end for other in others)
-
-            def outside(span: QuoteSpanV1, others: Sequence[QuoteSpanV1]) -> list[QuoteSpanV1]:
-                pieces = [(span.byte_start, span.byte_end)]
-                for other in others:
-                    if other.evidence_id != span.evidence_id:
-                        continue
-                    pieces = [piece for low, high in pieces for piece in (
-                        (low, min(high, other.byte_start)), (max(low, other.byte_end), high))
-                        if piece[0] < piece[1]]
-                return [QuoteSpanV1(evidence_id=span.evidence_id, byte_start=low,
-                                    byte_end=high) for low, high in pieces]
-
-            def stamped(text: str) -> set[str]:
-                return {bound for term in sparse_terms(text)
-                        if (bound := writer.bind_content(SHADOW_PURPOSE, term)) in ours}
-
-            def inside(span: QuoteSpanV1, text: str, own: Set[str]) -> bool:
-                if within(span, spans):
-                    return True
-                with writer.write_scope():
-                    part = _evidence(writer, span.evidence_id)
-                if part is not None and not any(
-                        span.byte_start < high and low < span.byte_end
-                        for low, high in (*planned.get(span.evidence_id, ()), *(
-                            (cast(int, range_["byte_start"]), cast(int, range_["byte_end"]))
-                            for range_ in cast(list[dict[str, object]],
-                                               part["withheld_spans"])))
-                ) and stamped(text) <= own and (within(span, cover) or (
-                        meets(span, cover) and not any(
-                            naming(rest) for rest in self._quote_texts(outside(span, cover))))):
-                    # The readable rest of a target's quote the forget's cut left for it, which
-                    # shows no stamped name but the memory's own ("My daughter Ruby" for "The
-                    # user's daughter is named Ruby."), with words of its own outside it that
-                    # name none ("我女儿" of "我女儿大名叫林可欣" beside a forgotten "林可欣 is
-                    # also known as 安安." quoting "大名叫林可欣，小名叫安安").
-                    return True
-                # A quote of several sentences ("I no longer work in Xuhui; I work in Pudong
-                # now"): each of its readable sentences naming a forgotten name was judged
-                # and kept.
-                pieces = [] if part is None else [
-                    (sentence, text) for sentence, text in self._readable(part)
-                    if sentence.byte_start < span.byte_end and span.byte_start < sentence.byte_end]
-                return bool(pieces) and all(
-                    (sentence.evidence_id, sentence.byte_start, sentence.byte_end) in keys
-                    or not naming(text) for sentence, text in pieces)
-
-            with writer.write_scope():
-                parts = {evidence_id: row for evidence_id in sorted(
-                    {span.evidence_id for span in spans})
-                    if (row := _evidence(writer, evidence_id)) is not None
-                    and (row["scope_kind"], row["scope_id"]) == (
-                        scope.scope_kind, scope.scope_id) and row["state"] == "active"}
-            kept_parts = [evidence_id for evidence_id, row in parts.items() if all(
-                (span.evidence_id, span.byte_start, span.byte_end) in keys or not naming(text)
-                for span, text in self._readable(row))]
-            current = self._memories(scope)
-            rows = [row for row in current if row.memory_id in memories]
-            # Each entity's names, as the scope's naming memories give them: a kept memory's
-            # own names are those of the entities it is about.
-            entity_names: dict[str, set[str]] = {}
-            for snapshot in self._heads(scope, [row.memory_id for row in current]).values():
-                for entry in snapshot.naming:
-                    entity_names.setdefault(entry.entity_id, set()).add(entry.name)
-            heads = self._heads(scope, [row.memory_id for row in rows])
-            for row in rows:
-                snapshot = heads.get(row.memory_id)
-                names_ = set[str]() if snapshot is None else {
-                    *(entry.name for entry in snapshot.naming),
-                    *((tie[1],) if (tie := _head_tie(snapshot)) else ()),
-                    *(name for entity in {snapshot.entity_id, *snapshot.about_entity_ids}
-                      - {USER} for name in entity_names.get(entity, ()))}
-                own = {writer.bind_content(SHADOW_PURPOSE, term) for name in names_
-                       for term in sparse_terms(name)}
-                # A prepare reads a quote as its plan leaves it: the readable parts used
-                # to requote it.
-                quotes = [piece for span in row.quotes for piece in outside(span, [
-                    QuoteSpanV1(evidence_id=span.evidence_id, byte_start=low, byte_end=high)
-                    for low, high in planned.get(span.evidence_id, ())])]
-                if all(inside(span, text, own) or not naming(text) for span, text in zip(
-                        quotes, self._quote_texts(quotes), strict=True)):
-                    kept_memories.append(row.memory_id)
-        entry = ForgetKeptEntryV1(
-            start=start, end=end, memories=sorted(kept_memories)[:MAX_FORGET_KEPT_HITS],
-            parts=sorted(kept_parts)[:MAX_FORGET_KEPT_HITS]) if (
-            kept_memories or kept_parts) else None
-        if not write or entry is None and not found:
-            return frozenset(ours), frozenset(kept_memories)
-        self._write_kept(scope, lambda value: value.model_copy(update={
-            "plans": [other for other in value.plans if other.plan != plan],
-            "entries": [*value.entries, *([] if entry is None else [entry])][
-                -MAX_FORGET_KEPT:]}))
-        return frozenset(ours), frozenset(kept_memories)
 
     def _kept_windows(self, scope: ScopeV1, *, before: int | None = None,
                       ) -> dict[tuple[str, str], list[tuple[int, int]]]:
@@ -8242,10 +7590,18 @@ class StatementForget:
                 raise
             return ForgetStatementOutcomeV1(memory_id=None, outcome="changed")
         _note_ran(done, enforces)
-        return ForgetStatementOutcomeV1(
+        outcome = ForgetStatementOutcomeV1(
             memory_id=None, withheld_spans=len(spans), outcome="verified",
             controller_run_id=done.controller_run_id, receipt_ref=ArtifactId(done.receipt_ref),
             receipt=done.receipt)
+        facts, _ = forget_hooks.running()
+        if forget_hooks.verdict_wanted("statement_spans") and not verdict(VerdictInput(
+                "statement_spans", None if facts is None else facts.route, scope.scope_id,
+                None if facts is None else facts.plan_ref, (), facts,
+                store=WriterStore(self._writer, self._clock)), True).clear:
+            # A hook found something of them left: the forget is not complete.
+            return outcome.model_copy(update={"outcome": "left_readable"})
+        return outcome
 
     def forget_sentences(
         self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str, statement: str,
@@ -8489,6 +7845,16 @@ class StatementForget:
                 ``provider_unavailable`` when a pick decision got fewer than two answered
                 votes; the forget's own errors.
         """
+        if HOOKS.plan_override and HOOKS.plan_executor and (plan := forget_hooks.planned(PlanInput(
+                scope.scope_id, "in_chat", f"{session_id}:{request_id}", self._commit_seq(),
+                tuple(statements)))) is not None:
+            applied = apply_plan(self, scope, authorize, session_id, plan)
+            return ChatForgetOutcome(
+                forgotten=sum(row.outcome == "verified" and row.memory_id is not None
+                              for row in applied),
+                changed=sum(row.outcome == "changed" for row in applied), marked=0,
+                withdrawn=0, calls=0,
+                withheld=sum(row.withheld_spans or 0 for row in applied))
         if self._search is None or self._provider is None:
             raise QuoteMemError("service_unhealthy", "Forget by statement has no Search or judge")
         complete = self._complete()
@@ -8853,6 +8219,10 @@ class StatementForget:
         if complete and phrases:
             seeds, bundle_calls = self._chat_seeds(statements, phrases, asked, sender)
             calls += bundle_calls
+        # The memories the judge found holding another fact beside a request's (part and
+        # unrelated), before named rows join the seeds: the part-marked memories
+        # (`PrepareFacts.part_marked`).
+        judged_parts = set(seeds)
         if covered:
             # A memory the forget of a handled request requoted or reworded since that forget
             # read the scope is what it decided to keep: the same
@@ -9024,6 +8394,13 @@ class StatementForget:
         # The requests whose forgets ran: the cascade and the check of what was stored
         # meanwhile follow them.
         did: set[int] = set()
+        plan_ref = f"chat:{session_id}:{request_id}"
+        if forget_hooks.wants_facts() and (targets or carry):
+            forget_hooks.prepared(prepare_facts(
+                self._writer, scope, clock=self._clock, route="in_chat", plan_ref=plan_ref,
+                read_seq=self._commit_seq(),
+                take=[(row.memory_id, row.revision_id) for row in targets.values()],
+                withheld=carry, kept=kept, part_marked=judged_parts, requests=said))
         with ExitStack() as holds:
             # A check of what was stored while another forget ran is that forget's, in its
             # turn (`_swept`).
@@ -9036,6 +8413,8 @@ class StatementForget:
                 # The Add waits for the turn while its budget lasts (`waiting_until`), its
                 # picks and what it withholds kept, so nothing runs twice.
                 holds.enter_context(self._owner.erasure_turn(scope, patient=True))
+                holds.enter_context(arm_in_turn(self._writer, scope, route="in_chat",
+                                                plan_ref=plan_ref, clock=self._clock))
             sentences_held: list[QuoteSpanV1] = []
             for row in targets.values():
                 target = ForgetStatementTargetV1(
@@ -9504,114 +8883,6 @@ class StatementForget:
                     _mostly_own(readable) not in scripts or names_value(readable, values)):
                 return True
         return False
-
-    def memory_plan(self, scope: ScopeV1, memory_id: str) -> MemoryPlan:
-        """What a complete forget of one memory by its id takes and withholds.
-
-        Its forget takes its base links and the linked replacers naming the forgotten
-        value by the rule; an unlinked memory a word rule nominates (``ForgetOwner.nominations``)
-        only once the forget judge confirms it states or presupposes the memory's statement
-        (``_confirmed``), asked once, after the sentences it withholds are known
-        (``memory_sentences``).
-
-        Raises:
-            QuoteMemError: ``provider_unavailable`` when the judge cannot answer, or leaves one
-                contested, about a nomination or a sentence that could still tell the value;
-                nothing is forgotten, and a later prepare asks again.
-        """
-        words = [row.statement for row in self._rows(scope, [memory_id])]
-        sentences = self.memory_sentences(
-            scope, [memory_id], self._owner.chains(scope, [memory_id], allowed=frozenset()))
-        found = self._confirmed(scope, words, self._owner.nominations(
-            scope, [memory_id], restating=sentences.spans), self._pick_sender())
-        if found is None:
-            raise QuoteMemError("provider_unavailable",
-                                "The forget judge could not settle what the forget takes")
-        chain = self._owner.chains(scope, [memory_id], restating=sentences.spans,
-                                   allowed=found[0])
-        return MemoryPlan(tuple(chain), sentences, frozenset(found[0]))
-
-    def read_point(self) -> int:
-        """The commit a prepare reads the scope after (`remember_memory_plan`)."""
-        return self._commit_seq()
-
-    def remember_memory_plan(self, scope: ScopeV1, intent_key: str, expires_at: int,
-                             sentences: MemorySentences, taken: Set[str], *,
-                             read_seq: int | None = None) -> None:
-        """Keep what a complete forget by memory id judged and kept (`memory_sentences`) until
-        its intent is confirmed, as a forget by statement keeps its plan's: the
-        confirmation records it (`record_memory_plan`), so the forget's names do not hide
-        from the interactive Search and the memory list a memory it read and left ("My coach
-        left the Xuhui club." beside a forgotten badminton club in Xuhui). With it, the
-        commit its prepare read before reading the scope (``read_seq``) and the keyed digests
-        of the statements of every version of the memories it takes (``taken``), which its
-        tombstones state (`memory_swept`)."""
-        writer = self._writer
-        with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            stones = {writer.bind_content(STONE_PURPOSE, row["snapshot"]["statement"])
-                      for memory_id in sorted(taken)
-                      for row in txn.pages(RevisionRows(memory_id=memory_id))}
-        self._remember_kept(scope, self._memory_plan(intent_key), expires_at,
-                            {row.memory_id for row in self._memories(scope)} - set(taken),
-                            sentences.judged, read_seq=read_seq, stones=stones)
-
-    def memory_swept(
-        self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, user_id: str,
-        session_id: str, intent_key: str, outcome: ForgetOutcome,
-    ) -> None:
-        """Check, after a complete forget by memory id, what was stored after its prepare read
-        the scope against the tombstones it enforces, as an Add's own check judges what it
-        stored (`_swept`), and forget what restates one; the forget's receipt is returned
-        only after this. Its read point is the commit its prepare kept
-        (`remember_memory_plan`), else the time and ``erase_epoch`` its intent was issued at;
-        its tombstones are those its run named and those stating a statement its plan kept
-        the digest of, each from the forget's admission. A repeated confirmation checks
-        again: the finished forget names no tombstone then, so it also takes those the
-        forget's run created (`_earlier_stones`), which a plan kept without digests (an
-        entry evicted or cut short) still finds.
-
-        Raises:
-            QuoteMemError: ``provider_unavailable`` when the judge cannot answer; the forget's
-                own errors.
-        """
-        writer = self._writer
-        record = self._planned(scope, self._memory_plan(intent_key))
-        with writer.write_scope():
-            run = writer.get_row("run", outcome.controller_run_id)
-            stored = writer.get_control(intent_key)
-            at = 0 if run is None else cast(int, run["created_at"])
-            times = dict.fromkeys(outcome.tombstone_ids, at)
-            if record.stones:
-                txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-                for row in opened_tombstones(writer, txn.pages(TombstoneRows(
-                        scope_kind=scope.scope_kind, scope_id=scope.scope_id,
-                        after_tombstone_seq=0))):
-                    if row["statement"] and writer.bind_content(
-                            STONE_PURPOSE, row["statement"]) in record.stones:
-                        times[row["object_id"]] = at
-        intent = None if stored is None else ForgetIntentV1.model_validate(stored["value"])
-        if not outcome.tombstone_ids and intent is not None and intent.memory_id is not None:
-            for stone_id, created in self._earlier_stones(
-                    scope, [intent.memory_id], epoch=intent.erase_epoch)[0].items():
-                times.setdefault(stone_id, created)
-        if record.read_seq is not None:
-            since = _Since(record.read_seq)
-        elif intent is not None:
-            since = _Since(None, intent.issued_at, intent.erase_epoch)
-        else:
-            return
-        self._swept(scope, authorize, user_id=user_id, session_id=session_id, since=since,
-                    stones=self._stones(scope, times))
-
-    def record_memory_plan(self, scope: ScopeV1, intent_key: str, started: int) -> None:
-        """Record, after a complete forget by memory id that began at ``started``, what its
-        prepare judged and kept (`remember_memory_plan`)."""
-        self._record_kept(scope, started, plan=self._memory_plan(intent_key))
-
-    def _memory_plan(self, intent_key: str) -> ContentBindingDigest:
-        """The key a forget by memory id keeps its judgments under: its intent's."""
-        return self._writer.bind_content("forget-memory-plan", intent_key)
 
     def _naming_sentences(self, scope: ScopeV1, words: Sequence[str], *,
                           forgotten: Sequence[str] = ()) -> list[QuoteSpanV1]:
@@ -10138,90 +9409,6 @@ class StatementForget:
         return self._writer.bind_content("forget-statement-request", {
             "scope": scope.scope_id, "request": key})
 
-    def _request_tags(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
-                      ) -> tuple[ContentBindingDigest, ...]:
-        """The keyed digests a statement confirmation's forgets carry: its plan's, the same
-        for every attempt, and, for a complete forget, the request's the plan was prepared for
-        (its handled record, `_entry`), which an in-chat forget of that request carries too
-        (`chat_forget`): the confirmation joins it as the one operation of the request."""
-        plan = self._writer.bind_content("forget-statement-confirmation", {
-            "scope": scope.scope_id, "plan": request.plan_binding})
-        entry = self._entry(scope, asked=_asked_of(request)) if self._complete() else None
-        return (plan,) if entry is None else (plan, self._request_tag(scope, entry.request))
-
-    def _own_intents(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
-                     ) -> list[tuple[str, ForgetIntentV1]]:
-        """The consumed intents of a statement confirmation's own forgets, with their keys:
-        its sentences' (``span_intent``) and, prepared at its ``erase_epoch`` or later, those
-        run for it (`_request_tags`: its attempts' and an in-chat forget's of its request)
-        and those of its targets. A forget another request ran of anything else is not one
-        of them."""
-        writer = self._writer
-        targets = {target.memory_id for target in request.targets}
-        tags = set(self._request_tags(scope, request))
-        prefix = f"intent:{scope.scope_id}:"
-        found: dict[str, ForgetIntentV1] = {}
-        with writer.write_scope():
-            if request.span_intent is not None and (
-                    stored := writer.get_control(request.span_intent)):
-                value = ForgetIntentV1.model_validate(stored["value"])
-                if value.state == "consumed":
-                    found[request.span_intent] = value
-            after = prefix
-            while True:
-                page = writer.indexed_reader().forget_intents(after=after, limit=MAX_PAGE_SIZE)
-                for row in page:
-                    key = cast(str, row["key"])
-                    if not key.startswith(prefix):
-                        break
-                    # Only the intents it selects are validated: the scope's other forgets
-                    # cost a lookup each.
-                    raw = cast(dict[str, Any], row["value"])
-                    if raw.get("state") != "consumed" or not (
-                            raw.get("memory_id") in targets
-                            or not tags.isdisjoint(raw.get("requests", ()))):
-                        continue
-                    value = ForgetIntentV1.model_validate(raw)
-                    if value.erase_epoch >= request.erase_epoch and (
-                            value.memory_id in targets or not tags.isdisjoint(value.requests)):
-                        found[key] = value
-                else:
-                    if len(page) == MAX_PAGE_SIZE:
-                        after = cast(str, page[-1]["key"])
-                        continue
-                break
-        return list(found.items())
-
-    def _earlier_stones(
-        self, scope: ScopeV1, targets: Iterable[str], *, epoch: int,
-        intents: Sequence[tuple[str, ForgetIntentV1]] = (),
-    ) -> tuple[dict[str, int], list[int]]:
-        """The tombstones created by the forgets of ``targets`` (memory ids) admitted at
-        ``epoch`` or later and by the forgets the consumed ``intents`` admitted, each with its
-        forget's admission, and the admissions of those forgets: what an earlier attempt of a
-        confirmation forgot. A tombstone such a forget reused is not named by it."""
-        writer = self._writer
-        times: dict[str, int] = {}
-        admitted_at: dict[str, int] = {}
-        with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            runs = [run for target in dict.fromkeys(targets)
-                    for run in txn.pages(ScopedRunRows(
-                        scope_kind=scope.scope_kind, scope_id=scope.scope_id,
-                        run_kind="forget", target_id=target))
-                    if (admitted := run.get("admitted_erase_epoch")) is not None
-                    and admitted >= epoch]
-            runs += [run for key, value in intents
-                     if (run := admitted_worker(writer, scope, key, value)) is not None]
-            for run in runs:
-                if run["object_id"] in admitted_at:
-                    continue
-                admitted_at[run["object_id"]] = run["created_at"]
-                for row in txn.pages(ForgetTombstoneRows(forget_run_id=run["object_id"])):
-                    times[row["object_id"]] = max(times.get(row["object_id"], 0),
-                                                  run["created_at"])
-        return times, list(admitted_at.values())
-
     def _received_before(self, scope: ScopeV1, request_id: str) -> int | None:
         """The commit before an Add's first message was received (`_relearned`'s bound), or
         None when none was."""
@@ -10237,266 +9424,6 @@ class StatementForget:
         """The spans a forget withholds now."""
         with self._writer.write_scope():
             return [span for span in spans if self._forget_withheld(span)]
-
-    def _reused(self, intents: Sequence[tuple[str, ForgetIntentV1]]) -> bool:
-        """Whether a forget an earlier attempt of a confirmation ran (one of its consumed
-        ``intents``, `_own_intents`) reused a tombstone it did not create: its receipt counts
-        more tombstones than it created, or cannot be read yet."""
-        writer = self._writer
-        with writer.write_scope():
-            for controller in dict.fromkeys(
-                    value.controller_run_id for _, value in intents
-                    if value.controller_run_id is not None):
-                run = writer.get_row("run", controller)
-                if run is None or run["status"] in ("failed", "manual_attention"):
-                    continue
-                if run["status"] != "succeeded" or run["result_ref"] is None:
-                    return True
-                index = ErasureReceiptResultIndexV1.model_validate(writer.read_logical(
-                    run["result_ref"], "result_index").model_dump(mode="json"))
-                kept = ForgetReceiptV3.model_validate(writer.read_logical(
-                    index.erasure_receipt_ref, "receipt").model_dump(mode="json"))
-                retention = kept.internal_retention
-                if retention.tombstones > retention.tombstones_created:
-                    return True
-        return False
-
-    def _left_restating(self, scope: ScopeV1, entries: Sequence[_Entry], named: Set[str],
-                        before: int) -> bool:
-        """Whether an entry still readable restates, in words or by vector (``DENSE_FLOOR``),
-        a tombstone of the scope outside ``named`` older than ``before``: one a repeated
-        confirmation's earlier attempt may have reused, which it cannot name."""
-        writer = self._writer
-        with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            rows = [row for row in txn.pages(TombstoneRows(
-                scope_kind=scope.scope_kind, scope_id=scope.scope_id, after_tombstone_seq=0))
-                if row["object_id"] not in named and row["created_at"] < before]
-            opened = list(opened_tombstones(writer, rows))
-            current = {row.memory_id for row in self._memories(scope)}
-            live = [entry for entry in entries
-                    if (entry[0].memory_id in current if isinstance(entry[0], _Candidate)
-                        else not self._forget_withheld(entry[0][0]))]
-        for row in opened:
-            if not row["statement"]:
-                continue
-            stone = _Stone(row["statement"], tuple(row["embedding"]), row["embedding_space"])
-            terms, vector = content_terms(stone.statement), stone.unit
-            if any(_restates(text, [terms]) or (
-                    vector is not None and unit is not None and space == stone.space
-                    and cosine(vector, unit) >= DENSE_FLOOR)
-                   for _, text, unit, space, _ in live):
-                return True
-        return False
-
-    def _attempt_stones(
-        self, scope: ScopeV1, request: MemoryForgetStatementRequestV1, ran: _Ran,
-    ) -> tuple[dict[str, int], list[int], list[tuple[str, ForgetIntentV1]]]:
-        """The tombstones a statement confirmation enforces, each with the time it is
-        enforced from: those its forgets ``ran`` enforce (`_ran_stones`) and those its own
-        earlier forgets created (`_earlier_stones` of `_own_intents`); the admissions of those
-        earlier forgets, and their intents. The tombstone of the user's words an earlier
-        attempt wrote alone (`_seed_words`) is not one of them: each attempt reads the words
-        again (`_earlier_words`), dated as the first attempt dated them."""
-        own = [(key, value) for key, value in self._own_intents(scope, request)
-               if not value.seed_only]
-        times = self._ran_stones(ran)
-        earlier, admitted_at = self._earlier_stones(
-            scope, [target.memory_id for target in request.targets],
-            epoch=request.erase_epoch, intents=own)
-        for stone_id, at in earlier.items():
-            times.setdefault(stone_id, at)
-        return times, admitted_at, own
-
-    def _confirm_swept(
-        self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetStatementRequestV1,
-        ran: _Ran, outcomes: Sequence[ForgetStatementOutcomeV1],
-        words: Callable[[], ForgetSeedV1 | None],
-    ) -> tuple[list[QuoteSpanV1], bool, tuple[_Stone, tuple[str, ...]] | None]:
-        """Check what was stored after a confirmation's prepare read the scope against the
-        tombstones the confirmation enforces (`_swept`): the sentences it took, whether
-        something may still state what it forgot unchecked (it restates a tombstone a
-        repeated confirmation cannot name, or it is left readable while no words check it for
-        a target only other requests took, `_earlier_words`), and the tombstone of the user's
-        words the confirmation keeps with the Evidence it cites, when only other requests'
-        forgets took a target (`_seed_words`).
-
-        Its read point is the commit its prepare read before it read the scope's memories
-        (``ForgetHandledEntryV1.statement_seq``) while that prepare is the request's latest;
-        otherwise its clock and ``erase_epoch`` (`_Since`). Its tombstones are those its
-        forgets enforce, each from the time its forget was admitted, and those its own
-        earlier forgets created (`_own_intents`): its targets', its sentences' and its
-        cascade's, and those of an in-chat forget of its request, never another request's.
-        A target a forget took before this attempt is checked against the user's words too
-        (`_earlier_words`, ``words`` giving the attempt's `_plan_words`), as its own forget
-        tombstones them or the target. Every attempt takes the same ones. A memory still at
-        the revision its prepare read is not judged again.
-
-        Raises:
-            QuoteMemError: ``provider_unavailable`` when the judge cannot answer; the same
-                confirmation sent again judges the same memories and sentences against the
-                same tombstones.
-        """
-        since_ms = request.expires_at - INTENT_TTL_MS
-        times, admitted_at, own = self._attempt_stones(scope, request, ran)
-        stones = self._stones(scope, times)
-        said, blind, sources = self._earlier_words(scope, request, outcomes, own,
-                                                   {stone.statement for stone in stones}, words)
-        stones += said
-        seeding = (said[0], sources) if said and sources else None
-        # A repeat cannot name a tombstone its earlier attempt reused (its run names only
-        # those it created): only then is what restates an older one left unjudged.
-        repeat = bool(admitted_at) and any(
-            row.outcome == "forgotten_earlier" for row in outcomes) and self._reused(own)
-        if not stones and not repeat and not blind:
-            return [], False, seeding
-        entry = self._entry(scope, asked=_asked_of(request))
-        latest = entry is not None and entry.asked == self._asked_key(scope, _asked_of(request))
-        since = _Since(entry.statement_seq if latest and entry is not None else None,
-                       since_ms, request.erase_epoch)
-        skip = {row.memory_id: row.revision_id for row in request.candidates}
-        if stones:
-            _, spans, entries = self._swept(
-                scope, lambda: grant, user_id=request.user_id,
-                session_id=request.client_session_id, since=since, stones=stones, skip=skip)
-        else:
-            spans, entries = [], self._entries(*self._stored_since(scope, since, skip=skip))
-        # Without the user's words, what was stored meanwhile is not checked for a target only
-        # other requests took: anything of it the check left readable leaves the confirmation
-        # incomplete.
-        unchecked = blind and bool(entries) and bool(
-            self._entries(*self._stored_since(scope, since, skip=skip)) if stones else entries)
-        return spans, unchecked or (repeat and self._left_restating(
-            scope, entries, set(times), min([*times.values(), *admitted_at]))), seeding
-
-    def _earlier_words(
-        self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
-        outcomes: Sequence[ForgetStatementOutcomeV1], own: Sequence[tuple[str, ForgetIntentV1]],
-        known: Set[str], words: Callable[[], ForgetSeedV1 | None],
-    ) -> tuple[list[_Stone], bool, tuple[str, ...]]:
-        """The tombstone of the user's words (``words``, the attempt's `_plan_words`) when a
-        forget took a target of the confirmation before this attempt, whether a target was
-        taken so by other requests alone while the words or their vector are not had, and,
-        when other requests alone took one, the Evidence a tombstone of the words the
-        confirmation keeps cites (`_told_at`, `_seed_words`).
-
-        Another request's forget tombstoned its own words or what its plan read, which may
-        state another fact of the target; an earlier attempt's run names no tombstone it
-        reused. What was stored meanwhile is checked against the user's words as the
-        confirmation's own forget would tombstone them, or the target, dated from the
-        earliest admission of a forget of such a target since the prepare, as that forget's
-        tombstone is, so what the user told again after it stays; words of several facts
-        (`forget_match.clauses`) are read fact by fact for what restates one (``facts``).
-        None when the words are a tombstone it names already (``known``). Without the words
-        or their vector, the embedder failing in any way included, and without the tombstone
-        of the words an earlier attempt kept (`_kept_words`), a target only forgets other
-        requests ran took (none of them run for the confirmation, `_request_tags`) leaves it
-        blind.
-        """
-        earlier = [row.memory_id for row in outcomes
-                   if row.outcome == "forgotten_earlier" and row.memory_id is not None]
-        if not earlier:
-            return [], False, ()
-        writer = self._writer
-        with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            runs = {target: [run for run in txn.pages(
-                ScopedRunRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id,
-                              run_kind="forget", target_id=target))
-                if (epoch := run.get("admitted_erase_epoch")) is not None
-                and epoch >= request.erase_epoch] for target in dict.fromkeys(earlier)}
-        taken = {target for target, found in runs.items() if found}
-        if not taken:
-            return [], False, ()
-        tags = set(self._request_tags(scope, request))
-        mine = {value.memory_id for _, value in own if not tags.isdisjoint(value.requests)}
-        try:
-            seed = words()
-        except QuoteMemError:
-            seed = None
-        # A confirmation sent again after its record went with its first attempt (a plan of no
-        # bundle carries no words) reads them from the tombstone that attempt kept.
-        seed = seed or self._kept_words(scope, request)
-        if seed is None:
-            return [], bool(taken - mine), ()
-        if seed.statement in known:
-            return [], False, ()
-        parts = clauses(seed.statement)
-        return [_Stone(seed.statement, tuple(seed.embedding), seed.embedding_space,
-                       min(cast(int, run["created_at"]) for target in taken
-                           for run in runs[target]), seed.entity_id,
-                       tuple(content_terms(part) for part in parts) if len(parts) > 1
-                       else ())], False, self._told_at(
-            scope, request, [run for target in sorted(taken - mine) for run in runs[target]])
-
-    def _told_at(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
-                 runs: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
-        """The Evidence of the scope that the tombstones the forgets ``runs`` created cite,
-        where the targets they took were told, else that of the plan's sentences: what a
-        tombstone of the user's words the confirmation keeps cites (`_seed_words`). Empty
-        without ``runs``."""
-        if not runs:
-            return ()
-        writer = self._writer
-        with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-
-            def here(evidence_ids: Iterable[str]) -> list[str]:
-                return [evidence_id for evidence_id in dict.fromkeys(evidence_ids)
-                        if (row := _evidence(writer, evidence_id)) is not None
-                        and (row["scope_kind"], row["scope_id"]) == (
-                            scope.scope_kind, scope.scope_id)]
-
-            found = here(cast(str, evidence_id) for run in runs for row in txn.pages(
-                ForgetTombstoneRows(forget_run_id=run["object_id"]))
-                for evidence_id in row["source_evidence_ids"]) or here(
-                span.evidence_id for span in request.spans)
-        return tuple(sorted(found))
-
-    def _kept_words(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
-                    ) -> ForgetSeedV1 | None:
-        """The user's words with their vector as an earlier attempt of the confirmation kept
-        them as its tombstone (`_seed_words`, a forget of the seed alone run for it,
-        `_own_intents`), or None."""
-        seeded = [(key, value) for key, value in self._own_intents(scope, request)
-                  if value.seed_only]
-        if not seeded:
-            return None
-        times, _ = self._earlier_stones(scope, (), epoch=request.erase_epoch, intents=seeded)
-        writer = self._writer
-        with writer.write_scope():
-            rows = [row for stone_id in sorted(times)
-                    if (row := writer.get_row("tombstone", stone_id)) is not None
-                    and row["scope_id"] == scope.scope_id]
-            opened = [row for row in opened_tombstones(writer, rows) if row["statement"]]
-        return next((ForgetSeedV1(
-            statement=row["statement"], embedding=row["embedding"],
-            embedding_space=row["embedding_space"], entity_id=row["entity_id"])
-            for row in opened), None)
-
-    def _seed_words(self, scope: ScopeV1, grant: PrincipalGrant, session_id: str,
-                    stone: _Stone, sources: Sequence[str]) -> None:
-        """Keep the user's words (``stone``, `_earlier_words`) as the confirmation's own
-        tombstone when only other requests' forgets took a target of its plan: their
-        tombstones state what their own plans forgot (another fact of a memory the target
-        bundles), so no tombstone may state this fact, and a later Add telling it again would
-        be checked against nothing. A forget of that seed alone writes it
-        (``ForgetOwner.prepare_seed``), citing ``sources``, and changes nothing readable.
-        Nothing is written when a tombstone of the scope states the words already: one the
-        check wrote when it took what restated them, or one an earlier attempt kept."""
-        if self._owner.tombstone_stated(scope, stone.statement):
-            return
-        try:
-            intent = self._owner.prepare_seed(
-                scope, grant, session_id=session_id, seed=stone.seed(), sources=sources,
-                requests=_REQUESTS.get()).intent_key
-            done = self._owner.forget_spans(scope, grant, session_id=session_id, intent=intent)
-        except QuoteMemError as error:
-            # The Evidence it cites erased meanwhile (a privacy erase), or the scope moved.
-            if error.code not in ("operation_conflict", "scope_denied", "reference_missing"):
-                raise
-            return
-        _note_ran(done, None)
 
     def _plan_words(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
                     record: _PlanRecord | None) -> ForgetSeedV1 | None:
@@ -10540,21 +9467,6 @@ class StatementForget:
                 raise
             phrase = None
         return self._bundle_seed(statement, phrase)
-
-    def _left_verbatim(
-        self, scope: ScopeV1, request: MemoryForgetStatementRequestV1, ran: _Ran,
-    ) -> bool:
-        """Whether a current memory the plan did not read states a fact its confirmation
-        forgot word for word (one of its tombstones' statements, `_words`): what an Add stored
-        while the plan waited. Model-free, for workspaces without the relearn check; its
-        tombstones are those `_confirm_swept` takes (`_attempt_stones`)."""
-        times = self._attempt_stones(scope, request, ran)[0]
-        words = {_words(stone.statement) for stone in self._stones(scope, times)}
-        if not words:
-            return False
-        read = {row.memory_id: row.revision_id for row in request.candidates}
-        return any(_words(row.statement) in words and read.get(row.memory_id) != row.revision_id
-                   for row in self._memories(scope))
 
     def _tolds(self, row: _Candidate) -> list[Told | None]:
         """What each support group of a memory says as the user's own statement
@@ -11252,763 +10164,6 @@ class StatementForget:
         return bind("forget-statement-plan", plan)
 
     # Confirm ---------------------------------------------------------------------------
-    def confirm(
-        self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetStatementRequestV1,
-    ) -> tuple[ForgetStatementOutcomeV1, ...]:
-        """`confirm_report`'s outcomes."""
-        return self.confirm_report(scope, grant, request).outcomes
-
-    def confirm_report(
-        self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetStatementRequestV1,
-    ) -> StatementConfirmed:
-        """Forget every target of the confirmed plan in order; resume on repeat.
-
-        A complete forget (``agent`` mode) reports everything it changed: every
-        memory readable before the confirmation and not after it, a candidate the plan kept in
-        ``affected`` (the prepare listed it beforehand) and any other in ``forgotten``.
-
-        Raises:
-            QuoteMemError: ``operation_conflict`` for a plan this workspace did not prepare or a
-                scope that changed before any target was forgotten; ``intent_expired``
-                when a target is left after the expiry; the forget's own errors
-                (``erasure_in_progress``, ``index_rebuilding``, ``budget_exceeded``…),
-                after which a repeated confirmation resumes.
-        """
-        if self._binding(scope, grant, request.client_session_id, request.request_id,
-                         request.targets, request.candidates, request.erase_epoch,
-                         request.expires_at, spans=request.spans,
-                         span_intent=request.span_intent, bundled=request.bundled,
-                         statement=request.statement) != request.plan_binding:
-            raise QuoteMemError("operation_conflict", "The statement plan was not prepared here")
-        # The plan is the one this workspace prepared: reads hide what its forgets take (each
-        # target still as the plan read it, with the chain its erasure takes) from now until
-        # the confirmation ends, also while it waits for the scope's erasure turn, in which
-        # every check below runs (`quotemem.store.erasure_gate`).
-        # The confirmation is the one operation of its request: an in-chat forget of the
-        # same request already running is joined, outside the erasure turn it waits for. Its
-        # key is the one its prepare recorded.
-        entry = self._entry(scope, asked=_asked_of(request)) if self._complete() else None
-        joined = None if entry is None else entry.request
-        record = self._planned(scope, request.plan_binding) if self._complete() else None
-        pending = [target.memory_id for target in request.targets
-                   if self._state(scope, target)[0] == "pending"]
-        # A complete plan takes, besides its targets, only what its prepare named: the
-        # memories it listed (its cascade takes no other, by names, ties or support), those it
-        # rewords and the bare names it takes as residue. All of them are withheld with the
-        # targets, the reworded ones under their old wording too.
-        named = sorted(record.listed | record.residue | {
-            plan.memory_id for plan in record.rewordings}) if (
-            record is not None and record.held) else []
-        with self._owner.withhold(
-                scope, pending, request.spans,
-                allowed=frozenset() if record is None else record.allowed, also=named), \
-                gate_for(self._writer).operation(
-                    scope.scope_id, [] if joined is None else [joined]), \
-                self._owner.erasure_turn(scope), _ran_here() as ran, \
-                _requesting(self._request_tags(scope, request)):
-            return self._confirm_report(scope, grant, request, ran)
-
-    def _confirm_report(
-        self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetStatementRequestV1,
-        ran: _Ran,
-    ) -> StatementConfirmed:
-        """`confirm_report` in the scope's erasure turn, its plan's binding checked; ``ran``
-        collects the forgets it runs."""
-        states = [self._state(scope, target)[0] for target in request.targets]
-        writer = self._writer
-        with writer.write_scope():
-            carry = [span for span in request.spans if not self._forget_withheld(span)]
-        if ("pending" in states or carry) and self._clock() >= request.expires_at:
-            if request.span_intent is not None:
-                # The prepared forget of the sentences keeps only its binding now.
-                self._owner.expire_intent(request.span_intent)
-            raise QuoteMemError("intent_expired", "The statement plan expired")
-        complete = self._complete()
-        record = self._planned(scope, request.plan_binding) if complete else None
-        if record is not None and not record.held and ("pending" in states or carry):
-            # A complete plan's record (what it named and what the judge confirmed) is gone,
-            # evicted by newer plans: without it the confirmation would take less than the
-            # prepare named, so it refuses and the user prepares again.
-            raise QuoteMemError("intent_expired", "The statement plan is no longer held")
-        if request.targets and all(state == "pending" for state in states):
-            self._check_unchanged(scope, request)
-        started = self._clock()
-        # The shadow's names as earlier forgets left them (`_hidden`).
-        prior = self.shadow_times(scope) if complete else {}
-        cover = self._target_quotes(request.targets) if complete else []
-        # A request for a modifier alone keeps the thing's other facts, as its prepare planned
-        # (`_modifier`).
-        modifier = record is not None and record.held and record.modifier
-        planned = {target.memory_id for target in request.targets}
-        # The statements of what the plan forgets, read before it is (`_leftovers`).
-        told = [row.statement for row in self._rows(scope, sorted(planned))] if complete \
-            else []
-        # The memories the plan rewords instead of taking; the sentences it
-        # withholds of one known only from them are the forgotten memories' quotes too.
-        wordings = self._wordings(scope, request.plan_binding, record) \
-            if record is not None and record.held and ("pending" in states or carry) else ()
-        if wordings:
-            quoted = [span for row in self._rows(scope, [
-                wording.memory_id for wording in wordings]) for span in row.quotes]
-            cover += [span for span in request.spans if any(
-                span.evidence_id == quote.evidence_id and span.byte_start < quote.byte_end
-                and quote.byte_start < span.byte_end for quote in quoted)]
-        # The tie names too: the cascade takes only what the prepare named (``allowed``). A
-        # memory the plan rewords still gives the names it gave (as `_affected` reads them).
-        namers = [*(memory_id for memory_id in planned if memory_id not in request.bundled),
-                  *(wording.memory_id for wording in wordings)]
-        # A request for a nickname forgets the nickname alone, never the name (`_names`): the
-        # request's words say so when the confirmation carries them (a bundle's), else what
-        # its prepare recorded; neither saying, it is read as a request for the name, which
-        # forgets more, never less.
-        nick = nickname_request(request.statement) if request.statement is not None else (
-            record is not None and record.held and record.nickname)
-        found_names = self._names(scope, namers, ties=not nick, aliases=nick,
-                                  every=not nick) if complete \
-            else frozenset[tuple[str, str]]()
-        # The name of an entity two people share goes only where the plan's targets about it
-        # are told (``within``, as its prepare scoped it).
-        planned_rows = self._rows(scope, sorted(planned)) if complete else []
-        planned_heads = self._heads(scope, sorted(planned)) if complete else {}
-        within: Within = {entity: self._sentence_scope(scope, [
-            row for row in planned_rows if (head := planned_heads.get(row.memory_id))
-            is not None and entity in {head.entity_id, *head.about_entity_ids,
-                                       *(entry.entity_id for entry in head.naming)}])
-            for entity in {entity for entity, _ in found_names} & self._ambiguous(scope)
-        } if complete else {}
-        names = self._forgotten_names(scope, frozenset(), found_names, uncertain=False,
-                                      within=within) if complete \
-            else frozenset[tuple[str, str]]()
-        name_ties = self._tie_words(scope, namers) if names else {}
-        kept = {row.memory_id for row in request.candidates} - planned
-        # Every memory readable before, with its quotes: what the confirmation makes
-        # unreadable must leave none of its sentences wholly readable (`_left_shown`).
-        before_rows = self._memories(scope, past=True) if complete else []
-        before = {row.memory_id for row in before_rows}
-        current_before = {row.memory_id for row in self._memories(scope)} if complete \
-            else set[str]()
-        # The current memories before: a confirmation that takes someone as a whole, or their
-        # name, leaves nothing an Add held apart from them readable (`_held_left`).
-        heads_before = self._current_heads(scope) if complete else {}
-        # The past memories the list shows for the later ones that replaced them (`_witnesses`
-        # of the past ones read above).
-        witnessed = set(self._witnesses(scope, before - current_before)) if complete \
-            else set[str]()
-        # The user's words of the fact tombstone the bundled targets, as the plan's record
-        # keeps them, embedded at most once for every check of this attempt when it keeps no
-        # vector (`_plan_words`). Without their vector a bundled target's own statement is
-        # tombstoned: safe, though its unrelated fact is then checked as forgotten too.
-        words = functools.cache(functools.partial(self._plan_words, scope, request, record))
-        seed = words() if request.bundled and "pending" in states else None
-        outcomes: list[ForgetStatementOutcomeV1] = []
-        withheld = 0
-        # What the forgets tombstone, read before they do: the shadow they add (`_hidden_by`).
-        planned_heads = self._heads(scope, [target.memory_id for target in request.targets])
-        reworded_heads = self._heads(scope, [wording.memory_id for wording in wordings])
-        for target in request.targets:
-            outcome = self._forget(
-                scope, grant, request.client_session_id, target, restating=carry,
-                seed=seed if target.memory_id in request.bundled else None,
-                allowed=frozenset() if record is None else record.allowed,
-                listed=None if record is None or not record.held else record.listed | planned,
-                modifier=modifier, rewordings=wordings,
-                asked=frozenset() if record is None else record.asked,
-                name_asked=record is not None and record.name_asked)
-            if outcome.outcome == "verified":
-                # The first forgotten memory withholds the plan's sentences with its quotes.
-                withheld += len(carry)
-                carry = []
-            outcomes.append(outcome)
-        if carry:
-            # No memory forget withheld the sentences: they are forgotten alone.
-            outcomes.append(self._forget_spans(
-                scope, grant, request.client_session_id, carry, intent=request.span_intent,
-                seed=None if request.span_intent is not None else self._planned_seed(
-                    request.targets), rewordings=wordings))
-        elif request.spans and not request.targets:
-            outcomes.append(ForgetStatementOutcomeV1(memory_id=None,
-                                                     outcome="forgotten_earlier"))
-        withheld += sum(row.withheld_spans or 0 for row in outcomes
-                        if row.outcome == "verified")
-        if not complete:
-            checked = self._checked(scope, outcomes, request.spans, ())
-            if checked[-1:] != [_LEFT] and self._left_verbatim(scope, request, ran):
-                checked.append(_LEFT)
-            return StatementConfirmed(tuple(checked))
-        # A memory the forgets left unreadable that ties a name gives it too; the cascade takes
-        # only what the prepare named (`_asked_names`, ``allowed``).
-        lost = sorted(before - {row.memory_id for row in self._memories(scope, past=True)}
-                      - planned)
-        more_names = frozenset[tuple[str, str]]() if nick else self._names(scope, [
-            memory_id for memory_id, snapshot in self._heads(scope, lost).items()
-            if _head_tie(snapshot) is not None], ties=True)
-        if more_names - names:
-            names = names | self._forgotten_names(scope, frozenset(), more_names,
-                                                  uncertain=False)
-            name_ties = {**self._tie_words(scope, lost), **name_ties}
-        self._cascade(scope, lambda: grant, request.client_session_id, cover,
-                      allowed=(frozenset[str]() if record is None else record.listed) | planned,
-                      names=names, ties=name_ties, told=told, within=within,
-                      residue=record.residue if record is not None and record.held else None,
-                      modifier=modifier,
-                      asked=record is not None and record.held and record.name_or_all,
-                      sentences=request.spans, rewordings=wordings)
-        # What another Add stored after the prepare read the scope was judged against the
-        # tombstones before these forgets wrote theirs: it is judged against them now, and
-        # what restates them goes too, before anything is recorded or answered.
-        swept_spans, unnamed, seeded = self._confirm_swept(scope, grant, request, list(ran),
-                                                           outcomes, words)
-        withheld += len(self._withheld_now(swept_spans))
-        held_left = bool(self._held_left(scope, heads_before)) if complete else False
-        if complete and not held_left and record is not None and record.held:
-            # What the prepare took by the link an Add recorded (`_held_due`), and what is held
-            # apart from it since, must be gone; a plan recorded without those ids is read
-            # again from its words.
-            due = record.held_due
-            if not due and request.statement is not None:
-                due = self._held_due(scope, [request.statement], self._whole_of(
-                    scope, [request.statement])[1])[0]
-            held_left = bool(due) and bool(self._held_due(scope, (), frozenset(),
-                                                          recorded=due)[1])
-        # What the prepare judged and kept stays found under the names this confirmation
-        # stamped; a memory they hide all the same is reported (`_hidden`).
-        stamped, recorded = self._record_kept(scope, started, plan=request.plan_binding,
-                                              cover=[*cover, *request.spans])
-        removed, affected = self._lost(scope, before, kept, self._hidden(
-            scope, before, stamped, recorded, prior=prior, since=started), wordings)
-        # A memory the plan's forget shadow hides from view is reported, never silent.
-        reported = {row.memory_id for row in affected}
-        left_forms = [form for wording in wordings
-                      if (old := reworded_heads.get(wording.memory_id)) is not None
-                      for form in left_out(old.statement, wording.statement)]
-        hidden = self._hidden_by(
-            scope, [(head.statement, head.keywords) for head in planned_heads.values()],
-            asked=frozenset() if record is None else record.asked, left=left_forms,
-            seed=request.statement if request.bundled else None,
-            skip={*kept, *planned, *reported, *removed,
-                  *(wording.memory_id for wording in wordings)}, stamped=True)
-        # (The memories gone already are no longer current: `_memories` reads none of them.)
-        affected += [ForgetStatementAffectedV1(memory_id=row.memory_id, effect="unreadable")
-                     for row in hidden if row.memory_id in before]
-        # So is a past memory the list no longer shows: the forgets took every later memory
-        # that replaced it.
-        reported |= {row.memory_id for row in affected}
-        affected += [ForgetStatementAffectedV1(memory_id=memory_id, effect="unreadable")
-                     for memory_id in sorted(witnessed - set(self._witnesses(scope, witnessed)))
-                     if memory_id in before and memory_id not in reported | removed | planned]
-        entry = self._entry(scope, asked=_asked_of(request))
-        if entry is not None:
-            # The statement stays read up to the prepare's commit: what another Add stored
-            # after the prepare's read was checked against this confirmation's tombstones
-            # (`_confirm_swept`).
-            self._record_handled(
-                scope, entry.request, statement="forgotten",
-                forgotten=len(removed), withheld=withheld)
-        # What it made unreadable: the memories gone and those it reports hidden.
-        now = {row.memory_id: row for row in self._memories(scope, past=True)}
-        unseen = {*(before - set(now)), *(row.memory_id for row in affected
-                                           if row.effect != "reworded")}
-        gone = [row for row in before_rows if row.memory_id in unseen]
-        # The facts the plan forgot of its own: a bundle's own value is not one. An older
-        # value it removed or hid is one too: a past memory a later one replaced ("The user's
-        # locker code is 4471." behind "The user's locker code is 8836 now, not 4471."), when
-        # it shares a value with what the plan took (`_shares_taken`). One the forget hid
-        # beside a fact of another value keeps its own: "The user lives in Haidian District,
-        # Beijing." behind a forgotten move to Hangzhou.
-        took = [*(row.statement for row in planned_rows if row.memory_id not in request.bundled),
-                *(text for text in self._quote_texts(list(request.spans)) if text)]
-        older = [row.statement for row in gone if row.memory_id not in current_before
-                 and row.memory_id not in planned and row.memory_id not in request.bundled
-                 and _shares_taken(row.statement, took)]
-        facts = [*(row.statement for row in planned_rows
-                   if row.memory_id not in request.bundled), *older]
-        # What the prepare listed as going, neither a target nor reworded, that is still read,
-        # and what it planned to reword that still reads as before.
-        plans = {} if record is None or not record.held else {
-            plan.memory_id: plan.statement for plan in record.rewordings}
-        shown = set[str]() if record is None or not record.held else (
-            record.listed - unseen - planned - set(plans))
-        listed = [row for memory_id, row in now.items() if memory_id in shown or (
-            memory_id in plans and memory_id not in unseen and row.statement != plans[memory_id])]
-        # A memory reworded without what names a value as replaced leaves that value nowhere
-        # readable: neither in what the plan withholds from nor in what the reworded memories
-        # quote.
-        reworded = [(old.statement, row.statement) for memory_id, row in now.items()
-                    if memory_id in plans and row.statement == plans[memory_id]
-                    and (old := reworded_heads.get(memory_id)) is not None]
-        read = {span.evidence_id for span in (*request.spans, *(
-            quote for memory_id, head in reworded_heads.items() if memory_id in plans
-            for quote in head.quote_spans))}
-        # The values it forgot, which no read may show (`_left_named`): those the user's words
-        # name and the codes of what it took or a rewording left out. A name it took goes by
-        # the name rules, which read whose name a text gives (`_name_token_spans`).
-        bundled = set(request.bundled)
-        own = [row.statement for row in planned_rows if row.memory_id not in bundled]
-        bundles = [row.statement for row in planned_rows if row.memory_id in bundled]
-        sentences = [text for text in self._quote_texts(list(request.spans)) if text]
-        others = [row.statement for row in gone
-                  if row.memory_id not in planned and row.statement not in older]
-        digests = record.named if record is not None and record.held \
-            else frozenset[ContentBindingDigest]()
-        writer = self._writer
-        values = [*(value for text in (*own, *bundles, *sentences, *others, *older)
-                    for value in value_candidates(text)
-                    if digests and writer.bind_content(
-                        ASKED_VALUE_PURPOSE, value_key(value)) in digests),
-                  *taken_codes([
-                      *((text, _old_parts(text), "statement") for text in (*own, *older)),
-                      *((text, _old_parts(text), "bundle") for text in (*bundles, *others)),
-                      *((text, _old_parts(text), "sentence") for text in sentences),
-                      # What a rewording left out as replaced is an old value too.
-                      *((value, (), "statement") for old, new in reworded
-                        for value in replaced_values(old, [old]) if not shows(new, value))])]
-        checked = self._checked(
-            scope, outcomes, request.spans, facts, gone=gone, listed=listed,
-            taken=[*told, *older], reworded=reworded, read=read,
-            older=before - current_before, values=list(dict.fromkeys(values)),
-            digests=digests, fact=record.told if record is not None and record.held
-            else frozenset[ContentBindingDigest](),
-            hidden={row.memory_id for row in affected if row.effect == "unreadable"},
-            near=[*own, *bundles, *sentences, *others, *older],
-            named=self._tied_left(scope, told, names, request.statement) if (
-                not nick and record is not None and record.held and record.name_asked)
-            else False, held=held_left)
-        if unnamed and checked[-1:] != [_LEFT]:
-            # A repeated confirmation that cannot name a tombstone its earlier attempt may
-            # have reused leaves what restates one to the next plan of the request.
-            checked.append(_LEFT)
-        if seeded is not None:
-            # Only other requests' forgets took a target: the user's words become this
-            # confirmation's own tombstone, last, so an attempt that fails before reads the
-            # same tombstones again (`_seed_words`).
-            self._seed_words(scope, grant, request.client_session_id, *seeded)
-        return StatementConfirmed(tuple(checked), len(removed), withheld, tuple(affected))
-
-    def _tied_left(self, scope: ScopeV1, told: Sequence[str], names: Set[tuple[str, str]],
-                   words: str | None) -> bool:
-        """Whether a forget of a name left a name its targets tied to someone of the user's
-        readable: "Sofia" of a target "Sofia is the user's wife." or "The user's wife is
-        Sofia." (`tied_name`, `told_tie`, a tie the request's ``words`` ask when they are
-        known, `asked_by`) that a current memory still shows where a name stands
-        (`_named_at`), in its statement or the readable rest of its quotes ("Sofia is a
-        pharmacist."). A memory that ties the name to someone else (`quote_tie_conflict`:
-        "The user's coworker Sofia runs the lab.") is about another bearer and stays
-        readable, as do the names the confirmation forgot by their bearer (``names``), which
-        the name rules read (`_name_readers`)."""
-        known = {name_norm(form) for _, name in names for form in name_forms(name)}
-        wanted: dict[str, tuple[str, str]] = {}
-        for text in told:
-            tie = tied_name(text) or told_tie(text)
-            if tie is not None and (words is None or asked_by(words, *tie)):
-                for form in name_forms(tie[1]):
-                    if name_norm(form) not in known:
-                        wanted.setdefault(form, tie)
-        if not wanted:
-            return False
-        rows = self._memories(scope)
-        vocabulary = _vocabulary(row.statement for row in rows)
-        parts = self._part_folds([span for row in rows for span in row.quotes])
-        for row in rows:
-            # Only a memory whose statement or quoted parts hold every word of a form can
-            # show it: the others' quotes are not read.
-            folds = [row.statement.casefold(),
-                     *(parts.get(span.evidence_id, "") for span in row.quotes)]
-            forms = [form for form in wanted if any(
-                all(word.casefold() in fold for word in form.split()) for fold in folds)]
-            if not forms:
-                continue
-            texts = [row.statement, *self._quote_pieces(row.quotes)]
-            if any(_named_at(form, text, vocabulary) for form in forms for text in texts
-                   if not quote_tie_conflict(texts, wanted[form][1], wanted[form][0])):
-                return True
-        return False
-
-    def _part_folds(self, quotes: Sequence[QuoteSpanV1]) -> dict[str, str]:
-        """The casefolded text of each active Evidence part the quotes are cut from, as it was
-        received (`_evidence`), by id."""
-        writer = self._writer
-        with writer.write_scope():
-            rows = {evidence_id: _evidence(writer, evidence_id)
-                    for evidence_id in dict.fromkeys(span.evidence_id for span in quotes)}
-        return {evidence_id: cast(str, row["text"]).casefold()
-                for evidence_id, row in rows.items()
-                if row is not None and row["state"] == "active"}
-
-    def _checked(
-        self, scope: ScopeV1, outcomes: Sequence[ForgetStatementOutcomeV1],
-        spans: Sequence[QuoteSpanV1], facts: Sequence[str], *,
-        gone: Sequence[_Candidate] = (), listed: Sequence[_Candidate] = (),
-        taken: Sequence[str] = (), reworded: Sequence[tuple[str, str]] = (),
-        read: Set[str] = frozenset(), older: Set[str] = frozenset(),
-        values: Sequence[str] = (), digests: Set[ContentBindingDigest] = frozenset(),
-        fact: Set[ContentBindingDigest] = frozenset(), hidden: Set[str] = frozenset(),
-        near: Sequence[str] = (), named: bool = False, held: bool = False,
-    ) -> list[ForgetStatementOutcomeV1]:
-        """A confirmation's ``outcomes``, with one more, ``left_readable``, when it left
-        readable what the plan said it forgets (`_left_told`, `_left_shown` with the memories
-        ``older`` than it, `_left_reworded` over the Evidence ``read``), a value it forgot
-        (`_left_named` of its ``values``, ``digests`` and ``fact``, the memories it ``hidden``
-        and the texts ``near`` it), a name it forgot (``named``, `_tied_left`) or,
-        ``held``, what an Add held apart from someone it took as a whole (`_held_left`)
-        or that its prepare took by the Add's link (`_held_due`): the response is then
-        ``incomplete``, never ``verified``."""
-        if named:
-            return [*outcomes, ForgetStatementOutcomeV1(memory_id=None, outcome="left_readable")]
-        if not held and not self._left_told(scope, spans, facts) and not self._left_shown(
-                scope, spans, facts, gone, listed, taken, older) and not self._left_reworded(
-                scope, reworded, read) and not self._left_named(
-                scope, values, digests, fact=fact, hidden=hidden, near=near):
-            return list(outcomes)
-        return [*outcomes, ForgetStatementOutcomeV1(memory_id=None, outcome="left_readable")]
-
-    def _left_named(self, scope: ScopeV1, values: Sequence[str],
-                    digests: Set[ContentBindingDigest], *,
-                    fact: Set[ContentBindingDigest] = frozenset(), hidden: Set[str] = frozenset(),
-                    near: Sequence[str] = ()) -> bool:
-        """Whether a read still shows a value a confirmation forgot (`forget_left`): one of
-        ``values`` as `value_shown` reads it, a name told without the word it ends with as
-        `part_shown` reads it ("Wrenfield" of the asked "Wrenfield Cafe", never the town in
-        "lives in Wrenfield"), or another value whose keyed digest is one of ``digests`` (the
-        values the user's words name, `_asked_digests`, found again among the values of the
-        texts ``near`` the plan: what it took and the scope's memories). Of a request that
-        states a fact of the user, a name whose keyed digest is one of ``fact``
-        (``FACT_NAME_PURPOSE``) counts in a memory the confirmation hid (``hidden``: History
-        still shows it), and in a text that states the fact again with the request's verb
-        (``FACT_VERB_PURPOSE``, `forget_left.restates_fact`: "The user works at Northwind as an
-        analyst." after "forget that I worked at Northwind"). It reads every version of a
-        memory that History shows (`_history_statements`: the memories the list hides behind
-        a forget's names too) and every sentence of the scope's messages that Search delivers
-        (`_search_pieces`: an assistant's too; never the words of a forget request, which
-        Search withholds). A text that shows none of the characters of the values or of the
-        stated fact's names (found again among what the plan took) is not read further
-        (`_probe`)."""
-        if not values and not digests and not fact:
-            return False
-        writer = self._writer
-
-        def key(value: str) -> ContentBindingDigest:
-            return writer.bind_content(ASKED_VALUE_PURPOSE, value_key(value))
-
-        names: dict[str, bool] = {}
-
-        def fact_name(value: str) -> bool:
-            if fact and value not in names:
-                names[value] = writer.bind_content(FACT_NAME_PURPOSE, value_key(value)) in fact
-            return names.get(value, False)
-
-        values = list(values)
-        unknown = set(digests) - {key(value) for value in values}
-
-        def resolve(texts: Iterable[str], *, pieces: bool) -> None:
-            for text in texts:
-                for value in (*value_candidates(text), *(_han_pieces(text) if pieces else ())):
-                    if key(value) in unknown:
-                        values.append(value)
-                        unknown.discard(key(value))
-
-        # A value the user's words name that no text the plan took gives as one of its values
-        # (a Han name inside a longer run, a place a part gives, a Latin word of an address)
-        # is found among the pieces of what the plan took, or among the values of the
-        # scope's memories.
-        if unknown:
-            resolve(near, pieces=True)
-        if unknown:
-            resolve((row.statement for row in self._memories(scope)), pieces=False)
-        # A name told without the word it ends with is read as that name only, never as a
-        # value of its own, also where a forgotten text gave it alone.
-        parts = {part for value in values if (part := named_part(value)) != value
-                 and key(part) in digests}
-        unknown -= {key(part) for part in parts}
-        plain = [value for value in values if value not in parts]
-        probes = {_probe(value) for value in (*values, *parts)}
-        # The names of a stated fact are found again among the values of what the plan took,
-        # so a text is read for the fact only where it holds one's characters; none found,
-        # every text opening with the user is read.
-        verbs: dict[str, bool] = {}
-        named_facts = {value for text in near for value in value_candidates(text)
-                       if fact_name(value)} if fact else set[str]()
-        probes |= {_probe(name) for name in named_facts}
-
-        def restated(text: str) -> bool:
-            verb = user_verb(text) if fact else None
-            if verb is None:
-                return False
-            if verb not in verbs:
-                verbs[verb] = writer.bind_content(FACT_VERB_PURPOSE, verb) in fact
-            return verbs[verb] and restates_fact(
-                text, [verb], [value for value in value_candidates(text) if fact_name(value)])
-
-        def read(text: str) -> bool:
-            """Whether a text may show a value: it holds a probe's characters (a date's or an
-            amount's: a digit, `_FIGURED`), or opens with the user when no name of a stated
-            fact was found (`restated`), or a value is still unknown."""
-            folded = _folded(text)
-            squeezed = _SQUEEZE.sub("", folded)
-            return bool(unknown) or any(
-                probe in folded or probe in squeezed if probe
-                else _FIGURED.search(text) is not None for probe in probes) or (
-                bool(fact) and not named_facts and user_verb(text) is not None)
-
-        def shown(text: str) -> bool:
-            if not read(text):
-                return False
-            if any(value_shown(value, text) for value in plain) or any(
-                    part_shown(part, text) for part in parts) or restated(text):
-                return True
-            return bool(unknown) and any(key(value) in unknown for value in value_candidates(text))
-
-        for memory_id, statement in self._history_statements(
-                scope, lambda memory_id, text: memory_id in hidden or read(text)):
-            if shown(statement) or (memory_id in hidden and any(
-                    fact_name(value) for value in value_candidates(statement))):
-                return True
-        evidence = self._scope_evidence(scope, lambda text: bool(unknown) or (
-            bool(fact) and not named_facts) or read(text))
-        return any(shown(piece[start:end]) for part in evidence for piece in _search_pieces(part)
-                   for start, end in request_sentences(piece))
-
-    def _scope_evidence(self, scope: ScopeV1,
-                        wanted: Callable[[str], bool]) -> list[Mapping[str, object]]:
-        """The scope's active Evidence parts whose text ``wanted`` reads. Their ids are paged
-        without their content (`IndexedReader.finalize_scope_headers`) and each part is read
-        by its id (`Writer.get_row`), whose memo holds the images the confirmation's own reads
-        restored: a page of whole parts copies every part's embedding. When the memo keeps
-        fewer than two in three of them (`Writer.keeps_evidence_image`), the parts are paged
-        whole instead, which costs less than reading each by its id."""
-        writer = self._writer
-        with writer.write_scope():
-            reader = writer.indexed_reader()
-            ids: list[str] = []
-            after: str | None = None
-            while True:
-                headers = reader.finalize_scope_headers(scope, "evidence", after=after,
-                                                        limit=MAX_PAGE_SIZE)
-                ids += [cast(str, header["object_id"]) for header in headers]
-                if len(headers) < MAX_PAGE_SIZE:
-                    break
-                after = ids[-1]
-            if 3 * sum(not writer.keeps_evidence_image(object_id) for object_id in ids) > len(ids):
-                txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-                rows: Iterable[Mapping[str, object] | None] = _evidence_pages(txn, EvidenceRows(
-                    scope_kind=scope.scope_kind, scope_id=scope.scope_id))
-            else:
-                rows = (_evidence(writer, object_id) for object_id in ids)
-            return [row for row in rows if row is not None and row["state"] == "active"
-                    and (row["scope_kind"], row["scope_id"]) == (scope.scope_kind, scope.scope_id)
-                    and wanted(cast(str, row["text"]))]
-
-    def _history_statements(
-        self, scope: ScopeV1, wanted: Callable[[str, str], bool] | None = None,
-    ) -> list[tuple[str, str]]:
-        """Each memory id with the statement of every version of it that History shows: each
-        memory not erased, every version whose content is readable (``p_ver``), but those it
-        redacts (``publication/history``: at or before an ``erase`` version, or before a
-        forget's rewording). A memory the list or Search hide behind a forget's names is still
-        shown there by its id. With ``wanted`` (a memory's id and a version's statement), only
-        the versions it wants are read for readability, so a long history is read once."""
-        writer = self._writer
-        found: list[tuple[str, str]] = []
-        with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            read = readability(txn)
-            for listed in txn.pages(MemoryTableRows(scope_kind=scope.scope_kind,
-                                                    scope_id=scope.scope_id)):
-                if listed["lifecycle_state"] == "erased":
-                    continue
-                head = writer.get_row("revision", listed["current_revision_id"])
-                if head is None:
-                    continue
-                memory_id = cast(str, listed["object_id"])
-                chain = [head] if head["version"] <= 1 else list(
-                    txn.pages(RevisionRows(memory_id=memory_id)))
-                by_version = {row["version"]: row for row in chain}
-                erased = max((row["version"] for row in chain if row["op"] == "erase"),
-                             default=0)
-                reworded = max((row["version"] for row in chain if row["op"] == "requote"
-                                and (earlier := by_version.get(row["version"] - 1)) is not None
-                                and earlier["snapshot"]["statement_digest"]
-                                != row["snapshot"]["statement_digest"]), default=0)
-                for row in chain:
-                    if row["version"] <= erased or row["version"] < reworded:
-                        continue
-                    if wanted is not None and not wanted(
-                            memory_id, cast(str, row["snapshot"]["statement"])):
-                        continue
-                    snapshot = MemorySnapshotV2.model_validate(row["snapshot"])
-                    if read.p_ver(snapshot):
-                        found.append((memory_id, snapshot.statement))
-        return list(dict.fromkeys(found))
-
-    def _left_reworded(self, scope: ScopeV1, reworded: Sequence[tuple[str, str]],
-                       read: Set[str] = frozenset()) -> bool:
-        """Whether a value a rewording left out with the words naming it as replaced (a contrast
-        tail, a clause saying it no longer holds, a place left, `replaced_values`) is still
-        readable: a current memory's statement, or a readable byte of the Evidence ``read``,
-        shows it, a number or code whole or by one of its forms (`code_forms`: "0471" is no
-        part of "020 7946 0471"). ``reworded`` holds each memory's
-        statement before and after ("The user's locker code is 8836 now, not 4471." and "The
-        user's locker code is 8836 now."). ``read`` names the Evidence the plan withholds from
-        and the Evidence the reworded memories quote. Only a name, a Han value, a code or an
-        e-mail address is read: a plain word another fact may share ("bus") is not. A sentence
-        that asks to forget is the request's own."""
-        values = [value for old, new in reworded for value in replaced_values(old, [old])
-                  if not shows(new, value) and (
-                      forgotten_values(value, [value]) or code_forms(value, value)
-                      or "@" in value)]
-        if not values:
-            return False
-
-        def shown(text: str) -> bool:
-            return any(bool(code_spans(value, text)) if is_code(value) else shows(text, value)
-                       for value in values)
-
-        if any(shown(row.statement) for row in self._memories(scope)):
-            return True
-        writer = self._writer
-        with writer.write_scope():
-            evidence = [row for evidence_id in sorted(read)
-                        if (row := _evidence(writer, evidence_id)) is not None
-                        and (row["scope_kind"], row["scope_id"]) == (
-                            scope.scope_kind, scope.scope_id) and row["state"] == "active"]
-        return any(shown(sentence) for part in evidence for piece in _unheld_pieces(part)
-                   for start, end in request_sentences(piece)
-                   if _ASK_VERB.match(sentence := piece[start:end]) is None
-                   and not requested(sentence, complete=True))
-
-    def _left_shown(self, scope: ScopeV1, spans: Sequence[QuoteSpanV1], facts: Sequence[str],
-                    gone: Sequence[_Candidate], listed: Sequence[_Candidate],
-                    taken: Sequence[str], older: Set[str] = frozenset()) -> bool:
-        """Whether a confirmation left readable what it made unreadable or what its prepare
-        listed as going, which Search or the list would show.
-
-        A memory it removed or hid (``gone``), or a past one it left (a later memory replaced
-        it, and the reads may hide it by the forget's names: "The user goes to Corebody Gym on
-        Mondays." beside a forgotten "The user does not go to Corebody Gym anymore."), leaves
-        its sentence when no byte of its quotes is withheld, no current memory still read
-        quotes any of them, and a quote still shows a name, value, number or code of a memory
-        the plan took (``taken``, bundles too, and the older values it removed or hid;
-        `_named_values`: a statement's own, no place it is in) that the memory shows too, as
-        whole words (`_shows`: no piece of a longer Han word), or shows no Latin letter where
-        those values are all Latin (a Chinese quote of "The user's home is on Wutong Road."):
-        "I go to Corebody Gym on Mondays." after its memory went. Such a memory is read for
-        the places a memory the plan took gives after "in", "at" or "from" too
-        (`_located_places`: "Corebody Gym" of "The user trains in Corebody Gym on Mondays."),
-        each one it gives as a value of its own, a whole name of its statement, not as where
-        it is ("The user's sister lives in Leeds." shares no value with "The user's dentist
-        works in Leeds.", nor "The user's gym is Leeds Fitness.").
-        An older memory (one past
-        before the confirmation, ``older``, or past now) is read for the place it gives as
-        where someone lives too, when a memory the plan took or a sentence it withheld gives
-        that place so (`_dwelling_places`: "Brackenmoor" of "The user lives in Brackenmoor."
-        beside a forgotten "The user used to live in Brackenmoor."). A memory its prepare
-        listed as going (``listed``) that is still read is left when its statement shows such
-        a value of the facts it forgot (``facts``, no bundle), of the sentences withheld
-        (``spans``) or of the memories removed, which no readable part of their own quotes
-        still shows. A quote that asks to forget is the request's own."""
-        if not gone and not listed and not taken and not spans:
-            return False
-        writer = self._writer
-        unseen = {row.memory_id for row in gone}
-        current = self._memories(scope, past=True)
-        present = {row.memory_id for row in self._memories(scope)} - unseen
-        read = [span for row in current if row.memory_id in present for span in row.quotes]
-        past = [row for row in current if row.memory_id not in present | unseen]
-        words = _vocabulary([row.statement for row in (*current, *gone)])
-        olders = {*(row.memory_id for row in past), *(unseen & older)}
-        dwelling = {place for text in (*taken, *self._quote_texts(list(spans))) if text
-                    for place in _dwelling_places(text)}
-        for row in (*gone, *past) if taken or dwelling else ():
-            texts = [text for text in self._quote_texts(row.quotes) if text]
-            if not texts or any(_overlaps(span, read) for span in row.quotes) or any(
-                    _ASK_VERB.match(text) is not None or requested(text, complete=True)
-                    for text in texts):
-                continue
-            with writer.write_scope():
-                if not all(self._unheld(span, whole=True) for span in row.quotes):
-                    continue
-            # A place is read only as a whole name of the memory's own, never as a word of a
-            # longer one ("Leeds" of "The user's gym is Leeds Fitness.").
-            whole = {run for found in forgotten_values(row.statement, [row.statement])
-                     if (run := _untitled(found))}
-            values = {value for fact in taken
-                      for value in _named_values([row.statement, *texts], fact)} | {
-                place for fact in taken for place in _located_places(fact)
-                if place in whole
-                and any(_shows(place, part, words) for part in (row.statement, *texts))
-                and _own_values(row.statement, [place])} | (
-                _dwelling_places(row.statement) & dwelling if row.memory_id in olders
-                else set[str]())
-            if any(_value_shown(value, text, words) for value in values for text in texts) or (
-                    values and all(value.isascii() for value in values)
-                    and not any(_LATIN_LETTER.search(text) for text in texts)):
-                return True
-        if not listed:
-            return False
-        kept = {row.memory_id for row in current}
-        sources = [*facts, *(text for text in self._quote_texts(list(spans)) if text)]
-        # A memory removed with part of its quotes still readable (a rewording that was not
-        # written) forgot none of what those parts show: "翠竹" of "The user moved from 莲塘 to
-        # 翠竹 last year." over "我去年从莲塘搬到了翠竹" with "从莲塘" withheld.
-        removed = [(row.statement, self._quote_pieces(row.quotes)) for row in gone
-                   if row.memory_id not in kept]
-        return any(_value_shown(value, row.statement, words) for row in listed
-                   for source in sources
-                   for value in _named_values([row.statement], source)) or any(
-            _value_shown(value, row.statement, words) for row in listed
-            for statement, pieces in removed
-            for value in _named_values([row.statement], statement)
-            if not any(_value_shown(value, piece, words) for piece in pieces))
-
-    def _left_told(self, scope: ScopeV1, spans: Sequence[QuoteSpanV1],
-                   facts: Sequence[str]) -> bool:
-        """Whether a confirmed plan left readable what it said it forgets: one of its
-        sentences (``spans``) with no byte withheld (the parts other memories quote may stay,
-        never the whole sentence), or a current memory that still names a name, value or
-        number of a fact it forgot (``facts``) as not, or no longer, the case, in its
-        statement or in a readable part of a quote (`_names_forgotten`, `_contrast_spans`),
-        as its prepare reads them, or a readable sentence of the scope's messages that does
-        ("We moved from Thistle Road to Saffron Avenue."), which Search would find. A
-        sentence that asks to forget is the request's own and is not read."""
-        writer = self._writer
-        with writer.write_scope():
-            if any(self._unheld(span, whole=True) for span in spans):
-                return True
-        if not facts:
-            return False
-        for row in self._memories(scope):
-            if any(_names_forgotten(row.statement, fact) for fact in facts):
-                return True
-            parts = [part for quote, text in zip(row.quotes, self._quote_texts(row.quotes),
-                                                 strict=True) if text
-                     for fact in facts for part in _contrast_spans(quote, text, [fact],
-                                                                   fact=fact)]
-            with writer.write_scope():
-                if any(self._unheld(part) for part in parts):
-                    return True
-        with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            evidence = [row for row in _evidence_pages(txn, EvidenceRows(
-                scope_kind=scope.scope_kind, scope_id=scope.scope_id))
-                        if row["state"] == "active"]
-        return any(
-            _names_forgotten(text, fact) for part in evidence
-            for _, text in self._readable(part)
-            if _ASK_VERB.match(text) is None and not requested(text, complete=True)
-            for fact in facts)
-
-    def _unheld(self, span: QuoteSpanV1, *, whole: bool = False) -> bool:
-        """Whether a byte of a span is readable: its Evidence is active and no withheld range
-        covers it whole; with ``whole``, whether every byte is: no withheld range meets it
-        (under the Writer scope)."""
-        row = _evidence(self._writer, span.evidence_id)
-        if row is None or row["state"] != "active":
-            return False
-        held = [(cast(int, part["byte_start"]), cast(int, part["byte_end"]))
-                for part in row["withheld_spans"]]
-        if whole:
-            return not any(low < span.byte_end and span.byte_start < high for low, high in held)
-        return not _covered(span.byte_start, span.byte_end, held)
-
     def _lost(
         self, scope: ScopeV1, before: Set[str], kept: Set[str], hidden: Set[str] = frozenset(),
         wordings: Sequence[ForgetRewordV1] = (),
@@ -12058,191 +10213,6 @@ class StatementForget:
                                           for wording in record.rewordings})
         return tuple(found.values())
 
-    def _planned_seed(self, targets: Sequence[ForgetStatementTargetV1]) -> ForgetSeedV1 | None:
-        """A plan's sentences' tombstone when none of its memories withheld them: the first
-        planned head's statement and vector, a statement of the fact the plan bound."""
-        writer = self._writer
-        with writer.write_scope():
-            for target in targets:
-                head = writer.get_row("revision", target.expected_revision_id)
-                if head is None:
-                    continue
-                snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
-                if snapshot.embedding_space and any(snapshot.embedding):
-                    return ForgetSeedV1(statement=canonical_statement(snapshot.statement),
-                                        embedding=list(snapshot.embedding),
-                                        embedding_space=snapshot.embedding_space)
-        return None
-
-    def _target_quotes(self, targets: Sequence[ForgetStatementTargetV1]) -> list[QuoteSpanV1]:
-        """The quotes of the targets' current heads, read before they are forgotten."""
-        found: list[QuoteSpanV1] = []
-        writer = self._writer
-        with writer.write_scope():
-            for target in targets:
-                item = writer.get_row("item", target.memory_id)
-                head = None if item is None else writer.get_row(
-                    "revision", item["current_revision_id"])
-                if head is not None:
-                    found += MemorySnapshotV2.model_validate(head["snapshot"]).quote_spans
-        return found
-
-    def _forget(
-        self, scope: ScopeV1, grant: PrincipalGrant, session_id: str,
-        target: ForgetStatementTargetV1, *, restating: Sequence[QuoteSpanV1] = (),
-        seed: ForgetSeedV1 | None = None, enforces: int | None = None,
-        allowed: Set[str] = frozenset(), listed: Set[str] | None = None,
-        support_only: bool = False, modifier: bool = False,
-        rewordings: Sequence[ForgetRewordV1] = (),
-        asked: Set[ContentBindingDigest] = frozenset(), name_asked: bool = False,
-    ) -> ForgetStatementOutcomeV1:
-        """One target's forget; ``restating`` sentences join its S, a bundled target's
-        ``seed`` is its tombstone, and ``enforces`` is the admission time of the forget a
-        relearn check enforces on it (`ForgetOwner.prepare`: the forget shadow's stamps then
-        stay where that forget put them). A complete forget takes beyond the
-        base links only what the judge confirmed (``allowed``) and, with ``listed``, refuses
-        to take a memory its prepare did not name; with ``support_only`` (the cascade's) it
-        takes no replacer; with ``modifier`` the user asked to forget only a modifier of a thing
-        of theirs (``asks_modifier``, `ForgetOwner.prepare`'s ``modifier_only``). It rewords the
-        ``rewordings``' memories it settles."""
-        state, head, content_hash = self._state(scope, target)
-        if state != "pending":
-            return ForgetStatementOutcomeV1(
-                memory_id=target.memory_id,
-                outcome="forgotten_earlier" if state == "gone" else "changed")
-        try:
-            prepared = self._owner.prepare(
-                scope, grant, session_id=session_id, memory_id=target.memory_id,
-                expected_revision_id=head, restating=restating, seed=seed,
-                enforces=enforces, allowed=sorted(allowed)[:MAX_FORGET_KEPT_LISTED],
-                listed=None if listed is None else sorted(listed), support_only=support_only,
-                modifier_only=modifier,
-                rewordings=[wording for wording in rewordings
-                            if wording.memory_id != target.memory_id], asked=sorted(asked),
-                name_asked=name_asked, requests=_REQUESTS.get())
-            done = self._owner.forget(
-                scope, grant, session_id=session_id, memory_id=target.memory_id,
-                expected_revision_id=head, expected_content_hash=content_hash,
-                intent=prepared.intent_key)
-        except QuoteMemError as error:
-            if error.code not in ("operation_conflict", "scope_denied"):
-                raise
-            state = self._state(scope, target)[0]
-            return ForgetStatementOutcomeV1(
-                memory_id=target.memory_id,
-                outcome="forgotten_earlier" if state == "gone" else "changed")
-        _note_ran(done, enforces)
-        return ForgetStatementOutcomeV1(
-            memory_id=target.memory_id, outcome="verified",
-            controller_run_id=done.controller_run_id, receipt_ref=ArtifactId(done.receipt_ref),
-            receipt=done.receipt)
-
-    def _state(
-        self, scope: ScopeV1, target: ForgetStatementTargetV1,
-    ) -> tuple[TargetState, str, str]:
-        """A target's state, with the head and content hash its forget binds when pending.
-
-        An earlier target's forget may requote this one on its readable support or drop
-        its keywords: the statement the plan bound is unchanged, so the
-        target is pending at its new head (``requoted_from``).
-        """
-        writer = self._writer
-        with writer.write_scope():
-            item = writer.get_row("item", target.memory_id)
-            if item is None or (item["scope_kind"], item["scope_id"]) != (
-                    scope.scope_kind, scope.scope_id):
-                return "gone", "", ""
-            head = writer.get_row("revision", item["current_revision_id"])
-            planned = head
-            while planned is not None and planned["object_id"] != target.expected_revision_id:
-                previous = (None if planned["previous_revision_id"] is None
-                            else writer.get_row("revision", planned["previous_revision_id"]))
-                planned = (previous if previous is not None and requoted_from(planned, previous)
-                           else None)
-        if head is None or planned is None or (
-                planned["content_hash"] != target.expected_content_hash):
-            return "changed", "", ""
-        return "pending", head["object_id"], head["content_hash"]
-
-    def _check_unchanged(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1) -> None:
-        """Before any target is forgotten, the scope must read as the plan read it.
-
-        Another forget that finished after the prepare moves the scope's ``erase_epoch``. That
-        alone does not cancel the plan: it stands when it is still exactly what was prepared
-        (`ForgetOwner.plan_still_exact`): every memory it read, targets and every memory the
-        prepare listed, judged allowed, kept as residue or rewords, unchanged since the
-        prepare, with the same heads; no byte its sentences and memories quote withheld
-        since; no tombstone or memory of its facts written since. A candidate the judge
-        passed over may have been erased meanwhile; any other change to one refuses. The
-        prepare's time is ``expires_at - INTENT_TTL_MS``, which the plan binding seals with
-        the epoch, so a forged or replayed plan fails the binding before this, and a stale
-        one fails here.
-        """
-        writer = self._writer
-        # A target a complete prepare read past (a promoted one, ``_promoted``) need not be
-        # current: its own forget checks its head as every target's does. Any other memory
-        # the plan read, and in every other mode every one, must still be current.
-        record = self._planned(scope, request.plan_binding) if self._complete() else None
-        past = record.past if record is not None else frozenset[str]()
-        with writer.write_scope():
-            epoch = writer.get_counter(f"erase_epoch:{scope.scope_id}")
-            moved = epoch != request.erase_epoch
-            if moved and not self._plan_stands(scope, request, record):
-                raise QuoteMemError("operation_conflict", "The scope changed since the plan")
-            # A candidate the judge read and passed over that another forget erased since
-            # (its memory is gone) does not change what the plan forgets; any other change to
-            # a candidate does, as does the loss of one the plan acts on.
-            acted = _acted_on(request, record)
-            for row in request.candidates:
-                item = writer.get_row("item", row.memory_id)
-                if item is None and moved and row.memory_id not in acted:
-                    continue
-                if item is None or item["current_revision_id"] != row.revision_id or (
-                        item["lifecycle_state"] != "active" and row.memory_id not in past):
-                    raise QuoteMemError("operation_conflict", "The scope changed since the plan")
-
-    def _plan_stands(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
-                     record: _PlanRecord | None) -> bool:
-        """Whether a plan read at an older ``erase_epoch`` is still exact (`_check_unchanged`).
-
-        A complete workspace's plan stands only with its prepare's record (``held``), so the
-        memories the prepare listed are compared too; the targets' heads are compared with
-        the plan's expected heads.
-        """
-        if self._complete() and (record is None or not record.held):
-            return False
-        writer = self._writer
-        for target in request.targets:
-            item = writer.get_row("item", target.memory_id)
-            head = None if item is None else writer.get_row(
-                "revision", item["current_revision_id"])
-            if head is None or (item is not None and (
-                    item["current_revision_id"] != target.expected_revision_id)) or (
-                    head["content_hash"] != target.expected_content_hash):
-                return False
-        # The candidates the judge passed over are checked by `_check_unchanged`.
-        memories = set(_acted_on(request, record))
-        digests: set[str] = set()
-        entities: set[str] = set()
-        for target in request.targets:
-            item = writer.get_row("item", target.memory_id)
-            if item is not None:
-                digests.add(item["statement_digest"])
-                if item["entity_id"]:
-                    entities.add(item["entity_id"])
-        return self._owner.plan_still_exact(
-            scope, since_ms=request.expires_at - INTENT_TTL_MS,
-            since_epoch=request.erase_epoch, memories=memories,
-            spans=request.spans, digests=digests, entities=entities)
-
-
-def _acted_on(request: MemoryForgetStatementRequestV1, record: _PlanRecord | None) -> set[str]:
-    """The memories a statement plan forgets, lists, allows, keeps as residue or rewords."""
-    acted = {row.memory_id for row in request.targets}
-    if record is not None:
-        acted.update(record.listed, record.allowed, record.residue,
-                     (plan.memory_id for plan in record.rewordings))
-    return acted
 
 
 def _target(message: str) -> str:

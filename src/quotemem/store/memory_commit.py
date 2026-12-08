@@ -56,6 +56,7 @@ from quotemem.store.request_completion import require_owner_budget
 from quotemem.store.withheld_bytes import filled_row, place_seal, sealed_of
 
 if TYPE_CHECKING:
+    from quotemem.store.withheld_bytes import WithheldSeal
     from quotemem.store.writer import CommittedRows, ExpectedHead, Writer, WriteTicket
 
 Row = dict[str, Any]
@@ -284,6 +285,21 @@ def _span_key(span: Mapping[str, Any]) -> tuple[int, int, str, str]:
     return (span["byte_start"], span["byte_end"], span["reason"], span["run_id"])
 
 
+_REASON_RANK: Final = {"forgotten": 2, "forgotten_value": 1, "restated_forgotten": 0}
+"""Which reason a merged range keeps: a forget's over a kept value's over a restatement's."""
+
+
+def _stronger(first: str, second: str) -> str:
+    return first if _REASON_RANK.get(first, 0) >= _REASON_RANK.get(second, 0) else second
+
+
+def _strongest(reasons: Iterable[str]) -> str:
+    found = "restated_forgotten"
+    for reason in reasons:
+        found = _stronger(found, reason)
+    return found
+
+
 def _bounded(spans: list[Row], part: tuple[int, int]) -> list[Row]:
     """Keep at most 256 withheld ranges: merge overlapping and adjacent ones,
     else one range covering the part; ``forgotten`` and the smallest run id win."""
@@ -295,8 +311,7 @@ def _bounded(spans: list[Row], part: tuple[int, int]) -> list[Row]:
         if merged and span["byte_start"] <= merged[-1]["byte_end"]:
             last = merged[-1]
             last["byte_end"] = max(last["byte_end"], span["byte_end"])
-            last["reason"] = ("forgotten" if "forgotten" in (last["reason"], span["reason"])
-                              else span["reason"])
+            last["reason"] = _stronger(last["reason"], span["reason"])
             last["run_id"] = min(last["run_id"], span["run_id"])
         else:
             merged.append(dict(span))
@@ -304,8 +319,7 @@ def _bounded(spans: list[Row], part: tuple[int, int]) -> list[Row]:
         return sorted(merged, key=_span_key)
     return [{
         "byte_start": part[0], "byte_end": part[1],
-        "reason": "forgotten" if any(span["reason"] == "forgotten" for span in spans)
-        else "restated_forgotten",
+        "reason": _strongest(span["reason"] for span in spans),
         "run_id": min(span["run_id"] for span in spans),
     }]
 
@@ -325,7 +339,9 @@ def withhold_spans(
         txn: The transaction.
         spans: The spans to withhold.
         reason: ``restated_forgotten`` for a rejected restatement, ``forgotten``
-            for a forget.
+            for a forget, ``forgotten_value`` for a kept value said before a forget marked it
+            (``core.forgotten_values``); the first and the last are filled and sealed at
+            once.
         run_id: The Run that withholds them.
 
     Returns:
@@ -341,23 +357,38 @@ def withhold_spans(
             raise QuoteMemError("reference_missing", "A withheld span lies in no Evidence")
         if row["state"] != "active":
             continue
-        # A part's remainder (``ForgetRemainderV1``) encodes the bytes readable before this
-        # withholding: it leaves in the same transaction, so no stored vector of the part
-        # still encodes a byte withheld now.
-        current = [{key: value for key, value in span.items()
-                    if key not in {"remainder", "sealed"}} for span in row["withheld_spans"]]
-        held = {(span["byte_start"], span["byte_end"], span["reason"]) for span in current}
-        added = [{"byte_start": start, "byte_end": end, "reason": reason, "run_id": run_id}
-                 for start, end in sorted(ranges) if (start, end, reason) not in held]
-        if added:
-            written = {**row, "withheld_spans": place_seal(_bounded(
-                current + added, (row["byte_start"], row["byte_end"]),
-            ), sealed_of(row))}
-            if reason == "restated_forgotten":
-                written = filled_row(txn.writer.withheld_seal(), written) or written
+        written = withheld_row(row, ranges, reason=reason, run_id=run_id,
+                               seal=txn.writer.withheld_seal)
+        if written is not None:
             txn.put("evidence", written)
             changed.add(evidence_id)
     return changed
+
+
+def withheld_row(
+    row: Row, ranges: Iterable[tuple[int, int]], *, reason: WithheldReason, run_id: str,
+    seal: Callable[[], WithheldSeal],
+) -> dict[str, Any] | None:
+    """An active Evidence part with ``ranges`` (message bytes inside the part) withheld beside
+    its own withheld ranges, sorted and kept within 256 entries (`_bounded`); a
+    ``restated_forgotten`` or ``forgotten_value`` withholding is filled and sealed here. None
+    when every range is already withheld for ``reason``."""
+    # A part's remainder (``ForgetRemainderV1``) encodes the bytes readable before this
+    # withholding: it leaves in the same transaction, so no stored vector of the part
+    # still encodes a byte withheld now.
+    current = [{key: value for key, value in span.items()
+                if key not in {"remainder", "sealed"}} for span in row["withheld_spans"]]
+    held = {(span["byte_start"], span["byte_end"], span["reason"]) for span in current}
+    added = [{"byte_start": start, "byte_end": end, "reason": reason, "run_id": run_id}
+             for start, end in sorted(set(ranges)) if (start, end, reason) not in held]
+    if not added:
+        return None
+    written = {**row, "withheld_spans": place_seal(_bounded(
+        current + added, (row["byte_start"], row["byte_end"]),
+    ), sealed_of(row))}
+    if reason in {"restated_forgotten", "forgotten_value"}:
+        written = filled_row(seal(), written) or written
+    return written
 
 
 def expire_unusable(

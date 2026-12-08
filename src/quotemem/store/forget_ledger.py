@@ -1,0 +1,973 @@
+"""Forget plans, one Control row each: what a forget takes and the commits it reads at.
+
+A plan is prepared at its read point (the ``commit_seq`` its prepare read before it read the
+scope), armed at its arm point (the commit its confirmation's forget is admitted at, in the
+scope's erasure turn), applied at its apply point and checked there (``forget_kernel.fence``). Its
+rows:
+
+- ``forget_plan:{scope}:{plan_id}``: the plan (`ForgetPlanV2`);
+- ``forget_plan_item:{scope}:{plan_id}:{n}``: the rows it takes, ``ITEMS_PER_PAGE`` to a page
+  (`ForgetPlanItemV1`);
+- ``forget_check:{scope}:{plan_id}``: its confirmation's judgments and progress
+  (`ForgetCheckV1`);
+- ``reference_set:{scope}:{plan_id}``: what it forgets, sealed (`ReferenceSetV1`).
+
+A plan lives until ``expires_at`` unless it reaches a terminal state first; a terminal plan
+is kept as its receipt (counts and ids only) for ``RECEIPT_MS``, then collected with its
+other rows, in pages. There is no shared list of plans and no cap on how many a scope holds.
+A plan row that does not decode expires the plan; it never stops the store from opening.
+Every judgment that needs the text of a row is recorded before the apply (`ForgetLedger.judge`).
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, Self, cast, get_args
+
+from pydantic import Field, ValidationError, model_validator
+
+from quotemem.core.entities import MAX_SEALED_STATEMENT_CHARS, EntityRef
+from quotemem.core.forget_state import INTENT_TTL_MS
+from quotemem.core.identity import ContentBindingDigest
+from quotemem.core.semantic import EmbeddingVector, ScopeKind
+from quotemem.core.statement import MAX_TOMBSTONE_SOURCES
+from quotemem.core.technical_types import ContentDigest, LocalId, NonNegativeInt, Timestamp
+from quotemem.forget_kernel.fence import (
+    EvidenceState,
+    MemoryState,
+    TombstoneState,
+    Window,
+    WithheldRange,
+    WrittenRow,
+    delta,
+)
+from quotemem.store.metadata import OpaqueIdSpec, StrictModel
+
+if TYPE_CHECKING:
+    from quotemem.service.forget_hooks import (
+        ApplyEffects,
+        ArmResult,
+        ForgetHooks,
+        PrepareFacts,
+        RemainRef,
+    )
+    from quotemem.service.forget_hooks import ArmEvent as ArmEventHook
+    from quotemem.store.writer import Writer
+
+PLAN_FAMILY: Final = "forget_plan"
+ITEM_FAMILY: Final = "forget_plan_item"
+CHECK_FAMILY: Final = "forget_check"
+REFERENCE_FAMILY: Final = "reference_set"
+KEPT_FAMILY: Final = "forget_plan_kept"
+"""``forget_plan_kept:{scope}:{plan_id}``: what a complete prepare judged and kept of its plan
+(``core.controls.ForgetKeptPlanV1``, registered there), one row per plan."""
+ITEMS_PER_PAGE: Final = 256
+"""Rows one item page of a plan names."""
+PLAN_TTL_MS: Final = INTENT_TTL_MS
+"""How long a plan waits for its confirmation."""
+RECEIPT_MS: Final = 86_400_000
+"""How long a terminal plan is kept as its receipt after it ended: 24 hours."""
+MAX_CHECK_JUDGMENTS: Final = 4_096
+"""Judgments one check row keeps; a delta row past it is not judged, so it remains."""
+MAX_REFERENCE_FACTS: Final = 512
+"""Facts, and targets, one reference set holds."""
+MAX_CHECK_CURSORS: Final = 64
+"""Surfaces one check row keeps a cursor for."""
+
+PlanRoute = Literal["statement", "memory_id", "chat", "name", "secret"]
+PlanState = Literal[
+    "prepared", "armed", "applying", "checking", "verified", "incomplete", "expired"]
+IncompleteKind = Literal["unchecked", "restated", "changed", "refused", "expired"]
+ItemKind = Literal["memory", "revision", "span", "entity_name", "secret", "run"]
+TERMINAL: Final[frozenset[str]] = frozenset({"verified", "incomplete", "expired"})
+_AFTER_ARM: Final[frozenset[str]] = frozenset({"armed", "applying", "checking", "verified"})
+_AFTER_FENCE: Final[frozenset[str]] = frozenset({"applying", "checking", "verified"})
+
+_Id = LocalId
+
+
+class PlanReceiptV1(StrictModel):
+    """A terminal plan's answer in counts: no word of any fact."""
+
+    taken: NonNegativeInt = 0
+    withheld: NonNegativeInt = 0
+    remains: NonNegativeInt = 0
+
+
+class ForgetPlanV2(StrictModel):
+    """One forget plan (``forget_plan:{scope}:{plan_id}``).
+
+    Attributes:
+        plan_id: The plan's keyed binding.
+        route: The request route that prepared it.
+        request_key: The service-assigned key of the request (``service.request_key``).
+        read_seq: The read point, the commit the prepare read before it read the scope.
+        read_epoch: The scope's ``erase_epoch`` at the read point, when the prepare read it.
+        read_tombstone_seq: The scope's ``tombstone_seq`` at the read point, when the prepare read
+            it: a tombstone written later has a higher one.
+        arm_seq: The arm point, the commit the confirmation's forget was admitted at.
+        arm_epoch: The scope's ``erase_epoch`` at the arm point.
+        fence_seq: The apply point, the commit the forget applied at.
+        state: Where the plan is (`PlanState`).
+        incomplete: Why an ``incomplete`` plan did not verify.
+        created_at: When it was prepared.
+        expires_at: When it expires unless it ended first.
+        ended_at: When it reached a terminal state.
+        items: How many rows its item pages name.
+        receipt: Its terminal answer in counts.
+    """
+
+    plan_id: ContentDigest
+    route: PlanRoute
+    request_key: Annotated[ContentDigest | None,
+                           Field(exclude_if=lambda value: value is None)] = None
+    read_seq: NonNegativeInt
+    read_epoch: Annotated[NonNegativeInt | None,
+                          Field(exclude_if=lambda value: value is None)] = None
+    read_tombstone_seq: Annotated[NonNegativeInt | None,
+                                  Field(exclude_if=lambda value: value is None)] = None
+    arm_seq: Annotated[NonNegativeInt | None, Field(exclude_if=lambda value: value is None)] = None
+    arm_epoch: Annotated[NonNegativeInt | None,
+                         Field(exclude_if=lambda value: value is None)] = None
+    fence_seq: Annotated[NonNegativeInt | None,
+                         Field(exclude_if=lambda value: value is None)] = None
+    state: PlanState
+    incomplete: Annotated[IncompleteKind | None,
+                          Field(exclude_if=lambda value: value is None)] = None
+    created_at: Timestamp
+    expires_at: Timestamp
+    ended_at: Annotated[Timestamp | None, Field(exclude_if=lambda value: value is None)] = None
+    items: NonNegativeInt = 0
+    receipt: Annotated[PlanReceiptV1 | None, Field(exclude_if=lambda value: value is None)] = None
+
+    @model_validator(mode="after")
+    def validate_plan(self) -> Self:
+        """Require read point <= arm point <= apply point, the seqs each state implies, and a
+        terminal plan's end."""
+        if self.expires_at <= self.created_at:
+            raise ValueError("A plan expires after it is prepared")
+        if (self.arm_seq is None) != (self.arm_epoch is None):
+            raise ValueError("A plan is armed at a commit and an epoch together")
+        if self.arm_seq is not None and self.arm_seq < self.read_seq:
+            raise ValueError("A plan is armed at or after its read point")
+        if None not in (self.arm_epoch, self.read_epoch) and (
+                (self.arm_epoch or 0) < (self.read_epoch or 0)):
+            raise ValueError("A plan is armed at or after its read epoch")
+        if self.fence_seq is not None and (self.arm_seq is None or self.fence_seq < self.arm_seq):
+            raise ValueError("A plan applies at or after it is armed")
+        if self.state in _AFTER_ARM and self.arm_seq is None:
+            raise ValueError("An armed plan names its arm commit")
+        if self.state in _AFTER_FENCE and self.fence_seq is None:
+            raise ValueError("An applied plan names its fence commit")
+        if (self.state == "incomplete") != (self.incomplete is not None):
+            raise ValueError("An incomplete plan, and only one, says why")
+        if (self.state in TERMINAL) != (self.ended_at is not None):
+            raise ValueError("A terminal plan, and only one, names when it ended")
+        if self.receipt is not None and self.state not in TERMINAL:
+            raise ValueError("Only a terminal plan keeps a receipt")
+        return self
+
+
+class PlanItemV1(StrictModel):
+    """One row a plan takes or names: a memory, revision, sentence, name row, secret value
+    or one of its own forgets' Runs, at the commit the plan read it at."""
+
+    kind: ItemKind
+    ref: _Id
+    at_seq: NonNegativeInt
+    byte_start: Annotated[NonNegativeInt | None,
+                          Field(exclude_if=lambda value: value is None)] = None
+    byte_end: Annotated[NonNegativeInt | None,
+                        Field(exclude_if=lambda value: value is None)] = None
+
+    @model_validator(mode="after")
+    def validate_item(self) -> Self:
+        """Require a byte range exactly for a sentence, and a nonempty one."""
+        ranged = self.byte_start is not None and self.byte_end is not None
+        if (self.kind == "span") != ranged or (
+                self.byte_start is None) != (self.byte_end is None):
+            raise ValueError("A sentence item, and only one, names its byte range")
+        if ranged and self.byte_start is not None and self.byte_end is not None and (
+                self.byte_end <= self.byte_start):
+            raise ValueError("A sentence item's range is nonempty")
+        return self
+
+
+class ForgetPlanItemV1(StrictModel):
+    """One page of a plan's items (``forget_plan_item:{scope}:{plan_id}:{n}``)."""
+
+    plan_id: ContentDigest
+    page: NonNegativeInt
+    items: Annotated[list[PlanItemV1], Field(min_length=1, max_length=ITEMS_PER_PAGE)]
+
+
+class DeltaJudgmentV1(StrictModel):
+    """One delta row judged before the apply: the row at its commit and the verdict."""
+
+    kind: Literal["memory", "part"]
+    object_id: _Id
+    seq: NonNegativeInt
+    verdict: Literal["clear", "states", "unchecked"]
+
+    @property
+    def ref(self) -> str:
+        """The row's fence ref (``forget_kernel.fence.DeltaRow.ref``)."""
+        return f"{self.kind}:{self.object_id}@{self.seq}"
+
+
+class CheckCursorV1(StrictModel):
+    """How far a check read one surface: the last row it finished."""
+
+    surface: Annotated[str, Field(min_length=1, max_length=64)]
+    last: _Id
+
+
+class ForgetCheckV1(StrictModel):
+    """A confirmation's judgments and progress (``forget_check:{scope}:{plan_id}``)."""
+
+    plan_id: ContentDigest
+    judgments: Annotated[list[DeltaJudgmentV1], Field(max_length=MAX_CHECK_JUDGMENTS)] = []
+    cursors: Annotated[list[CheckCursorV1], Field(max_length=MAX_CHECK_CURSORS)] = []
+    attempts: NonNegativeInt = 0
+    spent_ms: NonNegativeInt = 0
+    model_calls: NonNegativeInt = 0
+
+    @model_validator(mode="after")
+    def validate_check(self) -> Self:
+        """Require each row at each commit judged once and each surface's cursor once."""
+        refs = [row.ref for row in self.judgments]
+        if len(set(refs)) != len(refs):
+            raise ValueError("A check judges each row at each commit once")
+        surfaces = [row.surface for row in self.cursors]
+        if len(set(surfaces)) != len(surfaces):
+            raise ValueError("A check keeps one cursor per surface")
+        return self
+
+
+class ReferenceFactV1(StrictModel):
+    """One fact a plan forgets: its statement sealed for the plan, the user's whole sentence
+    when that says more (sealed the same way), the keyed digest of the statement's words, the
+    entity its tombstone stands under and its vector when one was read."""
+
+    statement: Annotated[str, Field(min_length=1, max_length=MAX_SEALED_STATEMENT_CHARS)]
+    said: Annotated[str | None, Field(min_length=1, max_length=MAX_SEALED_STATEMENT_CHARS,
+                                      exclude_if=lambda value: value is None)] = None
+    digest: ContentDigest
+    entity_id: Annotated[EntityRef, OpaqueIdSpec("local"),
+                         Field(exclude_if=lambda value: value == "user")] = "user"
+    embedding: Annotated[EmbeddingVector | None,
+                         Field(exclude_if=lambda value: value is None)] = None
+    embedding_space: Annotated[str | None, Field(min_length=1, max_length=1024,
+                                                 exclude_if=lambda value: value is None)] = None
+
+    @model_validator(mode="after")
+    def validate_vector(self) -> Self:
+        """Require the vector and its space together."""
+        if (self.embedding is None) != (self.embedding_space is None):
+            raise ValueError("A reference fact keeps a vector with its space")
+        return self
+
+
+class ReferenceTargetV1(StrictModel):
+    """One target as the prepare read it: its statement (sealed) and the Evidence it quoted."""
+
+    memory_id: _Id
+    fact: ReferenceFactV1
+    sources: Annotated[list[_Id], Field(min_length=1, max_length=MAX_TOMBSTONE_SOURCES)]
+
+
+class ReferenceSetV1(StrictModel):
+    """What a plan forgets (``reference_set:{scope}:{plan_id}``): the user's words of the asked
+    fact, each target's statement as read, the keyed digests of the residue names and of
+    what is never a fact of the plan (a bundled target's whole statement, a reworded memory's
+    old wording)."""
+
+    plan_id: ContentDigest
+    facts: Annotated[list[ReferenceFactV1], Field(max_length=MAX_REFERENCE_FACTS)] = []
+    targets: Annotated[list[ReferenceTargetV1], Field(max_length=MAX_REFERENCE_FACTS)] = []
+    residue: Annotated[list[ContentDigest], Field(max_length=MAX_REFERENCE_FACTS)] = []
+    excluded: Annotated[list[ContentDigest], Field(max_length=MAX_REFERENCE_FACTS)] = []
+
+
+CONTROL_FAMILIES: Final[dict[str, tuple[type[StrictModel], int]]] = {
+    PLAN_FAMILY: (ForgetPlanV2, 2),
+    ITEM_FAMILY: (ForgetPlanItemV1, 3),
+    CHECK_FAMILY: (ForgetCheckV1, 2),
+    REFERENCE_FAMILY: (ReferenceSetV1, 2),
+}
+"""Each Control family this module writes: its value model and how many colon-separated
+coordinates follow the family (scope, plan id, and a page number for items)."""
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerKey:
+    """A parsed ledger Control key."""
+
+    family: str
+    scope_id: str
+    plan_id: str
+    page: int | None = None
+
+
+def plan_key(scope_id: str, plan_id: str) -> str:
+    """``forget_plan:{scope}:{plan_id}``."""
+    return f"{PLAN_FAMILY}:{scope_id}:{plan_id}"
+
+
+def item_key(scope_id: str, plan_id: str, page: int) -> str:
+    """``forget_plan_item:{scope}:{plan_id}:{n}``."""
+    if page < 0:
+        raise ValueError("An item page number is nonnegative")
+    return f"{ITEM_FAMILY}:{scope_id}:{plan_id}:{page}"
+
+
+def check_key(scope_id: str, plan_id: str) -> str:
+    """``forget_check:{scope}:{plan_id}``."""
+    return f"{CHECK_FAMILY}:{scope_id}:{plan_id}"
+
+
+def reference_key(scope_id: str, plan_id: str) -> str:
+    """``reference_set:{scope}:{plan_id}``."""
+    return f"{REFERENCE_FAMILY}:{scope_id}:{plan_id}"
+
+
+def kept_key(scope_id: str, plan_id: str) -> str:
+    """``forget_plan_kept:{scope}:{plan_id}``."""
+    return f"{KEPT_FAMILY}:{scope_id}:{plan_id}"
+
+
+def parse_key(key: str) -> LedgerKey | None:
+    """The coordinates of a ledger key, or None for another family or a noncanonical key
+    (an empty coordinate, a page number that is not canonical decimal)."""
+    family, _, rest = key.partition(":")
+    spec = CONTROL_FAMILIES.get(family)
+    if spec is None:
+        return None
+    parts = rest.split(":")
+    if len(parts) != spec[1] or not all(parts):
+        return None
+    page: int | None = None
+    if family == ITEM_FAMILY:
+        digits = parts[2]
+        if not digits.isascii() or not digits.isdigit() or str(int(digits)) != digits:
+            return None
+        page = int(digits)
+    return LedgerKey(family, parts[0], parts[1], page)
+
+
+class ControlStore(Protocol):
+    """The Control rows the ledger reads and writes, under the Writer mutex.
+
+    ``write`` stores every row in one transaction; each row names the version it writes
+    (0 for a new row, the stored version + 1 otherwise) and the call fails without writing
+    when any stored version differs. ``delete`` removes rows in one transaction.
+    """
+
+    def read(self, key: str) -> tuple[int, object] | None:
+        """The stored version and raw value of ``key``, or None."""
+        ...
+
+    def write(self, rows: Sequence[tuple[str, StrictModel, int]]) -> None:
+        """Store ``(key, value, version)`` rows in one transaction."""
+        ...
+
+    def delete(self, keys: Sequence[str]) -> None:
+        """Remove the rows of ``keys`` in one transaction; an absent key is skipped."""
+        ...
+
+    def keys(self, family: str, scope_id: str, *, after: str | None, limit: int) -> list[str]:
+        """The keys of ``family`` in ``scope_id`` in key order after ``after``, at most
+        ``limit``."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ArmEvent:
+    """A plan armed at its arm point: what the armed-needle port and its other listeners receive."""
+
+    scope_id: str
+    plan_id: str
+    arm_seq: int
+    arm_epoch: int
+
+
+class LedgerError(Exception):
+    """A ledger call out of order: the caller answers ``incomplete``, never retries."""
+
+
+class ForgetLedger:
+    """The plans of every scope, read and written through a `ControlStore`."""
+
+    def __init__(self, store: ControlStore, clock: Callable[[], int],
+                 listeners: Sequence[Callable[[ArmEvent], None]] = ()) -> None:
+        self._store = store
+        self._clock = clock
+        self._listeners = tuple(listeners)
+
+    def open(self, scope_id: str, plan: ForgetPlanV2, items: Sequence[PlanItemV1] = (),
+             references: ReferenceSetV1 | None = None) -> ForgetPlanV2:
+        """Store a prepared plan with its items and references, or join the plan of the same id
+        as it stands (a plan id names one prepare: one that ended or expired stays so)."""
+        if plan.state != "prepared" or plan.items:
+            raise LedgerError("A plan opens prepared, its items counted by the ledger")
+        if references is not None and references.plan_id != plan.plan_id:
+            raise LedgerError("A plan's references name the plan")
+        stored = self.plan(scope_id, str(plan.plan_id))
+        if stored is not None:
+            return stored
+        pages = [list(items[at:at + ITEMS_PER_PAGE])
+                 for at in range(0, len(items), ITEMS_PER_PAGE)]
+        value = plan.model_copy(update={"items": len(items)})
+        value = ForgetPlanV2.model_validate(value.model_dump())
+        rows: list[tuple[str, StrictModel, int]] = [
+            (plan_key(scope_id, str(plan.plan_id)), value, 0)]
+        for number, page in enumerate(pages):
+            rows.append((item_key(scope_id, str(plan.plan_id), number), ForgetPlanItemV1(
+                plan_id=plan.plan_id, page=number, items=page), 0))
+        if references is not None:
+            rows.append((reference_key(scope_id, str(plan.plan_id)), references, 0))
+        self._store.write(rows)
+        return value
+
+    def plan(self, scope_id: str, plan_id: str) -> ForgetPlanV2 | None:
+        """The plan as it stands now: one past its expiry that had not ended is expired, and
+        so is one whose row does not decode (stored so, never raised)."""
+        key = plan_key(scope_id, plan_id)
+        stored = self._store.read(key)
+        if stored is None:
+            return None
+        version, raw = stored
+        now = self._clock()
+        try:
+            value = ForgetPlanV2.model_validate(raw)
+        except ValidationError:
+            value = None
+        if value is not None and (value.state in TERMINAL or now < value.expires_at):
+            return value
+        expired = _expired(plan_id, value, now)
+        self._store.write([(key, expired, version + 1)])
+        return expired
+
+    def items(self, scope_id: str, plan_id: str) -> list[PlanItemV1]:
+        """The plan's items, page by page; a page that does not decode is skipped and the
+        plan expires (`plan` then answers it expired)."""
+        plan = self.plan(scope_id, plan_id)
+        if plan is None:
+            return []
+        found: list[PlanItemV1] = []
+        for number in range(-(-plan.items // ITEMS_PER_PAGE)):
+            stored = self._store.read(item_key(scope_id, plan_id, number))
+            try:
+                if stored is None:
+                    raise ValueError("missing page")
+                found += ForgetPlanItemV1.model_validate(stored[1]).items
+            except (ValidationError, ValueError):
+                self._expire(scope_id, plan_id)
+                return []
+        return found
+
+    def references(self, scope_id: str, plan_id: str) -> ReferenceSetV1 | None:
+        """The plan's references, or None (absent or undecodable)."""
+        stored = self._store.read(reference_key(scope_id, plan_id))
+        if stored is None:
+            return None
+        try:
+            return ReferenceSetV1.model_validate(stored[1])
+        except ValidationError:
+            return None
+
+    def arm(self, scope_id: str, plan_id: str, *, seq: int, epoch: int) -> int:
+        """Arm a prepared plan at the arm point ``seq`` (the caller holds the scope's erasure turn)
+        and tell the listeners; an armed plan answers its arm point again and tells no one twice.
+
+        Raises:
+            LedgerError: For an absent, expired, ended or applied plan, or ``seq`` before the read
+                point.
+        """
+        plan = self._live(scope_id, plan_id)
+        if plan.arm_seq is not None:
+            if plan.state != "armed":
+                raise LedgerError("The plan was applied already")
+            return plan.arm_seq
+        if seq < plan.read_seq or (plan.read_epoch is not None and epoch < plan.read_epoch):
+            raise LedgerError("A plan is armed at or after its read point and epoch")
+        armed = plan.model_copy(update={"state": "armed", "arm_seq": seq, "arm_epoch": epoch})
+        self._put(scope_id, ForgetPlanV2.model_validate(armed.model_dump()))
+        event = ArmEvent(scope_id, plan_id, seq, epoch)
+        for listener in self._listeners:
+            listener(event)
+        return seq
+
+    def judge(self, scope_id: str, plan_id: str, judgments: Sequence[DeltaJudgmentV1], *,
+              spent_ms: int = 0, model_calls: int = 0) -> ForgetCheckV1:
+        """Record judgments of delta rows, before the apply only (a later judgment would read the
+        apply's text after the forget took effect). A row judged again keeps its first verdict.
+
+        Raises:
+            LedgerError: For a plan that is not armed, or one already applied.
+        """
+        plan = self._live(scope_id, plan_id)
+        if plan.state != "armed":
+            raise LedgerError("Delta rows are judged after the arm and before the apply")
+        check, version = self._check(scope_id, plan_id)
+        known = {row.ref for row in check.judgments}
+        added = [row for row in judgments if row.ref not in known]
+        kept = [*check.judgments, *added][:MAX_CHECK_JUDGMENTS]
+        value = ForgetCheckV1(
+            plan_id=check.plan_id, judgments=kept, cursors=check.cursors,
+            attempts=check.attempts + 1, spent_ms=check.spent_ms + spent_ms,
+            model_calls=check.model_calls + model_calls)
+        self._store.write([(check_key(scope_id, plan_id), value, version)])
+        return value
+
+    def verdicts(self, scope_id: str, plan_id: str) -> dict[str, Literal[
+            "clear", "states", "unchecked"]]:
+        """The recorded verdicts by delta row ref (``forget_kernel.fence.veto``'s input)."""
+        check, _ = self._check(scope_id, plan_id)
+        return {row.ref: row.verdict for row in check.judgments}
+
+    def fence(self, scope_id: str, plan_id: str, seq: int) -> ForgetPlanV2:
+        """Record the apply point ``seq``: the plan is applying. Repeated with the same apply point,
+        it answers the plan as stored.
+
+        Raises:
+            LedgerError: For a plan not armed, an apply point before the arm point, or another apply
+                point.
+        """
+        plan = self._live(scope_id, plan_id)
+        if plan.fence_seq is not None:
+            if plan.fence_seq != seq:
+                raise LedgerError("The plan applied at another commit")
+            return plan
+        if plan.arm_seq is None or seq < plan.arm_seq:
+            raise LedgerError("A plan applies after it is armed")
+        applied = ForgetPlanV2.model_validate(
+            plan.model_copy(update={"state": "applying", "fence_seq": seq}).model_dump())
+        self._put(scope_id, applied)
+        return applied
+
+    def finish(self, scope_id: str, plan_id: str, *, verified: bool,
+               incomplete: IncompleteKind | None = None,
+               receipt: PlanReceiptV1 | None = None) -> ForgetPlanV2:
+        """End the plan ``verified`` or ``incomplete`` (with its kind) and keep its receipt.
+        An ended plan answers as stored.
+
+        Raises:
+            LedgerError: ``verified`` for a plan never applied, or a missing kind.
+        """
+        plan = self.plan(scope_id, plan_id)
+        if plan is None:
+            raise LedgerError("The plan is gone")
+        if plan.state in TERMINAL:
+            return plan
+        if verified and (plan.fence_seq is None or incomplete is not None):
+            raise LedgerError("Only an applied plan verifies, and with no incomplete kind")
+        if not verified and incomplete is None:
+            raise LedgerError("An incomplete plan says why")
+        ended = ForgetPlanV2.model_validate(plan.model_copy(update={
+            "state": "verified" if verified else "incomplete", "incomplete": incomplete,
+            "ended_at": self._clock(), "receipt": receipt or PlanReceiptV1()}).model_dump())
+        self._put(scope_id, ended)
+        return ended
+
+    def collect(self, scope_id: str, *, limit: int = 128) -> int:
+        """Delete up to ``limit`` plans of ``scope_id`` whose receipt time has passed, each
+        with its items, check and references, in pages; expire a waiting plan past its
+        expiry on the way. How many plans were deleted."""
+        now = self._clock()
+        deleted = 0
+        after: str | None = None
+        while deleted < limit:
+            keys = self._store.keys(PLAN_FAMILY, scope_id, after=after, limit=limit)
+            for key in keys:
+                parsed = parse_key(key)
+                if parsed is None:
+                    continue
+                plan = self.plan(scope_id, parsed.plan_id)
+                if plan is None or plan.ended_at is None or now < plan.ended_at + RECEIPT_MS:
+                    continue
+                self._drop_children(scope_id, parsed.plan_id)
+                self._store.delete([key])
+                deleted += 1
+                if deleted >= limit:
+                    break
+            if len(keys) < limit:
+                break
+            after = keys[-1]
+        return deleted
+
+    def _live(self, scope_id: str, plan_id: str) -> ForgetPlanV2:
+        plan = self.plan(scope_id, plan_id)
+        if plan is None or plan.state in TERMINAL:
+            raise LedgerError("The plan is gone, expired or ended")
+        return plan
+
+    def _put(self, scope_id: str, plan: ForgetPlanV2) -> None:
+        key = plan_key(scope_id, str(plan.plan_id))
+        stored = self._store.read(key)
+        self._store.write([(key, plan, 0 if stored is None else stored[0] + 1)])
+
+    def _expire(self, scope_id: str, plan_id: str) -> None:
+        key = plan_key(scope_id, plan_id)
+        stored = self._store.read(key)
+        if stored is None:
+            return
+        try:
+            value = ForgetPlanV2.model_validate(stored[1])
+        except ValidationError:
+            value = None
+        if value is not None and value.state in TERMINAL:
+            return
+        self._store.write([(key, _expired(plan_id, value, self._clock()), stored[0] + 1)])
+
+    def _check(self, scope_id: str, plan_id: str) -> tuple[ForgetCheckV1, int]:
+        stored = self._store.read(check_key(scope_id, plan_id))
+        if stored is None:
+            return ForgetCheckV1(plan_id=ContentBindingDigest(plan_id)), 0
+        try:
+            return ForgetCheckV1.model_validate(stored[1]), stored[0] + 1
+        except ValidationError:
+            # Judgments that do not decode are judgments not made: their rows remain.
+            return ForgetCheckV1(plan_id=ContentBindingDigest(plan_id)), stored[0] + 1
+
+    def _drop_children(self, scope_id: str, plan_id: str) -> None:
+        prefix = f"{ITEM_FAMILY}:{scope_id}:{plan_id}:"
+        after: str | None = prefix
+        while True:
+            keys = self._store.keys(ITEM_FAMILY, scope_id, after=after, limit=ITEMS_PER_PAGE)
+            mine = [key for key in keys if key.startswith(prefix)]
+            if mine:
+                self._store.delete(mine)
+            if len(mine) < len(keys) or len(keys) < ITEMS_PER_PAGE:
+                break
+            after = keys[-1]
+        self._store.delete([check_key(scope_id, plan_id), reference_key(scope_id, plan_id),
+                            kept_key(scope_id, plan_id)])
+
+
+def _expired(plan_id: str, value: ForgetPlanV2 | None, now: int) -> ForgetPlanV2:
+    """``value`` expired at ``now``; a row that did not decode becomes an expired plan with
+    no read point (0) and no items."""
+    if value is None:
+        return ForgetPlanV2(
+            plan_id=ContentBindingDigest(plan_id), route="statement", read_seq=0, state="expired",
+            created_at=max(now - 1, 0), expires_at=max(now, 1), ended_at=now,
+            receipt=PlanReceiptV1())
+    return ForgetPlanV2.model_validate(value.model_copy(update={
+        "state": "expired", "incomplete": None, "ended_at": now,
+        "receipt": value.receipt or PlanReceiptV1()}).model_dump())
+
+
+
+# The ledger over the Writer and its forget hooks ---------------------------------------------
+# The Writer, the index pages and the hooks are imported where they are used: the Control
+# registry (``core.controls``) imports this module's records.
+
+_ROUTES: Final[dict[str, PlanRoute]] = {"statement": "statement", "by_id": "memory_id",
+                                        "in_chat": "chat"}
+_PLAN_PURPOSES: Final[dict[str, str]] = {"by_id": "forget-memory-plan",
+                                         "in_chat": "forget-chat-plan"}
+_FORGET_RUN: Final = "forget"
+_ACTIVE: Final = "active"
+_TABLES: Final[dict[str, str]] = dict(memory="item", part="evidence")
+"""The table of a delta row's kind (``forget_kernel.fence.RowKind``)."""
+"""The surface a late delta row's remain names."""
+
+
+def plan_id_of(route: str, plan_ref: str,
+               bind: Callable[[str, object], ContentBindingDigest]) -> str:
+    """The ledger id of a plan: a forget by statement's plan binding as it is; a forget by
+    memory id's and an in-chat forget's reference, keyed (a forget by memory id's is the key
+    its judgments are kept under, ``StatementForget._memory_plan``)."""
+    purpose = _PLAN_PURPOSES.get(route)
+    return plan_ref if purpose is None else str(bind(purpose, plan_ref))
+
+
+class WriterControls:
+    """`ControlStore` over the Writer, every call under its mutex."""
+
+    def __init__(self, writer: Writer) -> None:
+        self._writer = writer
+
+    def read(self, key: str) -> tuple[int, object] | None:
+        """The stored version and raw value of ``key``."""
+        with self._writer.write_scope():
+            stored = self._writer.get_control(key)
+        return None if stored is None else (int(stored["version"]), stored["value"])
+
+    def write(self, rows: Sequence[tuple[str, StrictModel, int]]) -> None:
+        """Store the rows in one write, or none when a stored version moved."""
+        from quotemem.store.writer import RowWrite
+
+        writer = self._writer
+        with writer.write_scope():
+            now = _now()
+            for key, _, version in rows:
+                stored = writer.get_control(key)
+                if version != (0 if stored is None else int(stored["version"]) + 1):
+                    raise LedgerError("A ledger row changed meanwhile")
+            controls = [RowWrite("control", writer.materialize_control(
+                key, value.model_dump(mode="json"), version, now))
+                for key, value, version in rows]
+            _, plan = writer.plan_rows(controls, None)
+            writer.write_plan(plan)
+
+    def delete(self, keys: Sequence[str]) -> None:
+        """Remove the rows of ``keys`` (`Writer.delete_controls`)."""
+        self._writer.delete_controls(keys)
+
+    def keys(self, family: str, scope_id: str, *, after: str | None, limit: int) -> list[str]:
+        """The keys of ``family`` in ``scope_id`` after ``after``, in key order."""
+        prefix = f"{family}:{scope_id}:"
+        found = sorted(key for row in self._writer.iter_rows("control")
+                       if (key := str(row["key"])).startswith(prefix)
+                       and (after is None or key > after))
+        return found[:limit]
+
+
+class WriterDeltaReader:
+    """`forget_kernel.fence.DeltaReader` over the Writer's commit index."""
+
+    def __init__(self, writer: Writer, scope_kind: ScopeKind) -> None:
+        self._writer = writer
+        self._scope_kind: ScopeKind = scope_kind
+
+    def written_after(self, scope_id: str, after_seq: int) -> list[WrittenRow]:
+        """The current memories changed after ``after_seq`` and the active parts received
+        after it, with the Run that wrote each."""
+        from quotemem.store.entity_ops import TxnRows
+        from quotemem.store.indexed import EvidenceRows, MemoryTableRows
+
+        writer = self._writer
+        runs: dict[str, dict[str, Any] | None] = {}
+
+        def row_of(run_id: object) -> tuple[str | None, int | None, bool]:
+            if not isinstance(run_id, str):
+                return None, None, False
+            if run_id not in runs:
+                runs[run_id] = writer.get_row("run", run_id)
+            run = runs[run_id]
+            if run is None:
+                return run_id, None, False
+            epoch = run.get("admitted_erase_epoch")
+            forget = run["run_kind"] == _FORGET_RUN
+            return run_id, epoch if isinstance(epoch, int) else None, forget
+
+        found: list[WrittenRow] = []
+        with writer.write_scope():
+            txn = TxnRows(writer, self._scope_kind, scope_id, 0, _now(), "")
+            for item in txn.pages(MemoryTableRows(scope_kind=self._scope_kind, scope_id=scope_id,
+                                                  after_commit_seq=after_seq)):
+                head = writer.get_row("revision", item["current_revision_id"])
+                run_id, epoch, forget = row_of(None if head is None else head["origin_run_id"])
+                found.append(WrittenRow("memory", item["object_id"], int(item["commit_seq"]),
+                                        run_id, epoch, forget))
+            for part in txn.pages(EvidenceRows(scope_kind=self._scope_kind, scope_id=scope_id)):
+                if part["state"] != _ACTIVE or int(part["ingested_commit_seq"]) <= after_seq:
+                    continue
+                run_id, epoch, forget = row_of(part.get("origin_run_id"))
+                found.append(WrittenRow("part", part["object_id"],
+                                        int(part["ingested_commit_seq"]), run_id, epoch, forget))
+        return found
+
+
+class WriterChanges:
+    """`forget_kernel.fence.ChangeReader` over the Writer (the caller holds its mutex)."""
+
+    def __init__(self, writer: Writer, scope_kind: ScopeKind) -> None:
+        self._writer = writer
+        self._scope_kind: ScopeKind = scope_kind
+        self._epochs: dict[str, int | None] = {}
+
+    def _epoch(self, run_id: object) -> int | None:
+        if not isinstance(run_id, str):
+            return None
+        if run_id not in self._epochs:
+            run = self._writer.get_row("run", run_id)
+            epoch = None if run is None else run.get("admitted_erase_epoch")
+            self._epochs[run_id] = epoch if isinstance(epoch, int) else None
+        return self._epochs[run_id]
+
+    def memory(self, memory_id: str) -> MemoryState | None:
+        """The memory's scope, item and head commits and its head's quotes."""
+        item = self._writer.get_row("item", memory_id)
+        if item is None:
+            return None
+        head = self._writer.get_row("revision", item["current_revision_id"])
+        quotes = () if head is None else tuple(
+            (str(quote["evidence_id"]), int(quote["byte_start"]), int(quote["byte_end"]))
+            for quote in head["snapshot"]["quote_spans"])
+        return MemoryState(str(item["scope_id"]), int(item["commit_seq"]),
+                           None if head is None else int(head["commit_seq"]), quotes)
+
+    def evidence(self, evidence_id: str) -> EvidenceState | None:
+        """The Evidence row's scope, whether it is active, and its withheld ranges."""
+        row = self._writer.get_row("evidence", evidence_id)
+        if row is None:
+            return None
+        return EvidenceState(str(row["scope_id"]), row["state"] == _ACTIVE, tuple(
+            WithheldRange(int(held["byte_start"]), int(held["byte_end"]),
+                          self._epoch(held.get("run_id")))
+            for held in row["withheld_spans"]))
+
+    def tombstones_after(self, scope_id: str, tombstone_seq: int) -> list[TombstoneState]:
+        """The scope's tombstones above ``tombstone_seq``."""
+        from quotemem.store.entity_ops import TxnRows
+        from quotemem.store.indexed import TombstoneRows
+
+        txn = TxnRows(self._writer, self._scope_kind, scope_id, 0, _now(), "")
+        return [TombstoneState(str(row["statement_digest"]),
+                               tuple(str(source) for source in row["source_evidence_ids"]),
+                               self._epoch(row["forget_run_id"]))
+                for row in txn.pages(TombstoneRows(scope_kind=self._scope_kind,
+                                                   scope_id=scope_id,
+                                                   after_tombstone_seq=tombstone_seq))]
+
+    def entity_seq(self, entity_id: str) -> int | None:
+        """The entity row's commit, or None for an entity with no row (the user)."""
+        row = self._writer.get_row("entity", entity_id)
+        return None if row is None else int(row["commit_seq"])
+
+    def stating(self, scope_id: str, digest: str) -> list[tuple[str, int | None]]:
+        """The memories of ``digest`` with their head's commit."""
+        from quotemem.store.entity_ops import TxnRows
+        from quotemem.store.indexed import MemoryTableRows
+
+        txn = TxnRows(self._writer, self._scope_kind, scope_id, 0, _now(), "")
+        found: list[tuple[str, int | None]] = []
+        for row in txn.pages(MemoryTableRows(scope_kind=self._scope_kind, scope_id=scope_id,
+                                             statement_digest=digest)):
+            head = self._writer.get_row("revision", row["current_revision_id"])
+            found.append((str(row["object_id"]), None if head is None else int(head["commit_seq"])))
+        return found
+
+
+def counter(writer: Writer, key: str) -> int:
+    """A Control counter's value (0 before its first write)."""
+    stored = writer.get_control(key)
+    return 0 if stored is None else int(stored["value"]["seq"])
+
+
+def ledger_of(writer: Writer, clock: Callable[[], int] | None = None) -> ForgetLedger:
+    """The ledger over ``writer``, on ``clock`` (the wall clock when none is given)."""
+    return ForgetLedger(WriterControls(writer), clock or _now)
+
+
+def open_statement_plan(writer: Writer, scope_id: str, plan_id: str, read_seq: int,
+                        clock: Callable[[], int]) -> ForgetPlanV2:
+    """Open a forget by statement's plan at its read point, with the epoch and tombstone
+    point read now (a plan already open is joined)."""
+    with writer.write_scope():
+        epoch = counter(writer, f"erase_epoch:{scope_id}")
+        stones = counter(writer, f"tombstone_seq:{scope_id}")
+    now = clock()
+    return ledger_of(writer, clock).open(scope_id, ForgetPlanV2(
+        plan_id=ContentBindingDigest(plan_id), route="statement", read_seq=read_seq,
+        read_epoch=epoch, read_tombstone_seq=stones, state="prepared", created_at=now,
+        expires_at=now + PLAN_TTL_MS))
+
+
+def _kind(value: str) -> ScopeKind:
+    """A hook payload's scope kind, typed."""
+    if value not in get_args(ScopeKind):
+        raise LedgerError("A forget names an unknown scope kind")
+    return cast(ScopeKind, value)
+
+
+def _now() -> int:
+    return int(time.time() * 1000)
+
+
+def _writer_of(store: object) -> Writer | None:
+    """The Writer behind a hook store (``service.forget_sequence.WriterStore``)."""
+    from quotemem.store.writer import Writer
+
+    writer = getattr(store, "writer", None)
+    return writer if isinstance(writer, Writer) else None
+
+
+def _prepared(facts: PrepareFacts) -> None:
+    """``on_prepare``: open the plan at its read point with the epoch and tombstone point
+    read now (`plan_stands` uses the tombstone point only when the epoch did not move between
+    the read point and now)."""
+    writer = _writer_of(facts.store)
+    if writer is None:
+        return
+    plan_id = plan_id_of(facts.route, facts.plan_ref, writer.bind_content)
+    with writer.write_scope():
+        epoch = counter(writer, f"erase_epoch:{facts.scope_id}")
+        stones = counter(writer, f"tombstone_seq:{facts.scope_id}")
+    now = _now()
+    items = [*(PlanItemV1(kind="memory", ref=take.memory_id, at_seq=facts.read_seq)
+               for take in facts.take),
+             *(PlanItemV1(kind="span", ref=span.evidence_id, at_seq=facts.read_seq,
+                          byte_start=span.byte_start, byte_end=span.byte_end)
+               for span in facts.withheld)]
+    ledger_of(writer).open(facts.scope_id, ForgetPlanV2(
+        plan_id=ContentBindingDigest(plan_id), route=_ROUTES[facts.route],
+        request_key=None if facts.request_key is None else ContentBindingDigest(
+            facts.request_key),
+        read_seq=facts.read_seq, read_epoch=epoch, read_tombstone_seq=stones, state="prepared",
+        created_at=now, expires_at=now + PLAN_TTL_MS), items)
+
+
+def _armed(event: ArmEventHook) -> ArmResult | None:
+    """``on_arm``: arm the plan at the arm point with the scope's erase epoch; the delta since the
+    read point for the hooks after this one. A plan the ledger does not hold is left to the old
+    checks."""
+    from quotemem.service.forget_hooks import ArmResult, RowRef
+
+    writer = _writer_of(event.store)
+    if writer is None:
+        return None
+    plan_id = plan_id_of(event.route, event.plan_ref, writer.bind_content)
+    ledger = ledger_of(writer, lambda: event.clock_ms)
+    plan = ledger.plan(event.scope_id, plan_id)
+    if plan is None or plan.state in TERMINAL:
+        return None
+    if plan.arm_seq is None:
+        with writer.write_scope():
+            epoch = counter(writer, f"erase_epoch:{event.scope_id}")
+        ledger.arm(event.scope_id, plan_id, seq=max(event.arm_seq, plan.read_seq), epoch=epoch)
+        plan = ledger.plan(event.scope_id, plan_id)
+        if plan is None:
+            return None
+    assert plan.arm_seq is not None and plan.arm_epoch is not None
+    rows = delta(WriterDeltaReader(writer, _kind(event.scope_kind)), event.scope_id,
+                 Window(plan.read_seq, plan.arm_seq, plan.arm_epoch), through=plan.arm_seq)
+    return ArmResult(delta_rows=tuple(RowRef(_TABLES[row.kind], row.object_id, row.seq)
+                                      for row in rows),
+                     applied=plan.fence_seq is not None)
+
+
+def _applying(effects: ApplyEffects) -> Sequence[RemainRef]:
+    """``on_apply_txn``: record the apply point, the commit of the plan's first apply
+    transaction."""
+    from quotemem.service.forget_hooks import running
+
+    writer = _writer_of(effects.store)
+    facts = effects.facts or running()[0]
+    if writer is None or facts is None:
+        return ()
+    plan_id = plan_id_of(facts.route, facts.plan_ref, writer.bind_content)
+    ledger = ledger_of(writer)
+    plan = ledger.plan(effects.scope_id, plan_id)
+    if plan is not None and plan.state not in TERMINAL and plan.arm_seq is not None and (
+            plan.fence_seq is None):
+        with writer.write_scope():
+            seq = counter(writer, "commit_seq") + 1
+        ledger.fence(effects.scope_id, plan_id, seq)
+    return ()
+
+
+def install(hooks: ForgetHooks) -> None:
+    """Register the ledger's hooks: the plan at its prepare, the arm point at its arm (with
+    the delta since the read point for the hooks after it), and the apply point at its first
+    apply transaction. The ledger adds no verdict veto: a confirmation's answer is judged on
+    the delta since the read point by the confirmation's own check of what was stored after
+    it, and a replayed confirmation answers as it did."""
+    hooks.on_prepare.append(_prepared)
+    hooks.on_arm.append(_armed)
+    hooks.on_apply_txn.append(_applying)

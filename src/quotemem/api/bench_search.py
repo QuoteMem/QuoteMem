@@ -26,6 +26,11 @@ earlier ranking's locators when an exact digest of every ranking input
 (``_ranking_digest``) is unchanged, instead of ranking again; everything after the
 ranking, the delivery recheck included, runs as before. A large user's concurrent
 Searches each ranked twice (about 71 s per Search for one large user).
+
+With ``recorded_query`` (the agent service's, ``agent.ingest.SearchQueries.recorded``) the
+``recall`` row keeps the query and answer choices with every secret value hidden, or no
+query text when the hidden bundle would exceed its size; the Search ranks and answers as
+before.
 """
 
 from __future__ import annotations
@@ -42,6 +47,8 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import asdict, astuple, dataclass
 from typing import Any, Literal, Protocol, cast
+
+from pydantic import ValidationError
 
 from quotemem.api.bench import SearchDelivery, SearchRequest, SearchResult
 from quotemem.api.bench_conflict_judge import ConflictJudge, conflict_noted
@@ -98,6 +105,7 @@ from quotemem.service.delivery import (
     DeliveryTicket,
     ScopedDeliveryQueues,
 )
+from quotemem.service.forget_hooks import HOOKS, recall_hidden
 from quotemem.service.search_priority import SearchActivity
 from quotemem.store.domain import ReplayableRecallRowV1
 from quotemem.store.erasure_gate import Withheld, hold_generation, withheld_in
@@ -502,6 +510,21 @@ def _without(
                  for rank, target in enumerate(kept, start=1))
 
 
+def _filtered(
+    returned: tuple[ReturnedItemV1, ...], scope_id: str,
+) -> tuple[ReturnedItemV1, ...]:
+    """``returned`` without the memories the ``recall_filters`` hooks hide, ranked again
+    from 1."""
+    gone = recall_hidden(scope_id, tuple(
+        target.object_id for target in returned if target.kind == "memory"))
+    if not gone:
+        return returned
+    kept = [target for target in returned
+            if target.kind != "memory" or target.object_id not in gone]
+    return tuple(target.model_copy(update={"rank": rank})
+                 for rank, target in enumerate(kept, start=1))
+
+
 def _hidden(held: Withheld) -> Hidden | None:
     """What the ranking leaves out while an accepted forget waits or runs (`_unheld`'s
     rule); None when nothing is withheld."""
@@ -554,6 +577,8 @@ class SearchUseCase:
         plugin_delivery: Optional plugin delivery (``--concurrency
             interactive``); None keeps the bench delivery under the Writer mutex. A
             knowledge read always delivers under the Writer through ``queue``.
+        recorded_query: Optional hiding of a query text and its user id for the
+            ``recall`` row (module documentation); None keeps them as ranked.
 
     Construction starts no worker and establishes no readiness.
 
@@ -579,6 +604,7 @@ class SearchUseCase:
         reader: ReaderNote | None = None,
         interactive: InteractiveSearch | None = None,
         plugin_delivery: PluginDelivery | None = None,
+        recorded_query: Callable[[str, str], str] | None = None,
     ) -> None:
         if StoreReadModel.get(writer) is not publisher:
             raise QuoteMemError("binding_mismatch",
@@ -603,6 +629,7 @@ class SearchUseCase:
         self._reader = reader
         self._interactive = interactive
         self._plugin_delivery = plugin_delivery
+        self._recorded_query = recorded_query
         # Interactive query embeddings run here, so a late one is left to finish on its
         # own provider timeout (and fill the vector cache) while the Search moves on.
         self._embeddings = None if interactive is None else ThreadPoolExecutor(
@@ -988,6 +1015,8 @@ class SearchUseCase:
         state.ranked = None if key is None else (key, returned, statuses)
         returned = _without(_unheld(shown, returned, withheld_in(writer, scope.scope_id)),
                             unreviewed.parts)
+        if HOOKS.recall_filters:
+            returned = _filtered(returned, scope.scope_id)
         _check_guarded(delivery, guard)
         versions = _delivered_versions(shown, returned)
         speakers = quote_speakers(writer, shown, scope, versions, now=context.query_time)
@@ -1023,6 +1052,8 @@ class SearchUseCase:
             premised = reader_noted(premised, note)
         result = premised
         _check_guarded(delivery, guard)
+        # Hidden here, outside every Writer section: the row's bundle (`_recorded`).
+        recorded = self._recorded(bundle, request.user_id)
         # Fresh authority for the delivery instant, resolved outside QuoteMem locks.
         fresh = self._resolve(scope)
         _check_guarded(delivery, guard)
@@ -1048,7 +1079,7 @@ class SearchUseCase:
                 try:
                     self._deliver_locked(
                         guard, context, fresh, projections, mode=mode, as_of=as_of,
-                        knowledge=knowledge, shown=shown, versions=versions, bundle=bundle,
+                        knowledge=knowledge, shown=shown, versions=versions, bundle=recorded,
                         returned=returned, result=result, delivery=delivery,
                     )
                 except QuoteMemError as error:
@@ -1067,7 +1098,7 @@ class SearchUseCase:
             rows = self._plugin_delivery.rows
             now = self._clock()
             _check_delivery(delivery)
-            row = self._recall_row(context, bundle, returned, delivery, now)
+            row = self._recall_row(context, recorded, returned, delivery, now)
 
             def enqueue() -> None:
                 _check_delivery(delivery)
@@ -1269,6 +1300,38 @@ class SearchUseCase:
         _check_delivery(delivery)
         writer.record_search_delivery(self._recall_row(context, bundle, returned, delivery, now))
         delivery.deliver(result)
+
+    def _recorded(self, bundle: QueryBundleV1, user_id: str) -> QueryBundleV1:
+        """The bundle a Search's ``recall`` row keeps: its query and answer choices as
+        ``recorded_query`` hides them, and neither query text nor choices when the hidden
+        bundle exceeds its size; ``bundle`` itself without ``recorded_query`` or when nothing
+        is hidden."""
+        hide = self._recorded_query
+        if hide is None:
+            return bundle
+        raw = bundle.model_dump(mode="json")
+        options = cast(object, raw["options"])
+        envelope: dict[str, object] | None = None
+        choices: object = options
+        if isinstance(options, dict):
+            envelope = cast(dict[str, object], options)
+            choices = envelope.get("choices")
+        hidden: object = choices
+        if isinstance(choices, list):
+            hidden = [hide(choice, user_id) if isinstance(choice, str) else choice
+                      for choice in cast(list[object], choices)]
+        query = hide(bundle.query, user_id)
+        if query == bundle.query and hidden == choices:
+            return bundle
+        try:
+            return QueryBundleV1.model_validate({
+                **raw, "query": query,
+                "options": hidden if envelope is None else {**envelope, "choices": hidden}})
+        except ValidationError:
+            # A hidden text longer than the value it hides may exceed the bundle's size.
+            return QueryBundleV1.model_validate({
+                **raw, "query": "",
+                "options": [] if envelope is None else {**envelope, "choices": []}})
 
     def _recall_row(
         self,

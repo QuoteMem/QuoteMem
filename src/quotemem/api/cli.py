@@ -41,6 +41,7 @@ from quotemem.core.bootstrap import open_initialized_workspace
 from quotemem.core.dependency_warnings import silence_known_dependency_warnings
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ExtractionContractVersion
+from quotemem.core.model_identity import DEFAULT_PROVIDER_BASE_URL
 from quotemem.core.provider_budget import ExtractionCallBudgetTrial
 from quotemem.core.request_budget import DEFAULT_REQUEST_CONTRACT_VERSION, RequestContractVersion
 from quotemem.core.technical_types import ExternalId
@@ -69,6 +70,7 @@ from quotemem.service.runtime import (
     BenchRuntime,
     Concurrency,
     ControllerFactory,
+    ForgetFactory,
     RuntimeDrainResult,
     RuntimeInspection,
 )
@@ -377,7 +379,7 @@ def _provider_configuration(options: argparse.Namespace) -> ProviderConfig:
         raise QuoteMemError("schema_invalid", "Add tier thresholds require --add-tier-fast-mode")
     return ProviderConfig(
         profile=options.profile or ("bench" if serving else "product"),
-        openai_base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+        openai_base_url=os.environ.get("OPENAI_BASE_URL", DEFAULT_PROVIDER_BASE_URL),
         embedding_dimensions=(
             options.embedding_dimensions
             if options.embedding_dimensions is not None else 2048 if serving else 1024
@@ -474,6 +476,8 @@ def bench_runtime(
     inspection: RuntimeInspection | None, controller_factory: ControllerFactory | None = None,
     judge_members: MemberInputObserver | None = None,
     interactive: InteractiveSearch | None = None, concurrency: Concurrency = "bench",
+    recorded_query: Callable[[str, str], str] | None = None,
+    forget_factory: ForgetFactory = ForgetService,
 ) -> BenchRuntime:
     """Compose ``BenchRuntime`` as ``quotemem bench serve`` serves it.
 
@@ -487,7 +491,9 @@ def bench_runtime(
     Search profile (``quotemem bench serve --search-profile interactive``);
     None serves bench Search.
     ``concurrency="interactive"`` (``quotemem bench serve --concurrency interactive``) serves a
-    plugin's one user (``service/runtime.py``).
+    plugin's one user (``service/runtime.py``). ``recorded_query`` hides a Search's query in
+    its ``recall`` row (``api/bench_search.py``). ``forget_factory`` builds the forget
+    operations (``ForgetService`` unless the caller wraps it).
 
     Raises:
         ValueError: ``judge_members`` beside a caller-built ``controller_factory``.
@@ -501,8 +507,8 @@ def bench_runtime(
         search_timeout_seconds=search_timeout_seconds,
         request_contract_version=request_contract_version, client=client,
         async_client_factory=async_client_factory, measurement=measurement,
-        inspection=inspection, forget_factory=ForgetService, interactive=interactive,
-        concurrency=concurrency,
+        inspection=inspection, forget_factory=forget_factory, interactive=interactive,
+        concurrency=concurrency, recorded_query=recorded_query,
     )
 
 

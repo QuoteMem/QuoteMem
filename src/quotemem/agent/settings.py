@@ -20,17 +20,22 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal, cast, get_args
-from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
 from quotemem.core.bootstrap import WorkspaceConfiguration
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
+from quotemem.core.model_identity import (
+    ResolvedRole,
+    Role,
+    resolve_role,
+    variable,
+)
 from quotemem.core.platform_files import (
     ensure_private_directory,
     open_private_file,
@@ -45,11 +50,10 @@ CANONICAL_CHAT_BASE_URL: Final = "https://chat.agent-route.invalid/v1"
 """The chat endpoint written into an agent workspace; ``quotemem.agent.routing`` maps it."""
 CANONICAL_EMBEDDING_BASE_URL: Final = "https://embedding.agent-route.invalid/v1"
 """The embedding endpoint written into an agent workspace; routing maps it too."""
-ROUTED_ENVIRONMENT: Final[Mapping[str, str]] = {
+ROUTED_KEYS: Final[Mapping[str, str]] = {
     "DASHSCOPE_API_KEY": "agent-routed", "OPENAI_API_KEY": "agent-routed",
 }
 """Placeholder credentials for the core: the routing clients replace them on the wire."""
-LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "::1", "localhost"})
 
 type StructuredOutput = Literal["json_schema", "json_object"]
 type ReasoningParameters = Literal["off", "high", "none", "effort", "passthrough"]
@@ -148,6 +152,47 @@ class EmbeddingEndpoint:
     model_pattern: re.Pattern[str] | None = None
 
 
+class RoutedEnvironment(Mapping[str, str]):
+    """The core's environment in an agent store, read at each call.
+
+    The placeholder keys (``ROUTED_KEYS``; the routing clients send the real ones) and the
+    model and reply-model pattern of the current chat and judge endpoints, so the core names
+    and admits the model the routing sends each call to
+    (``core/model_identity.ChatModelProfile``), and a changed endpoint applies to the next
+    call. The base URLs are the canonical ones the routing maps.
+    """
+
+    def __init__(self, chat: Callable[[], ChatEndpoint],
+                 judge: Callable[[], ChatEndpoint | None] = lambda: None) -> None:
+        self._chat = chat
+        self._judge = judge
+
+    def _values(self) -> dict[str, str]:
+        values = {**ROUTED_KEYS}
+        endpoints: list[tuple[Role, ChatEndpoint]] = [("chat", self._chat())]
+        judge = self._judge()
+        if judge is not None:
+            endpoints.append(("judge", judge))
+        for role, endpoint in endpoints:
+            values.update({
+                variable(role, "PROVIDER"): "custom",
+                variable(role, "BASE_URL"): CANONICAL_CHAT_BASE_URL,
+                variable(role, "MODEL"): endpoint.model,
+                variable(role, "MODEL_PATTERN"): (
+                    "" if endpoint.model_pattern is None else endpoint.model_pattern.pattern),
+            })
+        return values
+
+    def __getitem__(self, name: str) -> str:
+        return self._values()[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._values())
+
+    def __len__(self) -> int:
+        return len(self._values())
+
+
 def _value(environment: Mapping[str, str], *names: str) -> tuple[str, str] | None:
     """The first nonblank variable among ``names``, with its name."""
     for name in names:
@@ -155,40 +200,6 @@ def _value(environment: Mapping[str, str], *names: str) -> tuple[str, str] | Non
         if value:
             return name, value
     return None
-
-
-def _required(environment: Mapping[str, str], *names: str) -> tuple[str, str]:
-    found = _value(environment, *names)
-    if found is None:
-        raise QuoteMemError("provider_unavailable", f"Set {' or '.join(names)}")
-    return found
-
-
-def endpoint_url(value: str, variable: str) -> str:
-    """Validate one provider service root.
-
-    Args:
-        value: The configured URL.
-        variable: The variable that supplied it, named in a refusal.
-
-    Returns:
-        The URL without its trailing slash.
-
-    Raises:
-        QuoteMemError: ``schema_invalid`` unless it is ``https``, or ``http`` to a loopback
-            host, with no credentials, query or fragment.
-    """
-    parsed = urlsplit(value)
-    if (
-        parsed.scheme not in {"https", "http"} or not parsed.hostname
-        or parsed.username or parsed.password or parsed.query or parsed.fragment
-        or (parsed.scheme == "http" and parsed.hostname not in LOOPBACK_HOSTS)
-    ):
-        raise QuoteMemError(
-            "schema_invalid",
-            f"{variable} must be an https URL (or http on loopback) without credentials",
-        )
-    return value.rstrip("/")
 
 
 def _choice[T: str](
@@ -218,33 +229,16 @@ def _bounded(environment: Mapping[str, str], name: str, bounds: tuple[float, flo
     return number
 
 
-def _pattern(environment: Mapping[str, str], name: str) -> re.Pattern[str] | None:
-    value = environment.get(name, "").strip()
-    if not value:
-        return None
-    try:
-        return re.compile(value)
-    except re.error:
-        raise QuoteMemError("schema_invalid", f"{name} is not a valid regular expression") from None
+def _keyed(resolved: ResolvedRole) -> str:
+    if resolved.api_key is None:
+        raise QuoteMemError("provider_unavailable",
+                            f"Set {variable(resolved.role, 'API_KEY')} or the provider's key")
+    return resolved.api_key
 
 
-def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, EmbeddingEndpoint]:
-    """Resolve both provider endpoints from the environment, without network access.
-
-    Chat reads ``QUOTEMEM_CHAT_{BASE_URL,MODEL,API_KEY}`` and falls back to
-    ``OPENAI_BASE_URL``, ``OPENAI_MODEL`` and ``OPENAI_API_KEY``. Embeddings read
-    ``QUOTEMEM_EMBED_{BASE_URL,MODEL,API_KEY}``; the URL falls back to the chat
-    URL and the key to ``DASHSCOPE_API_KEY``, then to the chat key.
-
-    Raises:
-        QuoteMemError: ``provider_unavailable`` naming a missing variable, or
-            ``schema_invalid`` naming a malformed one. Values are never named.
-    """
-    chat_url_name, chat_url = _required(environment, "QUOTEMEM_CHAT_BASE_URL", "OPENAI_BASE_URL")
-    _, chat_model = _required(environment, "QUOTEMEM_CHAT_MODEL", "OPENAI_MODEL")
-    _, chat_key = _required(environment, "QUOTEMEM_CHAT_API_KEY", "OPENAI_API_KEY")
-    chat = ChatEndpoint(
-        base_url=endpoint_url(chat_url, chat_url_name), model=chat_model, api_key=chat_key,
+def _chat_endpoint(environment: Mapping[str, str], resolved: ResolvedRole) -> ChatEndpoint:
+    return ChatEndpoint(
+        base_url=resolved.base_url, model=resolved.model, api_key=_keyed(resolved),
         structured_output=_choice(
             environment, "QUOTEMEM_CHAT_STRUCTURED_OUTPUT", _STRUCTURED_OUTPUTS,
             cast(StructuredOutput, "json_schema"),
@@ -253,25 +247,49 @@ def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, Emb
             environment, "QUOTEMEM_CHAT_REASONING", _REASONING,
             cast(ReasoningParameters, "off"),
         ),
-        model_pattern=_pattern(environment, "QUOTEMEM_CHAT_MODEL_PATTERN"),
+        model_pattern=resolved.pattern,
         reasoning_room=int(_bounded(environment, "QUOTEMEM_CHAT_REASONING_TOKENS",
-                                      _REASONING_TOKENS, DEFAULT_REASONING_TOKENS)),
+                                    _REASONING_TOKENS, DEFAULT_REASONING_TOKENS)),
         reasoning_wait=_bounded(environment, "QUOTEMEM_CHAT_REASONING_SECONDS",
-                                   _REASONING_SECONDS, DEFAULT_REASONING_SECONDS),
+                                _REASONING_SECONDS, DEFAULT_REASONING_SECONDS),
     )
-    embed_url = _value(environment, "QUOTEMEM_EMBED_BASE_URL")
-    _, embed_model = _required(environment, "QUOTEMEM_EMBED_MODEL")
-    embed_key = _value(environment, "QUOTEMEM_EMBED_API_KEY", "DASHSCOPE_API_KEY")
+
+
+def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, EmbeddingEndpoint]:
+    """Resolve the chat and embedding endpoints, without network access.
+
+    Each role resolves its preset, model and provider (``core/model_identity.resolve_role``):
+    DeepSeek v4.1 flash and ``qwen3.7-text-embedding`` on Model Studio unless configured.
+    The structured-output and reasoning settings (``QUOTEMEM_CHAT_*``) apply to chat and the
+    judge; ``QUOTEMEM_EMBED_SEND_DIMENSIONS`` to embeddings.
+
+    Raises:
+        QuoteMemError: ``provider_unavailable`` naming a missing key, or ``schema_invalid``
+            naming a malformed variable. Values are never named.
+    """
+    chat = _chat_endpoint(environment, resolve_role(environment, "chat"))
+    embed = resolve_role(environment, "embed")
     send = environment.get("QUOTEMEM_EMBED_SEND_DIMENSIONS", "").strip().lower()
     if send not in {"", "true", "false", "1", "0"}:
         raise QuoteMemError("schema_invalid", "QUOTEMEM_EMBED_SEND_DIMENSIONS is true or false")
     embedding = EmbeddingEndpoint(
-        base_url=chat.base_url if embed_url is None else endpoint_url(embed_url[1], embed_url[0]),
-        model=embed_model, api_key=chat_key if embed_key is None else embed_key[1],
-        send_dimensions=send not in {"false", "0"},
-        model_pattern=_pattern(environment, "QUOTEMEM_EMBED_MODEL_PATTERN"),
+        base_url=embed.base_url, model=embed.model, api_key=_keyed(embed),
+        send_dimensions=send not in {"false", "0"}, model_pattern=embed.pattern,
     )
     return chat, embedding
+
+
+def resolve_judge(environment: Mapping[str, str]) -> ChatEndpoint | None:
+    """The judge's own endpoint, or None when it follows chat (no ``QUOTEMEM_JUDGE_*``
+    variable is set).
+
+    Raises:
+        QuoteMemError: As ``resolve_endpoints``.
+    """
+    if not any(environment.get(variable("judge", setting), "").strip()
+               for setting in ("PROVIDER", "MODEL", "BASE_URL", "API_KEY", "MODEL_PATTERN")):
+        return None
+    return _chat_endpoint(environment, resolve_role(environment, "judge"))
 
 
 def resolve_review(

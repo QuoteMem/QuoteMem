@@ -91,6 +91,8 @@ from quotemem.core.source_labels import (
     SOURCE_LABELS_VERSION,
     SourceLabelsOutputV1,
 )
+from quotemem.forget.ask import ASK_SCHEMA_ID, AskReplyV1, advertise_forget_ask
+from quotemem.forget.parse_reply import PARSE_SCHEMA_ID, ParseReplyV1, advertise_forget_parse
 from quotemem.store.metadata import OpaqueIdSpec, RefSpec, StrictModel
 
 Purpose = Literal["extract", "judge"]
@@ -174,15 +176,16 @@ class InferenceRequest(StrictModel):
                                     READER_SCHEMA_ID, FORGET_PICK_CLASSIFY_SCHEMA_ID,
                                     FORGET_PICK_REMAINDERS_SCHEMA_ID,
                                     FORGET_PICK_TELLS_SCHEMA_ID, EARLY_CHECK_SCHEMA_ID,
-                                    EARLY_WORD_SCHEMA_ID, NAME_CHECK_SCHEMA_ID})
+                                    EARLY_WORD_SCHEMA_ID, NAME_CHECK_SCHEMA_ID,
+                                    ASK_SCHEMA_ID, PARSE_SCHEMA_ID})
             or (self.purpose == "extract"
                 and self.schema_id in {EXTRACT_V12_SCHEMA_ID, ROLLUP_SCHEMA_ID})
         ):
             raise QuoteMemError(
                 "binding_mismatch",
                 "Only Search's premise, re-rank and conflict checks, its reader note, the"
-                " agent mode's forget picks and name check, the early check, the extraction"
-                " supplement and the session rollup go without reasoning",
+                " agent mode's forget picks, name check and forget questions, the early check,"
+                " the extraction supplement and the session rollup go without reasoning",
             )
         if (self.judge_attempt is None) != (self.judge_timeout_policy_digest is None):
             raise QuoteMemError("binding_mismatch",
@@ -739,6 +742,19 @@ register_output(
 register_output(
     "judge", EARLY_WORD_SCHEMA_ID, EarlyWordReplyV1, advertise_early_word,
     json_decoder(EarlyWordReplyV1, distinct_keys=True),
+)
+
+# The forget planner's question to the user (quotemem.forget.ask): which one of several
+# people or facts a request means.
+register_output(
+    "judge", ASK_SCHEMA_ID, AskReplyV1, advertise_forget_ask,
+    json_decoder(AskReplyV1, distinct_keys=True),
+)
+
+# The forget request parse (quotemem.forget.parse): whether a sentence asks to forget, and what.
+register_output(
+    "judge", PARSE_SCHEMA_ID, ParseReplyV1, advertise_forget_parse,
+    json_decoder(ParseReplyV1, distinct_keys=True),
 )
 
 # The lean Add's session rollup (core/session_rollup): one strict rollup text per call.

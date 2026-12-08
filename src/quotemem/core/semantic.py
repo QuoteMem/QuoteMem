@@ -32,14 +32,13 @@ LongText = Annotated[str, Field(max_length=65535)]
 UnitFloat = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 SecurityLevel = Literal["internal", "confidential", "restricted"]
 TrustTier = Literal["verified", "reported", "inferred", "untrusted"]
-DEEPSEEK_FLASH_PIPELINE_V48: Final = "extract-v48-gateway-deepseek-v4-1-flash-260910-medium"
-BENCH_DEEPSEEK_FLASH_PIPELINE_V48: Final = (
-    "extract-v48-bench-gateway-deepseek-v4-1-flash-260910-medium"
-)
-CURRENT_EXTRACTION_PIPELINES: Final = frozenset({
-    DEEPSEEK_FLASH_PIPELINE_V48, BENCH_DEEPSEEK_FLASH_PIPELINE_V48,
-})
-"""The extraction pipelines, product and bench: the only pipeline identities."""
+PRODUCT_PIPELINE_V48: Final = "extract-v48-gateway-deepseek-v4-1-flash-260910-medium"
+BENCH_PIPELINE_V48: Final = "extract-v48-bench-gateway-deepseek-v4-1-flash-260910-medium"
+CURRENT_EXTRACTION_PIPELINES: Final = frozenset({PRODUCT_PIPELINE_V48, BENCH_PIPELINE_V48})
+"""The extraction pipelines, product and bench: the only pipeline identities.
+
+Each id is frozen in every stored policy and binding; the model it names is the logical chat
+model of the pipelines (``core/model_identity.PIPELINE_CHAT_MODEL``), never the model called."""
 
 
 def validate_vector(vector: list[float]) -> list[float]:

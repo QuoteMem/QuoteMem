@@ -73,6 +73,7 @@ from quotemem.core.retained_policy import read_released_recall_config
 from quotemem.core.run_inputs import FinalizeOwnerRunInputV1, SessionDurableRunInputV1
 from quotemem.core.semantic import ScopeKind
 from quotemem.providers.auth import PrincipalGrant
+from quotemem.service.forget_hooks import HOOKS, published
 from quotemem.store.domain import (
     DOMAIN_ADAPTERS,
     EvidenceRowV1,
@@ -3889,6 +3890,8 @@ class StoreReadModel:
             except Exception:
                 self._publication_failed()
                 raise
+        if HOOKS.published_listeners:
+            published(commit)
 
     def check_reception(self, writer: Writer, receipt: SessionDurableRunInputV1) -> None:
         """Verify current publication for replay without reconstructing historical sources.

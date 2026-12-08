@@ -59,6 +59,7 @@ from quotemem.core.add_read_view import AddReadView, EvidenceRecord, MessageKey,
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_bounds import ExtractionRefusalDetailV1
 from quotemem.core.extraction_policy import ExtractionPolicyConfigV2
+from quotemem.core.extraction_structure import observe_commit, shadow_enabled
 from quotemem.core.identity import ScopeId, vector_encodings
 from quotemem.core.query import ScopeV1
 from quotemem.core.readability import Readability
@@ -306,6 +307,8 @@ class _WriterExtractionOwner:
     def publish(self, committed: CommittedRows) -> None:
         sessions = self.session.sessions
         sessions.publisher.publish_commit(sessions.writer, committed)
+        if shadow_enabled():
+            observe_commit(committed.written)
 
     def clock(self) -> int:
         return self.session.sessions.clock()
@@ -519,6 +522,8 @@ class _WriterSession:
 
     def publish(self, committed: CommittedRows) -> None:
         self.sessions.publisher.publish_commit(self.sessions.writer, committed)
+        if shadow_enabled():
+            observe_commit(committed.written)
 
     def read_view(self, consumer: Callable[[AddReadView], None]) -> None:
         """Run ``consumer`` on a fresh publication pin: the current root, after

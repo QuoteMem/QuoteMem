@@ -298,8 +298,8 @@ said before a forget and saved after it get that forget too: a turn read
 late from a transcript, or a run of Cursor's CLI, which is saved only when
 it ends.
 The same holds for the request's own message when the service's in-chat
-check does not read the request (a retraction, 把…忘掉, one after a list
-marker) and the message says something before it ("1. My locker code is
+check does not read the request, such as a retraction or a request after a list marker,
+and the message says something before it ("1. My locker code is
 HERON. 2) Please forget my locker code."): the forget follows that
 message's batch too. A message that says something only after such a
 request keeps it.
@@ -394,7 +394,7 @@ assistant reply go into a batch. These never do:
 - slash commands;
 - acknowledgements such as "ok" and "thanks".
 
-Short answers such as "no" or "对" are kept, together with the question they
+Short answers such as "no" are kept, together with the question they
 answer when that question was not sent yet. Subagent sessions are skipped unless `QUOTEMEM_INCLUDE_SUBAGENTS` is
 on; the adapter decides what counts as a subagent.
 
@@ -435,12 +435,12 @@ another computer never turns redaction off. The forget notes kept in
 **The recall gate** (`isMemoryRelated`) is a local keyword test in English and
 Chinese.
 - **`questions` (the default).** A plain first-person statement
-  ("I prefer Rust", "我喜欢咖啡") searches only when the message also asks
+  ("I prefer Rust") searches only when the message also asks
   something. So do "remember that …", "I forgot my …" and a decision stated
   with its content ("we decided to use Postgres").
 - Coding questions about "my bug" or "my config" do not search. Neither do
   "continue" or "resume" without a person ("continue from where the build
-  failed"), or a Chinese time word without one (上个月的销售数据).
+  failed"), or a Chinese time phrase without a person.
 - **`broad`.** It also searches on such statements.
 
 `QUOTEMEM_RECALL=always` searches on every message, and inserts only hits
@@ -603,393 +603,50 @@ model goes by the newer message.
 
 ## Silent forget
 
-**Detection.** `detectForget(text, {previous})` follows the service's own
-in-chat rule, so the plugin and the service read the same sentence the same
-way.
-- Detection is conservative: a sentence read as a request by mistake deletes
-  the user's data without a word, while a missed one is simply said again
-  more plainly. Complaints, questions, recall requests and instructions about
-  code, files or apps are never requests.
-- English requests are found: "please forget that I …", "don't remember
-  that I …", "stop remembering …", "delete … from your memory". A bare
-  "don't remember …" whose object is a plain noun phrase counts only when
-  something marks it as a request: "please", "do not" written out, emphasis
-  ("Do NOT"; not when the whole sentence is in capitals), or a closing please
-  or thanks. A bare "never remember …" counts only with please. Neither counts
-  when it asks to be reminded ("help", "how", "can you", "tbh"): without "I"
-  it is as often the user's own "(I) don't remember the dog's name, can you
-  remind me". No "remember" form, polite or not, reads a correction or a
-  complaint ("please don't remember my name wrong", "… my birthday as the
-  5th", "… everything I say", "… that you got my name wrong"); a that-clause
-  in the first person states the fact itself ("please don't remember that I
-  work as a nurse") and a condition asks ("… my address until I'm settled").
-- Chinese requests are found: 忘掉/忘记…, 别记住/不要记…, 删除…记忆/记录,
-  把…忘掉. A sentence-final 了 is ordinary Chinese (忘掉我离婚了 is a request),
-  but "(I/you) forgot …" is not: 忘记 + "…的<a noun>了" or "我家…了" without 请
-  or 帮我 (忘记我的密码了吗), 忘记了/忘掉了 (忘记了我的生日), and 你 + 忘 unless
-  after 请, 帮我 or 能不能 (你忘了我的生日吧). 记错 and 记混 are not 记
-  (别记错我的生日). 删掉, 删除 and 清除 forget only what is named as a memory
-  (把你记住的我的地址删掉), never work (把我的分支删掉, 删除我的提交记录).
-- The plugin also reads everyday forms beyond the service's rule: another
-  person's or a pet's name or detail without "my" ("forget Ben's name",
-  "forget the dog's name", 忘掉小李的名字, 忘掉阿杰, 忘掉老王), a fact about
-  "we" or "our" ("forget our wedding anniversary date"), a request after
-  "from now on" or 以后 (以后不要记得我恐高了), "I don't want you to remember my
-  …" (one clause, not "… my name wrong" or "… me as rude"), "could you please
-  not remember …" (with please), "don't ever remember …", 你能不能别记住…,
-  你可以…吗, 忘了…吧. After "the", the owner must be a person or an animal, or a
-  capitalised name; software and machines are never owners ("forget the
-  function's name", "forget Docker's address", 忘掉这个函数的名字,
-  忘掉Redis的地址, 忘记公司的地址, 忘掉老歌, 忘掉阿里). The service's in-chat check
-  does not read these, so their forget waits for the batches before it.
-- A labelled value without "my" or 我 is a request too, read only by the
-  plugin: "forget the code 4417", "forget the door code 1745", "forget the
-  address 19 Alder Close", "forget the email mira@example.org", "forget the
-  old gate code", "drop Quillon from your memory", 忘掉门禁码6628, 忘掉浙A7K3M2,
-  忘掉那个叫顾北的人, 从你的记忆里删掉唐棠. So is a name or a value when more is
-  said (below): "forget Greta Olsen, she's not my therapist anymore",
-  "forget 7731, my door code is 2208 now". A name or a value alone is none: "Forget Greta Olsen.",
-  "Forget Prof. Hartigan.", "Forget all about Odalys.", "Forget the name
-  Luna.", "Forget 4417.", "Forget A100.", 忘掉林知远, 把周默忘了吧 and 忘掉8826
-  start no forget, as a famous person, a character, a place, a brand or a
-  product is dropped from a talk as often. Words after the name that say it
-  is over ("anymore", "entirely", "now") are left out of it.
-- In English the object must be a strong one: a label and its value ("the
-  code 8812", "the door code 1745"; "the name …" and "the word …" only with
-  more said) or "the old …" with a value or a person of the user's life
-  ("the old gate code", "the previous landlord"; not "the old school", "the
-  old config" or "the old variable name"). After "everything about" or "all
-  about", the object is one of these. A name or a value alone is the object
-  only when more is said. With the memory named ("drop Quillon from your
-  memory", "In your memory, forget my address.") or a clause or the next
-  sentence that says it was the user's own ("forget Oriel, she's not my
-  therapist anymore", "Forget Elspeth. She was my neighbour.", "Forget the
-  name Luna, my cat is called Miso now."), any words in title case are a
-  name, and a value is one too. After "delete everything you know about", a value or a
-  person's name by its form is one too: two or three words in title case
-  whose first word is a given name on a fixed list ("Greta Olsen", "Anneke
-  de Vries", "Wang Fang"), a name after a title ("Prof. Hartigan", "Aunt
-  Rosa"), a name and the user's home or group ("the Oakridge apartment",
-  "the Halberd Choir"), or a given name alone after "everything about"
-  ("Delete everything you know about Marisol Vega."); with words of the
-  user's it asks only when they are in what it is about ("Delete everything
-  you know about my ex"; not "Delete everything you know about Roman
-  emperors and quiz me."). Only the words on
-  fixed lists are excluded from such a name: names whose last word ends a
-  place, a firm, a work or a product ("Stardew Valley", "Corvane Labs",
-  "Austin Texas"), whose first word starts one ("New York", "Lake Tahoe",
-  "Dark Souls"), names joined by "and" or "of" or with "'s" ("Tokyo and
-  Osaka", "Game of Thrones"), and famous people, characters and brands
-  ("Taylor Swift", "Dr. Pepper", "Captain America"). "Actually, forget
-  Redux.", "Forget Tokyo.", "forget Quillon" and "Forget all about Paris."
-  are none. No name is on fixed lists of software and services (Python,
-  Excel, Netflix), days, months, languages and words such as "Mom". A value
-  is a number of four digits or more (three after a label: "the room number
-  718"), a code, an email, or a house number and street; never a year from
-  1800 to 2099, a port on a fixed list, a date, an IP address, a version, a
-  round or repeated number ("10000", "1111"), "5G" or "4K", nor the code of
-  an error, a status or an order ("the error code 1045"). Such a request on
-  a line quoted with ">" asks nothing.
-- In Chinese, 忘掉, 忘记 and 忘了 also tell of a mood, a time or a deed, so the
-  object must be a strong one: a value after its kind or a label (会员号6602,
-  门禁码6628, 8826这个号码), a plate (浙A7K3M2), a
-  name with a label (…这家公司, 林知远这个人, 那个叫顾北的人; …这个名字 only with more
-  said), or 以前的 and a thing of a person's life (忘掉以前的房东). With a clause
-  after it that says it was the user's own (below), a value alone (8826,
-  梧桐路18号; not a year or a common port) or a name is one too: a person's
-  name (a common surname and one or two characters, not a word on a fixed
-  list such as 高兴 or 周末: 忘掉沈若溪，她已经不是我的室友了), a place, a firm or a
-  group named by what it is (忘掉星澜科技，我的公司现在是云帆科技), a Latin name as in
-  English, or a name with a title (忘掉陈老师，她已经不是我的导师了). A name or a
-  value alone is none (忘掉林知远, 忘掉翠湖花园, 忘掉陈老师, 忘掉8826, 忘掉梧桐路18号,
-  忘掉关于青禾的一切), and so are 忘掉孤独吧, 忘掉卡路里吧 and 忘掉2024. A person's
-  name is never a place, a food or another word a common surname starts (沈阳,
-  朱古力, 梁祝, 卢浮宫, 周黑鸭), a famous name on a fixed list (周杰伦, 李宁) or a
-  placeholder name (张三); a street or a building is a place only with its
-  number (南京路 and 黄鹤楼 are none), and a number everyone knows (10086,
-  12306) is no value. The object may follow
-  请你忘了, 能把…忘掉吗, 可以帮我忘掉…吗, 我想让你忘掉 or 我不想让你记住, or come before
-  你忘掉吧 (唐一帆这个人你忘掉吧). Any other word is the object only when the memory
-  is named (从记忆里删掉南屿, 请删掉你记住的我的工作单位); then it has no 我, 你
-  or 的 and is not on a fixed list of words for feelings, the past, work and
-  times (忘掉烦恼, 忘掉过去, 忘掉工作, 忘掉周二). A bare 忘记 or 忘了 is never a
-  request when the sentence ends in 了: 忘记吃药了, 忘记交房租了 and 忘记带伞很麻烦
-  are none.
-- A clause after a plain request keeps it only when it tells what changed, and
-  then only the name or value is forgotten ("forget the door code 1745, it
-  changed"). For a name or a value alone the clause or the next sentence must
-  say it was the user's own: a person, a place or a value of their life it no
-  longer is or was ("forget Oriel, she's not my therapist anymore", "Forget
-  Elspeth. She was my neighbour."), or one that is another now ("forget 7731,
-  my door code is 2208 now", "forget Okafor, my new doctor is Dr. Reyes",
-  忘掉3391，我的门禁密码现在是7720). A change told of someone else or by the user alone
-  says nothing of the name: "Forget Messi. He left Barcelona.", "forget
-  Tarrant, he moved away", "forget Tokyo, I moved to Osaka" and 忘掉陈老师，她已经退休了
-  are none; in English so is a plan, a favourite or a character that is
-  another now ("Forget Tokyo, our destination is Seoul now.", "Forget Gandalf,
-  my new character is Aragorn."). Any other clause or next sentence makes it
-  no request: "forget Python, use Rust", "Forget London, it's too expensive.",
-  "Forget Kevin, he left early.", 忘掉上海吧，太贵了. A request in the last clause of a
-  sentence, or in the sentence after it, counts after words in the first
-  person that tell a move, a job change or a break-up, for a strong object or
-  a request about the user's own ("I moved, so forget my old address",
-  我搬家了，忘掉我的旧地址). A name or a value alone after them is none, whatever
-  they name: "I broke up with Severin. Forget Severin.", 我从苏州搬到无锡了，忘掉苏州,
-  "I moved to Madrid and I love Real Madrid, so forget Real Madrid", "I heard
-  Messi left Barcelona. Forget Barcelona.", 我妈从北京搬走了，忘掉北京吧. A request
-  that opens a message counts after one of the last sentences of the user's
-  previous message in the same way ("I moved." then "Forget my old
-  address."). It never counts after a
-  task done ("I called Brennan, so forget Brennan") or reported words. The
-  message itself names the value, so the forget runs again after the message
-  is stored.
-- A clear replacement said after the request, in the last clause of its
-  sentence, is not forgotten: the statement ends before it, and the turn is
-  stored unchanged. A missed cut is safe, a wrong one is not, so the clause
-  must restate the same thing (an address, a name, a number, an email) with a
-  new value and say nothing more. The value is words that start with a digit,
-  hold an @ or are in title case, with no "not", then at most "now"; a
-  sentence in capitals is never cut: "my new <the same
-  thing> is …", "my <the same thing> is now …", "it's … now" after "my old
-  <thing>" ("forget my number, my new number is 555", "forget my old address,
-  it's 27 Birch Lane now"), a new place to live after an address or a past
-  place ("forget my old address, I live at 27 Birch Lane now", "forget that I
-  lived in Leeds, I live in York now"), or what a name is now ("forget my
-  cat's name, it's called Max now"). In Chinese the clause is the last one
-  and has no word that goes on (以前, 还, 因为, 和…): 忘掉我原来的手机号，新号码是123,
-  忘掉我的旧地址，我现在住在银杏路6号, 忘掉我的猫的名字，它现在叫咪咪. Anything else
-  goes with what is forgotten: a state ("my number is now unlisted", "I'm a
-  patient now"), a clause that only describes the thing or the person
-  ("forget that I hold a prior conviction, I'm currently on parole",
-  忘掉我得了抑郁症，我目前在吃药), more after the value ("…, the old one was
-  444-1234", 忘掉我的旧名字，我现在叫小明，以前叫小红), and one that points back ("I
-  moved there in 2019").
-- A shared list of these sentences, with what detection returns for each, is
-  in `test/forget-intent-vectors.json`; the tests check it. The plain
-  requests and the sentences that only mention forgetting are also in
-  `test/forget-plain-phrasings.json`.
-- Starting the work over is no forget: what we said, without "I", "me" or
-  "my" after it ("forget the stuff we discussed", "forget the things from our
-  last session", 忘掉我们聊过的东西), and a forget about no fact of the user's
-  followed by a clause or a sentence that starts over ("…, let's start
-  fresh", "Forget the stuff about the movie. Let's talk about work."). After
-  a fact of the user's (I, me, my, a name, "our …"; 我) such a clause only
-  closes the request and is not forgotten ("Please forget that I'm pregnant,
-  let's move on.", 忘掉我怀孕了，说点别的吧), when it is the last clause and goes
-  on with nothing; otherwise the whole object is forgotten ("Forget that I
-  have HIV, let's move on, my partner doesn't know."). "Never mind" and 算了
-  withdraw the request itself.
-- These are never requests: a dismissal ("forget it, let's move on"), a
-  reminder ("don't forget that I …"), a question about forgetting, "forget
-  that I asked", letting a quarrel go ("forget our fight last night"), and a
-  new name to use ("forget Ben's name, call him Benny", 改叫…).
-- Instructions, plans and code are not facts: "forget my previous
-  instructions", "forget the approach I suggested", "forget my
-  implementation / branch / PR / schema", 忘掉我的代码 are not requests. Nor
-  is what was said, as a whole ("forget my questions", "forget that stuff",
-  "forget our chats"); with what it was about it is ("forget the things I
-  told you about my ex", "forget my messages to my ex").
-- A request that refers back ("forget what I just said", "forget the last
-  thing I said", "别记住我刚才说的") forgets the earlier sentences of the
-  message, else the previous user message. Fillers such as "Ignore that;"
-  and other requests are not what it refers to.
+### Detection
 
-Sentences end at `.`, `!`, `?` or `;` followed by a space or the end, and at
-`。！？；`. A period after a title ("Dr. Sato") or an initial ("J. Smith")
-never ends one, so "forget that my dentist is Dr. Sato" keeps its last words.
-Periods inside a word ("v2.3", "a.b@example.com") never split.
+The plugin looks for phrases such as "Please forget my cat's name" in the user's message.
+It can send a possible request to the service. The service can use a model to read a
+sentence that looks like a forget request. A question such as "Do you remember my cat's
+name?" can use the regular recall path.
 
-**The flow, all in the background:**
-1. The pending turns are queued first: this session's, and those of every
-   other session in the same state folder.
-2. A forget job is queued after them.
-3. The flusher sends jobs one at a time in queue order. A batch the service
-   acknowledged early (see "Async Add" below) is read again until it is
-   stored, and a forget waits for every batch before it. So every batch queued
-   before the forget is stored (or dropped after its retries) before the
-   forget starts. The fact the user said just before "forget …" is therefore
-   in memory when the forget looks for it.
-4. The forget job calls `/memory/forget/prepare` with the user's
-   phrase (redacted) as its `statement`, the field that names a forget by
-   the user's words (a forget by id names `memory_id` instead). It then sends
-   the returned `confirmation` to `/memory/forget/confirm` unchanged; the
-   user's own request is the consent.
-   - Only a `verified` outcome is counted as forgotten. An outcome with a
-     memory id forgets that memory. One without a memory id, and with
-     `withheld_spans` n, forgets n sentences: the fact was in the saved
-     conversation, but no memory stated it. `forgotten_earlier` was gone
-     before, and `changed` was kept.
-   - A last outcome `left_readable` (no memory id, status `incomplete`) says
-     the service's own check found part of what it forgot still readable.
-     The plan is prepared once more, which may take what is left, but the
-     forget is never reported as forgotten: the note tells the model that
-     part of it may still be stored and that the user can ask again in other
-     words.
-   - A plan confirmed again (its first confirmation failed or its answer was
-     lost) counts a `forgotten_earlier` target as forgotten by this forget:
-     every target was current when the plan was prepared, so the first
-     confirmation (or the service's own forget of the same request) removed
-     it. A bundled one is named, as below. Of the other memories the prepare
-     said would go (`affected`), it counts only the candidates the plan kept:
-     the list also names targets and memories the forget's cascade removes,
-     which are counted already.
-   - A target marked `bundled` also held other facts, so it went whole. The
-     note names it, so the model can tell the user what else went.
-   - A candidate the service kept (`excluded`: about another person or
-     animal, or stating the opposite) is never forgotten, offered, or used
-     in place of the user's words.
-   - The service may ask for a new plan: `operation_conflict` (also an
-     expired plan, a scope that changed, or a spent erasure budget). The
-     plan is then prepared once more. One more conflict is tried again later;
-     after three plans in conflict the forget is given up and reported as not
-     confirmed. A target that changed meanwhile is prepared once more too.
-   - A busy or unreachable service is retried with backoff, like a batch:
-     `erasure_in_progress`, `index_rebuilding`, `provider_unavailable` and
-     `service_unhealthy` (an embedding-space mismatch also answers that).
-     `429 delivery_busy` is a wait, as for a batch (see "Writers and the
-     flusher" below): it uses no attempts, for at most
-     `QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS`. A plan whose confirmation met one of
-     these is confirmed again unchanged, so the service resumes it.
-   - When nothing matches the phrase (it was cut, or the memory is stored in
-     another language), the phrase is searched. A stored statement that
-     says the same thing is then forgotten by its own text. "The same thing"
-     is strict: most of the phrase's content words are in the statement and
-     most of the statement's are in the phrase; both name the same people
-     and animals; both are negated or neither is. Failing that, a memory
-     whose quoted user message holds the phrase's content words (75% of them,
-     at least two; same people and animals; same negation; not a question)
-     is forgotten by its statement, but only when exactly one memory among
-     the hits matches this way. That finds a memory stored in English for a
-     request in Chinese. Otherwise the note lists the closest statements and
-     claims nothing.
-     A forget of such a statement that must be retried keeps that
-     statement's own request: it resumes, or prepares again, for the
-     statement, never for the user's original words.
-   - Once the hook has given the note, the outcome on disk keeps only its
-     status and counts, no memory text.
-   - After an attempt whose confirmation may have reached the service, no
-     statement is forgotten in place of the phrase: "nothing matched" then
-     means it is already gone.
-5. The hook waits for the outcome until `QUOTEMEM_FORGET_TIMEOUT_MS`
-   (default 1800, at most 2500) after the message arrived, so a forget turn
-   stays under a host's 3 s hook budget; then it returns one note. A forget
-   not done by then finishes in the background, and the next message of the
-   same user says how it ended. In the queue, how long a forget waits for the
-   batches before it to be stored depends on whether the service's own
-   in-chat forget reads the request too:
-   - It does (the service's own forms): the forget waits at most 2 s
-     (`FORGET_EARLIER_WAIT_MS`), then runs. A batch the service stores later
-     is checked for the request by the service when the request's own turn
-     is stored (see below).
-   - It does not (a retraction such as "forget that I asked you for …", a
-     reference back to an earlier message, "forget that I said that", and the
-     Chinese 把…忘掉 and bare 不要记… forms): nothing would check a batch
-     stored after the forget, so the forget waits until every batch before it
-     is stored. The turn's note then says it is still running.
-   - Either way, a batch before it that the service has not saved yet holds
-     it. When the service holds that batch back as busy (`429
-     delivery_busy`, see below), the forget waits behind it until it is
-     saved, or dropped after `QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS` (default
-     2.5 hours). The
-     order keeps the forget from missing what that batch holds.
+### The flow
 
-   The forget reads the service's `earlier` record of what either path did
-   for the same request. What the Add's in-chat forget, or a forget of the
-   same words before this one, already removed counts as already gone
-   (memories and sentences apart); what this forget's own confirmations
-   removed, a lost answer's or the cascade's included, counts as forgotten
-   now.
+1. The plugin queues unsent turns and a forget job. The job sends the user's request to
+   `/memory/forget/prepare`. It sends the returned confirmation unchanged to
+   `/memory/forget/confirm`. The user's request supplies consent for this flow.
+2. When confirmation is still in progress or its response is lost, the plugin can retry
+   the same confirmation. It treats `incomplete` with `remains` as final. A plan conflict
+   can call for a new prepare.
+3. The plugin reports the result to the agent. If the request takes longer than the
+   hook's wait, the job continues in the background and a later message can carry the
+   result.
 
-**The note** names no tool and no id. It is one of these:
+A verified forget passed the service's checks. An incomplete result can report a
+protected name or a memory removed whole because it held other facts. The plugin can
+report the reason and counts from the result. A later note uses counts and omits the
+forgotten words.
 
-| Outcome | The note says |
-|---|---|
-| Forgotten | Done, with the number of memories and of sentences forgotten (and the memory's text after a search match). A memory forgotten whole because it held other facts too is quoted, so the model can say what else went. Other memories that relied only on what was forgotten, and went with it, are counted with the memories and said apart ("2 stored memories were forgotten (1 of them because it relied only on what the user asked to forget)"); a related memory that stays stored but can no longer be read is counted too. A memory the service reworded to leave out what was forgotten stays stored: it is counted apart, never as forgotten ("1 related memory was reworded to leave out what the user asked to forget"), and the model may tell the user that it was kept but reworded. These are never quoted. A memory the service quoted anew, which stays readable, is not counted |
-| Already gone | It is not in memory: what matched was forgotten before; never "done" with a count |
-| Nothing matched | Nothing was forgotten now; when the service's in-chat forget reads the request too, that it may still find it when the turn is saved; never "done" |
-| Nothing matched, close memories found | Nothing was forgotten yet; the closest memories, which the model may forget by their exact text if one is clearly meant |
-| Incomplete | Partly done: the memories and sentences forgotten, worded as for Forgotten (a memory forgotten whole is quoted too), and how many others changed meanwhile and were kept; with none forgotten, that nothing was |
-| Still running | It is being forgotten in the background, never "already done"; how it ended is reported on the next message of any session of the same user (a plain success: of the session that asked) |
-| Not confirmed | It could not be completed or confirmed; neither "forgotten" nor "nothing deleted" is said; the model asks the user to send the request again if they still want it forgotten (a new request is detected again) |
+### In-chat forgets of the service
 
-Every note also names the look-alike memories the service kept, and says not
-to forget them. No note mentions tools or tool calls, so the model has nothing
-internal to repeat.
+The `agent` Add mode can also process forget requests in saved conversation turns.
+Read `agent.forgets` on the Add response for its status and counts. The plugin can report
+those counts with a later message. The plugin matches reports from its own forget and the
+Add to avoid counting the same removal twice.
 
-**A forget reported later.** The note for a forget that finished in the
-background comes with the next message of the same user, perhaps in another
-conversation. A plain success (something was forgotten, and no related memory
-was affected, forgotten whole or reworded) is the exception: only the
-conversation that asked for it is told, at its next message. It says only
-that an earlier request to forget something has finished, with the same
-outcome and counts as above. It never quotes the request, the forgotten
-memory, a memory forgotten whole, the closest or the kept memories:
-otherwise the plugin itself would give the forgotten fact back. If the
-request is in the model's own conversation, the note points to it;
-otherwise the model is told not to say or guess what it was about, and not
-to look it up.
-With nothing matched, the user is told that they can ask again in other
-words. The list of running forgets keeps no word of the request either.
+### Request identity
 
-**In-chat forgets of the service.** An agent-mode service carries out a
-forget request it finds in an /memory/add, and its `200` answer reports it in
-`agent.forgets` (`status` forgotten, nothing_matched or pending; counts of
-memories, sentences and bundled memories, and of other memories it left
-unreadable or reworded (`affected`); `earlier` when the plugin's own forget of the same
-request already did it). The flusher keeps them for the batch's user, counts
-only: the request's words are never written to disk. The next message of
-that user gets one note saying what was done for "a request to forget in an
-earlier message"; another user of the same state folder never sees it.
-One forget is counted once. An `earlier` entry counts both paths' memories
-and sentences, so it is reported only for what it holds beyond what the
-plugin's own forget of that request reported. The two are matched by a hash
-of the request's words, kept with that forget's result, and only the latest such
-forget that started before the entry counts: the same words asked again later
-are another request. A forget that failed counts nothing, so the entry is
-reported in full. The other memories either path affected are matched by a
-hash of their ids, so none is counted twice. An `earlier` entry
-that removed nothing more, or whose request no plugin forget ran (the forget
-tool told the user), is not reported.
+A plugin gives its forget job a request ID for the turn and keeps that ID on a retry.
+A new turn creates a new request. The plugin also uses a digest of the request words to
+match a forget job to an Add report.
 
-**Requests.** Besides the service's own forms, a retraction of something
-the user asked for is a request: "please forget that I asked you for a shell
-command to count the lines in data.csv" forgets "I asked you for a shell
-command …". A bare "forget that I asked" (never mind the question) is not,
-and neither is a change of instructions: "forget that I asked you to write
-it in Python, do it in Rust instead", "forget I asked you to rename the
-variables". Taking back an instruction ("asked you to …") is a request only
-when it is polite or names memory and is about the user ("please forget that
-I asked you to look up my test results"). "Forget that I said that" refers
-back like "forget what I just said". Any request that names what to use in
-its place changes the instructions too: "forget my branch name, use main
-instead", "忘掉我的分支名，改用main" or "…，用main代替". A request after a
-list marker is read: "③", "1)", "1）", "1．", "Q1)", "a)", "iv)", "（一）",
-"一、", "第一，" or a bullet. A word of roman letters that is not a numeral
-from i to xxxix in one case is not a marker ("Mix) forget my number").
+### Scope
 
-**Request identity.**
-- Each forget's `request_id` is derived from the session, the turn, a random
-  nonce saved with the turn and the statement. A repeated hook for the same
-  turn records nothing, and a retry of the queued job replays the same
-  operation. A later message that asks the same again is a new operation.
-- The service also carries out forget requests it finds in a /memory/add (its
-  post-Add in-chat forget). The request's own turn is captured after the
-  plugin's forget, so the service then finds the memory already gone
-  (`forgotten_earlier`); it may still mark the evidence sentences that state
-  it. Nothing is forgotten twice.
-- That later batch also lets the service record that the user asked to
-  forget.
+The plugin can mask kept-secret matches in its own session and unsent queue files when
+the service returns `forgotten_value_digests`. The host agent's transcripts and files
+outside the plugin's state folder stay with the host agent.
 
 Set `QUOTEMEM_FORGET=off` to leave forgetting to the explicit MCP tools.
-
-**Other agents.** Each agent keeps its own state folder by default, while all
-agents share one memory owner. A forget saves first only the pending turns of
-its own state folder. A fact said in another agent and not yet sent can
-still be stored after the forget. Give the agents the same
-`QUOTEMEM_STATE_DIR` to share one queue, or ask again once that agent has
-saved its turns (its session ended, a new session of it started, or it was
-idle for `QUOTEMEM_IDLE_FLUSH_MS`). The same holds for recall: a new
-session sends and waits for its own agent's other sessions only.
 
 ## Files in the state folder
 
@@ -1031,13 +688,6 @@ and the local service's own files (`~/.quotemem/service.*`, when
 `quotemem setup` made one and `QUOTEMEM_URL` points at it), which every
 agent shares.
 
-Files of the earlier layout (before owners: job files whose name names no
-owner, `queue/state.json`, `flusher.lock`, `forgets.json`, `results/`, and
-session files that name no user) are never sent or read, since that layout
-could label one user's turns with another user's id. They are removed once
-older than a current file of their kind is kept: a job, the queue state, the
-lock, the forget list and outcomes after the capture age limit (a day at
-least), a session after a week.
 
 **Writers and the flusher.**
 - Several users may share one state folder (one host profile, several

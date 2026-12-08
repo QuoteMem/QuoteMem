@@ -24,7 +24,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
 from pydantic import ValidationError
@@ -38,6 +38,13 @@ from quotemem.core.extraction_policy import (
     extraction_pipeline,
 )
 from quotemem.core.extraction_records import ExtractionRefused, WholeOutputFault
+from quotemem.core.extraction_structure import (
+    ReplyStructure,
+    reply_structure,
+    structure_enabled,
+    take,
+    with_structure_rule,
+)
 from quotemem.core.extraction_supplement import IMPLIED_HEALTH_RULES, SUPPLEMENTS
 from quotemem.core.identity import (
     ArtifactId,
@@ -89,6 +96,7 @@ from quotemem.core.session_rollup import (
     rollup_quote,
 )
 from quotemem.core.statement import fit_statement
+from quotemem.decide.transport import provider_sender
 from quotemem.ingestion.context import ExtractionContext, build_request
 from quotemem.ingestion.extraction_admission import Admission, admit
 from quotemem.providers.adapters import ProviderError
@@ -107,7 +115,9 @@ from quotemem.providers.contracts import (
     StructuredInferenceProvider,
     validate_binding,
 )
+from quotemem.providers.egress_guard import extraction_texts, request_texts
 from quotemem.providers.reuse import stored_output, stored_result
+from quotemem.service.forget_hooks import HOOKS, AddParseInput, add_parsed
 
 if TYPE_CHECKING:
     from quotemem.ingestion.extraction_stage import StoredReply, UnitCallNumber
@@ -145,12 +155,16 @@ class ExtractionResult:
         admission: Admitted/refused positions and the content-free record
             stored beside the reply. A valid empty reply returns normally;
             The extraction stage alone decides whether its zero-proposal rule needs a fresh call.
+        structure: Under ``QUOTEMEM_EXTRACT_STRUCTURE=on``, the extraction call's facts with
+            the structure their reply named (``core/extraction_structure.py``), for the shadow
+            log only; None with the setting off.
     """
 
     binding: InferenceBindingV1
     request: InferenceRequest
     result: InferenceResult
     admission: Admission
+    structure: ReplyStructure | None = None
 
 
 def _whole_output_fault(error: ProviderError) -> WholeOutputFault | None:
@@ -187,6 +201,10 @@ def extraction_request(
     system, user = extraction_messages(
         build_request(context), policy.parameters.prompt_template_digest,
     )
+    if structure_enabled() and agent_release(policy):
+        # The agent release names each fact's structure in the same call
+        # (core/extraction_structure.py): the rule follows the template.
+        system = with_structure_rule(system)
     request = InferenceRequest(
         purpose="extract",
         provider=pipeline.provider,
@@ -709,7 +727,7 @@ def extract(
     supplemented = _Supplemented(None, None)
     check: Callable[[], None] | None = None
     try:
-        with provider_attempts(authorize):
+        with provider_attempts(authorize), request_texts(extraction_texts(context, policy)):
             check = current_provider_attempt()
             with allowance(binding):
                 pending = _start_supplement(provider, extra, check, context)
@@ -728,6 +746,10 @@ def extract(
         raise QuoteMemError("binding_mismatch",
                             "Extraction provider returned another output contract")
     output, usage = result.output, result.usage
+    structure = reply_structure(
+        result.output, take(canonical_json(result.output)), usage.input_tokens,
+        usage.output_tokens,
+    ) if structure_enabled() else None
     supplement, rollup = supplemented.supplement, supplemented.rollup
     if supplement is not None and isinstance(supplement.output, ExtractOutputV12):
         output = merged_reply(result.output, supplement.output)
@@ -754,6 +776,18 @@ def extract(
             plain_corrections=agent_release(policy), names_rules=agent_release(policy),
         )
 
+    if HOOKS.add_parse:
+        # The request parse of the sentences the request readers pick in the fresh user
+        # sources, which admission reads (``forget_hooks.add_parsed``).
+        context = replace(context, request_parses=add_parsed(AddParseInput(
+            context.scope_id, tuple(
+                (source.source_id, source.text, source.masked.spans) for source in context.sources
+                if source.fresh and source.attribution.authenticated_self),
+            send=None if bind is None else provider_sender(provider, memory_judge_binding(
+                inference_binding_for_policy(policy), concurrency=MAX_JUDGE_CONCURRENCY,
+                read_timeout_ms=extraction_pipeline(
+                    policy.parameters.pipeline_version).judge_read_timeout_ms), bind),
+            bind=bind)))
     admission = admitted_reply(output)
     if admission.check_items:
         items = admission.check_items
@@ -771,7 +805,7 @@ def extract(
         usage=usage, provider_request_id=result.provider_request_id,
         provider_attempts=result.provider_attempts, admission=admission.record,
     )
-    return ExtractionResult(binding, request, admitted, admission)
+    return ExtractionResult(binding, request, admitted, admission, structure)
 
 
 def log_refusals(unit: str, admission: Admission) -> None:

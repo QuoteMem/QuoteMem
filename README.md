@@ -126,44 +126,20 @@ Take the message of 20 November, "I moved from Beijing to Shanghai last month."
 
 ### Forgetting
 
-<p align="center"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/quotemem-forgetting.svg" width="900" alt="Three frames: a forget said in chat, a forget through the API with its prepare and confirm steps, and what happens afterwards"></p>
+![Forgetting in chat and through the API](https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/quotemem-forgetting.svg)
 
-| What happens | What QuoteMem does |
-|---|---|
-| The user says "Please forget that I have a dentist appointment." | A forget said in chat, carried out with that Add. QuoteMem forgets the appointment memory, withholds both messages and writes a tombstone. Once it has started erasing, it runs to the end, even if the Add has already answered. |
-| A forget through the API: "Forget that I work at Ruijin Hospital." | The prepare step returns a plan and changes nothing. The plan names "The user works at Ruijin Hospital." as the target and lists "A hospital is named Ruijin Hospital." as affected and the nurse memory as unrelated. The confirm step forgets both, withholds "at Ruijin Hospital" in the message of 8 November, and writes two tombstones. The nurse memory stays. |
-| Later, the assistant says "Good luck at Ruijin Hospital." | The message is kept, but no memory is added. An assistant message is never read as the user's own words. |
-| Then the user says "I still work at Ruijin Hospital." | The message shows the hospital's forgotten name, so the fact it states is refused (`denied_by_forget`) and no memory is added. |
+Ask in chat, choose a memory in the console, or use the HTTP prepare and confirm routes.
+For example, "Forget my cat's name" can remove the name and keep the fact that you
+have a cat.
 
-A forget deletes each memory that states the fact, or rewords it without the
-forgotten detail: after "Forget my cat's name", "The user's cat is named
-Bob." can become "The user has a cat." The tombstone keeps the forgotten
-statement and its vector, and no read returns it. Every later Add is checked
-against it:
+A forget reports `verified` when its checks pass. An `incomplete` result with
+`remains` tells you what the checks found. If a memory went whole because it held
+other facts too, the result lists it as `bundled`. QuoteMem protects your own name
+unless you ask to forget it.
 
-- A new fact with the same subject and the same words, up to case, spacing
-  and closing punctuation, is refused.
-- A close one goes to review, which is shown the forgotten statement and
-  decides whether the new fact restates it.
-- In the `agent` Add mode, after a forget that took a name, a new fact that
-  shows the name of the one who bore it is cut around it or refused, and the
-  name's words are withheld before review, unless the user's own later words
-  give the name again.
-- In the `agent` Add mode, the user's own statement of the fact in a message
-  received and dated after the forget, when it shows no name a forget took,
-  is not refused by its tombstone: review judges it as a new fact
-  ([Forgetting](https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md)
-  lists every condition).
-  The plugins send each prompt with the time it was said. Over HTTP, a
-  message counts only with a `timestamp`; the MCP add tool sends none.
-
-As a second check, Search uses what a forget recorded (the forgotten names,
-its topic words and the forgotten statement's vector) to drop hits it reads
-as about the forgotten fact. It does not count a name that two or more
-remaining memories still state, a name in a hit the forget that took it read
-and kept, or what the user's own later statement above gives again.
-`quotemem delete-user` removes a user's tombstones with the rest of their
-data.
+Search withholds forgotten facts from recall. In the `agent` Add mode, review can
+consider a fact you state again in a new, dated message. See [Forgetting](https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md)
+for how to make a request and read the result.
 
 ### What Search returns
 
@@ -240,8 +216,8 @@ covers every file, table, read route, forget and rebuild.
 ## Quick start
 
 You need Node 20.3 or later and [uv](https://docs.astral.sh/uv/) on `PATH`.
-The default preset uses one Alibaba Cloud Model Studio (DashScope) API key,
-from [bailian.console.aliyun.com](https://bailian.console.aliyun.com) (China region).
+The default preset uses DeepSeek v4.1 Flash and `qwen3.7-text-embedding` on
+Alibaba Cloud Model Studio (DashScope). Both roles can use the same credential.
 
 1. Install the command and set it up once:
 
@@ -250,12 +226,10 @@ from [bailian.console.aliyun.com](https://bailian.console.aliyun.com) (China reg
    quotemem setup
    ```
 
-   Setup asks for the preset (Enter takes `default`), the review (Enter takes
-   `standard`) and your key. When its input is a terminal, the key shows one
-   `*` per character. It checks the key with one call to each model and, when
-   it works, ends with `Key works.` For scripts,
-   `quotemem setup --yes --preset default --review standard` takes the key
-   from `DASHSCOPE_API_KEY`.
+   Setup asks for a preset, a review level and the provider credential. Press Enter for
+   the default preset and standard review. Choose the custom preset to set the chat and
+   embedding models and their base URLs. The console can also set a separate model for
+   review. Review uses the chat settings by default. See [Models and providers][models].
 
 2. Install one tool, for example Cursor: `quotemem install cursor --write`.
    It writes `~/.cursor/hooks.json` and `~/.cursor/mcp.json`, and prints the
@@ -269,18 +243,15 @@ from [bailian.console.aliyun.com](https://bailian.console.aliyun.com) (China reg
 
    ```text
    [current] The user's cat is named Bob.
-     remembered 2026-11-24, changed 2026-11-24; id 01M86JY92FDXTXP53TJ1MRZ58D
-     - user, 2026-11-24: My cat is called Bob.
+     - user: My cat is called Bob.
    ```
 
 4. Ask in a new chat: "Where do I live?" The plugin adds the matching memory
    to the prompt, with its quote from the first chat, in a line like
    `- user: "I live in Beijing"`.
 
-5. Say "Forget my cat's name." The plugin forgets it and tells the agent.
-   Then `quotemem memories` shows `The user has a cat.` with the quote
-   `My cat`, and no name. For a later "What is my cat called?", Search drops
-   a hit that names the forgotten name.
+5. Say "Forget my cat's name." The plugin reports the result to the agent.
+   Use `quotemem memories` to see the memories you kept.
 
 `quotemem open` shows your memories. `quotemem status` shows the service;
 `quotemem stop` stops it.
@@ -413,6 +384,8 @@ on Python 3.12.
 To send a change, see [CONTRIBUTING.md](https://github.com/QuoteMem/QuoteMem/blob/main/CONTRIBUTING.md).
 Please open a GitHub issue for questions, bug reports and suggestions. Report a
 security issue privately, as [SECURITY.md](https://github.com/QuoteMem/QuoteMem/blob/main/SECURITY.md) describes.
+
+[models]: docs/configuration.md#models-and-providers
 
 ## Licence
 

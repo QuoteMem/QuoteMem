@@ -64,3 +64,22 @@ test('every route the adapters and the MCP server call is served', { skip }, () 
   const missing = [...routes].filter((route) => !quoted(route));
   assert.deepEqual(missing, [], `routes the plugins call that the service does not name: ${missing.join(', ')}`);
 });
+
+test('the doctor names the service\'s default models and never a key', { skip }, async () => {
+  const { modelsLine } = await import(pathToFileURL(path.join(integrations, 'cli', 'service.mjs')).href);
+  const identity = fs.readFileSync(path.join(SERVICE, 'core', 'model_identity.py'), 'utf8');
+  assert.match(identity, /PIPELINE_CHAT_MODEL: Final = "deepseek-v4\.1-flash"/);
+  assert.match(identity, /DEFAULT_EMBEDDING_MODEL: Final = "qwen3\.7-text-embedding"/);
+  const defaults = modelsLine({ QUOTEMEM_CHAT_API_KEY: 'fake-chat-key' });
+  assert.match(defaults, /chat deepseek-v4\.1-flash \(default\) at dashscope\.aliyuncs\.com; judge follows chat; embeddings qwen3\.7-text-embedding \(default\)/);
+  assert.match(defaults, /keys: chat set, embeddings not set/);
+  const chosen = modelsLine({
+    QUOTEMEM_CHAT_BASE_URL: 'http://127.0.0.1:9999/v1', QUOTEMEM_CHAT_MODEL: 'qwen3.7-flash',
+    QUOTEMEM_JUDGE_MODEL: 'qwen3.7-plus', QUOTEMEM_EMBED_API_KEY: 'fake-embed-key',
+  });
+  assert.match(chosen, /chat qwen3\.7-flash at 127\.0\.0\.1:9999; judge qwen3\.7-plus at 127\.0\.0\.1:9999; embeddings qwen3\.7-text-embedding \(default\) at 127\.0\.0\.1:9999/);
+  assert.ok(!/fake-/.test(defaults + chosen));
+  for (const name of ['QUOTEMEM_JUDGE_MODEL', 'QUOTEMEM_JUDGE_BASE_URL', 'QUOTEMEM_JUDGE_PROVIDER', 'QUOTEMEM_JUDGE_MODEL_PATTERN']) {
+    assert.ok(quoted(name), `the service reads ${name}`);
+  }
+});

@@ -33,6 +33,11 @@ runtime's request lifetime, as an HTTP request does, so a shutdown drains it.
 - ``forget_withheld``: withholds the withheld markers of a user's Evidence by a forget
   of sentences seeded with a forgotten statement; a rebuild's replay of a forget whose
   words its journal withholds.
+- ``forgetting``: the runtime's forget operations; in a folder that keeps or kept secrets
+  each in-chat forget run that asks to forget something runs inside the kept values' watch
+  (``agent.value_sweeps``). The sweeps read and remove through ``held_values``,
+  ``memory_values``, ``secret_values``, ``sentences_read``, ``memory_heads``,
+  ``sentence_values``, ``value_holders``, ``writer_turn`` and ``sweep_values``.
 - ``delete_user``: erases one user's memories and sources. Their Adds are held
   off and their Add owner drains; consent is withdrawn (``store.consent_withdrawal``),
   so an Add received before the deletion is never stored; every memory is
@@ -58,12 +63,27 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from quotemem.agent.exact_values import ExactValues
+from quotemem.agent.secrets import ValueKey
+from quotemem.agent.value_port import (
+    FactCheck,
+    KeptValues,
+    Message,
+    MessageKey,
+    ScopeMarks,
+    check_fact,
+    messages,
+    said_before,
+    value_places,
+    written,
+)
 from quotemem.api.bench_recovery import BenchRecoveryService
+from quotemem.api.bench_search import scope_marks
 from quotemem.api.completion_recovery import (
     CompletionRecoveryRequestV3,
     CompletionRecoveryResponseV3,
@@ -91,7 +111,7 @@ from quotemem.providers.auth import AuthRequest
 from quotemem.publication.history import MemoryReads, MemoryRows
 from quotemem.service.auth import BenchExactUserAuth
 from quotemem.service.lifecycle import ServiceLifetime, ServiceUnavailable
-from quotemem.service.runtime import BenchController, ControllerFactory
+from quotemem.service.runtime import BenchController, ControllerFactory, ForgetFactory
 from quotemem.store.add_outcome import read_admitted_add
 from quotemem.store.consent_withdrawal import withdraw_consent
 from quotemem.store.erasure_gate import known_gate
@@ -101,6 +121,8 @@ from quotemem.store.indexed import (
     EvidenceRows,
     IndexedQuery,
     MemoryTableRows,
+    RevisionRows,
+    ScopedRunRows,
     TombstoneRows,
 )
 from quotemem.store.read_model import StoreReadModel
@@ -108,6 +130,8 @@ from quotemem.store.withheld_bytes import original_rows
 
 if TYPE_CHECKING:
     from quotemem.cloud.snapshot import CloudCapture
+    from quotemem.core.forgotten_values import ForgottenValues
+    from quotemem.service.forget import ChatWatch
 
 type RepairAction = Literal["inspect", "resume", "skip"]
 type RepairPolicy = Literal["off", "resume", "skip"]
@@ -134,6 +158,48 @@ MAX_ERASE_SOURCES = 512
 DRAIN_TIMEOUT_SECONDS = 120.0
 """How long ``delete_user`` waits for the user's Add owner and fences to finish."""
 CHECKPOINT_TIMEOUT_SECONDS = 30.0
+
+
+@dataclass(frozen=True)
+class ValueSweepResult:
+    """What one sweep of kept values did and found after (``AgentStore.sweep_values``).
+
+    Attributes:
+        forgotten: Each memory forgotten, with its statement (it may hold a value: never
+            logged).
+        sentences: How many places of the Evidence were withheld.
+        left: How many memories or places of the Evidence still hold a marked value said
+            before its mark.
+        kept_said_after: How many places hold a marked value said after its mark.
+        unlabeled: How many places of what was said before a mark, and current memories,
+            hold a marked short value's characters outside its labeled places (in any
+            decoded view, inside other words too).
+        scrubbing: The records scrub of the user's Adds is still queued
+            (``store.records_scrub``): the records that showed what the sweep withheld may
+            still be stored.
+    """
+
+    forgotten: tuple[tuple[str, str], ...] = ()
+    sentences: int = 0
+    left: int = 0
+    kept_said_after: int = 0
+    unlabeled: int = 0
+    scrubbing: bool = False
+    records: int = 0
+    """How many model records of the user's Adds still hold a marked long value said before
+    its mark (`AgentStore._records_left`)."""
+
+
+@dataclass
+class _Read:
+    """The messages one reading of kept values read whole (`AgentStore._ranges`): each
+    message's parts with their original bytes, and its values (``KeptValues.hits``)."""
+
+    messages: dict[MessageKey, Message] = field(default_factory=dict[MessageKey, Message])
+    hits: dict[MessageKey, list[tuple[int, int, str]]] = field(
+        default_factory=dict[MessageKey, list[tuple[int, int, str]]])
+    adds: dict[tuple[str, str], list[dict[str, Any]]] = field(
+        default_factory=dict[tuple[str, str], list[dict[str, Any]]])
 
 
 def _engine(ready: InitializedWorkspace) -> Any:
@@ -182,6 +248,10 @@ class AgentStore:
         self._lock = threading.Lock()
         self._deleting: set[str] = set()
         self._repaired: dict[str, str] = {}
+        self.port: ForgottenValues | None = None
+        """The store's checks of forgotten kept values (``core.forgotten_values``), set on its
+        Writer before the runtime builds anything on it; ``on_open`` then runs."""
+        self.on_open: Callable[[], None] | None = None
         self._graphs = GraphCache(clock_ms)
 
     # Composition -----------------------------------------------------------------
@@ -191,6 +261,11 @@ class AgentStore:
             ready: InitializedWorkspace, publisher: StoreReadModel, auth: BenchExactUserAuth,
             /, **kwargs: Any,
         ) -> BenchController:
+            if self.port is not None:
+                # Before any Add of this run is ordered or committed.
+                ready.writer.forgotten_values = self.port
+                if self.on_open is not None:
+                    self.on_open()
             controller = factory(ready, publisher, auth, **kwargs)
             self._captured = _Captured(ready, publisher, auth, controller)
             return controller
@@ -828,26 +903,151 @@ class AgentStore:
             texts.append(data[max(0, start):max(0, end)].decode("utf-8", errors="replace"))
         return texts
 
-    def secret_texts(self, user_id: str, revisions: Sequence[str],
-                     spans: Sequence[QuoteSpanV1]) -> list[str]:
-        """The texts a forget is about to remove: each named memory revision's statement,
-        keywords, naming and quotes, and the text of each span. Read only, never logged."""
-        def read(captured: _Captured) -> list[str]:
-            texts: list[str] = []
+    def _message(self, captured: _Captured, scope: ScopeV1, evidence_id: str,
+                 read: _Read) -> MessageKey | None:
+        """The message an active Evidence part belongs to, read whole once into ``read``:
+        every active part of its Add's message, with its original bytes
+        (``store.withheld_bytes``), as one text (``value_port.Message``), so a value the
+        parts' boundary cuts is read whole. None for a part not active."""
+        writer = captured.ready.writer
+        row = writer.get_row("evidence", evidence_id)
+        if row is None or row["state"] != "active":
+            return None
+        key = (cast(str, row["session_id"]), cast(str, row["request_id"]),
+               cast(int, row["ordinal"]))
+        if key not in read.messages:
+            if key[:2] not in read.adds:
+                read.adds[key[:2]] = self._message_parts(captured, scope, key[0], key[1])
+            parts = [part for part in read.adds[key[:2]] if part["ordinal"] == key[2]]
+            read.messages[key] = Message(list(original_rows(writer, parts or [row])))
+        return key
+
+    def _ranges(self, captured: _Captured, scope: ScopeV1,
+                spans: Iterable[tuple[str, int, int]], read: _Read,
+                ) -> dict[MessageKey, list[tuple[int, int]]]:
+        """The character ranges of byte ``spans`` (an Evidence part, message bytes) in their
+        messages, each read whole (`_message`)."""
+        found: dict[MessageKey, list[tuple[int, int]]] = {}
+        for evidence_id, byte_start, byte_end in spans:
+            key = self._message(captured, scope, evidence_id, read)
+            if key is not None:
+                found.setdefault(key, []).append(
+                    read.messages[key].chars_of(byte_start, byte_end))
+        return found
+
+    def _located(self, ranges: Mapping[MessageKey, list[tuple[int, int]]], read: _Read,
+                 kept: KeptValues, *, withheld: bool) -> set[str]:
+        """The values that stand in ``ranges`` of the messages ``read`` holds
+        (``KeptValues.located``)."""
+        found: set[str] = set()
+        for key, chars in ranges.items():
+            message = read.messages[key]
+            if key not in read.hits:
+                read.hits[key] = kept.hits(key, message)
+            found |= kept.located(key, message, chars, withheld=withheld, hits=read.hits[key])
+        return found
+
+    def _memory_values(self, captured: _Captured, scope: ScopeV1, revision_id: str,
+                       kept: KeptValues, read: _Read) -> set[str]:
+        """The kept values one memory version holds: those that stand in its quotes, each
+        read in its whole message, but where they are withheld already, and those of its
+        statement, keywords and naming (``KeptValues.written``)."""
+        head = captured.ready.writer.get_row("revision", revision_id)
+        if head is None:
+            return set()
+        snapshot = cast(dict[str, Any], head["snapshot"])
+        texts: list[str] = [cast(str, snapshot.get("statement", ""))]
+        texts.extend(cast(list[str], snapshot.get("keywords", [])))
+        for naming in cast(list[dict[str, Any]], snapshot.get("naming", [])):
+            texts.extend(value for key, value in naming.items()
+                         if isinstance(value, str) and not key.endswith("_id"))
+        quotes = [QuoteSpanV1.model_validate(span)
+                  for span in cast(list[dict[str, Any]], snapshot.get("quote_spans", []))]
+        ranges = self._ranges(captured, scope, ((span.evidence_id, span.byte_start,
+                                                 span.byte_end) for span in quotes), read)
+        return kept.written(texts, set(ranges)) | self._located(ranges, read, kept,
+                                                                withheld=False)
+
+    def secret_values(self, user_id: str, revisions: Sequence[str],
+                      spans: Sequence[QuoteSpanV1], kept: KeptValues) -> set[str]:
+        """The kept values a forget is about to remove: those each named memory revision
+        holds (`_memory_values`) and those that stand in each span, read in its whole
+        message. Read only, never logged."""
+        def read(captured: _Captured) -> set[str]:
+            scope = self._scope(captured, user_id)
+            done = _Read()
+            found: set[str] = set()
             for revision in revisions:
-                texts.extend(self._memory_texts(captured, revision))
-            texts.extend(self._span_texts(captured, spans))
-            return texts
+                found |= self._memory_values(captured, scope, revision, kept, done)
+            ranges = self._ranges(captured, scope, ((span.evidence_id, span.byte_start,
+                                                     span.byte_end) for span in spans), done)
+            return found | self._located(ranges, done, kept, withheld=False)
 
         return self._admitted(read)
 
-    def _value_holders(self, captured: _Captured, scope: ScopeV1,
-                       find: Callable[[str], list[tuple[int, int]]],
-                       skip: Set[str] = frozenset()) -> list[tuple[str, str, str]]:
-        """Each current memory of ``scope`` whose statement, keywords, naming or quotes hold
-        a value ``find`` finds, as (memory id, revision id, statement); revisions in
-        ``skip`` are left out."""
+    def _message_parts(self, captured: _Captured, scope: ScopeV1, session_id: str,
+                       request_id: str) -> list[dict[str, Any]]:
+        """Every Evidence part of one Add, as stored."""
+        return list(self._pages(captured, EvidenceRows(
+            scope_kind=scope.scope_kind, scope_id=scope.scope_id, session_id=session_id,
+            request_id=request_id)))
+
+    def _memory_check(self, captured: _Captured, scope: ScopeV1, revision_id: str,
+                      marks: ScopeMarks, key: ValueKey | None,
+                      parts: dict[tuple[str, str], list[dict[str, Any]]]) -> FactCheck | None:
+        """What one memory version holds of the marked values (``value_port.check_fact``),
+        each message its quotes cite read as one text with its original bytes, as
+        `_value_places` reads it."""
         writer = captured.ready.writer
+        head = writer.get_row("revision", revision_id)
+        if head is None:
+            return None
+        snapshot = cast(dict[str, Any], head["snapshot"])
+        texts: list[str] = [cast(str, snapshot.get("statement", ""))]
+        texts.extend(cast(list[str], snapshot.get("keywords", [])))
+        texts.extend(cast(str, naming["name"])
+                     for naming in cast(list[dict[str, Any]], snapshot.get("naming", []))
+                     if isinstance(naming.get("name"), str))
+        quotes: list[tuple[dict[str, Any], int, int]] = []
+        cited: list[dict[str, Any]] = []
+        for raw in cast(list[dict[str, Any]], snapshot.get("quote_spans", [])):
+            span = QuoteSpanV1.model_validate(raw)
+            row = writer.get_row("evidence", span.evidence_id)
+            if row is None or row["state"] != "active":
+                continue
+            quotes.append((row, span.byte_start, span.byte_end))
+            request = (cast(str, row["session_id"]), cast(str, row["request_id"]))
+            if request not in parts:
+                parts[request] = list(original_rows(
+                    writer, self._message_parts(captured, scope, *request)))
+            cited.extend(part for part in parts[request] if part["ordinal"] == row["ordinal"])
+        return check_fact(marks, key, texts, quotes, cited)
+
+    def _history_holds(self, captured: _Captured, memory_id: str, current: str,
+                       marks: ScopeMarks, key: ValueKey | None) -> bool:
+        """Whether an earlier version of a memory, still stored unsealed, holds a marked
+        value (its forget then stores it sealed)."""
+        writer = captured.ready.writer
+        earlier = [row["object_id"] for row in self._pages(
+            captured, RevisionRows(memory_id=memory_id)) if row["object_id"] != current]
+        for revision in writer.unsealed("revision", earlier) if earlier else []:
+            row = writer.get_row("revision", revision)
+            if row is None:
+                continue
+            snapshot = cast(dict[str, Any], row["snapshot"])
+            texts = [cast(str, snapshot.get("statement", "")),
+                     *cast(list[str], snapshot.get("keywords", []))]
+            if any(written(marks, key, text) for text in texts):
+                return True
+        return False
+
+    def _holders(self, captured: _Captured, scope: ScopeV1, marks: ScopeMarks,
+                 key: ValueKey | None) -> list[tuple[str, str, str]]:
+        """Each current memory of ``scope`` that holds a marked value said before its mark
+        (``value_port.check_fact``), or whose earlier version still stored unsealed holds
+        one: (memory id, revision id, statement)."""
+        writer = captured.ready.writer
+        parts: dict[tuple[str, str], list[dict[str, Any]]] = {}
         holders: list[tuple[str, str, str]] = []
         for item in list(self._pages(
                 captured, MemoryTableRows(scope_kind="user", scope_id=scope.scope_id))):
@@ -858,57 +1058,269 @@ class AgentStore:
             if current is None:
                 continue
             revision = cast(str, current["current_revision_id"])
-            if revision in skip:
+            checked = self._memory_check(captured, scope, revision, marks, key, parts)
+            if checked is None:
                 continue
-            texts = self._memory_texts(captured, revision)
-            if any(find(text) for text in texts):
-                holders.append((memory_id, revision, texts[0] if texts else ""))
+            if checked.holds or self._history_holds(captured, memory_id, revision, marks, key):
+                head = writer.get_row("revision", revision)
+                statement = "" if head is None else cast(
+                    str, cast(dict[str, Any], head["snapshot"]).get("statement", ""))
+                holders.append((memory_id, revision, statement))
         return holders
 
-    def secret_holders(self, user_id: str, find: Callable[[str], list[tuple[int, int]]],
-                       skip: Set[str]) -> list[tuple[str, str]]:
-        """The current memories of the user, other than the revisions in ``skip``, that
-        hold a value ``find`` finds, as (memory id, statement): what `secret_sweep` would
-        forget. Read only, never logged."""
+    def _scope_messages(self, captured: _Captured, scope: ScopeV1,
+                        ) -> dict[MessageKey, Message]:
+        """Every message of the scope's active Evidence, each read as one text with its
+        original bytes (``value_port.Message``, ``store.withheld_bytes``): the whole listing
+        is collected before any message is read, so no message is read from some of its
+        parts, whatever their sizes or the order they are listed in."""
+        writer = captured.ready.writer
+        rows = [row for row in self._pages(captured, EvidenceRows(
+            scope_kind=scope.scope_kind, scope_id=scope.scope_id)) if row["state"] == "active"]
+        return {message_key: Message(list(original_rows(writer, cast(
+            list[dict[str, Any]], parts)))) for message_key, parts in messages(rows).items()}
+
+    def _value_places(self, captured: _Captured, scope: ScopeV1, marks: ScopeMarks,
+                      key: ValueKey | None) -> tuple[list[QuoteSpanV1], int, int]:
+        """The places of the scope's active Evidence that hold a marked value, each message
+        read as one text (`_scope_messages`): each said before its mark (to withhold), how
+        many said after it (kept), and how many places hold a marked short value's
+        characters outside its labeled places (``value_port.value_places``). The removal and
+        the look again both read it."""
+        places = value_places(marks, key, self._scope_messages(captured, scope))
+        return ([QuoteSpanV1(evidence_id=evidence_id, byte_start=start, byte_end=end)
+                 for evidence_id, start, end in places.before],
+                places.after, places.unlabeled)
+
+    def _unlabeled_memories(self, captured: _Captured, scope: ScopeV1,
+                            marks: ScopeMarks) -> int:
+        """How many current memories of ``scope`` hold a marked short value's characters in
+        their statement, keywords or naming (in any decoded view, inside other words too),
+        but those whose every quote was said after the value's mark."""
+        if not marks.short:
+            return 0
+        shorts = ExactValues.of(marks.short)
+        writer = captured.ready.writer
+        found = 0
+        for item in list(self._pages(
+                captured, MemoryTableRows(scope_kind="user", scope_id=scope.scope_id))):
+            if item.get("lifecycle_state") != "active":
+                continue
+            current = writer.get_row("item", cast(str, item["object_id"]))
+            head = None if current is None else writer.get_row(
+                "revision", cast(str, current["current_revision_id"]))
+            if head is None:
+                continue
+            snapshot = cast(dict[str, Any], head["snapshot"])
+            texts = [cast(str, snapshot.get("statement", "")),
+                     *cast(list[str], snapshot.get("keywords", [])),
+                     *(cast(str, naming["name"])
+                       for naming in cast(list[dict[str, Any]], snapshot.get("naming", []))
+                       if isinstance(naming.get("name"), str))]
+            values = {value for text in texts for _, _, value in shorts.hits(text)}
+            if not values:
+                continue
+            quoted = [row for raw in cast(list[dict[str, Any]], snapshot.get("quote_spans", []))
+                      if (row := writer.get_row("evidence", cast(str, raw["evidence_id"])))
+                      is not None]
+            if any(not quoted or any(said_before(part)(marks.short[value][0])
+                                     for part in quoted) for value in values):
+                found += 1
+        return found
+
+    def _records_left(self, captured: _Captured, scope: ScopeV1, marks: ScopeMarks,
+                      said_after: bool) -> tuple[int, bool]:
+        """How many model records (extraction replies and proposals) of the user's Adds
+        still hold a marked long value said before its mark, and whether the records scrub
+        of the scope is still queued (``store.records_scrub``).
+
+        A record of an Add owner created before the mark counts. One of an owner created
+        after it (an Add received before the mark and extracted after it, or sent again)
+        counts too unless the user's Evidence holds the value said after the mark
+        (``said_after``): then its record may hold what was said after."""
+        writer = captured.ready.writer
+        scrubbing = writer.get_control(f"scrub:pending:{scope.scope_id}") is not None
+        if not marks.long:
+            return 0, scrubbing
+        found = 0
+        for run in list(self._pages(captured, ScopedRunRows(
+                scope_kind=scope.scope_kind, scope_id=scope.scope_id, run_kind="finalize"))):
+            created = cast(int, run["created_at"])
+            for kind in ("llm_output", "proposal_snapshot"):
+                for _, body in writer.find_logical_candidates(cast(str, run["object_id"]),
+                                                              kind):
+                    text = body.model_dump_json()
+                    if any(created < marks.long[value] or not said_after
+                           for value in marks.exact.found(text)):
+                        found += 1
+        return found, scrubbing
+
+    def records_pending(self, user_id: str) -> bool:
+        """Whether the records scrub of the user's scope is still queued. Read only."""
+        def read(captured: _Captured) -> bool:
+            scope = self._scope(captured, user_id)
+            return captured.ready.writer.get_control(
+                f"scrub:pending:{scope.scope_id}") is not None
+
+        return self._admitted(read)
+
+    def sentences_read(self, user_id: str) -> dict[str, Any]:
+        """Where the user's forgets of sentences stand, for `sentence_values` after a later
+        forget: the scope's tombstone sequence (``tombstone_seq:{s}``) and the sentences
+        its in-chat forgets marked (``forget_marks:{s}``). Read only."""
+        def read(captured: _Captured) -> dict[str, Any]:
+            writer = captured.ready.writer
+            scope = self._scope(captured, user_id)
+            return {"tombstone_seq": writer.get_counter(f"tombstone_seq:{scope.scope_id}"),
+                    "marked": sorted([span.evidence_id, span.byte_start, span.byte_end]
+                                     for span in scope_marks(writer, scope))}
+
+        return self._admitted(read)
+
+    def sentence_values(self, user_id: str, before: Mapping[str, Any],
+                        kept: KeptValues) -> set[str]:
+        """The kept values that stand in the sentences a forget took since ``before``
+        (`sentences_read`): each range a forget withheld under a tombstone written after
+        that reading (in every part of a message one of its parts lists), and each sentence
+        an in-chat forget marked since, each read in its whole message with its original
+        bytes (``store.withheld_bytes``), so a value the parts' boundary cuts is read whole
+        (``KeptValues.located``). Read only, never logged."""
+        def read(captured: _Captured) -> set[str]:
+            writer = captured.ready.writer
+            scope = self._scope(captured, user_id)
+            runs: set[str] = set()
+            parts: set[str] = set()
+            for stone in self._pages(captured, TombstoneRows(
+                    scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                    after_tombstone_seq=int(before.get("tombstone_seq", 0)))):
+                runs.add(cast(str, stone["forget_run_id"]))
+                parts.update(cast(list[str], stone["source_evidence_ids"]))
+            done = _Read()
+            listed = {key for part in sorted(parts)
+                      if (key := self._message(captured, scope, part, done)) is not None}
+            spans = [(str(part["object_id"]), int(span["byte_start"]), int(span["byte_end"]))
+                     for key in sorted(listed) for part in done.messages[key].parts
+                     for span in cast(list[dict[str, Any]], part.get("withheld_spans") or ())
+                     if span.get("run_id") in runs]
+            earlier = {(str(key[0]), int(key[1]), int(key[2]))
+                       for key in cast(list[list[Any]], before.get("marked", []))}
+            spans.extend((span.evidence_id, span.byte_start, span.byte_end)
+                         for span in scope_marks(writer, scope)
+                         if (span.evidence_id, span.byte_start, span.byte_end) not in earlier)
+            ranges = self._ranges(captured, scope, spans, done)
+            return self._located(ranges, done, kept, withheld=True)
+
+        return self._admitted(read)
+
+    def forgetting(self, watch: ChatWatch) -> ForgetFactory:
+        """The runtime's forget operations (``ForgetService``), each in-chat forget run that
+        asks to forget something run inside ``watch`` (``agent.value_sweeps``)."""
+        from quotemem.service.forget import ForgetService
+
+        def build(ready: InitializedWorkspace, publisher: StoreReadModel,
+                  auth: BenchExactUserAuth, /, *, controller: BenchController,
+                  ) -> ForgetService:
+            return ForgetService(ready, publisher, auth, controller=controller,
+                                 chat_watch=watch)
+
+        return build
+
+    def held_values(self, user_id: str, kept: KeptValues,
+                    ) -> dict[str, tuple[str, list[str]]]:
+        """Each current memory of the user that holds a kept value (`_memory_values`):
+        memory id, (its current revision, the values). Read only, never logged."""
+        def read(captured: _Captured) -> dict[str, tuple[str, list[str]]]:
+            writer = captured.ready.writer
+            scope = self._scope(captured, user_id)
+            if writer.get_control(f"scope:{scope.scope_id}") is None:
+                return {}
+            done = _Read()
+            held: dict[str, tuple[str, list[str]]] = {}
+            for item in list(self._pages(
+                    captured, MemoryTableRows(scope_kind="user", scope_id=scope.scope_id))):
+                if item.get("lifecycle_state") != "active":
+                    continue
+                memory_id = cast(str, item["object_id"])
+                current = writer.get_row("item", memory_id)
+                if current is None:
+                    continue
+                revision = cast(str, current["current_revision_id"])
+                values = self._memory_values(captured, scope, revision, kept, done)
+                if values:
+                    held[memory_id] = (revision, sorted(values))
+            return held
+
+        return self._admitted(read)
+
+    def withdrawn_memories(self, user_id: str) -> frozenset[str]:
+        """The user's summary-only memories an in-chat forget withdrew
+        (``forget_withdrawn:{s}``). Read only."""
+        def read(captured: _Captured) -> frozenset[str]:
+            scope = self._scope(captured, user_id)
+            stored = captured.ready.writer.get_control(f"forget_withdrawn:{scope.scope_id}")
+            if stored is None:
+                return frozenset()
+            return frozenset(cast(list[str], cast(dict[str, Any], stored["value"]).get(
+                "memory_ids", [])))
+
+        return self._admitted(read)
+
+    def memory_heads(self, user_id: str, memory_ids: Sequence[str],
+                     ) -> dict[str, str | None]:
+        """Each memory's current revision while it is active; None when it is ended,
+        erased or gone. Read only."""
+        def read(captured: _Captured) -> dict[str, str | None]:
+            writer = captured.ready.writer
+            heads: dict[str, str | None] = {}
+            for memory_id in memory_ids:
+                item = writer.get_row("item", memory_id)
+                heads[memory_id] = (cast(str, item["current_revision_id"]) if item is not None
+                                    and item.get("lifecycle_state") == "active" else None)
+            return heads
+
+        return self._admitted(read)
+
+    def memory_values(self, user_id: str, revision_id: str, kept: KeptValues) -> set[str]:
+        """The kept values one memory version of the user holds (`_memory_values`). Read
+        only, never logged."""
+        return self._admitted(lambda captured: self._memory_values(
+            captured, self._scope(captured, user_id), revision_id, kept, _Read()))
+
+    def writer_turn(self, publish: Callable[[], None]) -> None:
+        """Run ``publish`` under the Writer mutex: every commit that began before it has
+        ended, and every later one reads what it published (``core.forgotten_values``)."""
+        def run(captured: _Captured) -> None:
+            with captured.ready.writer.mutex:
+                publish()
+
+        self._admitted(run)
+
+    def value_holders(self, user_id: str, marks: ScopeMarks, key: ValueKey | None,
+                      ) -> list[tuple[str, str]]:
+        """The current memories of the user a sweep of ``marks`` would forget, as
+        (memory id, statement). Read only, never logged."""
         def read(captured: _Captured) -> list[tuple[str, str]]:
             scope = self._scope(captured, user_id)
             if captured.ready.writer.get_control(f"scope:{scope.scope_id}") is None:
                 return []
             return [(memory, statement) for memory, _, statement
-                    in self._value_holders(captured, scope, find, skip)]
+                    in self._holders(captured, scope, marks, key)]
 
         return self._admitted(read)
 
-    def _evidence_holding(self, captured: _Captured, scope: ScopeV1,
-                          find: Callable[[str], list[tuple[int, int]]]) -> list[QuoteSpanV1]:
-        """Each place of the scope's active Evidence that holds a value ``find`` finds."""
-        spans: list[QuoteSpanV1] = []
-        for row in self._pages(captured, EvidenceRows(scope_kind=scope.scope_kind,
-                                                      scope_id=scope.scope_id)):
-            if row["state"] != "active":
-                continue
-            text = cast(str, row["text"])
-            for start, end in find(text):
-                low = len(text[:start].encode("utf-8", errors="surrogatepass"))
-                high = low + len(text[start:end].encode("utf-8", errors="surrogatepass"))
-                base = cast(int, row["byte_start"])
-                spans.append(QuoteSpanV1(evidence_id=row["object_id"],
-                                         byte_start=base + low, byte_end=base + high))
-        return spans
+    def sweep_values(self, user_id: str, marks: ScopeMarks, key: ValueKey | None,
+                     statement: str, *, remove: bool = True) -> ValueSweepResult:
+        """Remove what the user said of ``marks`` before each mark, then look again.
 
-    def secret_sweep(self, user_id: str, find: Callable[[str], list[tuple[int, int]]],
-                     statement: str) -> tuple[int, int, bool]:
-        """Forget every current memory of the user that holds a value ``find`` finds in its
-        statement, keywords, naming or quotes, then withhold every other place of the user's
-        Evidence that still holds one, under one tombstone of ``statement`` (which holds no
-        value: the caller hides them).
-
-        A forget of a kept secret runs this after its confirmation
-        (``quotemem.agent.gateway``), so the value is removed wherever the user said it.
-
-        Returns:
-            How many memories were forgotten, how many spans withheld, and whether a current
-            memory or an active Evidence part still holds a value afterwards.
+        Every current memory that holds a marked value said before its mark (or an earlier
+        version still stored unsealed that holds one) is forgotten whole; every other place
+        of the user's active Evidence that holds one is withheld by a forget of sentences
+        under one tombstone of ``statement`` (which holds no value: the caller hides them).
+        The look again walks the same memories and Evidence with the same rules
+        (``value_port``) and counts what is left, then the memories that spell a marked
+        short value and the model records of the user's Adds that still hold a long value
+        said before its mark, and says whether their records scrub is still queued.
+        Without ``remove`` it only looks.
 
         Raises:
             QuoteMemError: The core's refusals of a forget.
@@ -917,22 +1329,20 @@ class AgentStore:
         from quotemem.service.forget_statement import StatementForget
         from quotemem.store.forget_run import ForgetOwner
 
-        def run(captured: _Captured) -> tuple[int, int, bool]:
+        def run(captured: _Captured) -> ValueSweepResult:
             writer = captured.ready.writer
             scope = self._scope(captured, user_id)
             if writer.get_control(f"scope:{scope.scope_id}") is None:
-                return 0, 0, False
+                return ValueSweepResult()
             self._wait_idle(captured, scope)
             service = ForgetService(captured.ready, captured.publisher, captured.auth,
                                     controller=captured.controller, clock=self._clock_ms)
-            forgotten = 0
-            for memory_id, _, _ in self._value_holders(captured, scope, find):
-                # Read again: an earlier forget of this sweep may have changed it.
+            forgotten: list[tuple[str, str]] = []
+            for memory_id, revision, said in (self._holders(captured, scope, marks, key)
+                                              if remove else ()):
                 current = writer.get_row("item", memory_id)
-                if current is None or current.get("lifecycle_state", "active") != "active":
-                    continue
-                revision = cast(str, current["current_revision_id"])
-                if not any(find(text) for text in self._memory_texts(captured, revision)):
+                if current is None or current.get("lifecycle_state", "active") != "active" \
+                        or current["current_revision_id"] != revision:
                     continue
                 try:
                     prepared = service.prepare_memory_forget(MemoryForgetPrepareRequestV1(
@@ -942,12 +1352,12 @@ class AgentStore:
                         expected_revision_id=revision,
                     ))
                     service.forget_memory(prepared.confirmation)
-                    forgotten += 1
+                    forgotten.append((memory_id, said))
                 except QuoteMemError as error:
                     if error.code != "scope_denied" or writer.get_row("item", memory_id):
                         raise
                 self._wait_idle(captured, scope)
-            spans = self._evidence_holding(captured, scope, find)
+            spans = self._value_places(captured, scope, marks, key)[0] if remove else []
             if spans:
                 forget = StatementForget(
                     writer, ForgetOwner(writer, captured.publisher, clock=self._clock_ms),
@@ -973,17 +1383,26 @@ class AgentStore:
                         raise QuoteMemError("operation_conflict",
                                             "A forget of a kept secret did not complete")
                     self._wait_idle(captured, scope)
-            left = bool(self._value_holders(captured, scope, find)) or bool(
-                self._evidence_holding(captured, scope, find))
-            return forgotten, len(spans), left
+            if remove:
+                # The records that showed what was withheld leave in the background.
+                from quotemem.store.records_scrub import nudge
+
+                nudge(writer)
+            left = self._holders(captured, scope, marks, key)
+            places, after, unlabeled = self._value_places(captured, scope, marks, key)
+            unlabeled += self._unlabeled_memories(captured, scope, marks)
+            records, scrubbing = self._records_left(captured, scope, marks, after > 0)
+            return ValueSweepResult(tuple(forgotten), len(spans), len(left) + len(places),
+                                    after, unlabeled, scrubbing, records)
 
         return self._admitted(run)
 
     def statement_confirmed(self, fields: dict[str, object]) -> dict[str, Any]:
         """A statement forget's confirmation run again (it resumes: what it forgot is
         ``forgotten_earlier``), as the forget routes answer it; its own check then reads
-        what is left readable afresh. A forget of a kept secret that left the value only
-        where `secret_sweep` then took it runs this to report the result.
+        what is left readable afresh. A forget of a kept secret whose own check left the
+        value only where its sweep then took it (``agent.value_sweeps``) runs this to report
+        the result.
 
         Raises:
             QuoteMemError: The core's refusals of a confirmation.

@@ -653,6 +653,22 @@ def asks_name(words: str) -> bool:
     return any(pattern.search(text) for pattern in _ASKS_NAME)
 
 
+_OWN_NAME: Final = (
+    re.compile(rf"\b[Mm]y\s+(?:(?:first|last|full|real|middle)\s+)?(?:nick ?|pet )?name{_END}"),
+    re.compile("我(?:自己)?的?(?:名字|全名|真名|小名|昵称|外号)(?:吧|了|啊|呀|哦)?[\\s。.!！?？]*$"),
+    re.compile("我叫什么(?:名字)?(?:吧|了|啊|呀|哦)?[\\s。.!！?？]*$"),
+)
+"""A request ending with the user's own name asked for (`own_name_request`)."""
+
+
+def own_name_request(words: str) -> bool:
+    """Whether ``words`` end by asking to forget the user's own name: "forget my name",
+    "forget my last name", "忘掉我的名字", "我叫什么"; not "forget my sister's name" or
+    "忘掉我妹妹的名字", whose name is someone else's."""
+    text = words.strip()
+    return any(pattern.search(text) for pattern in _OWN_NAME)
+
+
 _ASKED: Final = (
     re.compile(rf"\b[Mm]y\s+{_CHAIN}(?:\s+{_GIVEN})?['\u2019]s\s+"
                rf"(?:(?:first|last|full)\s+)?name{_END}"),

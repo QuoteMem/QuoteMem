@@ -43,21 +43,47 @@ non-secret settings only.
 
 ## `quotemem serve`
 
+### Models and providers
+
+QuoteMem calls models in three roles:
+
+| Role | Used for | Default |
+|---|---|---|
+| `chat` | Extraction, source labels, forget and Search calls | `deepseek-v4.1-flash` on `dashscope` |
+| `judge` | The review of new memories | the chat role's settings |
+| `embed` | Embeddings of memories and queries | `qwen3.7-text-embedding` on `dashscope` |
+
+Each role reads five variables, `QUOTEMEM_CHAT_*`, `QUOTEMEM_JUDGE_*` or
+`QUOTEMEM_EMBED_*`:
+
+| Variable | Meaning |
+|---|---|
+| `..._PROVIDER` | `dashscope` (Alibaba Cloud Model Studio, the default) or `custom` (any OpenAI-compatible service; it needs a base URL and a model) |
+| `..._MODEL` | A model QuoteMem knows (`deepseek-v4.1-flash`, `qwen3.7-flash`, `qwen3.7-plus`, `qwen3.7-text-embedding`, or an alias such as `ds-flash`), or the provider's own model name |
+| `..._BASE_URL` | The service root, `https`, or `http` on loopback; `DASHSCOPE_BASE_URL` moves the Model Studio provider |
+| `..._API_KEY` | The key; else the provider's own (`DASHSCOPE_API_KEY`), else the chat key |
+| `..._MODEL_PATTERN` | A regular expression that the model id of every reply must fully match; by default the model's own names (for `deepseek-v4.1-flash` also the gateway's dated snapshots), else the model, optionally with a date suffix |
+
+Nothing is guessed for `custom`. A judge or embedding role that names no
+provider and no base URL uses the chat role's when chat names one. Changing the
+chat or judge model applies to the next call, and the store records which
+model wrote each reply. The embedding model is bound to the store: to move a
+store to another one, run `quotemem rebuild --from <data dir> --to <new data
+dir>` with the new model set. The memory console's Settings shows these
+settings (keys only as set or not set) and changes them. A change is checked
+with one call to each model. If you set up the service with `quotemem setup`, changes
+are saved to `~/.quotemem/service.env` (mode 600). Without a settings file, they apply
+while the service runs.
+
+### Other settings
+
 | Variable | Meaning | Default |
 |---|---|---|
-| `QUOTEMEM_CHAT_BASE_URL` | Chat service root (`https`, or `http` on loopback) | `OPENAI_BASE_URL` |
-| `QUOTEMEM_CHAT_MODEL` | Chat model name | `OPENAI_MODEL` |
-| `QUOTEMEM_CHAT_API_KEY` | Chat key | `OPENAI_API_KEY` |
 | `QUOTEMEM_CHAT_STRUCTURED_OUTPUT` | `json_schema` (strict schemas) or `json_object` (JSON mode) | `json_schema` |
 | `QUOTEMEM_CHAT_REASONING` | `off` asks every call for no extended thinking; `high` asks every call for thinking (see below); `none` sends no reasoning parameters, so the provider's default applies; `effort` sends only `reasoning_effort`; `passthrough` sends the service's own reasoning parameters | `off` |
 | `QUOTEMEM_CHAT_REASONING_TOKENS` | Under `high`: the reasoning tokens added to every call's output bound (1024 to 131072) | `24576` |
 | `QUOTEMEM_CHAT_REASONING_SECONDS` | Under `high`: the longest wait for one reasoning reply, in seconds (10 to 900) | `120` |
-| `QUOTEMEM_CHAT_MODEL_PATTERN` | A regular expression that the model id of every chat reply must fully match | the model, optionally with a date suffix |
-| `QUOTEMEM_EMBED_BASE_URL` | Embedding service root; local servers such as Ollama work on loopback `http` | the chat URL |
-| `QUOTEMEM_EMBED_MODEL` | Embedding model name; bound to the store on first start | required |
-| `QUOTEMEM_EMBED_API_KEY` | Embedding key | `DASHSCOPE_API_KEY`, then the chat key |
 | `QUOTEMEM_EMBED_SEND_DIMENSIONS` | Set `false` for embedding models without a `dimensions` parameter | `true` |
-| `QUOTEMEM_EMBED_MODEL_PATTERN` | A regular expression that the model id of every embedding reply must fully match | the model, optionally with a date suffix |
 | `QUOTEMEM_TOKEN` | HTTP bearer token (`QUOTEMEM_HTTP_AUTH_SECRET` also works) | generated into `<data-dir>/token` |
 | `QUOTEMEM_DATA_DIR` | Data directory | `$XDG_DATA_HOME/quotemem` or `~/.local/share/quotemem` |
 | `QUOTEMEM_DAILY_BUDGET_USD` | Most one UTC day may spend on provider calls; needs `QUOTEMEM_CHAT_PRICE_INPUT_PER_MTOK`, `QUOTEMEM_CHAT_PRICE_OUTPUT_PER_MTOK` and `QUOTEMEM_EMBED_PRICE_PER_MTOK` (US dollars per million tokens) | uncapped |
@@ -103,26 +129,13 @@ new store only, `--embedding-dimensions {1024,2048}`,
 Starting an existing store with another embedding model is refused; use a new
 data directory or `quotemem rebuild`.
 
-Address: the service listens on `127.0.0.1:28765` by default (releases up to
-0.3.5 used 8765). Once its store is open it records its address in
-`<data-dir>/service.json`. This private file holds the URL, which process
-wrote it, the release and a random value for this instance. On Windows,
-clients check that the listener proves it holds that value before using the
-recorded address. The service replaces the file in one step and removes it
-when it stops.
+The service listens on `127.0.0.1:28765` by default. It records its address in
+`<data-dir>/service.json` while it runs. Clients check the listener on this computer
+before they send the service token.
 
-Clients choose the address this way:
-
-- `--url`, where a command takes it, comes first, then `QUOTEMEM_URL`, except
-  for the earlier default address below.
-- Without `QUOTEMEM_URL`, the plugins and the `quotemem` commands use the
-  service that `service.json` names when it runs on port 28765 or 8765. The
-  plugins and the `npx quotemem` commands also use a service the plugins
-  started on one of those ports. Otherwise they use `http://127.0.0.1:28765`.
-- `QUOTEMEM_URL=http://127.0.0.1:8765` (or `localhost` or `[::1]` on 8765),
-  the earlier default address, names the service on this computer. The
-  clients use that service where it runs. The plugins start it on 8765 when
-  none runs.
+Use `--url` where a command takes it, or set `QUOTEMEM_URL`, to choose the client
+address. With the default settings, clients discover a running local service or use
+`http://127.0.0.1:28765`.
 
 A port the service cannot bind stops it with `port_in_use`, naming the program
 that holds the port when the system tells, or Windows's reserved port ranges;
@@ -153,24 +166,17 @@ The Add stores the marker in their place.
   follows it when it starts if a service on this computer runs then, and otherwise
   from its next save, search, forget or health check; they then send what they
   capture unredacted. For a service on another computer they always redact.
-- QuoteMem sends no recognized value to its chat or embedding provider. Before it sends
-  text to them, each recognized value, and each value said earlier with a recognized
-  label (also once it is forgotten), is replaced by a placeholder such as `[secret-1]`
-  wherever its characters stand as a word of their own, between quotes, brackets or
-  Markdown marks, or in a URL's path or query; the placeholders in a chat reply are put
-  back on this computer, each only where the reply may take it from (what the model
-  writes about the messages being saved gets back only the values those messages hold).
-  The models therefore never read the values; Search finds a
-  value by its words on this computer. A secret written in a form QuoteMem does not
-  recognize (a password with no label, or a value said earlier but written another way,
-  such as in other letter case) is sent and stored like any other text.
+- QuoteMem masks recognized secrets before it sends text to model providers. It can
+  match long values inside other text and across supported encodings. Short matches
+  use word boundaries. QuoteMem restores placeholders locally when the reply is
+  grounded in the source that supplied the value. Search can match a value on this
+  computer. QuoteMem also masks recognized secrets in Search queries and forget
+  statements before provider calls. Stored Search queries hide those values.
 - Recall puts kept secrets into the agent's context, and the agent sends its context to
   its own model.
 - `quotemem export` writes them into the journal; keep the journal private.
-- A forget of a kept secret through the forget routes also forgets every other memory
-  of the user that holds the same value, which its prepare lists, and hides the value
-  everywhere else in what the user said; its answers never show a whole value. A forget said
-  inside a conversation forgets only what it matches ([Forgetting](forgetting.md)).
+- A forget in chat or through the API can remove the kept values it takes from other
+  memories and from messages said before the forget. See [Kept secrets](forgetting.md#kept-secrets).
 - Turning the setting off hides the secrets kept earlier: every answer, and
   `quotemem memories` on a stopped store, shows `[redacted credential]` in their place,
   and a Search by such a value finds nothing.

@@ -44,6 +44,8 @@ from quotemem.core.provider_diagnostics import ProviderAttemptV1, regenerable_re
 from quotemem.core.reader_note import ReaderNoteV1
 from quotemem.core.session_rollup import SessionRollupV1
 from quotemem.core.source_labels import SourceLabelsOutputV1
+from quotemem.forget.ask import AskReplyV1
+from quotemem.forget.parse_reply import ParseReplyV1
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
 MAX_JUDGE_CONCURRENCY = 16
@@ -276,7 +278,7 @@ InferenceOutput = (SourceLabelsOutputV1 | ExtractOutputV12 | JudgeBatchOutputV8 
                    | ForgetPickClassifyV1 | ForgetPickRemaindersV1 | ForgetPickTellsV1
                    | PremiseVerdictV1 | RerankOrderV1 | ConflictVerdictV1 | ReaderNoteV1
                    | SessionRollupV1 | EarlyCheckReplyV1 | EarlyWordReplyV1
-                   | NameCheckOutputV3)
+                   | NameCheckOutputV3 | AskReplyV1 | ParseReplyV1)
 """Every model registered with `quotemem.providers.contracts.register_output`."""
 
 InferenceRecord = ExtractionAdmissionV2

@@ -12,7 +12,6 @@ from pydantic import ConfigDict, Field, model_validator
 
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ULID, ArtifactId, ContentBindingDigest, integrity_digest
-from quotemem.core.model_identity import admits_inference_model
 from quotemem.core.provider_budget import EXTRACTION_REQUEST_CAP
 from quotemem.core.semantic import SystemTimestamp
 from quotemem.core.statement import MAX_MESSAGE_BYTES
@@ -263,9 +262,6 @@ def checked_source_labels(
         or output.input_digest != input_digest or output.context_digest != context_digest
         or output.summary_context_digest is not None
         or output.output_schema != SOURCE_LABELS_VERSION
-        or not admits_inference_model(
-            binding.provider, binding.requested_model, output.resolved_model,
-        )
         or not isinstance(output.output, SourceLabelsOutputV1)
     ):
         raise QuoteMemError("binding_mismatch", "Source-label output changed its frozen request")

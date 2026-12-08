@@ -59,12 +59,16 @@ The service works with any OpenAI-compatible chat and embedding endpoints.
 Keys are read only from environment variables; never put them on the command
 line. `DASHSCOPE_API_KEY` is an Alibaba Cloud Model Studio key, from
 [bailian.console.aliyun.com](https://bailian.console.aliyun.com) (China region).
+With only that key set, the defaults apply: DeepSeek v4.1 flash for chat and
+`qwen3.7-text-embedding` for embeddings, both on Model Studio. Another service:
 
 ```bash
+export QUOTEMEM_CHAT_PROVIDER=custom                        # not Model Studio
 export QUOTEMEM_CHAT_BASE_URL=https://api.deepseek.com/v1   # any OpenAI-compatible chat API
 export QUOTEMEM_CHAT_MODEL=deepseek-chat
 export QUOTEMEM_CHAT_API_KEY=...
-export QUOTEMEM_CHAT_STRUCTURED_OUTPUT=json_object          # for providers without strict JSON schemas
+export QUOTEMEM_CHAT_STRUCTURED_OUTPUT=json_object  # for JSON mode
+export QUOTEMEM_EMBED_PROVIDER=custom
 export QUOTEMEM_EMBED_BASE_URL=https://api.openai.com/v1    # defaults to the chat URL
 export QUOTEMEM_EMBED_MODEL=text-embedding-3-small          # bound to the store on first start
 export QUOTEMEM_EMBED_API_KEY=...                           # else DASHSCOPE_API_KEY, else the chat key
@@ -99,7 +103,7 @@ quotemem serve   # http://127.0.0.1:28765; the bearer token goes to <data-dir>/t
   `<data-dir>/token` (mode 0600) on the first start. Clients and the commands
   below read it from there. Do not export the token in the shell that starts
   an agent: the agent's own shell tool would inherit it.
-- A missing or malformed setting, such as no `QUOTEMEM_CHAT_BASE_URL`, stops
+- A missing or malformed setting, such as no chat key, stops
   `quotemem serve` at once with exit code 1 and one JSON line that names the
   variable to set. Nothing is written and no port is bound. A store that
   another process is using stops it the same way.
@@ -295,19 +299,25 @@ Routes:
     recognizes in that request before anything else, and refuses such a request too large
     to read with 413 `invalid_request`. A client may also send `x-quotemem-value-salt` (64
     hex digits).
-  - In a data directory that kept secrets, the answers of the forget routes never show a
-    whole value: a prepare with the setting on shows each value's kind and, for a value of 16 or
-    more characters, its last four characters. A prepare lists in
-    `secrets.also_forgotten` the user's other memories that hold a value it would remove
-    (`memory_id`, `statement`, `via: value`). A confirmed forget also forgets those
-    memories and hides that value everywhere else in what the user said; its answer
-    reports this in `secrets` (`swept`, `memories`, `sentences`) and, when the request
-    carried `x-quotemem-value-salt`, lists `forgotten_value_digests`: the HMAC-SHA256
-    under that salt of each removed value, so the client can find it in its own files.
+  - With the setting off, `/memory/search` replaces each secret the service recognizes
+    in `query` (a string or text parts) and `options`, and a forget prepare in its
+    `statement`, with `[redacted credential]` before it searches, from every client, and
+    `/memory/search` refuses a body too large to read with 413 `invalid_request`.
+    In either position, the store's record of each Search holds its query with the
+    secrets hidden.
+  - A prepare can show a kept secret's kind and the last four characters of a value
+    of at least 16 characters. It can list other matching memories in
+    `secrets.also_forgotten` with a memory ID, a masked statement, and `via: value`.
+    A confirmed forget or an Add that sweeps a kept value can return a `secrets` report.
+    See [The sweep report](forgetting.md#the-sweep-report).
+  - If the request supplies `x-quotemem-value-salt`, a sweep can return
+    `forgotten_value_digests` and `forgotten_value_windows` for local masking.
+    The digests use HMAC-SHA256. Each window gives the length, rolling fingerprint,
+    and digest of a long value in composed Unicode.
   - With the setting off in such a data directory, every answer that carries stored text
     shows `[redacted credential]` in place of each kept value, and a Search query has its
-    kept values hidden before the Search. Such an answer too large to read whole (over 16
-    MiB) answers 500 `response_too_large`.
+    kept values and the credentials it holds hidden before the Search. Such an answer too
+    large to read whole (over 16 MiB) answers 500 `response_too_large`.
 - The bodies of three read routes:
   - history: `{"schema_version": 3, "user_id", "memory_id"}`;
   - provenance:
@@ -319,9 +329,14 @@ Routes:
 - A forget prepare that names both `statement` and `memory_id`, or neither,
   answers 422 `invalid_request`. A prepare by statement that matches no
   memory returns `"status": "nothing_matched"` and `"confirmation": null`.
-- Forget bodies also carry `schema_version: 1`, `user_id`,
-  `client_session_id` and `request_id`. Send the confirm before the
-  prepare's `expires_at`.
+- Forget bodies also carry `schema_version: 1`, `user_id`, `client_session_id` and
+  `request_id`. Send the confirmation before the prepare's `expires_at`.
+- A forget by ID can return a schema version 2 or 3 response. The HTTP client reads
+  both. Version 3 can return `incomplete` with `remains`. An entry gives `surface`,
+  `row_ref`, `kind` and `count`. The response type allows `unchecked`, `restated`,
+  `readable`, `protected`, `bundled` and `changed` as kinds.
+- Treat `incomplete` with `remains` as final. If a confirmation is still in progress,
+  resend the same confirmation. A repeat for a completed request gives the same verdict.
 - The bench route names (`/add`, `/search`, `/memory/why`,
   `/memory/add-items`, `/memory/forget`, `/memory/forget/statement/prepare`
   and `/memory/forget/statement`) answer 422 `invalid_request` here; there
@@ -336,11 +351,10 @@ Other commands, all with `--help`:
   their live rows; `quotemem doctor --compact` runs it
   ([What stays in the store's files](forgetting.md)).
 - `quotemem delete-user --user-id X` erases one user.
-- `quotemem repair --user-id X` inspects (`--inspect`), resumes or skips
-  (`--skip`) a quarantined user. A forget that could not finish holds its user
-  until it does; the service log names its scope and `/agent/status` lists the
-  user under `forget_attention_users`. `repair` (with or without `--skip`) runs
-  that forget again first; it is never skipped.
+- Run `quotemem repair --user-id <id>` to resume a user's stopped Adds in `agent` mode.
+  After repair, the client sends the refused Add again. Use `--inspect` to see the
+  current state or `--skip` to release a stopped Add without resuming it. Repair runs
+  any pending forget for the user first.
 - `delete-user` and `repair` call the running service
   ([Reaching the service](cli.md#reaching-the-service)).
 - `quotemem memories` lists one user's memories ([List the memories](cli.md#list-the-memories)).
@@ -358,7 +372,7 @@ memories these are. It shows:
 - the service: its state, Add mode, review, models and provider hosts (never
   a key), the store's health and the day's spend;
 - the tools that use the memory, each named by the `x-quotemem-client`
-  header its requests carry (`claude-code/0.4.0`, `mcp:cursor`; the plugins,
+  header its requests carry (`claude-code/<version>`, `mcp:cursor`; the plugins,
   the MCP server and the `quotemem` commands send one): whether it is using
   memory now, connected in the last 15 minutes or idle, its version, users,
   sessions, counts for today and in all, and its latest requests;
@@ -409,6 +423,11 @@ It is protected so that only you, on this computer, can use it:
 - The console's own reads and changes run through the same routes as any
   tool's, with every check and the content-free request log. They are listed
   as the client `console`, which no other request can claim.
+
+Under **Settings**, open **Models and providers**. Set the provider, model and base URL
+for Chat, Judge or Embeddings. The Judge can follow **Same as chat**. **Check and save**
+applies settings after the provider checks pass. The embedding model must match the model
+bound to the store. See [Models and providers](configuration.md#models-and-providers).
 
 The records of the tools (ids, versions, counts, times and user ids; no
 memory, quote or query) are kept in `<data-dir>/console/clients.json`
@@ -529,7 +548,7 @@ subject, and the time bar (and Play) sets the moment both panes show.
 Each memory in the console, in `POST /memory/list` and in `quotemem memories`
 carries a `source` field. When the source is known, it names the tool whose Add
 saved it, for example
-`{"client": "claude-code", "version": "0.4.0", "at_ms": 1764600000000,
+`{"client": "claude-code", "version": "<version>", "at_ms": 1764600000000,
 "action": "added"}`.
 
 - `client` and `version` are what the Add's `x-quotemem-client` header said

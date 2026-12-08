@@ -108,6 +108,8 @@
       return request("POST", "delete-user", { user_id: userId, confirm: confirm }).then(changed);
     },
     tray: function (visible) { return request("POST", "tray", { visible: visible }); },
+    providers: function () { return request("GET", "providers"); },
+    changeProviders: function (body) { return request("POST", "providers/change", body); },
     cloud: function (method, route, body) { return request(method, "cloud/" + route, body); },
   };
 })();

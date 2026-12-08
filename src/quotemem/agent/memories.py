@@ -335,19 +335,25 @@ def as_served(document: MemoryListV1, data_dir: Path, user_id: str,
     folder that kept secrets whose setting is off (``QUOTEMEM_KEEP_SECRETS`` in
     ``environment``, else the saved setting, as a start of the service decides it), each
     value the folder registered for the user, and each the detector finds, written as
-    ``[redacted credential]``.
+    ``[redacted credential]``; with the setting on, each value a forget marked in the last
+    days (``secret_registry.marked_values``).
 
     Raises:
         QuoteMemError: The setting file's refusals (`resolve_setting`) and the registry key's
             (`recorded_matchers`).
     """
     from quotemem.agent.secret_reads import hidden, mask_leaves
-    from quotemem.agent.secret_registry import recorded_matchers
-    from quotemem.agent.secrets import resolve_setting
+    from quotemem.agent.secret_registry import marked_values, recorded_matchers
+    from quotemem.agent.secrets import SecretMatcher, resolve_setting
 
     folder = data_dir.expanduser()
     if not resolve_setting(None, environment, folder, write=False).hidden:
-        return document
+        exact = marked_values(folder, folder / "workspace")(user_id)
+        if exact is None:
+            return document
+        masked, changed = mask_leaves(document.model_dump(mode="json"), hidden(
+            SecretMatcher(exact=exact, detect=False)))
+        return MemoryListV1.model_validate(masked) if changed else document
     matcher = recorded_matchers(folder, folder / "workspace")(user_id)
     masked, changed = mask_leaves(document.model_dump(mode="json"), hidden(matcher))
     return MemoryListV1.model_validate(masked) if changed else document

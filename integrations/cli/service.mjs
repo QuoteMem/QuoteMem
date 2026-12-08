@@ -170,7 +170,10 @@ provider's error code (such as 401 or Arrearage) and a hint; the settings are
 saved either way. \`quotemem check\` prints the full report.
 
 Every value stays editable in ~/.quotemem/service.env; for example
-QUOTEMEM_CHAT_REASONING=${CHAT_REASONING.off} turns thinking off.
+QUOTEMEM_CHAT_REASONING=${CHAT_REASONING.off} turns thinking off. The memory
+review's judge uses the chat model unless QUOTEMEM_JUDGE_MODEL (and
+QUOTEMEM_JUDGE_BASE_URL, QUOTEMEM_JUDGE_API_KEY) name another. The memory
+console's Settings shows the models and changes them, checked and saved here.
 `;
 
 function validUrl(value) {
@@ -936,6 +939,31 @@ function reviewLine(serviceEnv) {
   return `${review.value}${review.source === 'default' ? ' (the default)' : ''}; fixed when a store is created, \`quotemem rebuild --review\` moves a store to another`;
 }
 
+// The service's defaults when service.env names no model (src/quotemem/core/model_identity.py).
+const DEFAULT_CHAT_MODEL = 'deepseek-v4.1-flash';
+const DEFAULT_EMBED_MODEL = 'qwen3.7-text-embedding';
+
+function hostOf(url) {
+  try { return new URL(url).host; } catch { return url; }
+}
+
+/**
+ * The doctor's line about the models service.env configures: each role's model and host,
+ * whether the judge follows chat, and whether each key is set (never the key).
+ */
+export function modelsLine(serviceEnv) {
+  const v = (name) => String(serviceEnv?.[name] ?? '').trim();
+  const chatUrl = v('QUOTEMEM_CHAT_BASE_URL') || DASHSCOPE_URL;
+  const chat = `${v('QUOTEMEM_CHAT_MODEL') || `${DEFAULT_CHAT_MODEL} (default)`} at ${hostOf(chatUrl)}`;
+  const judgeSet = ['PROVIDER', 'MODEL', 'BASE_URL', 'MODEL_PATTERN'].some((s) => v(`QUOTEMEM_JUDGE_${s}`));
+  const judge = judgeSet
+    ? `${v('QUOTEMEM_JUDGE_MODEL') || 'the chat model'} at ${hostOf(v('QUOTEMEM_JUDGE_BASE_URL') || chatUrl)}`
+    : 'follows chat';
+  const embed = `${v('QUOTEMEM_EMBED_MODEL') || `${DEFAULT_EMBED_MODEL} (default)`} at ${hostOf(v('QUOTEMEM_EMBED_BASE_URL') || chatUrl)}`;
+  const key = (name) => (v(name) ? 'set' : 'not set');
+  return `models: chat ${chat}; judge ${judge}; embeddings ${embed}; keys: chat ${key('QUOTEMEM_CHAT_API_KEY')}, embeddings ${key('QUOTEMEM_EMBED_API_KEY')} (not shown; \`quotemem check\` calls each model, and the memory console's Settings changes them)`;
+}
+
 /** Doctor lines about the setup and autostart: [good (true/false/null), text]. */
 export async function doctorLines(env, settings) {
   const auto = await core('autostart.mjs');
@@ -951,6 +979,7 @@ export async function doctorLines(env, settings) {
   }
   const serviceEnv = auto.readServiceEnv(env);
   if (serviceEnv) out.push([reviewOf(serviceEnv).value ? true : false, `review: ${reviewLine(serviceEnv)}`]);
+  if (serviceEnv) out.push([null, modelsLine(serviceEnv)]);
   const local = settings.localService;
   if (!local) out.push([null, 'autostart: off, QUOTEMEM_URL is not on this computer']);
   else if (local.autostart) out.push([true, `autostart: on; a plugin starts the service when nothing answers at ${settings.url}`]);

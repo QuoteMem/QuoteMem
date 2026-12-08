@@ -2231,6 +2231,13 @@ export function carryOnDisk(carry) {
 // service's in-chat outcome of the same request does not count them again
 // (DiskQueue.takeChatForgets). A reworded memory is kept, but it no longer
 // shows what was forgotten, so the forget did something.
+// The kinds of what a forget answer says remains (`remains`: surface, row, kind
+// and count, never text), sorted and unique; none for an answer without them.
+function remainKinds(data) {
+  const remains = Array.isArray(data?.remains) ? data.remains : [];
+  return [...new Set(remains.map((row) => String(row?.kind ?? '')).filter(Boolean))].sort();
+}
+
 function finished(sum, status) {
   const { prior: _prior, lost = [], ...counts } = sum;
   const others = effectCounts(lost.map(([, effect]) => effect));
@@ -2308,7 +2315,7 @@ async function forgetOnce(settings, body, signal, carry = {}) {
       if (error?.code === 'ELISTENER') return { status: 'retry', code: errKind(error), delay: null, transport: true, held: true, carry: { plan, sum } };
       return { status: 'retry', code: errKind(error), delay: null, transport: true, maybeDone: true, carry: { plan, sum } };
     }
-    if (confirmed.status >= 200 && confirmed.status < 300) maskForgotten(settings, confirmed.data?.forgotten_value_digests);
+    if (confirmed.status >= 200 && confirmed.status < 300) maskForgotten(settings, confirmed.data?.forgotten_value_digests, confirmed.data?.forgotten_value_windows);
     if (confirmed.status < 200 || confirmed.status >= 300) {
       if (confirmed.status === 422 && PREPARE_AGAIN.has(codeOf(confirmed))) {
         if (!again) {
@@ -2325,6 +2332,12 @@ async function forgetOnce(settings, body, signal, carry = {}) {
     const changedBefore = sum.changed;
     addConfirmed(sum, confirmed.data, plan, resent);
     addEarlier(sum, confirmed.data);
+    const stopped = remainKinds(confirmed.data);
+    if (confirmed.data?.status === 'incomplete' && stopped.length > 0) {
+      // The service stopped the forget and said what remains (the user's own name kept, a
+      // memory that would go whole): a final answer. Prepared again, it stops the same way.
+      return { ...finished(sum, 'incomplete'), status: 'incomplete', remains: stopped };
+    }
     if (confirmed.data?.status === 'incomplete' && sum.changed > changedBefore && !again) {
       // A target changed after the plan: prepare once more for its new head.
       again = true;

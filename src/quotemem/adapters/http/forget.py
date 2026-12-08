@@ -33,6 +33,7 @@ from quotemem.api.memory_forget import (
     parse_memory_forget_request,
 )
 from quotemem.core.errors import QuoteMemError
+from quotemem.service.request_key import MemoryForgetResponseV3
 
 type _Kind = Literal["prepare", "confirm", "statement_prepare", "statement"]
 _MODELS: dict[_Kind, type[ForgetRequest]] = {
@@ -73,14 +74,17 @@ class MemoryForgetHTTP:
 
     def _answer(self, selected: ForgetRequest) -> bytes:
         # The forget wire: prepare answers MemoryForgetPreparedV2 and confirm
-        # MemoryForgetResponseV2 (with ForgetReceiptV3); forget by statement answers its own
+        # MemoryForgetResponseV2 (with ForgetReceiptV3), or MemoryForgetResponseV3 when a forget
+        # hook left it incomplete or gave it a local state; forget by statement answers its own
         # plan and outcomes. Any other value fails closed rather than reaching
         # the caller.
-        result: (MemoryForgetPreparedV2 | MemoryForgetResponseV2 | MemoryForgetStatementPreparedV1
-                 | MemoryForgetStatementResponseV1)
+        result: (MemoryForgetPreparedV2 | MemoryForgetResponseV2 | MemoryForgetResponseV3
+                 | MemoryForgetStatementPreparedV1 | MemoryForgetStatementResponseV1)
         expected: type
         if isinstance(selected, MemoryForgetRequestV1):
-            result, expected = self._operations.forget_memory(selected), MemoryForgetResponseV2
+            result = self._operations.forget_memory(selected)
+            expected = type(result) if isinstance(result, MemoryForgetResponseV3) \
+                else MemoryForgetResponseV2
         elif isinstance(selected, MemoryForgetPrepareRequestV1):
             result = self._operations.prepare_memory_forget(selected)
             expected = MemoryForgetPreparedV2

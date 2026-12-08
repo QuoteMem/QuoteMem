@@ -83,25 +83,26 @@ from quotemem.agent.console.clients import CLIENTS_FILE, ClientTracker
 from quotemem.agent.gateway import AgentGateway, AgentState, is_loopback, plain_address
 from quotemem.agent.pii import has_pii, scrub_enabled
 from quotemem.agent.probe import ProbeResult, probe_providers
+from quotemem.agent.provider_settings import Applied, ProviderSettings
 from quotemem.agent.routing import (
     ProviderHealth,
     ProviderRoutes,
     RoutedAsyncClient,
     RoutedClient,
-    admits_model,
 )
 from quotemem.agent.secret_registry import KeptSecrets
 from quotemem.agent.secrets import resolve_setting
 from quotemem.agent.settings import (
     AGENT_JOB_ID,
-    LOOPBACK_HOSTS,
-    ROUTED_ENVIRONMENT,
+    ROUTED_KEYS,
+    RoutedEnvironment,
     bind_store,
     describe_binding,
     inspect_store,
     load_token,
     prepare_data_dir,
     resolve_endpoints,
+    resolve_judge,
     resolve_review,
     store_provider_config,
     token_source,
@@ -109,13 +110,16 @@ from quotemem.agent.settings import (
 from quotemem.agent.sources import SOURCES_FILE, MemorySources
 from quotemem.agent.spend import SPEND_FILE, CheckSpend, SpendGuard, SpendLimits
 from quotemem.agent.tray.controller import TrayController
+from quotemem.agent.value_port import MarkedValues
+from quotemem.agent.value_sweeps import ValueSweeper, ValueSweeps
 from quotemem.api.bench import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from quotemem.api.interactive_search import InteractiveSearch, SearchProfile
 from quotemem.cloud.service import CloudService
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
-from quotemem.core.model_identity import DEEPSEEK_FLASH_MODEL
-from quotemem.core.platform_files import exclusive_owner, own_new_files
+from quotemem.core.forgotten_values import PORT_MARKER
+from quotemem.core.model_identity import DEFAULT_CHAT_PATTERN, LOOPBACK_HOSTS, describe_roles
+from quotemem.core.platform_files import exclusive_owner, open_private_file, own_new_files
 from quotemem.core.request_budget import DEFAULT_REQUEST_CONTRACT_VERSION
 from quotemem.ingestion.early_check import EarlyCheckSettings
 from quotemem.ingestion.early_parts import FUSE_FILE, early_search_enabled
@@ -202,6 +206,10 @@ class AgentService:
     cloud: CloudService | None = None
     """The cloud copy (``quotemem.cloud``); its scheduler starts once the store is attached."""
 
+    def core_environment(self) -> RoutedEnvironment:
+        """The core's environment: the placeholder keys and the current chat model."""
+        return RoutedEnvironment(lambda: self.routes.chat, lambda: self.routes.judge)
+
 
 def notice(value: dict[str, object], *, error: bool = False) -> None:
     """Write one content-free JSON status line."""
@@ -233,6 +241,7 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
             and 0 < options.search_deadline_seconds <= options.request_timeout_seconds):
         raise QuoteMemError("schema_invalid", "The Search deadline is out of range")
     chat, embedding = resolve_endpoints(environment)
+    judge = resolve_judge(environment)
     limits = SpendLimits.from_environment(environment)
     policy = repair_policy(environment.get("QUOTEMEM_AUTO_REPAIR", ""))
     scrub = scrub_enabled(environment)
@@ -255,7 +264,7 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
     kept = (KeptSecrets(setting, options.data_dir.expanduser(), workspace)
             if setting.kept_store else None)
     routes = ProviderRoutes(chat, embedding, config.embedding_dimensions, spend=spend, scrub=scrub,
-                            secrets=None if kept is None else kept.wire_matcher)
+                            secrets=None if kept is None else kept.wire_matcher, judge=judge)
     routes.health.kept = kept is not None
     check = check_routes(routes)
     state = AgentState(
@@ -274,6 +283,8 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
                         if chat.reasoning == "high" else {})},
             "embedding": {"base_url": embedding.base_url, "model": embedding.model,
                           "send_dimensions": embedding.send_dimensions},
+            **({"judge": {"base_url": judge.base_url, "model": judge.model}}
+               if judge is not None else {}),
         },
         controls={"scrub_pii": scrub, "auto_repair": policy,
                   "spend_capped": limits.capped, "keep_secrets": setting.keep,
@@ -285,6 +296,14 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
         default_top_k=options.default_top_k, store=store, spend=spend,
         self_identity=config.self_identity, secrets=kept,
     )
+    if kept is not None:
+        # The store's commits check the marks of forgotten kept values; a store that kept
+        # secrets refuses to store an Add without them (``core.forgotten_values``).
+        port = MarkedValues()
+        sweeps = ValueSweeps(kept, store, port, log=gateway.log)
+        gateway.sweeps = sweeps
+        store.port, store.on_open = port, sweeps.load
+        mark_kept_store(workspace)
     data_dir = options.data_dir.expanduser().resolve()
     gateway.sources = MemorySources(data_dir / SOURCES_FILE)
     facts: dict[str, object] = {
@@ -292,12 +311,29 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
         "default_user_id": options.default_user_id,
         "add_mode": config.add_mode or DEFAULT_ADD_MODE, "review": config.review_mode,
         "chat_model": chat.model, "embedding_model": embedding.model,
+        "judge_model": None if judge is None else judge.model,
         "chat_host": urlsplit(chat.base_url).hostname,
         "embedding_host": urlsplit(embedding.base_url).hostname,
     }
+    def changed(applied: Applied) -> None:
+        chat_now, judge_now = applied.chat, applied.judge
+        facts.update(chat_model=chat_now.model, chat_host=urlsplit(chat_now.base_url).hostname,
+                     embedding_host=urlsplit(applied.embedding.base_url).hostname,
+                     judge_model=None if judge_now is None else judge_now.model)
+        state.endpoints["chat"].update(base_url=chat_now.base_url, model=chat_now.model)
+        state.endpoints["embedding"].update(base_url=applied.embedding.base_url)
+        if judge_now is None:
+            state.endpoints.pop("judge", None)
+        else:
+            state.endpoints["judge"] = {"base_url": judge_now.base_url, "model": judge_now.model}
+        bind_store(options.data_dir, embedding_model=applied.embedding.model,
+                   dimensions=config.embedding_dimensions, chat_model=chat_now.model)
+
     gateway.console = ConsoleApp(
         gateway, ConsoleAuth(), ClientTracker(data_dir / CLIENTS_FILE), STATIC_DIR,
         info=lambda: dict(facts), tray=None,
+        providers=ProviderSettings(environment, routes, views=(check,),
+                                   embedding_model=embedding.model, on_change=changed),
     )
     from quotemem import __version__
 
@@ -306,6 +342,17 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
     return AgentService(options, workspace, config, routes, credentials, state, gateway,
                         store, policy, early_search_enabled(environment), kept, check,
                         cloud)
+
+
+def mark_kept_store(workspace: Path) -> None:
+    """Write the store's mark of a folder that keeps or kept secrets (``PORT_MARKER``): its
+    store then refuses an Add from a process without the checks of forgotten kept values."""
+    path = workspace / PORT_MARKER
+    if path.exists():
+        return
+    descriptor = open_private_file(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        stream.write('{"version": 1}\n')
 
 
 def check_routes(routes: ProviderRoutes) -> ProviderRoutes:
@@ -320,6 +367,7 @@ def check_routes(routes: ProviderRoutes) -> ProviderRoutes:
         health=ProviderHealth(kept=routes.health.kept),
         spend=CheckSpend(spend) if isinstance(spend, SpendGuard) else None,
         scrub=routes.scrub, secrets=routes.secrets, strict_thinking=True,
+        judge=None if routes.judge is None else replace(routes.judge, reasoning="off"),
     )
 
 
@@ -327,25 +375,37 @@ def early_check_settings(
     service: AgentService, client: httpx.Client | None,
 ) -> EarlyCheckSettings | None:
     """The early check of a served agent, or None when none may run: no client for its
-    route view, early search off, a Search profile other than the interactive one, a chat
-    model other than DeepSeek v4.1 flash (the model it was measured with), or a provider
-    that refused the ``thinking`` parameter."""
+    route view, early search off, a Search profile other than the interactive one, a chat model
+    other than the default (``measured_for_early_check``, the model the check was measured
+    with), or a provider that refused the ``thinking`` parameter.
+
+    A check that runs reads the same for each Add, so a model changed while the service runs
+    (the console's provider settings) stops it: such an Add is ``unsupported`` and waits for
+    its review."""
     view = service.check_routes
     if client is None or view is None or not service.early_search or (
-            service.options.search_profile != "interactive") or not admits_model(
-            DEEPSEEK_FLASH_MODEL, None, service.routes.chat.model) or (
-            service.routes.thinking_refused() or view.thinking_refused()):
+            service.options.search_profile != "interactive") or (
+            service.routes.thinking_refused() or view.thinking_refused()) or (
+            not measured_for_early_check(service.routes.chat.model)):
         return None
     inference = create_providers(
-        service.config, load_credentials(service.config, ROUTED_ENVIRONMENT), client).inference
+        service.config, load_credentials(service.config, ROUTED_KEYS), client,
+        environment=RoutedEnvironment(lambda: view.chat, lambda: view.judge)).inference
     spend = service.gateway.spend
     routes = service.routes
     return EarlyCheckSettings(
         scrub=routes.scrub, pii=has_pii, inference=inference,
-        thinking_refused=lambda: routes.thinking_refused() or view.thinking_refused(),
+        thinking_refused=lambda: routes.thinking_refused() or view.thinking_refused() or (
+            not measured_for_early_check(routes.chat.model)),
         admit=spend.admit_check if spend is not None else lambda: True,
         fuse_path=service.options.data_dir.expanduser().resolve() / FUSE_FILE,
     )
+
+
+def measured_for_early_check(model: str) -> bool:
+    """Whether the early check may call ``model``: a name of the default chat model
+    (``DEFAULT_CHAT_PATTERN``), the model its prompts and thresholds were measured with."""
+    return DEFAULT_CHAT_PATTERN.fullmatch(model) is not None
 
 
 def check(
@@ -372,7 +432,8 @@ def check(
         add_mode=options.add_mode, review=resolve_review(options.review, environment),
     )
     store["token_source"] = token_source(options.data_dir, environment)
-    routes = ProviderRoutes(chat, embedding, dimensions, scrub=scrub_enabled(environment))
+    routes = ProviderRoutes(chat, embedding, dimensions, scrub=scrub_enabled(environment),
+                            judge=resolve_judge(environment))
     setting = resolve_setting(options.keep_secrets, environment, options.data_dir, write=False)
     with RoutedClient(routes, transport=transport) as client:
         result = probe_providers(client, routes)
@@ -395,7 +456,10 @@ def check(
             "chat": {"base_url": chat.base_url, "model": chat.model, **providers["chat"]},
             "embedding": {"base_url": embedding.base_url, "model": embedding.model,
                           **providers["embedding"]},
+            **({"judge": {"base_url": routes.judge.base_url, "model": routes.judge.model}}
+               if routes.judge is not None else {}),
         },
+        "settings": describe_roles(environment),
     }
 
 
@@ -512,6 +576,11 @@ async def wait_for_providers(
             service.state.probed(ok=result.ok, role=result.role, code=result.code,
                                  hint=result.hint)
             if result.ok:
+                routes = service.routes
+                notice({"status": "providers_ready", "chat_model": routes.chat.model,
+                        "chat_resolved_model": result.resolved_model,
+                        "judge_model": None if routes.judge is None else routes.judge.model,
+                        "embedding_model": routes.embedding.model})
                 return True
             notice({"status": "providers_unavailable", "role": result.role,
                     "code": result.code, "hint": result.hint,
@@ -544,10 +613,11 @@ def agent_runtime(
     (`check_routes`); without it no early check runs (`early_check_settings`).
     """
     from quotemem.api.cli import bench_runtime, serving_controller_factory
+    from quotemem.service.forget import ForgetService
 
     options = service.options
     runtime = bench_runtime(
-        service.workspace, service.config, ROUTED_ENVIRONMENT, job_id=AGENT_JOB_ID,
+        service.workspace, service.config, service.core_environment(), job_id=AGENT_JOB_ID,
         credentials=service.credentials,
         search_timeout_seconds=service.options.request_timeout_seconds,
         request_contract_version=DEFAULT_REQUEST_CONTRACT_VERSION, client=client,
@@ -558,6 +628,10 @@ def agent_runtime(
                                              early_parts=service.early_search)
         if options.search_profile == "interactive" else None,
         concurrency=options.concurrency,
+        recorded_query=lambda text, user_id: service.gateway.search_queries.recorded(
+            text, user_id),
+        forget_factory=ForgetService if service.gateway.sweeps is None
+        else service.store.forgetting(service.gateway.sweeps.chat_watch),
     )
     service.state.followups_running = runtime.followups_running
     service.state.add_forgets = runtime.add_forgets
@@ -600,14 +674,19 @@ def agent_front(
     Returns:
         (the wrapper, the housekeeping thread it starts: the forget intent sweep, and the
         automatic repair unless that is off). The caller sets the thread's ``stopped`` once
-        the runtime stops.
+        the runtime stops; in a folder that keeps or kept secrets that also stops the thread
+        the wrapper starts for the sweeps of forgotten kept values (``agent.value_sweeps``).
     """
     repair = _AutoRepair(service.store, service.repair_policy, repair_interval_seconds,
                          service.gateway.sources)
+    sweeps = service.gateway.sweeps
+    sweeper = None if sweeps is None else ValueSweeper(sweeps, repair.stopped)
 
     def front(app: ASGIApp) -> ASGIApp:
         service.store.attach(runtime.lifetime)
         repair.start()
+        if sweeper is not None:
+            sweeper.start()
         if service.cloud is not None:
             service.cloud.start()
         return service.gateway.serving(app)

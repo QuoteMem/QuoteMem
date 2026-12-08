@@ -7,11 +7,13 @@ extraction and source-label call budgets, the unit, context, catalog and support
 limits, the importance inputs, the nomination policy (by digest) and the re-entry
 cap. Any change is a new policy release.
 
-Only the two DeepSeek pipelines exist, the members of
+Only the two pipelines exist, product and bench, the members of
 ``core/semantic.CURRENT_EXTRACTION_PIPELINES``. ``EXTRACTION_PIPELINES`` holds the
-provider facts that each one binds; the judge takes its model, reasoning and
-retries from the same frozen pipeline. This module never imports ingestion, so
-the builder takes the digest of the frozen ``NominationPolicyV1`` as an argument.
+provider facts that each one binds: its logical chat model (never sent; each call names the
+configured model, ``core/model_identity``), its reasoning effort and its judge timeout; the
+judge takes its model, reasoning and retries from the same frozen pipeline. This module never
+imports ingestion, so the builder takes the digest of the frozen ``NominationPolicyV1`` as an
+argument.
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from quotemem.core.identity import IntegrityDigest, integrity_digest
 from quotemem.core.inference import ReasoningEffort
 from quotemem.core.judge_timeout import JUDGE_FIRST_TIMEOUT_MS
 from quotemem.core.memory_definitions import MEMORY_DEFINITIONS_DIGEST
-from quotemem.core.model_identity import DEEPSEEK_FLASH_MODEL
+from quotemem.core.model_identity import PIPELINE_CHAT_MODEL
 from quotemem.core.policy import FixedNumber, Number01, from_fixed_point, to_fixed_point
 from quotemem.core.provider_budget import (
     DEFAULT_EXTRACTION_CALL_BUDGET,
@@ -43,8 +45,8 @@ from quotemem.core.provider_budget import (
     source_labels_call_budget,
 )
 from quotemem.core.semantic import (
-    BENCH_DEEPSEEK_FLASH_PIPELINE_V48,
-    DEEPSEEK_FLASH_PIPELINE_V48,
+    BENCH_PIPELINE_V48,
+    PRODUCT_PIPELINE_V48,
     ShortText,
 )
 from quotemem.core.statement import (
@@ -333,7 +335,8 @@ class ExtractionPipeline:
         profile (Literal["product", "bench"]): The deployment profile whose
             policy selects the pipeline.
         provider (Literal["openai"]): The transport: the OpenAI-compatible gateway.
-        requested_model (str): The model alias that every request names.
+        requested_model (str): The logical chat model the bindings name; each call is sent
+            to the configured model instead (``core/model_identity.ChatModelProfile``).
         reasoning_effort (ReasoningEffort): The reasoning effort of every call
             that the pipeline binds: extraction, source labels and the judge.
         judge_read_timeout_ms (int): The judge's first read timeout; the
@@ -348,12 +351,12 @@ class ExtractionPipeline:
 
 
 EXTRACTION_PIPELINES: Final[Mapping[str, ExtractionPipeline]] = MappingProxyType({
-    DEEPSEEK_FLASH_PIPELINE_V48: ExtractionPipeline(
-        profile="product", provider="openai", requested_model=DEEPSEEK_FLASH_MODEL,
+    PRODUCT_PIPELINE_V48: ExtractionPipeline(
+        profile="product", provider="openai", requested_model=PIPELINE_CHAT_MODEL,
         reasoning_effort="medium", judge_read_timeout_ms=JUDGE_FIRST_TIMEOUT_MS,
     ),
-    BENCH_DEEPSEEK_FLASH_PIPELINE_V48: ExtractionPipeline(
-        profile="bench", provider="openai", requested_model=DEEPSEEK_FLASH_MODEL,
+    BENCH_PIPELINE_V48: ExtractionPipeline(
+        profile="bench", provider="openai", requested_model=PIPELINE_CHAT_MODEL,
         reasoning_effort="medium", judge_read_timeout_ms=JUDGE_FIRST_TIMEOUT_MS,
     ),
 })
@@ -657,8 +660,8 @@ def build_extraction_policy(
             "source_labels_budget": source_labels_call_budget(trial),
             "extraction_concurrency": MAX_EXTRACTION_CONCURRENCY,
             "pipeline_version": (
-                DEEPSEEK_FLASH_PIPELINE_V48 if profile == "product"
-                else BENCH_DEEPSEEK_FLASH_PIPELINE_V48
+                PRODUCT_PIPELINE_V48 if profile == "product"
+                else BENCH_PIPELINE_V48
             ),
             "extractor_schema_id": EXTRACT_V12_SCHEMA_ID,
             "overlap_messages": 6,

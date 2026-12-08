@@ -859,6 +859,14 @@ th.num { text-align: right; }
 .danger-zone .card-title .icon { color: var(--qm-danger); }
 .danger-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 12px; align-items: end; margin-top: 16px; }
 @media (max-width: 759px) { .danger-form { grid-template-columns: minmax(0, 1fr); } }
+.role-form { border: 1px solid var(--qm-line); border-radius: 10px; padding: 12px 14px; margin: 0 0 12px; }
+.role-form legend { font-size: 13px; font-weight: 600; padding: 0 6px; }
+.role-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px 12px; margin-top: 8px; }
+.role-fields[hidden] { display: none; }
+.role-fields > p { grid-column: 1 / -1; margin: 0; }
+@media (max-width: 759px) { .role-fields { grid-template-columns: minmax(0, 1fr); } }
+.check { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; }
+.form-actions { display: flex; justify-content: flex-end; }
 
 /* Overlays: backdrop, dialog, drawer ----------------------------------------- */
 .backdrop {

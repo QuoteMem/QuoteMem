@@ -105,6 +105,7 @@ from quotemem.core.extraction_records import (
     ExtractionRefused,
     WholeOutputFault,
 )
+from quotemem.core.extraction_structure import observe_reply, shadow_enabled
 from quotemem.core.extraction_supplement import IMPLIED_HEALTH_RULES
 from quotemem.core.identity import ArtifactId, ContentBindingDigest, integrity_digest
 from quotemem.core.inference import InferenceBindingV1, StoredInferenceOutput
@@ -168,6 +169,7 @@ from quotemem.store.memory_commit import (
     commit_settlement,
     journaled_positions,
 )
+from quotemem.structure.fields import remember
 
 if TYPE_CHECKING:
     from quotemem.store.writer import CommittedRows, Writer, WriteTicket
@@ -560,8 +562,13 @@ def extract_unit(
         observe_admission(result.admission)
         if not isinstance(result.result.output, ExtractOutputV12):
             raise QuoteMemError("binding_mismatch", "Extraction returned another output contract")
-        return UnitExtraction(replies.store(context, call, result), call, result.result.output,
-                              result.admission)
+        reference = replies.store(context, call, result)
+        if result.structure is not None:
+            remember(str(reference), result.structure)
+            if shadow_enabled():
+                observe_reply(str(reference), context.record.input_digest, call,
+                              result.structure)
+        return UnitExtraction(reference, call, result.result.output, result.admission)
 
     def replayed(found: StoredReply) -> UnitExtraction:
         return UnitExtraction(found.reference, found.call, found.reply, replay_admission(

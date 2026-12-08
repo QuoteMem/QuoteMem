@@ -10,14 +10,18 @@ routes map ``intent_expired``, ``reception_stale`` and ``budget_exceeded`` to
 
 Forget by statement (`StatementForget`) runs on the same owner: its prepare
 Searches through the controller's Search and asks the workspace's judge, and its
-confirm forgets every picked memory through the same forget.
+confirm forgets every picked memory through the same forget. An in-chat forget that asks
+to forget something runs inside ``chat_watch`` when one is given (the agent layer reads
+there what it takes of the kept secrets, ``quotemem.agent.admin``).
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Callable, Sequence
-from typing import cast
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import replace
+from typing import Literal, cast, get_args
 
 from quotemem.api.bench_search import bench_ranked
 from quotemem.api.bench_service import SearchOperation
@@ -39,17 +43,41 @@ from quotemem.core.identity import ArtifactId, IntegrityDigest, integrity_digest
 from quotemem.core.query import ScopeV1
 from quotemem.ingestion.early_parts import known_early
 from quotemem.providers.auth import AuthRequest, PrincipalGrant
+from quotemem.service import forget_hooks
 from quotemem.service.auth import BenchExactUserAuth
+from quotemem.service.forget_hooks import (
+    VETO_CLEAR,
+    LocalInput,
+    Refusal,
+    RemainRef,
+    VerdictInput,
+    facts_of,
+    local,
+    run_of,
+    verdict,
+)
+from quotemem.service.forget_sequence import (
+    WriterStore,
+    armed_run,
+    commit_seq,
+    note_user,
+    prepare_facts,
+)
 from quotemem.service.forget_statement import (
     PREPARE_ATTEMPTS,
     ChatForgetOutcome,
     ChatForgetRequest,
     StatementForget,
 )
+from quotemem.service.request_key import ForgetRemainV1, MemoryForgetResponseV3, RemainKind
 from quotemem.store.erasure_gate import hold_generation
 from quotemem.store.forget_run import ForgetOwner, workspace_embedding
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.writer import Writer
+
+type ChatWatch = Callable[[str, str, str], AbstractContextManager[object]]
+"""What runs around one in-chat forget run that asks to forget something, given the Add's
+user, session and request ids."""
 
 
 def _now_ms() -> int:
@@ -69,14 +97,17 @@ class ForgetService:
             finalize lease is preparing or held there (the Add owner handles cancellation).
             Its ``search`` is the Search forget by statement runs.
         clock: The trusted millisecond clock.
+        chat_watch: Runs around each in-chat forget run of an Add that asks to forget
+            something, before it reads or changes anything and after it ends.
     """
 
     def __init__(
         self, ready: InitializedWorkspace, publisher: StoreReadModel,
         auth: BenchExactUserAuth, /, *, controller: object = None,
-        clock: Callable[[], int] | None = None,
+        clock: Callable[[], int] | None = None, chat_watch: ChatWatch | None = None,
     ) -> None:
         self._writer: Writer = ready.writer
+        self._chat_watch = chat_watch
         self._auth = auth
         self._controller = controller
         self._clock: Callable[[], int] = clock or _now_ms
@@ -116,6 +147,7 @@ class ForgetService:
     def _scope(self, user_id: str) -> tuple[ScopeV1, PrincipalGrant]:
         scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", user_id))
         grant = self._auth.resolve(AuthRequest(requested_scope=scope, now_ms=self._now()))
+        note_user(scope.scope_id, user_id)
         return scope, grant
 
     def _scope_state(self, scope: ScopeV1) -> bool:
@@ -181,6 +213,12 @@ class ForgetService:
             listed=None if plan is None else [request.memory_id,
                                               *(memory_id for memory_id, *_ in found)],
         )
+        if forget_hooks.wants_facts():
+            forget_hooks.prepared(prepare_facts(
+                self._writer, scope, clock=self._now, route="by_id", plan_ref=prepared.intent_key,
+                read_seq=commit_seq(self._writer) if read_seq is None else read_seq,
+                take=[(request.memory_id, request.expected_revision_id)],
+                withheld=restating))
         if plan is not None:
             self._statement_forget().remember_memory_plan(
                 scope, prepared.intent_key, prepared.expires_at, plan.sentences,
@@ -198,7 +236,9 @@ class ForgetService:
         return MemoryForgetPreparedV2(confirmation=confirmation, expires_at=prepared.expires_at,
                                       affected=affected)
 
-    def forget_memory(self, request: MemoryForgetRequestV1) -> MemoryForgetResponseV2:
+    def forget_memory(
+        self, request: MemoryForgetRequestV1,
+    ) -> MemoryForgetResponseV2 | MemoryForgetResponseV3:
         """Forget one memory; a repeated confirm returns the original verified receipt.
 
         A complete (``agent``) forget returns it only once what was stored after its prepare
@@ -209,29 +249,63 @@ class ForgetService:
         scope, grant = self._scope(request.user_id)
         started = self._now()
         self._purge_early(scope)
-        outcome = self._owner.forget(
-            scope, grant, session_id=request.client_session_id,
-            memory_id=request.memory_id, expected_revision_id=request.expected_revision_id,
-            expected_content_hash=str(request.expected_content_hash),
-            intent=request.intent_key,
-        )
-        if self._owner.forgets_completely():
-            # What was stored after the prepare read the scope is checked against the
-            # forget's tombstones while its plan is still kept.
-            self._statement_forget().memory_swept(
-                scope, lambda: self._scope(request.user_id)[1], user_id=request.user_id,
-                session_id=request.client_session_id, intent_key=request.intent_key,
-                outcome=outcome)
-            # What the prepare judged and kept stays found under the names this forget
-            # stamped.
-            self._statement_forget().record_memory_plan(scope, request.intent_key, started)
-        self._lift_early(scope, _memory_plan(request.intent_key))
-        return MemoryForgetResponseV2(
-            request_digest=integrity_digest(request.model_dump(mode="json")),
-            controller_run_id=outcome.controller_run_id,
-            receipt_ref=ArtifactId(outcome.receipt_ref), receipt=outcome.receipt,
-            scope_state="maintenance_pending" if self._scope_state(scope) else "ready",
-        )
+        digest = integrity_digest(request.model_dump(mode="json"))
+        try:
+            with self._owner.refusing(request.intent_key), forget_hooks.applying():
+                with armed_run(self._writer, self._owner, scope, route="by_id",
+                               plan_ref=request.intent_key, clock=self._now):
+                    outcome = self._owner.forget(
+                        scope, grant, session_id=request.client_session_id,
+                        memory_id=request.memory_id,
+                        expected_revision_id=request.expected_revision_id,
+                        expected_content_hash=str(request.expected_content_hash),
+                        intent=request.intent_key,
+                    )
+                    if self._owner.forgets_completely():
+                        # What was stored after the prepare read the scope is checked against
+                        # the forget's tombstones while its plan is still kept.
+                        self._statement_forget().memory_swept(
+                            scope, lambda: self._scope(request.user_id)[1],
+                            user_id=request.user_id, session_id=request.client_session_id,
+                            intent_key=request.intent_key, outcome=outcome)
+                        # What the prepare judged and kept stays found under the names this
+                        # forget stamped.
+                        self._statement_forget().record_memory_plan(
+                            scope, request.intent_key, started)
+                veto = verdict(VerdictInput(
+                    "by_id", "by_id", scope.scope_id, request.intent_key, (request.memory_id,),
+                    facts_of(request.intent_key), store=WriterStore(self._writer, self._now)),
+                    True) if forget_hooks.verdict_wanted("by_id") else VETO_CLEAR
+        except Refusal as refused:
+            # A hook refused the forget: a final incomplete answer of what it refused, with no
+            # receipt (nothing was erased); its intent expired (`ForgetOwner.refusing`).
+            return MemoryForgetResponseV3(
+                status="incomplete", request_digest=digest,
+                scope_state="maintenance_pending" if self._scope_state(scope) else "ready",
+                remains=_refused_remains(refused, request.memory_id),
+                local=local(LocalInput("by_id", scope.scope_id, request.intent_key)))
+        state = local(LocalInput("by_id", scope.scope_id, request.intent_key))
+        if veto.clear:
+            self._lift_early(scope, _memory_plan(request.intent_key))
+        receipt_ref = ArtifactId(outcome.receipt_ref)
+        scope_state: Literal["ready", "maintenance_pending"] = (
+            "maintenance_pending" if self._scope_state(scope) else "ready")
+        if veto.clear and state is None:
+            return MemoryForgetResponseV2(
+                request_digest=digest, controller_run_id=outcome.controller_run_id,
+                receipt_ref=receipt_ref, receipt=outcome.receipt, scope_state=scope_state)
+        # A hook found something of it left, or gave the answer its local check: the next
+        # response version says so (``service/request_key.py``).
+        remains = [ForgetRemainV1(surface=remain.surface, row_ref=remain.row_ref,
+                                  kind=_remain_kind(remain.kind), count=remain.count)
+                   for remain in veto.remains]
+        if not veto.clear and not remains:
+            remains = [ForgetRemainV1(surface="memory", row_ref=request.memory_id,
+                                      kind="unchecked")]
+        return MemoryForgetResponseV3(
+            status="verified" if veto.clear else "incomplete", request_digest=digest,
+            controller_run_id=outcome.controller_run_id, receipt_ref=receipt_ref,
+            receipt=outcome.receipt, scope_state=scope_state, remains=remains, local=state)
 
     def prepare_statement_forget(
         self, request: MemoryForgetStatementPrepareRequestV1,
@@ -270,9 +344,31 @@ class ForgetService:
         # hides the scope's unstored parts (``ingestion/early_parts.py``); a check that
         # forgets nothing leaves them.
         scope, _ = self._scope(user_id)
-        return self._statement_forget().chat_forget(
-            scope, lambda: self._scope(user_id)[1], user_id=user_id, session_id=session_id,
-            statements=statements, request_id=request_id)
+        watch = self._chat_watch
+        with (watch(user_id, session_id, request_id)
+              if watch is not None and statements and request_id is not None
+              else nullcontext()):
+            try:
+                with self._owner.refusing(), forget_hooks.applying():
+                    with run_of(None, ()):
+                        outcome = self._statement_forget().chat_forget(
+                            scope, lambda: self._scope(user_id)[1], user_id=user_id,
+                            session_id=session_id, statements=statements,
+                            request_id=request_id)
+                    if (outcome.forgotten or outcome.withheld) and \
+                            forget_hooks.verdict_wanted("in_chat"):
+                        plan_ref = f"chat:{session_id}:{request_id}"
+                        veto = verdict(VerdictInput(
+                            "in_chat", "in_chat", scope.scope_id, plan_ref, (),
+                            facts_of(plan_ref), store=WriterStore(self._writer, self._now)),
+                            True)
+                        if not veto.clear:
+                            return replace(outcome, veto=veto)
+            except Refusal:
+                # A hook refused the forget's apply: it ends here and forgets nothing more;
+                # the intents it prepared expired (`ForgetOwner.refusing`).
+                return ChatForgetOutcome(forgotten=0, changed=0, marked=0, withdrawn=0, calls=0)
+        return outcome
 
     def add_forgets(
         self, *, user_id: str, request_id: str, statements: Sequence[str],
@@ -291,8 +387,22 @@ class ForgetService:
         scope, grant = self._scope(request.user_id)
         statements = self._statement_forget()
         self._purge_early(scope)
-        report = statements.confirm_report(scope, grant, request)
+        try:
+            with self._owner.refusing(request.span_intent), forget_hooks.applying():
+                report = statements.confirm_report(scope, grant, request)
+                # What a verdict hook said remains, else what an apply transaction returned.
+                left = report.remains or forget_hooks.applied_remains()
+        except Refusal as refused:
+            # A hook refused the forget's apply: a final incomplete answer of what it said
+            # remains, never retried; the intents it prepared expired (`ForgetOwner.refusing`).
+            return MemoryForgetStatementResponseV1(
+                status="incomplete",
+                request_digest=integrity_digest(request.model_dump(mode="json")),
+                outcomes=[], scope_state="maintenance_pending" if self._scope_state(scope)
+                else "ready", earlier=None, affected=[],
+                remains=_refused_remains(refused, request.plan_binding, surface="plan"))
         outcomes = report.outcomes
+        # The confirmation already passed the verdict hooks (``statement_confirm``).
         verified = all(row.outcome in ("verified", "forgotten_earlier") for row in outcomes)
         if verified:
             # An incomplete one is confirmed again: its plan stays open until then.
@@ -304,7 +414,7 @@ class ForgetService:
             scope_state="maintenance_pending" if self._scope_state(scope) else "ready",
             earlier=statements.earlier(scope, request),
             forgotten=report.forgotten, withheld_spans=report.withheld,
-            affected=list(report.affected),
+            affected=list(report.affected), remains=[] if verified else _answer_remains(left),
         )
 
 
@@ -316,3 +426,24 @@ def _memory_plan(intent_key: str) -> str:
 def _statement_plan(plan_binding: str) -> str:
     """The early parts' name of a planned forget by statement (``EarlyParts.suspend``)."""
     return f"statement:{plan_binding}"
+
+
+def _refused_remains(refused: Refusal, row_ref: str, *,
+                     surface: str = "memory") -> list[ForgetRemainV1]:
+    """What a refused forget answers remains: the refusal's remains, else ``row_ref`` (the
+    memory of a forget by id, the plan of a forget by statement) under the refusal's kind."""
+    return _answer_remains(refused.remains) or [
+        ForgetRemainV1(surface=surface, row_ref=row_ref, kind=_remain_kind(refused.kind))]
+
+
+def _answer_remains(remains: Sequence[RemainRef]) -> list[ForgetRemainV1]:
+    """Hook remains as a forget answer names them."""
+    return [ForgetRemainV1(surface=remain.surface, row_ref=remain.row_ref,
+                           kind=_remain_kind(remain.kind), count=remain.count)
+            for remain in remains]
+
+
+def _remain_kind(kind: str) -> RemainKind:
+    """A hook's remain kind as the answer names it; one the answer does not name is
+    ``unchecked``."""
+    return cast(RemainKind, kind) if kind in get_args(RemainKind) else "unchecked"

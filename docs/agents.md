@@ -82,22 +82,10 @@ The service keeps running after the agents exit, because they all share it.
 ever started, and only for a service URL on this computer (`QUOTEMEM_URL`
 unset, or `localhost`, `127.0.0.1` or `[::1]`).
 
-**Where the plugins find the service.** At `QUOTEMEM_URL` when it is set,
-whatever its port. Without it, at `http://127.0.0.1:28765`, or at a service of
-this computer that runs on port 8765, the default of releases up to 0.3.5:
-one the plugins of such a release started, or one started with
-`--port 8765`. That service is used until it stops; the next one starts on
-28765. A running service records its address in `<data-dir>/service.json`,
-where the plugins and the `quotemem` commands look first.
-`QUOTEMEM_URL=http://127.0.0.1:8765` (or `localhost` or `[::1]` on 8765), the
-earlier default address, names the service on this computer, as it did
-then: the tools with it use that service where it runs, on 8765 or 28765,
-and start it on 8765 when none runs. So tools with and without that setting
-share one service, whichever starts it. What the plugins keep for the
-service (saved turns and forgets that wait to be sent) belongs to both ports
-alike, so nothing waiting is left behind. A plugin of release 0.3.5 or older
-looks at 8765 only: update the plugin of every agent. For any other port,
-set `QUOTEMEM_URL`; `npx quotemem doctor` says which address is used and why.
+**Where the plugins find the service.** The default local address is
+`http://127.0.0.1:28765`. The plugin can discover a running local service from its
+recorded address. To choose another address, set `QUOTEMEM_URL` where the agents
+start. Run `quotemem doctor` to see the selected address.
 
 **Two people signed in at once** on one computer (fast user switching,
 remote desktop, a shared server) cannot both use port 28765. So before the
@@ -121,21 +109,6 @@ environment their Claude Code, Codex and DSH start in, and their plugins start
 their own service there. Claude Code can also take the URL in its plugin's URL
 option.
 The first person keeps 28765.
-
-**After an upgrade from 0.3.2 or older**, a service that is still running
-cannot answer the check, so it gets no token and no content either. If the
-plugins started it, they stop it and start the current release by
-themselves; memory is back once the new service has started, usually
-within a minute or two (the first
-start of a new release can take a few minutes, while uvx downloads it). A
-memory question meanwhile gets a short note that the service is restarting.
-If you started it yourself (`quotemem serve` in a terminal or a service
-manager), stop it there and start the current release, for example with
-`uvx quotemem@latest serve`; `npx quotemem stop` stops only a service the
-plugins started. Until then, the first prompt of each conversation gets a
-note that memory is off and why, whatever it asks. What the agents capture
-meanwhile stays queued on this computer for up to a week, and is sent once
-the service proves itself.
 
 **If several people use the computer at once**, give yourself a port of your
 own as above, and start the service before you open your tools. The check

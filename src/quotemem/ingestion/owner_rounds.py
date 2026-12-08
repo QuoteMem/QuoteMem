@@ -123,6 +123,7 @@ from quotemem.ingestion.review_round import (
     Round2PlanV1,
     RoundCommitInputsV1,
     RoundPreparationV1,
+    identity_expiring,
     load_members,
     prepare_round,
     rejection_entry,
@@ -588,8 +589,13 @@ class OwnerRounds:
     def _load(
         self, owner: RoundSession, result: OwnerRound, refs: Mapping[PositionKey, str],
         outcome: ExtractionOutcome, view: AddReadView,
+        pending: Mapping[PositionKey, PendingCandidateV1],
     ) -> tuple[LoadedMemberV1, ...]:
-        """Keep earlier pending requests visible as siblings without reviewing them again."""
+        """Keep earlier pending requests visible as siblings without reviewing them again.
+
+        A re-entered member whose identity wait is over at this selection takes no part
+        in the round (`identity_expiring`): it only expires.
+        """
         first_unit = min((key[1] for key in outcome.review), default=0)
         prior = {
             key: row for key, row in ReentryStage(
@@ -603,6 +609,8 @@ class OwnerRounds:
         loaded = load_members(
             [*refs.values(), *(row.proposal_ref for row in prior.values())],
             view, reader=owner.writer, round=result.round,
+            expiring=identity_expiring(
+                pending, self_identity=owner.policy.parameters.self_identity is not None),
         )
         result.context_inventory = {
             item.position_key: (item, pending_candidate(prior[item.position_key]))
@@ -689,7 +697,8 @@ class OwnerRounds:
                                   candidate_id=row.object_id, touched=key in touched))
             refs = {**{key: outcome.proposals[key] for key in members},
                     **{key: row.proposal_ref for key, row in rows.items()}}
-            loaded = self._load(owner, result, refs, outcome, view)
+            selected_rows = {key: pending_candidate(row) for key, row in rows.items()}
+            loaded = self._load(owner, result, refs, outcome, view, selected_rows)
             result.candidates = {key: row.object_id for key, row in rows.items()}
             result.labels = _labels(owner, view, [
                 *(member.proposal for member in loaded if member.position_key in rows),
@@ -705,12 +714,11 @@ class OwnerRounds:
                 )
 
             self._prepare_and_judge(
-                owner, result, loaded, view,
-                {key: pending_candidate(row) for key, row in rows.items()},
+                owner, result, loaded, view, selected_rows,
                 placeholders=outcome.placeholders,
                 reload=lambda excluded: self._load(
                     owner, result, {key: ref for key, ref in refs.items() if key not in excluded},
-                    outcome, view,
+                    outcome, view, selected_rows,
                 ),
                 stale=carry,
             )
@@ -757,7 +765,7 @@ class OwnerRounds:
             plan = _round2_members(before, entries, carried, view, reader=writer, round=round)
             result.declared = {**previous.declared, **plan.declarations}
             refs = {member.position_key: member.proposal_ref for member in plan.members}
-            selected = self._load(owner, result, refs, outcome, view)
+            selected = self._load(owner, result, refs, outcome, view, plan.pending)
 
             def change(key: PositionKey, earlier: EarlierReviewV1) -> None:
                 result.changed[key] = ChangedV1(refs[key], earlier.result_ref,
@@ -777,7 +785,7 @@ class OwnerRounds:
                     reload=lambda excluded: self._load(
                         owner, result,
                         {key: ref for key, ref in refs.items() if key not in excluded},
-                        outcome, view,
+                        outcome, view, plan.pending,
                     ),
                     stale=change if last else carry,
                     declared=result.declared,

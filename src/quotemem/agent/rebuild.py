@@ -107,7 +107,6 @@ from quotemem.agent.secrets import (
 from quotemem.agent.serve import AgentServeOptions, AgentService, compose, notice
 from quotemem.agent.settings import (
     AGENT_JOB_ID,
-    ROUTED_ENVIRONMENT,
     agent_provider_config,
     resolve_review,
     store_provider_config,
@@ -262,6 +261,10 @@ def in_time_order(entries: tuple[ReplayEntry, ...]) -> tuple[ReplayEntry, ...]:
 
 RESTATED_FORGOTTEN: Final = "restated_forgotten"
 """The reason of a range an Add withheld as a restatement of a forgotten fact."""
+LATE_REASONS: Final = frozenset({RESTATED_FORGOTTEN, "forgotten_value"})
+"""The reasons of ranges an Add withheld for a forget that came before it was stored: a
+restatement of a forgotten fact, and a kept value a forget marked
+(``core.forgotten_values``)."""
 
 
 def late_markers(entries: tuple[ReplayEntry, ...]) -> dict[int, Forget]:
@@ -270,7 +273,8 @@ def late_markers(entries: tuple[ReplayEntry, ...]) -> dict[int, Forget]:
     A forget tombstoned over withheld markers (``AgentStore.forget_withheld``) withholds
     the markers the user's Adds hold when it is replayed. The old store also withheld,
     after a forget, the words of a later Add that restated the forgotten fact (reason
-    ``restated_forgotten``) and the parts a privacy erasure emptied; replayed in time
+    ``restated_forgotten``), the kept values a forget marked that the Add said before it
+    (``forgotten_value``) and the parts a privacy erasure emptied; replayed in time
     order, such an Add comes after every forget that could withhold its markers. Each
     one after a forget of its user maps to the user's latest forget before it, whose last
     statement's replay is repeated right after the Add, so its markers are withheld as the
@@ -283,7 +287,7 @@ def late_markers(entries: tuple[ReplayEntry, ...]) -> dict[int, Forget]:
         if isinstance(entry, Forget):
             latest[entry.user_id] = entry
         elif entry.user_id in latest and (entry.erased_parts or any(
-                span.reason == RESTATED_FORGOTTEN for span in entry.withheld)):
+                span.reason in LATE_REASONS for span in entry.withheld)):
             found[index] = latest[entry.user_id]
     return found
 
@@ -662,7 +666,7 @@ async def replay(
     stamps = restamp_times(entries)
     target = service.options.data_dir
     runtime = bench_runtime(
-        service.workspace, service.config, ROUTED_ENVIRONMENT, job_id=AGENT_JOB_ID,
+        service.workspace, service.config, service.core_environment(), job_id=AGENT_JOB_ID,
         credentials=service.credentials,
         search_timeout_seconds=service.options.request_timeout_seconds,
         request_contract_version=DEFAULT_REQUEST_CONTRACT_VERSION, client=client,

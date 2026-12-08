@@ -69,7 +69,7 @@ from quotemem.core.bootstrap import (
     WorkspaceBootstrapResources,
     open_initialized_workspace,
 )
-from quotemem.core.controls import JobValueV1
+from quotemem.core.controls import HOOK_CONTROL_FAMILIES, JobValueV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import ExtractionPolicyConfigV2, extraction_pipeline
 from quotemem.core.failure_reason import FailureReason, failure_reason
@@ -82,6 +82,7 @@ from quotemem.core.request_budget import (
     RequestContractVersion,
     current_budget,
 )
+from quotemem.decide.transport import provider_sender
 from quotemem.ingestion.boundary import AddRequestV1, parse_add_request
 from quotemem.ingestion.early_check import EarlyCheck, EarlyCheckSettings
 from quotemem.ingestion.early_parts import (
@@ -89,6 +90,7 @@ from quotemem.ingestion.early_parts import (
     EarlyParts,
     early_parts,
     forget_early,
+    known_early,
 )
 from quotemem.ingestion.service import AddReceipt, AddService
 from quotemem.providers.auth import SingleUserAuth
@@ -98,12 +100,20 @@ from quotemem.providers.bindings import (
     memory_judge_binding,
 )
 from quotemem.providers.config import ProviderConfig
+from quotemem.providers.contracts import EmbeddingRequest, EmbeddingResult
 from quotemem.providers.deadline_transport import AsyncClientFactory
 from quotemem.publication.history import MemoryReads
 from quotemem.service.add_followup import AddFollowups, FollowedDispatch, FollowupStore
 from quotemem.service.auth import BenchExactUserAuth
 from quotemem.service.chat_forget import ChatForget, ChatForgetOperations
 from quotemem.service.delivery import DeliveryQueue, ScopedDeliveryQueues
+from quotemem.service.forget_hooks import CONTROL_FAMILIES, HOOKS
+from quotemem.service.forget_sequence import (
+    PROBE_SECONDS,
+    StoreExtras,
+    configure_store,
+    search_prober,
+)
 from quotemem.service.heap_policy import limit_malloc_arenas, tune_collector
 from quotemem.service.lifecycle import ServiceLifetime
 from quotemem.service.ownership import WorkspaceOwner
@@ -373,6 +383,7 @@ class BenchRuntime:
     ``top_k``, renders compact hits and keeps to its deadline. None serves the bench
     Search contract unchanged. ``concurrency`` selects how Search is scheduled against
     background Add work (module documentation); it is independent of ``interactive``.
+    ``recorded_query`` hides a Search's query in its ``recall`` row (``api/bench_search``).
     """
 
     def __init__(
@@ -388,6 +399,7 @@ class BenchRuntime:
         forget_factory: ForgetFactory | None = None,
         interactive: InteractiveSearch | None = None,
         concurrency: Concurrency = "bench",
+        recorded_query: Callable[[str, str], str] | None = None,
     ) -> None:
         if concurrency not in ("bench", "interactive"):
             raise QuoteMemError("schema_invalid", "Service concurrency is not released")
@@ -407,6 +419,7 @@ class BenchRuntime:
         self._forget_factory = forget_factory
         self._interactive = interactive
         self._concurrency: Concurrency = concurrency
+        self._recorded_query = recorded_query
         self._recall_rows: DeferredRecallRows | None = None
         self._followups: AddFollowups | None = None
         self._chat_forget: ChatForget | None = None
@@ -671,7 +684,22 @@ class BenchRuntime:
                 if interactive is None else None,
                 interactive=interactive,
                 plugin_delivery=plugin_delivery,
+                recorded_query=self._recorded_query,
             )
+            # The forget hooks: every module that plugs in registers once per process, and the
+            # store they read gets this runtime's early parts, keyword-only Search and judge
+            # (each typed decision's votes through the memory judge, thinking off).
+            install_forget_modules()
+            configure_store(ready.writer, StoreExtras(
+                judge_send=provider_sender(ready.providers.inference, judge, bind),
+                early_texts=lambda scope: [] if (early := known_early(ready.writer)) is None
+                else early.shown_texts(scope),
+                search_probe=None if interactive is None else search_prober(SearchUseCase(
+                    ready.writer, publisher, auth, _NoEmbedding(), DeliveryQueue(),
+                    profile="bench", clock=self._clock_ms,
+                    interactive=replace(interactive, deadline_seconds=PROBE_SECONDS),
+                ), interactive.max_top_k),
+            ))
             if self._measurement is None:
                 controller = self._factory(ready, publisher, auth, search=search)
             else:
@@ -1180,3 +1208,35 @@ def _list_saved(early: EarlyParts, reception: AddService) -> None:
     except Exception as error:  # noqa: BLE001 - such users are prepared by their next Add
         _LOG.warning("early parts: start-up listing failed: %s %s", type(error).__name__,
                      getattr(error, "code", ""))
+
+
+class _NoEmbedding:
+    """An embedding provider that never answers: a Search with it runs on its keyword routes
+    alone and sends no embedding request (the forget hooks' Search probe)."""
+
+    def embed(self, request: EmbeddingRequest) -> EmbeddingResult:
+        """Refuse at once, as an unavailable provider does."""
+        del request
+        raise QuoteMemError("provider_unavailable", "The probe Search embeds nothing")
+
+
+_FORGET_MODULES_INSTALLED = threading.Event()
+
+
+def install_forget_modules() -> None:
+    """Call ``install(HOOKS)`` of every module that plugs into the forget hooks, once per
+    process (``service/forget_hooks.py``)."""
+    if _FORGET_MODULES_INSTALLED.is_set():
+        return
+    from quotemem import decide, identity, structure
+    from quotemem.forget import parse, plan
+    from quotemem.forget_kernel import api as kernel
+    from quotemem.forget_kernel import protect
+    from quotemem.service import request_key
+    from quotemem.store import forget_ledger, forgotten_needles
+
+    CONTROL_FAMILIES.update(f"{family}:" for family in HOOK_CONTROL_FAMILIES)
+    for module in (kernel, protect, forget_ledger, forgotten_needles, identity, decide,
+                   structure, plan, parse, request_key):
+        module.install(HOOKS)
+    _FORGET_MODULES_INSTALLED.set()

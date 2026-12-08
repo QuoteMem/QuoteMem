@@ -4,6 +4,49 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.5.1 - 2026-12-09
+
+### Changed
+
+- **Models and providers per role.** Chat, the memory review's judge and
+  embeddings each have a provider, model, base URL and key
+  (`QUOTEMEM_CHAT_*`, `QUOTEMEM_JUDGE_*`, `QUOTEMEM_EMBED_*`). The providers
+  are Model Studio (`dashscope`, the default) and `custom`, any
+  OpenAI-compatible service. The defaults stay DeepSeek v4.1 flash and
+  `qwen3.7-text-embedding` on Model Studio. Any OpenAI-compatible chat model
+  works, and each stored reply records the model that answered. See
+  [Models and providers](docs/configuration.md#models-and-providers).
+- **Change models in the console.** Settings shows each role's provider,
+  model and base URL, never a key, and changes them after one check call to
+  each model. Another embedding model is refused: the store holds its
+  vectors. `quotemem check` and `quotemem doctor` name the configured models.
+
+- **Forget verification.** A forget returns `verified` when the checks for the request
+  and the scan for readable copies both pass. An `incomplete` result with `remains` is
+  final. A forget by memory ID can return this result in a schema version 3 response.
+- **Forget plans.** Each plan has its own record. Any number can wait for confirmation.
+  A statement confirmation checks messages and memory changes saved between prepare
+  and the start of confirmation.
+  Sending the same confirmation again gives the same verdict.
+- **Names and related facts.** QuoteMem uses identity records to follow links to facts
+  saved under a separate spelling. It protects your own name unless you ask to forget it.
+  If a memory must go whole with other facts, the result reports it as `bundled`.
+- **Forget requests.** QuoteMem uses a model to read sentences that look like requests
+  to forget. See [Forgetting](docs/forgetting.md).
+
+### Privacy
+
+- **Secrets in Search and forget requests.** QuoteMem masks recognized secrets in Search
+  query text and forget statements before provider calls. It stores Search queries with
+  those values hidden. See [Secrets](docs/configuration.md#secrets).
+- **Repeated values.** A forget keeps recognized secrets and qualifying identifiers
+  masked in provider requests and withheld when repeated. Names and whole sentences
+  follow the fact checks. See [Forgetting](docs/forgetting.md).
+- **Forgetting kept secrets.** A forget in chat or through the API can sweep the kept
+  values it took from the user's other memories and earlier messages. It checks whole
+  messages and recognizes combined encodings. Short values require a matching label.
+  The sweep can resume after a restart. See [Kept secrets](docs/forgetting.md#kept-secrets).
+
 ## 0.5.0 - 2026-12-08
 
 ### Added
@@ -114,16 +157,8 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 ### Changed
 
 - **Default port 28765.** The service and clients default to
-  `http://127.0.0.1:28765`. Without `QUOTEMEM_URL`, clients still use a
-  running service on this computer that recorded port 8765, and the plugins
-  and the npm commands also use one on 8765 that older plugins started.
-  Saved turns and forgets that wait to be sent go to the running service. With
-  `QUOTEMEM_URL` set to the earlier local default on 8765, the plugins
-  start the service on 8765 when none runs. Use `--port` for the service
-  and `QUOTEMEM_URL` or `--url` where supported to choose another port.
-  Update plugins of 0.3.5 or older so they find the new default. A port
-  the service cannot bind stops it with `port_in_use`. `quotemem doctor`
-  explains the address in use.
+  `http://127.0.0.1:28765`. To choose another port, use `--port` for the
+  service and `QUOTEMEM_URL` or `--url` where supported for the client.
 - **Windows checks the recorded service address.** Before using the
   address in `service.json`, clients verify that the listener is the
   service instance that recorded it.
@@ -169,8 +204,6 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   the entry of that spelling. If such a forget leaves one readable,
   confirmation reports `incomplete`.
 
-### Fixed
-
 - **Name forgets keep supported details.** A forget of a name reads "The
   user's wife is Sofia." as naming her when the memory's own naming
   annotation gives the word after "is" as a name. Her other memories are
@@ -201,9 +234,7 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   mode, if another request's forget takes a target first, confirmation
   checks what was stored meanwhile against the user's words of the fact,
   which the prepare keeps encrypted, and their embedding. It then keeps a
-  tombstone of those words for later Adds. Without the words and their
-  embedding, or such a tombstone from an earlier attempt, confirmation
-  reports `incomplete` while something stored meanwhile is still readable.
+  tombstone of those words for later Adds.
 - **A bundled forget checks individual facts.** A later sentence or
   memory that restates one fact of a bundled memory or request goes with
   the forget. A statement that only contradicts the forgotten facts can
@@ -230,9 +261,7 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   in saved messages with filler of the same UTF-8 length and keeps spaces
   and punctuation. It encrypts the original words, the earlier versions a
   forget or privacy erase changes, and forgotten statements. It keys the
-  digests of recorded messages and forgotten facts. An older release
-  cannot open a store after this release writes an Add or forget to it.
-  Use `quotemem export` and `quotemem rebuild` to move a store.
+  digests of recorded messages and forgotten facts.
 - **SQLite cleanup after a forget.** The store zeroes deleted SQLite
   space. A forget ends with a write-ahead log checkpoint. If the store is
   busy, the checkpoint runs again in the background and shows as pending
@@ -247,22 +276,21 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   `/agent/status` shows pending cleanup. A clean stop gives cleanup up to
   four seconds, plus the transaction already in progress, then empties the
   write-ahead log once cleanup has run. Remaining work resumes after the
-  next start. On its first start on an older store, QuoteMem applies the
-  same protections to earlier forgets and privacy erases.
-- **Compact an older store.** Run `quotemem doctor --compact` with the
+  next start.
+- **Compact the store.** Run `quotemem doctor --compact` with the
   service stopped to rewrite the database files with only their live
   rows. The command checks for space first. If compaction stops early,
   `quotemem doctor` names the leftover file and the next start of the
   service removes it.
 
-## 0.3.5 - 2026-12-01
+## 0.3.5
 
 - **QuoteMem moved to github.com/QuoteMem/QuoteMem.** The old address
   redirects there. Links, the plugin marketplace command and the package
   metadata point to the new address, and the official MCP Registry now
   lists the server as `io.github.QuoteMem/quotemem`.
 
-## 0.3.4 - 2026-12-01
+## 0.3.4
 
 - **On Windows, a lock left by a plugin process that ended is freed
   sooner.** When Windows has given that process's id to another program,
@@ -376,19 +404,19 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   that says it was a person, a place or a value of the user's life ("forget
   Oriel, she is not my therapist any more", "forget 7731, my door code is
   2208 now"). Only the name or value is forgotten. "I moved, so forget my
-  old address", "Delete everything you know about Marisol Vega." and the
-  Chinese forms (忘掉门禁码6628, 忘掉那个叫顾北的人) start one too. A name or
+  old address" and "Delete everything you know about Marisol Vega." can start a forget.
+  QuoteMem also reads such requests in Chinese. A name or
   a value alone ("Forget Greta Olsen.", "Forget Dr. Pepper.", "Forget
-  A100.", 忘掉林知远), a name after a change told before it ("I broke up with
+  A100."), a name after a change told before it ("I broke up with
   Severin. Forget Severin.", "I heard Messi left Barcelona. Forget
-  Barcelona.", 我妈从北京搬走了，忘掉北京吧, "We broke up. Forget Romeo."),
+  Barcelona.", "We broke up. Forget Romeo."),
   words that only mention forgetting
   ("forget Python, use Rust", "forget it", "I forgot my keys", "Delete
-  everything you know about Roman emperors and quiz me.", 忘记吃药了, 忘掉孤独吧)
+  everything you know about Roman emperors and quiz me.")
   and a word dropped from the talk ("Actually, forget Redux.", "Forget
   Tokyo.", "Forget all about Paris.") start none.
 - **A forget of a name alone takes the whole person.** A statement that is
-  only a name ("Marbury", "Prof. Ingersoll", "沈若溪") forgets every memory
+  only a name ("Marbury", "Prof. Ingersoll") forgets every memory
   of the one person the store holds under that name, as "everything about
   Marbury" does, including the one that says who they are. Only a person is
   taken so: a place, a firm or a pet of that name is not. A name with a
@@ -448,7 +476,7 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   naming memory, worded "my manager is Jim, not Tom", is read as one change
   of the name; an update worded "Jim is my manager now, not Tom" is not.
 
-## 0.3.3 - 2026-11-28
+## 0.3.3
 
 - **A day with a time of day is dated.** "next Tuesday at 3 pm", "at 9 am
   tomorrow" or "tomorrow morning", and the same Chinese forms, now date a
@@ -550,7 +578,7 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 - **A forget splits sentences as the plugins do.** A dot inside an e-mail
   address or a word no longer ends a saved sentence.
 
-## 0.3.2 - 2026-11-26
+## 0.3.2
 
 - **`quotemem_add` no longer sends a guessed time.** The MCP tool no longer
   takes a time for each message: a model does not know when words were said,
@@ -627,11 +655,8 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   `src/quotemem/_vendor` now holds the HeavenBase package of the 0.1.2.3 wheel
   on the Python Package Index, unmodified, in place of a pre-release build.
   QuoteMem still supports Python 3.12, 3.13 and 3.14.
-- **Upgrading from 0.3.0 or 0.3.1.** If a forget said in a chat that began
-  before the upgrade does not take effect, say it again in other words or
-  start a new chat.
 
-## 0.3.1 - 2026-11-24
+## 0.3.1
 
 - **A user message is the user's own words.** In the `agent` Add mode (the
   default) a speaker set on a user message is ignored, so first-person facts
@@ -669,7 +694,7 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   minute for the service to answer, so it can start right after
   `quotemem serve &`.
 
-## 0.3.0 - 2026-11-24
+## 0.3.0
 
 Version 0.2.0 was not released.
 
@@ -746,7 +771,7 @@ Version 0.2.0 was not released.
   mixed-script sentences too; when the detail cannot be cut out cleanly, the
   whole quote is withheld.
 - **Forgetting a name.** In the `agent` Add mode, "forget my brother's name",
-  "forget my friend Alice's name" (or "忘掉我弟弟的名字", "忘掉我朋友小雪的名字")
+  "forget my friend Alice's name"
   takes the memories that give that name, and rewords the other memories about
   that person that show it, or takes those that cannot be reworded, listed in the
   prepare's `affected`. A nickname request is handled like any other forget.
@@ -756,11 +781,9 @@ Version 0.2.0 was not released.
   request and states the fact. The assistant's messages, the request itself,
   questions and older or undated messages never bring it back.
 - **Store operations.** `quotemem export` writes a backup of a store's source
-  messages and forgets, and `quotemem rebuild --from OLD --to NEW` replays an
-  old store or a backup into a new store; a store is never migrated in place.
-  `quotemem delete-user` erases one user (`POST /agent/admin/delete-user`), and
-  `quotemem repair` inspects, resumes or skips a quarantined user
-  (`POST /agent/admin/repair`; `QUOTEMEM_AUTO_REPAIR` does it automatically).
+  messages and forgets. Run `quotemem rebuild --from SOURCE --to TARGET` to
+  replay the source into a new store.
+  `quotemem delete-user` erases one user (`POST /agent/admin/delete-user`).
 - **Spending and privacy settings.** `QUOTEMEM_DAILY_BUDGET_USD` caps one UTC
   day of provider spending, and `QUOTEMEM_SCRUB_PII` replaces email addresses
   and phone numbers in every text sent to a provider.
@@ -867,7 +890,7 @@ Version 0.2.0 was not released.
 - **Installs.** Claude Code and Codex install the plugin from this repository's
   marketplaces; DSH from npm (`dsh plugin --profile quotemem add quotemem`).
 
-## 0.1.0 - 2026-11-19
+## 0.1.0
 
 Initial public release of the source on GitHub; no package was published.
 

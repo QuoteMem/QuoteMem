@@ -6,6 +6,7 @@
 //
 //   node --test integrations/core/test/secrets.test.mjs
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -146,4 +147,47 @@ test('a batch captured as written says so after the service stopped saying it ke
   } finally {
     await service.close();
   }
+});
+
+const WINDOWS = JSON.parse(fs.readFileSync(path.join(here, 'forgotten-windows.json'), 'utf8'));
+
+test('the windows of a forgotten value hash and mask as the service computes them', () => {
+  const values = WINDOWS.values.map(text64);
+  const fingerprints = values.map((value) => core.windowFingerprint(value)).sort();
+  assert.deepEqual(fingerprints, WINDOWS.windows.windows.filter((window) => values.some((value) => [...value.normalize('NFC')].length === window.length)).map((window) => window.fp).sort());
+  WINDOWS.texts.map(text64).forEach((text, index) => {
+    assert.equal(core.maskWindows(text, WINDOWS.salt, WINDOWS.windows.windows), text64(WINDOWS.masked[index]), text);
+  });
+});
+
+test('an Add answer\'s windows mask a forgotten value wherever it stands in the owner\'s files', async () => {
+  const state = tempDir();
+  const value = `Fake${'Zq9'.repeat(6)}!w`;
+  let windows;
+  const service = await stubServer({
+    '/memory/add': () => ({ body: { success: true, agent: { forgets: [] }, forgotten_value_windows: windows } }),
+  });
+  try {
+    const settings = await testSettings(service.url, state);
+    kept(settings);
+    const salt = core.valueSalt(settings);
+    const digest = createHmac('sha256', Buffer.from(salt, 'hex')).update(value, 'utf8').digest('hex');
+    windows = { v: 1, windows: [{ length: value.length, fp: core.windowFingerprint(value), digest }] };
+    fs.mkdirSync(path.join(state, 'sessions'), { recursive: true });
+    const session = path.join(state, 'sessions', 'a.json');
+    fs.writeFileSync(session, JSON.stringify({ texts: [`<password>${value}</password>`, `https://u:${value}@h/x`, 'the shed code'] }));
+    const sent = await sendAdd(settings, { body: { messages: [{ role: 'user', content: 'forget my password' }] }, request_id: 'r-1', secrets: 'kept' });
+    assert.equal(sent.kind, 'stored');
+    const after = fs.readFileSync(session, 'utf8');
+    assert.ok(!after.includes(value));
+    assert.match(after, /the shed code/);
+    assert.match(after, /<password>\[REDACTED:credential\]<\/password>/);
+  } finally {
+    await service.close();
+  }
+});
+
+test('an old answer without windows masks by digests alone, as before', () => {
+  assert.equal(core.maskWindows('keep hunter2210', 'ab'.repeat(32), undefined), 'keep hunter2210');
+  assert.equal(core.maskForgotten({ stateDir: tempDir() }, [], { v: 2, windows: [] }), 0);
 });

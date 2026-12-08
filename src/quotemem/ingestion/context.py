@@ -34,7 +34,7 @@ sees none either. Only the rollup call reads the newest rollup of the unit's ses
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
@@ -112,6 +112,7 @@ from quotemem.ingestion.sources import (
     word_count,
 )
 from quotemem.ingestion.units import Unit
+from quotemem.service.forget_hooks import SentenceParse
 from quotemem.store.indexed import IndexedReader
 from quotemem.store.row_cache import note_reads
 from quotemem.store.scope_evidence import scope_keys
@@ -207,6 +208,9 @@ class ExtractionContext:
         forgotten (tuple[str, ...]): The scope's forgotten statements (its tombstones at
             the pin), which the rollup call's input and its stored rollup leave out
             (``core/session_rollup.restates_forgotten``); not part of the record either.
+        request_parses (Mapping[str, tuple[SentenceParse, ...]]): By source id, the request
+            parse of the sentences the request readers picked in the fresh user sources
+            (``forget_hooks.add_parsed``), which admission reads; empty without the parse.
     """
 
     scope_id: str
@@ -218,6 +222,8 @@ class ExtractionContext:
     record: ExtractContextV2
     rollup: PriorRollup | None = None
     forgotten: tuple[str, ...] = ()
+    request_parses: Mapping[str, tuple[SentenceParse, ...]] = field(
+        default_factory=dict[str, tuple[SentenceParse, ...]], compare=False)
     _sources: dict[str, RenderedSource] = field(init=False, repr=False, compare=False)
     _memories: dict[str, ContextMemory] = field(init=False, repr=False, compare=False)
 

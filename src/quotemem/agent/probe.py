@@ -5,11 +5,9 @@ canary and fails without a reachable provider. Embedding goes first: without it
 neither Add nor Search works. The chat probe asks for a one-field JSON object in
 the configured structured-output mode.
 
-A reply whose model the routing did not admit fails the probe with
-``model_mismatch``, naming the reported model, even when that name happens to be
-one the core would accept: a gateway that reports a dated snapshot such as
-``deepseek-v4-1-flash-261017`` for a configured ``deepseek-v4.1-flash`` fails the
-probe, where a check that only counted the mismatch would still say ok.
+A reply whose model the routing did not admit fails the probe with ``model_mismatch``,
+naming the reported model. A passed chat probe reports the model the reply named
+(``ProbeResult.resolved_model``): the configured name, or a dated snapshot of it.
 """
 
 from __future__ import annotations
@@ -23,7 +21,7 @@ import httpx
 
 from quotemem.agent.routing import ProviderRoutes, Role
 from quotemem.agent.settings import CANONICAL_CHAT_BASE_URL, CANONICAL_EMBEDDING_BASE_URL
-from quotemem.core.model_identity import DEEPSEEK_FLASH_MODEL, current_inference_model
+from quotemem.core.model_identity import admits_model
 from quotemem.providers.config import EMBEDDING_MODEL
 
 PROBE_TIMEOUT_SECONDS = 30.0
@@ -43,6 +41,7 @@ class ProbeResult:
 
     ``provider_code`` is the provider's own error code of a refused call (Model
     Studio's ``Arrearage`` or ``invalid_api_key``), when its reply names one.
+    ``resolved_model`` is the model a passed chat probe's reply named.
     """
 
     ok: bool
@@ -50,6 +49,7 @@ class ProbeResult:
     code: str | None = None
     hint: str | None = None
     provider_code: str | None = None
+    resolved_model: str | None = None
 
 
 _PROVIDER_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
@@ -101,9 +101,11 @@ _MODEL_SHOWN = 80
 """Characters of a reported model name a hint shows."""
 
 
-def _mismatch(role: Role, routes: ProviderRoutes, reported: object) -> ProbeResult:
+def _mismatch(role: Role, routes: ProviderRoutes, reported: object,
+              configured: str | None = None) -> ProbeResult:
     prefix = "QUOTEMEM_CHAT" if role == "chat" else "QUOTEMEM_EMBED"
-    configured = routes.chat.model if role == "chat" else routes.embedding.model
+    if configured is None:
+        configured = routes.chat.model if role == "chat" else routes.embedding.model
     shown = reported[:_MODEL_SHOWN] if isinstance(reported, str) and reported else "no model"
     return ProbeResult(
         False, role, "model_mismatch",
@@ -144,13 +146,15 @@ def probe_embedding(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult
     return ProbeResult(True, "embedding")
 
 
-def probe_chat(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult:
-    """Ask for ``{"ok": true}`` in the configured structured-output mode."""
-    structured = routes.chat.structured_output
+def probe_chat(client: httpx.Client, routes: ProviderRoutes, *, judge: bool = False) -> ProbeResult:
+    """Ask for ``{"ok": true}`` in the configured structured-output mode; with ``judge``, as a
+    memory judge attempt, which the routing sends to the judge's own endpoint."""
+    endpoint = routes.judge if judge and routes.judge is not None else routes.chat
+    structured = endpoint.structured_output
     mismatches = routes.health.count("chat", "model_mismatch")
     try:
         response = client.post(CANONICAL_CHAT_BASE_URL + "/chat/completions", json={
-            "model": DEEPSEEK_FLASH_MODEL, "stream": False, "max_tokens": 256,
+            "model": endpoint.model, "stream": False, "max_tokens": 256,
             "messages": [
                 {"role": "system", "content": 'Reply with the JSON object {"ok": true}.'},
                 {"role": "user", "content": "ping"},
@@ -158,7 +162,8 @@ def probe_chat(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult:
             "response_format": {"type": "json_schema", "json_schema": {
                 "name": "probe", "strict": True, "schema": _PROBE_SCHEMA,
             }},
-        }, timeout=httpx.Timeout(PROBE_TIMEOUT_SECONDS, read=PROBE_CHAT_READ_SECONDS))
+        }, timeout=httpx.Timeout(PROBE_TIMEOUT_SECONDS, read=PROBE_CHAT_READ_SECONDS),
+            extensions={"aml_judge_attempt": 1} if judge else None)
     except httpx.HTTPError as error:
         return ProbeResult(False, "chat", type(error).__name__,
                            "The chat provider is unreachable; check QUOTEMEM_CHAT_BASE_URL")
@@ -172,19 +177,25 @@ def probe_chat(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult:
         return ProbeResult(False, "chat", "reply_shape",
                            "The chat reply is not one JSON object; try "
                            "QUOTEMEM_CHAT_STRUCTURED_OUTPUT=json_object")
-    if routes.health.count("chat", "model_mismatch") > mismatches or (
-        raw.get("model") != current_inference_model("openai", DEEPSEEK_FLASH_MODEL)
+    reported = raw.get("model")
+    if routes.health.count("chat", "model_mismatch") > mismatches or not admits_model(
+        endpoint.model, endpoint.model_pattern, reported,
     ):
-        # Routing reports an admitted reply under the core's identity and keeps a
-        # refused reply's own name, which can equal that identity by coincidence.
-        return _mismatch("chat", routes, raw.get("model"))
-    return ProbeResult(True, "chat")
+        return _mismatch("chat", routes, reported, endpoint.model)
+    return ProbeResult(True, "chat", resolved_model=cast(str, reported))
 
 
 def probe_providers(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult:
-    """Probe embedding, then chat; the first failure is returned."""
+    """Probe embedding, then chat; the first failure is returned, else the chat probe's
+    resolved model."""
     embedded = probe_embedding(client, routes)
     if not embedded.ok:
         return embedded
     chatted = probe_chat(client, routes)
-    return chatted if not chatted.ok else ProbeResult(True)
+    if not chatted.ok:
+        return chatted
+    if routes.judge is not None:
+        judged = probe_chat(client, routes, judge=True)
+        if not judged.ok:
+            return judged
+    return ProbeResult(True, resolved_model=chatted.resolved_model)

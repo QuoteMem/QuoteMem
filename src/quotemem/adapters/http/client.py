@@ -73,6 +73,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import canonical_json, integrity_digest
 from quotemem.core.request_budget import PLATFORM_REQUEST_TIMEOUT_SECONDS
 from quotemem.ingestion.boundary import AddRequestV1
+from quotemem.service.request_key import MemoryForgetResponseV3
 from quotemem.store.metadata import StrictModel
 
 Operation = Literal[
@@ -188,6 +189,10 @@ def _response(
                 unselected and result.completed is not None
             ):
                 raise ValueError("Completion response reports an unselected request")
+        elif operation == "forget" and parsed.get("schema_version") == 3:
+            # A forget by id a hook stopped answers the next version, ``incomplete`` with what
+            # remains (``service/request_key.py``); a verified one may answer it too.
+            result = MemoryForgetResponseV3.model_validate_json(canonical_json(parsed))
         else:
             result = model.model_validate_json(canonical_json(parsed))
         if operation == "add" and not (
@@ -206,7 +211,8 @@ def _response(
                 selected.model_dump()
             ):
                 raise ValueError("Forget preparation changed the selected operation")
-        if isinstance(result, MemoryForgetResponseV2 | MemoryForgetStatementResponseV1) and (
+        if isinstance(result, MemoryForgetResponseV2 | MemoryForgetResponseV3
+                      | MemoryForgetStatementResponseV1) and (
             result.request_digest != integrity_digest(selected)
         ):
             raise ValueError("Forget receipt differs from the confirmed operation")

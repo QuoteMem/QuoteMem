@@ -9,7 +9,11 @@
 // with the same header, and carries `x-quotemem-value-salt`: the key of the
 // digests the service returns of the values a forget removed
 // (`forgotten_value_digests`), which the plugin masks in its own session and
-// queue files (maskForgotten).
+// queue files (maskForgotten). A service that finds a value by its own
+// characters also returns `forgotten_value_windows` (version 1): for each long
+// value its length, a 16-bit rolling hash and its digest; the plugin slides the
+// hash over every text of those files (composed, JSON strings decoded) and masks
+// each window whose digest matches, wherever the value stands (maskWindows).
 
 import { createHmac, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -97,6 +101,75 @@ export function valueDigest(saltHex, value) {
   return createHmac('sha256', Buffer.from(saltHex, 'hex')).update(normalizeValue(value), 'utf8').digest('hex');
 }
 
+const WINDOW_BASE = 131;
+const WINDOW_MODULUS = 65521;
+
+/** The rolling hash of a value's code points, as the service computes it. */
+export function windowFingerprint(value) {
+  let found = 0;
+  for (const point of String(value).normalize('NFC')) found = (found * WINDOW_BASE + point.codePointAt(0)) % WINDOW_MODULUS;
+  return found;
+}
+
+function windowsByLength(windows) {
+  const lengths = new Map();
+  for (const window of Array.isArray(windows) ? windows : []) {
+    if (!window || !Number.isInteger(window.length) || window.length < 1) continue;
+    if (!Number.isInteger(window.fp) || typeof window.digest !== 'string') continue;
+    if (!lengths.has(window.length)) lengths.set(window.length, new Map());
+    const prints = lengths.get(window.length);
+    if (!prints.has(window.fp)) prints.set(window.fp, new Set());
+    prints.get(window.fp).add(window.digest);
+  }
+  return lengths;
+}
+
+function windowDigest(saltHex, text) {
+  return createHmac('sha256', Buffer.from(saltHex, 'hex')).update(text, 'utf8').digest('hex');
+}
+
+/**
+ * `text` (composed) with every window of a forgotten value masked: a window of a
+ * listed length whose rolling hash matches is checked by its keyed digest.
+ */
+export function maskWindows(text, saltHex, windows) {
+  if (typeof text !== 'string') return text;
+  const lengths = windows instanceof Map ? windows : windowsByLength(windows);
+  if (!lengths.size) return text;
+  const points = Array.from(text.normalize('NFC'));
+  const spans = [];
+  for (const [length, prints] of lengths) {
+    if (length > points.length) continue;
+    let power = 1;
+    for (let index = 1; index < length; index += 1) power = (power * WINDOW_BASE) % WINDOW_MODULUS;
+    let rolling = 0;
+    for (let index = 0; index < length; index += 1) rolling = (rolling * WINDOW_BASE + points[index].codePointAt(0)) % WINDOW_MODULUS;
+    for (let start = 0; start + length <= points.length; start += 1) {
+      if (start) {
+        const out = (points[start - 1].codePointAt(0) * power) % WINDOW_MODULUS;
+        rolling = (((rolling - out + WINDOW_MODULUS) % WINDOW_MODULUS) * WINDOW_BASE + points[start + length - 1].codePointAt(0)) % WINDOW_MODULUS;
+      }
+      const digests = prints.get(rolling);
+      if (digests && digests.has(windowDigest(saltHex, points.slice(start, start + length).join('')))) spans.push([start, start + length]);
+    }
+  }
+  if (!spans.length) return text;
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const merged = [];
+  for (const [start, end] of spans) {
+    const last = merged[merged.length - 1];
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  let out = '';
+  let cursor = 0;
+  for (const [start, end] of merged) {
+    out += points.slice(cursor, start).join('') + FORGOTTEN_MARK;
+    cursor = end;
+  }
+  return out + points.slice(cursor).join('');
+}
+
 /** `text` with every token whose digest is in `digests` masked. */
 export function maskValues(text, saltHex, digests) {
   if (typeof text !== 'string' || !digests.size) return text;
@@ -118,16 +191,16 @@ export function maskValues(text, saltHex, digests) {
   return out + text.slice(cursor);
 }
 
-function maskLeaves(value, saltHex, digests) {
-  if (typeof value === 'string') return maskValues(value, saltHex, digests);
-  if (Array.isArray(value)) return value.map((item) => maskLeaves(item, saltHex, digests));
+function maskLeaves(value, saltHex, digests, windows) {
+  if (typeof value === 'string') return maskWindows(maskValues(value, saltHex, digests), saltHex, windows);
+  if (Array.isArray(value)) return value.map((item) => maskLeaves(item, saltHex, digests, windows));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskLeaves(item, saltHex, digests)]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskLeaves(item, saltHex, digests, windows)]));
   }
   return value;
 }
 
-function rewrite(file, saltHex, digests) {
+function rewrite(file, saltHex, digests, windows) {
   let text;
   try {
     text = fs.readFileSync(file, 'utf8');
@@ -140,7 +213,7 @@ function rewrite(file, saltHex, digests) {
   } catch {
     return false;
   }
-  const masked = JSON.stringify(maskLeaves(data, saltHex, digests));
+  const masked = JSON.stringify(maskLeaves(data, saltHex, digests, windows));
   if (masked === JSON.stringify(data)) return false;
   writePrivate(file, `${masked}\n`);
   return true;
@@ -148,11 +221,14 @@ function rewrite(file, saltHex, digests) {
 
 /**
  * Mask the values a forget removed in this owner's kept session texts and
- * unsent queue items. Returns how many files changed; never throws.
+ * unsent queue items: as whole tokens by their digests, and by their windows
+ * (`forgotten_value_windows`, version 1) wherever they stand. Returns how many
+ * files changed; never throws.
  */
-export function maskForgotten(settings, forgottenDigests) {
+export function maskForgotten(settings, forgottenDigests, forgottenWindows) {
   const digests = new Set((Array.isArray(forgottenDigests) ? forgottenDigests : []).filter((d) => typeof d === 'string'));
-  if (!digests.size || !settings?.stateDir) return 0;
+  const windows = windowsByLength(forgottenWindows?.v === 1 ? forgottenWindows.windows : []);
+  if ((!digests.size && !windows.size) || !settings?.stateDir) return 0;
   let changed = 0;
   try {
     const saltHex = valueSalt(settings);
@@ -167,7 +243,7 @@ export function maskForgotten(settings, forgottenDigests) {
       for (const name of names) {
         if (!name.endsWith('.json')) continue;
         if (folder === 'queue' && !name.includes(`-${owner}-`)) continue;
-        if (rewrite(path.join(settings.stateDir, folder, name), saltHex, digests)) changed += 1;
+        if (rewrite(path.join(settings.stateDir, folder, name), saltHex, digests, windows)) changed += 1;
       }
     }
   } catch {

@@ -1204,6 +1204,36 @@ def _asks_to_forget(context: ExtractionContext) -> bool:
 _NUMBER = re.compile(r"\d+(?:[-.]\d+)*")
 
 
+type _Ranges = Mapping[str, tuple[tuple[int, int], ...]]
+"""By source id, the character ranges of the sentences the request parse settled as requests."""
+
+
+def _parse_requests(context: ExtractionContext) -> _Ranges:
+    """The request ranges of the unit's request parses (``ExtractionContext.request_parses``)."""
+    return {source_id: tuple((found.start, found.end) for found in parses if found.refuses)
+            for source_id, parses in context.request_parses.items()}
+
+
+def _parse_requested(quote: _Quote, ranges: _Ranges) -> bool:
+    """Whether a quote lies within a sentence the request parse settled as a request."""
+    return any(start <= quote.char_start and quote.char_end <= end
+               for start, end in ranges.get(quote.source.source_id, ()))
+
+
+def _names_user(fact: FactV12) -> bool:
+    """Whether a fact gives the user a name: a fact the request parse never refuses."""
+    return any(naming.entity == USER for naming in fact.naming)
+
+
+def asked_sentences(text: str) -> tuple[tuple[int, int], ...]:
+    """The sentences of a user message in which admission reads an ask to forget (`_asks`) or
+    the in-chat request rules read a request: the Add side's request parse reads these."""
+    alone = _alone(text)
+    return tuple((start, end) for start, end in request_sentences(text)
+                 if _asks(text[start:end], alone=alone)
+                 or is_request(text[start:end], complete=True))
+
+
 def _numbers(text: str) -> set[str]:
     return {re.sub(r"\D", "", found) for found in _NUMBER.findall(text)}
 
@@ -1349,7 +1379,8 @@ def _without_asked_values(fact: FactV12, asked: Set[str],
 
 def _request_grounded(
     position: int, fact: FactV12, groups: list[_Group], notes: _Notes, *, asking: bool,
-    requested: bool,
+    requested: bool, parsed: _Ranges | None = None,
+    replayed: frozenset[tuple[int, int]] = frozenset(),
 ) -> list[_Group]:
     """``no-question-support-v1``: an Add asking to forget (``asking``) states no memory by
     its request. A group whose user quotes all lie within forget-request
@@ -1362,7 +1393,11 @@ def _request_grounded(
     user sentence that states something, stands, and so does the assistant's reply to a turn
     whose asks only `_asks` reads, for which the service runs no forget of its own. A fact
     left with no group records only the request: `admit` drops it without refusing it, so
-    the Add reports nothing rejected."""
+    the Add reports nothing rejected.
+
+    The request parse (``parsed``) drops a group too when every user quote of it lies within
+    a sentence it settled as a request, unless the fact gives the user a name; a replayed
+    reply drops the groups its stored record dropped so (``replayed``)."""
     if not asking:
         return groups
     kept: list[_Group] = []
@@ -1380,7 +1415,10 @@ def _request_grounded(
             continue
         seen.add(keys)
         own = [quote for quote in group.quotes if quote.source.attribution.authenticated_self]
-        if not _gives_asked_number(fact, group) and (
+        by_parse = (position, group.index) in replayed or (
+            bool(own) and parsed is not None and not _names_user(fact)
+            and all(_parse_requested(quote, parsed) for quote in own))
+        if not by_parse and not _gives_asked_number(fact, group) and (
                 any(_reported(quote) for quote in group.quotes) or (not own and not requested)
                 or not all(_requests_only(quote) for quote in own)):
             kept.append(group)
@@ -2495,7 +2533,7 @@ def admit(
     reply: ExtractOutputV12, context: ExtractionContext, profile: Profile, *,
     pipeline_version: str, implied_health_rule: bool = False, self_identity: bool = False,
     question_support_rule: bool = False, plain_corrections: bool = False,
-    names_rules: bool = False,
+    names_rules: bool = False, replayed_requests: frozenset[tuple[int, int]] = frozenset(),
 ) -> Admission:
     """Admit one structurally valid extract-v12 reply against its frozen context.
 
@@ -2541,6 +2579,9 @@ def admit(
             that writes a name one of its candidates bears, or spells a letter or two off, is
             kept as written (`_anchors`, `_held_apart`). A statement stays as the extraction
             wrote it.
+        replayed_requests (frozenset[tuple[int, int]]): The (position, group) pairs a stored
+            record dropped as a request, which a replay drops again: the request parse that
+            dropped them (``ExtractionContext.request_parses``) is not asked again.
 
     Returns:
         Admission: The admitted and refused positions and the admission record.
@@ -2571,6 +2612,9 @@ def admit(
     given = _given_names(reply) if names_rules else {}
     requested = question_support_rule and _requested(context)
     asking = requested or (question_support_rule and _asks_to_forget(context))
+    parsed = _parse_requests(context)
+    parse_asking = question_support_rule and (
+        any(parsed.values()) or bool(replayed_requests))
     asked = _asked_numbers(context) if asking else set[str]()
     asked_names = _asked_names(context) if asking else set[str]()
     for position, fact in enumerate(reply.facts):
@@ -2580,8 +2624,9 @@ def admit(
             continue
         groups = _groups(position, fact, context, notes)
         if question_support_rule:
-            grounded = _request_grounded(position, fact, groups, notes, asking=asking,
-                                         requested=requested)
+            grounded = _request_grounded(position, fact, groups, notes,
+                                         asking=asking or parse_asking, requested=requested,
+                                         parsed=parsed, replayed=replayed_requests)
             if groups and not grounded:
                 # It records only the request: no memory, and no item refused (the Add
                 # stored what it was asked to).
@@ -2932,6 +2977,19 @@ def replay_admission(
             implied_health_rule=implied_health_rule, self_identity=self_identity,
             question_support_rule=question_support_rule, plain_corrections=plain_corrections,
         )
+    if admission.record != stored and stored is not None and question_support_rule:
+        # A reply admitted with the request parse dropped some groups as requests; the replay
+        # drops the same ones without asking the parse again.
+        replayed = frozenset((note.position, note.group) for note in stored.groups
+                             if note.rule == "quote_request")
+        if replayed:
+            admission = admit(
+                reply, context, profile, pipeline_version=pipeline_version,
+                implied_health_rule=implied_health_rule, self_identity=self_identity,
+                question_support_rule=question_support_rule,
+                plain_corrections=plain_corrections, names_rules=names_rules,
+                replayed_requests=replayed,
+            )
     if admission.record != stored:
         raise QuoteMemError("binding_mismatch", "Admission replay computed a different record")
     return admission

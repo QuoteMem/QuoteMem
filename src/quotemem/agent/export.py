@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Final, Literal, cast
 from urllib.request import pathname2url
 
+from quotemem.agent.exact_values import ExactValues
 from quotemem.agent.journal import (
     WITHHELD_MARKER,
     Forget,
@@ -60,10 +61,11 @@ from quotemem.agent.journal import (
     JournalStoreV1,
     JournalWithheldV1,
     ReplayEntry,
+    journal_version,
     write_journal,
 )
 from quotemem.agent.journal_key import JournalKey, data_dir_key
-from quotemem.agent.secret_registry import recorded_matchers
+from quotemem.agent.secret_registry import marked_values, recorded_matchers
 from quotemem.agent.secrets import KEEP_SECRETS_FILE
 from quotemem.core.entities import is_sealed_statement
 from quotemem.core.errors import QuoteMemError
@@ -424,9 +426,31 @@ def _after(entries: list[JournalAddV1], meta: list[tuple[str, int, int]], quotin
                            request_id=entries[chosen].request_id)
 
 
+def _unmarked(_: str) -> ExactValues | None:
+    return None
+
+
+def _hide_marked(request: _Request, exact: ExactValues) -> None:
+    """Withhold, in what an export writes of one request, each occurrence of a value a
+    forget marked whose sweep may not have removed it yet (``secret_registry.marked_values``):
+    the marker replaces it, as a withheld range of the store, reason ``forgotten_value``."""
+    for ordinal, message in request.messages.items():
+        pieces = [piece for piece in sorted(message.pieces, key=lambda piece: piece[1])
+                  if piece[2] is not None]
+        texts = [cast(str, piece[2]) for piece in pieces]
+        for piece, text, hits in zip(pieces, texts, exact.joined_hits(texts), strict=True):
+            for start, end, _ in hits:
+                low = len(text[:start].encode("utf-8"))
+                high = low + len(text[start:end].encode("utf-8"))
+                piece[3].append((low, high))
+                request.withheld.append(JournalWithheldV1(
+                    ordinal=ordinal, byte_start=piece[1] + low, byte_end=piece[1] + high,
+                    reason="forgotten_value"))
+
+
 def _requests(
     connection: sqlite3.Connection, users: Mapping[str, str], skips: ExportSkips,
-    retired: _Retired,
+    retired: _Retired, marked: Callable[[str], ExactValues | None] = _unmarked,
 ) -> list[JournalAddV1]:
     requests: dict[tuple[str, str, str], _Request] = {}
     for row in _rows(
@@ -492,6 +516,9 @@ def _requests(
     pending: list[tuple[int, int, int, int, _RetiredSpan]] = []
     """(entry, message, rendered start, rendered end, span) of each placed retired quote."""
     for request in requests.values():
+        exact = marked(users[request.scope_id])
+        if exact is not None:
+            _hide_marked(request, exact)
         messages: list[JournalMessageV1] = []
         for ordinal, message in sorted(request.messages.items()):
             if all(text is None for _, _, text, _ in message.pieces):
@@ -657,8 +684,12 @@ def read_store(data_dir: Path) -> StoreContent:
             connection.execute("PRAGMA query_only = ON")
             skips = ExportSkips()
             users = _users(connection)
+            kept = (data_dir.expanduser() / KEEP_SECRETS_FILE).exists()
+            marked: Callable[[str], ExactValues | None] = (
+                marked_values(data_dir.expanduser(), workspace) if kept else _unmarked)
             entries: list[ReplayEntry] = [
-                *_requests(connection, users, skips, _retired(connection, users, skips)),
+                *_requests(connection, users, skips, _retired(connection, users, skips),
+                           marked),
                 *_forgets(connection, users, cache(lambda: WithheldSeal(
                     LocalKeyring.load(workspace / "tenant.key").digest))),
             ]
@@ -688,11 +719,12 @@ def export_store(
         else:
             key, key_file = data_dir_key(data_dir.expanduser())
     kept = (data_dir.expanduser() / KEEP_SECRETS_FILE).exists()
-    entries = hidden_forgets(content.entries, data_dir.expanduser()) if kept \
-        else content.entries
+    entries = list(hidden_forgets(content.entries, data_dir.expanduser()) if kept
+                   else content.entries)
     header = JournalHeaderV1(
         exported_at_ms=time.time_ns() // 1_000_000, aml_version=_aml_version(),
         store=content.store, encryption=key.encryption, kept_secrets=True if kept else None,
+        version=journal_version(entries),
     )
     end = write_journal(out, header, entries, key)
     return ExportResult(end, content.skips, key.key_id, key_file)

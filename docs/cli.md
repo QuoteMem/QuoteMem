@@ -88,7 +88,7 @@ quotemem memories --user u1 --html memories.html  # one read-only HTML page
 ```
 
 - The text shows each memory's status, statement, dates, the tool that saved
-  it as that tool named itself (for example `saved by claude-code 0.4.0`, or
+  it as that tool named itself (for example `saved by claude-code <version>`, or
   `saved by an unknown tool` for an Add that named none) and up to three
   quotes, then the counts.
 - `--user` (default: `QUOTEMEM_USER_ID`, else your OS user name, else `default`;
@@ -166,10 +166,9 @@ the same commands.
 `quotemem memories`, `quotemem repair` and `quotemem delete-user` find the
 service as the plugins do.
 
-- The URL is `--url`, else `QUOTEMEM_URL`, else the address the running
-  service recorded in `<data-dir>/service.json` when its port is 28765 or
-  8765, else `http://127.0.0.1:28765`. `QUOTEMEM_URL=http://127.0.0.1:8765`,
-  the earlier default address, gives way to that recorded address.
+- Use `--url` or `QUOTEMEM_URL` to choose the service address. With the default
+  settings, the command discovers the running local service or uses
+  `http://127.0.0.1:28765`.
 - The token is `QUOTEMEM_TOKEN` (`QUOTEMEM_HTTP_AUTH_SECRET` also works),
   then the file that `QUOTEMEM_TOKEN_FILE` names. For a service on this
   computer only, it is then `<data-dir>/token` (`--data-dir`, else

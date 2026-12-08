@@ -19,6 +19,7 @@ uv.lock
 # Local data
 qm-workspace/
 data/
+!src/quotemem/forget_kernel/data/
 *.db
 *.db-wal
 *.db-shm

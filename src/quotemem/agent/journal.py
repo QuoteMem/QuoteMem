@@ -6,9 +6,10 @@ rebuild``). The journal is the hand-off between the two: it holds what the user
 said, in the order the store received it, and what the user asked to forget, and
 nothing derived (no memory, vector, judge record or internal identity).
 
-Format ``quotemem-source-journal``, version 2 (a reader also reads version 1, which
-has no ``retired`` ranges). UTF-8, one JSON object per line, keys sorted. Lines in
-order:
+Format ``quotemem-source-journal``, version 2, or version 3 when it holds a
+``forgotten_value`` range (`journal_version`); a reader reads versions 1, 2 and 3 (version 1
+has no ``retired`` ranges, and neither 1 nor 2 has a ``forgotten_value`` range). UTF-8, one
+JSON object per line, keys sorted. Lines in order:
 
 1. ``header``: ``format``, ``version``, ``exported_at_ms``, ``aml_version``,
    ``store`` (``embedding_model``, ``embedding_dimensions``, ``add_mode`` of the
@@ -26,7 +27,12 @@ order:
    lists the withheld ranges by coordinates only (``ordinal``, the message's
    position among the stored messages, and ``byte_start``/``byte_end`` in the
    original message's UTF-8 bytes, with the ``reason``), and ``erased_parts``
-   counts the erased parts. ``retired`` lists the quoted words of each memory the
+   counts the erased parts. A ``forgotten_value`` range is a kept value that a
+   forget marked, said in the Add before that forget (``quotemem.core.forgotten_values``);
+   a rebuild withholds it again right after replaying the Add, as it does a
+   ``restated_forgotten`` range. An earlier release would replay it as an ordinary
+   range, so it refuses a version 3 journal.
+   ``retired`` lists the quoted words of each memory the
    store held ended (superseded, corrected or retracted) whose successor no longer
    exists, because the user asked to forget it or its source was erased: the
    ``message`` (its position in ``messages``), ``byte_start``/``byte_end`` in that
@@ -82,9 +88,14 @@ from quotemem.core.readability import WITHHELD_MARKER as WITHHELD_MARKER
 from quotemem.store.metadata import StrictModel
 
 JOURNAL_FORMAT: Final = "quotemem-source-journal"
-JOURNAL_VERSION: Final = 2
-READABLE_VERSIONS: Final = frozenset({1, 2})
-"""The versions a reader opens; version 1 has no ``retired`` ranges."""
+JOURNAL_VERSION: Final = 3
+"""The newest version; a journal holding no ``forgotten_value`` range is written as
+`PLAIN_VERSION`, which earlier releases read (`journal_version`)."""
+PLAIN_VERSION: Final = 2
+READABLE_VERSIONS: Final = frozenset({1, 2, 3})
+"""The versions a reader opens; version 1 has no ``retired`` ranges, and neither 1 nor 2
+has a ``forgotten_value`` range."""
+FORGOTTEN_VALUE: Final = "forgotten_value"
 
 
 class _Record(StrictModel):
@@ -104,7 +115,7 @@ class JournalHeaderV1(_Record):
 
     type: Literal["header"] = "header"
     format: Literal["quotemem-source-journal"] = JOURNAL_FORMAT
-    version: Literal[1, 2] = JOURNAL_VERSION
+    version: Literal[1, 2, 3] = JOURNAL_VERSION
     exported_at_ms: int
     aml_version: str
     store: JournalStoreV1
@@ -222,15 +233,26 @@ def _associated(
     }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def seal_forget(key: JournalKey, forget: Forget) -> JournalForgetV1:
-    """``forget`` with its statements sealed under ``key``."""
+def journal_version(entries: Iterable[ReplayEntry]) -> Literal[2, 3]:
+    """The version a journal of ``entries`` is written in: `JOURNAL_VERSION` when an Add
+    withholds a ``forgotten_value`` range (an earlier release would replay it as an ordinary
+    range), else `PLAIN_VERSION`, which earlier releases read too."""
+    return JOURNAL_VERSION if any(
+        isinstance(entry, JournalAddV1) and any(
+            withheld.reason == FORGOTTEN_VALUE for withheld in entry.withheld)
+        for entry in entries) else PLAIN_VERSION
+
+
+def seal_forget(key: JournalKey, forget: Forget,
+                version: int = JOURNAL_VERSION) -> JournalForgetV1:
+    """``forget`` with its statements sealed under ``key`` for a journal of ``version``."""
     if not forget.statements or not all(forget.statements):
         raise QuoteMemError("schema_invalid", "A forget needs at least one nonempty statement")
     plaintext = json.dumps(list(forget.statements), ensure_ascii=False).encode("utf-8")
     return JournalForgetV1(
         user_id=forget.user_id, at_ms=forget.at_ms, statement_count=len(forget.statements),
         sealed=key.seal(plaintext, _associated(
-            key.key_id, forget.user_id, forget.at_ms, len(forget.statements))),
+            key.key_id, forget.user_id, forget.at_ms, len(forget.statements), version)),
     )
 
 
@@ -316,7 +338,8 @@ def write_journal(
     try:
         with os.fdopen(descriptor, "wb") as stream:
             for item in (header, *entries):
-                record = seal_forget(key, item) if isinstance(item, Forget) else item
+                record = (seal_forget(key, item, header.version) if isinstance(item, Forget)
+                          else item)
                 line = _line(record)
                 digest.update(line)
                 stream.write(line)

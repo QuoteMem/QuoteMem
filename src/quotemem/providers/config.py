@@ -33,7 +33,7 @@ from quotemem.core.extraction_policy import (
 )
 from quotemem.core.extraction_supplement import SupplementRule
 from quotemem.core.identity import IntegrityDigest
-from quotemem.core.model_identity import DEEPSEEK_FLASH_MODEL
+from quotemem.core.model_identity import DEFAULT_PROVIDER_BASE_URL, PIPELINE_CHAT_MODEL
 from quotemem.core.provider_budget import ExtractionCallBudgetTrial
 from quotemem.store.metadata import StrictModel
 
@@ -92,8 +92,8 @@ class ProviderConfig(StrictModel):
 
     profile: Literal["product", "bench", "development", "test"] = "product"
     embedding_dimensions: Literal[1024, 2048] = 1024
-    model_studio_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    openai_base_url: str = "https://api.openai.com/v1"
+    model_studio_base_url: str = DEFAULT_PROVIDER_BASE_URL
+    openai_base_url: str = DEFAULT_PROVIDER_BASE_URL
     extraction_contract_version: ExtractionContractVersion | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
@@ -232,21 +232,13 @@ class ProviderConfig(StrictModel):
 
     @property
     def inference_model(self) -> str:
-        """Return the chat model of every current extraction pipeline.
+        """Return the logical chat model every current extraction pipeline binds.
 
-        This is not an existing workspace's resolved extraction model. Its retained
-        policy owns the complete binding through ``inference_binding_for_policy``.
+        It is never sent: each call names the configured chat model
+        (``core/model_identity.ChatModelProfile``). This is not an existing workspace's
+        binding either; its retained policy owns that through ``inference_binding_for_policy``.
         """
-        return DEEPSEEK_FLASH_MODEL
-
-    def validate_inference_endpoint(self) -> None:
-        """Require an explicitly configured gateway before executing DeepSeek calls."""
-        if self.inference_model == DEEPSEEK_FLASH_MODEL and (
-            urlsplit(self.openai_base_url).hostname == "api.openai.com"
-        ):
-            raise QuoteMemError(
-                "provider_unavailable", "DeepSeek inference requires a gateway openai_base_url",
-            )
+        return PIPELINE_CHAT_MODEL
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@ from typing import Any, Final
 from quotemem.core.entities import ForgetRemainderV1
 from quotemem.core.recall_snapshot import SourceRowV2
 
-FORGET_REASONS: Final = frozenset({"forgotten", "restated_forgotten"})
+FORGET_REASONS: Final = frozenset({"forgotten", "restated_forgotten", "forgotten_value"})
 """Why a forget withholds a range: a part withheld for any other reason keeps no remainder."""
 
 

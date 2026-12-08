@@ -27,7 +27,9 @@ and leaves the uncommitted positions without a row.
    ``write_set:commit_journal``. A CAS mismatch is a target change (``fence_2``).
 
 Per-item refusals inside the transaction: the tombstone guard gives
-``denied_by_forget`` and withholds the member's spans; a write whose
+``denied_by_forget`` and withholds the member's spans; so does a write holding a kept value
+a forget marked, said before the mark (``core.forgotten_values``), which withholds that
+value in the Evidence it quotes; a write whose
 every stored group lost a span gives ``evidence_invalidated``, and a partly
 unusable write drops those groups (not a target change); a merge whose added
 groups no longer fit the head it is committed against (a head re-bound after
@@ -64,9 +66,10 @@ and no transaction.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 
 from pydantic import ValidationError
 
@@ -116,6 +119,7 @@ from quotemem.core.statement import (
     token_contained,
 )
 from quotemem.ingestion.reentry import ReentryTouchV1
+from quotemem.service.forget_hooks import HOOKS, CandidateSlots, component_slots
 from quotemem.store.commit_fence import (
     ComponentFence,
     FenceCause,
@@ -142,7 +146,7 @@ from quotemem.store.entity_ops import (
     support_union,
 )
 from quotemem.store.forget_admission import forgotten_keywords
-from quotemem.store.indexed import EntityNameRows, TombstoneRows
+from quotemem.store.indexed import EntityNameRows, EvidenceRows, TombstoneRows
 from quotemem.store.memory_commit import (
     Clock,
     DispositionV1,
@@ -185,6 +189,10 @@ _FIXED: Final = frozenset({
     "last_confirmed_at", "verdict_ref",
 })
 """Snapshot fields the commit sets; a member's ``content`` supplies every other one."""
+
+_log = logging.getLogger(__name__)
+_ENTITY_ROW: Final = "entity"
+_NAME_ROW: Final = "entity_name"
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,7 +241,8 @@ class ComponentMemberV1:
         repairs: The descriptor rewordings its write commits with it: heads
             its correction outdated, whose replaced value the commit rewords.
         renamed: The ``(entity, old name)`` pairs a name correction of the ``agent``
-            release replaces, as its plan read them (``ingestion/descriptor_repair``).
+            release replaces, as its plan read them (``ingestion/descriptor_repair``); the
+            entity is an ``EntityKey`` of the member's anchors (`_unname_siblings`).
     """
 
     position: PositionV1
@@ -658,6 +667,53 @@ def _snapshot(build: _Build, member: ComponentMemberV1, write: WriteV1,
     return MemorySnapshotV2.model_validate(body)
 
 
+def _forgotten_value(build: _Build, member: ComponentMemberV1) -> bool:
+    """Refuse a write holding a value a forget marked, said before the mark
+    (``core.forgotten_values``): its quoted Evidence withholds the value, and it is
+    ``denied_by_forget``. False for a write the port finds nothing in, or with no port."""
+    txn = build.txn
+    port = txn.writer.forgotten_values
+    if port is None or not port.active(txn.scope_id):
+        return False
+    write = cast(WriteV1, member.resolution.write)
+    spans = {(span.evidence_id, span.byte_start, span.byte_end): span
+             for span in (*member.spans, *(span for group in write.groups for span in group))}
+    texts: list[str] = []
+    if member.content is not None:
+        texts.append(str(member.content.get("statement", "")))
+        texts.extend(str(word) for word in member.content.get("keywords", ()) or ())
+        corrects = member.content.get("corrects_text")
+        if isinstance(corrects, str):
+            texts.append(corrects)
+    texts.extend(name for _, name, _ in member.naming)
+    quotes: list[tuple[Mapping[str, Any], int, int]] = []
+    messages: set[tuple[str, str, int]] = set()
+    for _, span in sorted(spans.items()):
+        row = txn.get("evidence", span.evidence_id)
+        if row is None or row["state"] != "active":
+            continue
+        quotes.append((row, span.byte_start, span.byte_end))
+        messages.add((row["session_id"], row["request_id"], row["ordinal"]))
+    parts: dict[str, Mapping[str, Any]] = {}
+    for session_id, request_id in sorted({(session, request) for session, request, _ in messages}):
+        query = EvidenceRows(scope_kind=txn.scope_kind, scope_id=txn.scope_id,
+                             session_id=session_id, request_id=request_id)
+        request = (session_id, request_id)
+        for row in txn.merged("evidence", txn.pages(query), lambda row, request=request: (
+                row["session_id"], row["request_id"]) == request):
+            if (row["session_id"], row["request_id"], row["ordinal"]) in messages:
+                parts[row["object_id"]] = row
+    holds, ranges = port.fact(txn.scope_id, texts, quotes, list(parts.values()))
+    if not holds:
+        return False
+    withheld = [QuoteSpanV1(evidence_id=evidence_id, byte_start=start, byte_end=end)
+                for evidence_id, found in sorted(ranges.items()) for start, end in found]
+    if withheld:
+        build.withheld |= withhold_spans(txn, withheld, reason="forgotten_value",
+                                         run_id=build.owner_run_id)
+    return True
+
+
 def _refuse(build: _Build, member: ComponentMemberV1) -> None:
     """Decide a write's per-item refusal before any row is built."""
     txn = build.txn
@@ -666,6 +722,11 @@ def _refuse(build: _Build, member: ComponentMemberV1) -> None:
     key = resolution.position_key
     found = build.findings[key]
     primary = build.entity(resolution.anchors[0] if resolution.anchors else None, mint=False)
+    if _forgotten_value(build, member):
+        build.refused[key] = DispositionV1("denied_by_forget", primary,
+                                           judge_result_ref=member.judge_result_ref,
+                                           hold_evidence=member.hold_evidence)
+        return
     if found.tombstoned:
         spans = member.spans or tuple(span for group in write.groups for span in group)
         build.withheld |= withhold_spans(txn, spans, reason="restated_forgotten",
@@ -890,7 +951,9 @@ def _unname_siblings(build: _Build, member: ComponentMemberV1) -> None:
     about the renamed one and none of the others are requoted, and none is linked. The
     memories are those about the renamed entity and those the correction's rewordings wrote;
     the replaced names also include the member's ``renamed``, so a correction the review
-    settled without a target requotes them too. Like a head repair,
+    settled without a target requotes them too. A ``renamed`` entity is an ``EntityKey`` of the
+    member's anchors: one this Add declares is read as the entity the commit mints for it, and
+    one the commit gives no entity is skipped. Like a head repair,
     the requote of a memory the component did not write changes no fact, so it is no target
     change for the round's later components.
 
@@ -921,7 +984,9 @@ def _unname_siblings(build: _Build, member: ComponentMemberV1) -> None:
     linked = {str(link["target_key"]) for link in txn.links_of(str(head["object_id"]))
               if link["link_type"] == "contradicts"}
     reworded = {repair.memory_id for repair in member.repairs}
-    for entity_id, name in sorted(set(_replaced(txn, head)) | set(member.renamed)):
+    renamed = {(entity_id, name) for key, name in member.renamed
+               if (entity_id := build.entity(key, mint=False)) is not None}
+    for entity_id, name in sorted(set(_replaced(txn, head)) | renamed):
         others = _bearers(txn, name_norm(name)) - {entity_id}
         given = [entry.name for entry in corrected.naming
                  if entry.entity_id == entity_id and entry.name_kind != "former"]
@@ -1232,6 +1297,102 @@ def _build(build: _Build) -> None:
         rederive_entity_names(build.txn, memory_id, before=before)
 
 
+def identity_fields(writer: Writer, build: _Build) -> None:
+    """Give the entity and name rows this commit writes their identity records.
+
+    The records come from what the commit already holds (`identity.fields.build`): each
+    written position's proposal, the entity each anchor slot resolved to, the entities it
+    minted and the versions it ended. They are built before the transaction; a failure gives
+    every such row a ``partial`` record and never stops the commit.
+    """
+    from quotemem.core.proposal import ProposalV2
+    from quotemem.core.written_names import spelled_apart
+    from quotemem.identity.fields import NameRowInputV1, WrittenPositionV1
+    from quotemem.identity.fields import build as build_fields
+    from quotemem.identity.records import (
+        PARTIAL_ENTITY,
+        PARTIAL_NAME,
+        IdentityFieldsV1,
+        ReplacedRefV1,
+        ReplacedRelation,
+    )
+
+    txn = build.txn
+    entities = {identity: row for (kind, identity), row in txn.written.items()
+                if kind == _ENTITY_ROW}
+    names = {identity: row for (kind, identity), row in txn.written.items()
+             if kind == _NAME_ROW}
+    if not entities and not names:
+        return
+    try:
+        positions: list[WrittenPositionV1] = []
+        spellings: dict[str, list[str]] = {}
+        for member in build.members:
+            disposition = build.final.get(member.position.position_key)
+            if member.resolution.write is None or disposition is None \
+                    or disposition.revision_id is None:
+                continue
+            proposal = writer.read_logical(member.position.proposal_ref, "proposal_snapshot")
+            if not isinstance(proposal, ProposalV2):
+                continue
+            resolved = tuple(build.entity(key, mint=False) for key in member.resolution.anchors)
+            replaced: list[ReplacedRefV1] = []
+            for ended in member.resolution.write.ended:
+                stored = writer.get_row("item", ended.memory_id)
+                if stored is not None and ended.relation in get_args(ReplacedRelation):
+                    replaced.append(ReplacedRefV1(
+                        memory_id=ended.memory_id, revision_id=stored["current_revision_id"],
+                        relation=ended.relation))
+            for slot, choice in enumerate(proposal.anchors):
+                bound = getattr(choice, "entity_id", None)
+                entity = resolved[slot] if slot < len(resolved) else None
+                if isinstance(bound, str) and entity is not None and entity != bound:
+                    texts = [proposal.statement, *(
+                        text for span in proposal.quote_spans
+                        if (text := _quoted(txn, span)) is not None)]
+                    spellings.setdefault(bound, []).extend(sorted(spelled_apart(
+                        texts, [row["name"] for row in txn.names_of(bound)])))
+            positions.append(WrittenPositionV1(
+                anchors=tuple(proposal.anchors), entities=resolved,
+                quote_spans=tuple(proposal.quote_spans),
+                revision_id=disposition.revision_id,
+                naming=tuple((annotation.anchor_index, annotation.name)
+                             for annotation in proposal.naming),
+                replaced=tuple(replaced)))
+        existing = {identity: IdentityFieldsV1.model_validate(stored["identity"])
+                    for identity in entities
+                    if (stored := writer.get_row("entity", identity)) is not None
+                    and stored.get("identity") is not None}
+
+        def quote(span: QuoteSpanV1) -> bytes | None:
+            text = _quoted(txn, span)
+            return None if text is None else text.encode("utf-8")
+
+        values = build_fields(
+            positions=positions, written=list(entities),
+            minted=[identity for identity, row in entities.items()
+                    if row["mint_key"] is not None and identity not in existing
+                    and writer.get_row("entity", identity) is None],
+            names=[NameRowInputV1(object_id=identity, entity_id=row["entity_id"],
+                                  name=row["name"],
+                                  naming_revision_id=row["naming_revision_id"],
+                                  annotation_index=row["annotation_index"])
+                   for identity, row in names.items()],
+            spellings=spellings, quote=quote, existing=existing)
+        built_entities = {identity: values.entities[identity].model_dump(mode="json")
+                          for identity in entities}
+        built_names = {identity: values.names[identity].model_dump(mode="json")
+                       for identity in names}
+    except Exception:  # noqa: BLE001 - a record never stops a commit
+        _log.warning("identity records could not be built; rows commit as partial")
+        built_entities = dict.fromkeys(entities, PARTIAL_ENTITY.model_dump(mode="json"))
+        built_names = dict.fromkeys(names, PARTIAL_NAME.model_dump(mode="json"))
+    for identity, record in built_entities.items():
+        entities[identity]["identity"] = record
+    for identity, record in built_names.items():
+        names[identity]["identity"] = record
+
+
 def _write_followers(build: _Build) -> None:
     """Write each member's duplicates mirroring its final disposition."""
     for member in build.members:
@@ -1393,10 +1554,11 @@ def _commit_component(
             journal = _component_journal(writer, build, owner_run_id, round_no, positions,
                                          members)
             owner_budget(writer, owner_run_id, clock)
-            committed = writer.commit_rows(
-                ticket, build.txn.row_writes(), deletes=build.txn.row_deletes(),
-                journal=journal, updated_at=updated_at, publish=publish,
-            )
+            with component_slots(_slots(build, members) if HOOKS.commit_fields else ()):
+                committed = writer.commit_rows(
+                    ticket, build.txn.row_writes(), deletes=build.txn.row_deletes(),
+                    journal=journal, updated_at=updated_at, publish=publish,
+                )
         return ComponentResultV1(cause=cause, committed=committed, codes={
             key: disposition.code for key, disposition in build.final.items()})
 
@@ -1416,6 +1578,7 @@ def _commit_component(
         build.cut = forgotten_names
         _build(build)
         expire_unusable(build.txn, build.withheld, groups_of=groups_of)
+        identity_fields(writer, build)
         journal = _component_journal(writer, build, owner_run_id, round_no, positions, members)
         heads = sorted({head.memory_id: head for head in pre.heads.values()}.values(),
                        key=lambda head: head.memory_id)
@@ -1428,12 +1591,13 @@ def _commit_component(
         while True:
             refused = False
             try:
-                written = writer.commit_rows_within(
-                    ticket, build.txn.row_writes(), deletes=build.txn.row_deletes(),
-                    heads=heads, journal=journal, updated_at=updated_at, publish=publish,
-                    before_write=lambda: owner_budget(writer, owner_run_id, clock),
-                    limit=limit, capacity_refusal=limit is not None,
-                )
+                with component_slots(_slots(build, members) if HOOKS.commit_fields else ()):
+                    written = writer.commit_rows_within(
+                        ticket, build.txn.row_writes(), deletes=build.txn.row_deletes(),
+                        heads=heads, journal=journal, updated_at=updated_at, publish=publish,
+                        before_write=lambda: owner_budget(writer, owner_run_id, clock),
+                        limit=limit, capacity_refusal=limit is not None,
+                    )
             except QuoteMemError as error:
                 if error.code == "storage_conflict" and limit is not None:
                     trace.conflict = refused = True
@@ -1632,3 +1796,15 @@ def commit_round(
         raise QuoteMemError("binding_mismatch", "A position enters the next round once")
     result.round2 = sorted(entries, key=lambda entry: entry.position_key)
     return result
+
+
+def _slots(build: _Build, members: Sequence[ComponentMemberV1]) -> tuple[CandidateSlots, ...]:
+    """The component's written candidates with the entity of each anchor slot, in slot order
+    (``commit_fields``)."""
+    return tuple(CandidateSlots(
+        position_key=(str(member.position.position_key[0]), member.position.position_key[1],
+                      member.position.position_key[2]),
+        extraction_ref=member.position.extraction_ref,
+        position=member.position.position_key[2],
+        anchors=tuple(build.entity(key, mint=False) for key in member.resolution.anchors))
+        for member in members if member.resolution.write is not None)

@@ -1,0 +1,8 @@
+{"_source":"CLDR 44.0.0: ca-gregorian.json for en, zh","marks":[["\u5e74"],["\u6708"],
+["\u65e5"]],"months":[["January","Jan","\u4e00\u6708","1\u6708"],["February","Feb",
+"\u4e8c\u6708","2\u6708"],["March","Mar","\u4e09\u6708","3\u6708"],["April","Apr",
+"\u56db\u6708","4\u6708"],["May","\u4e94\u6708","5\u6708"],["June","Jun","\u516d\u6708",
+"6\u6708"],["July","Jul","\u4e03\u6708","7\u6708"],["August","Aug","\u516b\u6708","8\u6708"],
+["September","Sep","\u4e5d\u6708","9\u6708"],["October","Oct","\u5341\u6708","10\u6708"],
+["November","Nov","\u5341\u4e00\u6708","11\u6708"],["December","Dec","\u5341\u4e8c\u6708",
+"12\u6708"]]}

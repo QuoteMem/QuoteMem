@@ -77,6 +77,7 @@ from quotemem.core.statement import (
     name_norm,
     statement_digest,
 )
+from quotemem.identity.records import IdentityFieldsV1, NameIdentityV1
 from quotemem.store.metadata import (
     DerivedSpec,
     IntegrityBindingSpec,
@@ -619,6 +620,7 @@ class EntityRowV1(StrictModel):
     commit_seq: Nonnegative
     created_at: SystemTimestamp
     updated_at: SystemTimestamp
+    identity: IdentityFieldsV1 | None = None
 
     @model_validator(mode="after")
     def check_entity(self) -> Self:
@@ -659,6 +661,7 @@ class EntityNameRowV1(StrictModel):
     annotation_index: Annotated[int, Field(ge=0, lt=MAX_NAMING)]
     commit_seq: Nonnegative
     created_at: SystemTimestamp
+    identity: NameIdentityV1 | None = None
 
     @model_validator(mode="after")
     def check_name(self) -> Self:

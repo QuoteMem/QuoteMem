@@ -13,8 +13,10 @@ request has each recognized or registered value replaced by a placeholder such a
 ``[secret-1]``, and a chat reply has the placeholders its request issued put back on
 this computer (`SecretScrubbing`). The detector is the union of the service's own
 (``ingestion.boundary``) and a port of the plugins' redaction rules (`plugin_spans`), and
-the values found at Add are registered by a keyed digest (``agent.secret_registry``), so
-a value the model wrote again without its label is still recognized (`SecretMatcher`).
+the values found at Add are registered (``agent.secret_registry``: sealed, with their long
+cuts, `registrations`), so a value the model wrote again without its label is still
+recognized: a long one by its own characters (``agent.exact_values``), a short one as a
+whole word (`SecretMatcher`).
 
 Nothing here logs or returns a value outside the text it was given.
 """
@@ -35,6 +37,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
+from quotemem.agent.exact_values import ExactValues, alias_cuts, is_digit_value
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import open_private_file
 from quotemem.ingestion.boundary import recognized_credential_value_spans
@@ -481,19 +484,24 @@ def value_if(token: str, known: Callable[[str], bool]) -> str | None:
 
 
 def is_short(value: str) -> bool:
-    """A value matched only next to its label: under 8 characters, digits only, or a
-    plain word (letters only, in one case or capitalized), which ordinary text also uses."""
+    """A value matched only next to its label: under 8 characters, digits only (fewer than
+    12: a longer number is found among a text's digits, ``exact_values.is_digit_value``),
+    or a plain word (letters only, in one case or capitalized), which ordinary text also
+    uses."""
+    if is_digit_value(value):
+        return False
     if len(value) < 8 or value.isdigit():
         return True
     return value.isalpha() and (value.islower() or value.isupper() or value.istitle())
 
 
-def span_values(text: str, spans: Iterable[tuple[str, int, int]]) -> list[tuple[str, str]]:
-    """The (kind, normalized value) of each value token inside ``spans`` of ``text``. In a
-    span of several words (a quoted pass phrase) a short word (`is_short`) is no value of
-    its own, so an ordinary word in it is never taken for a secret; a span that is one word
-    (`_WORD`) is always a value as a whole, brackets and all (``k{9}Lm2#xQ``)."""
-    found: list[tuple[str, str]] = []
+def span_entries(text: str, spans: Iterable[tuple[str, int, int]],
+                 ) -> list[tuple[str, str, int, int]]:
+    """Each value token inside ``spans`` of ``text`` as (kind, normalized value, start,
+    end). In a span of several words (a quoted pass phrase) a short word (`is_short`) is no
+    value of its own, so an ordinary word in it is never taken for a secret; a span that is
+    one word (`_WORD`) is always a value as a whole, brackets and all (``k{9}Lm2#xQ``)."""
+    found: list[tuple[str, str, int, int]] = []
     for kind, start, end in spans:
         piece = text[start:end]
         tokens = candidate_tokens(piece)
@@ -504,9 +512,52 @@ def span_values(text: str, spans: Iterable[tuple[str, int, int]]) -> list[tuple[
             if value is None or (words > 1 and is_short(value)
                                  and [(low, high)] != whole):
                 continue
-            if (kind, value) not in found:
-                found.append((kind, value))
+            found.append((kind, value, start + low, start + high))
     return found
+
+
+def span_values(text: str, spans: Iterable[tuple[str, int, int]]) -> list[tuple[str, str]]:
+    """The (kind, normalized value) of each value token inside ``spans`` of ``text``
+    (`span_entries`), each once."""
+    found: list[tuple[str, str]] = []
+    for kind, value, _, _ in span_entries(text, spans):
+        if (kind, value) not in found:
+            found.append((kind, value))
+    return found
+
+
+@dataclass(frozen=True)
+class Registered:
+    """What one recognized value of an Add registers (``agent.secret_registry``).
+
+    Attributes:
+        kind: The kind of label it had.
+        values: The value first, then its fellow long cuts (``exact_values.alias_cuts``):
+            one identity, forgotten together.
+        places: For a short value, each place it was said with its label: (value, message
+            ordinal, character start, end).
+    """
+
+    kind: str
+    values: tuple[str, ...]
+    places: tuple[tuple[str, int, int, int], ...] = ()
+
+
+def registrations(texts: Sequence[str]) -> list[Registered]:
+    """What the messages ``texts`` (read together, `secret_spans_across`) register: each
+    recognized value with its long cuts, and each short one with where it was said."""
+    found: dict[tuple[str, str], tuple[list[str], list[tuple[str, int, int, int]]]] = {}
+    for ordinal, (text, spans) in enumerate(zip(texts, secret_spans_across(texts),
+                                                strict=True)):
+        for kind, value, start, end in span_entries(text, spans):
+            values, places = found.setdefault((kind, value), ([], []))
+            for cut in alias_cuts(value, is_short):
+                if cut not in values:
+                    values.append(cut)
+            if is_short(value):
+                places.append((value, ordinal, start, end))
+    return [Registered(kind, tuple(values), tuple(places))
+            for (kind, _), (values, places) in found.items()]
 
 
 _CODE_KINDS: Final = frozenset({"verification_code"})
@@ -541,33 +592,37 @@ def value_digest(salt: bytes, value: str) -> str:
 
 @dataclass(frozen=True)
 class SecretMatcher:
-    """Finds kept values: the union detector's spans and every token (`match_tokens`)
-    whose digest is registered (`ValueKey`), short values (`is_short`) included, so a
-    value the model wrote again without its label is still found. ``digests`` maps a
-    registered digest to whether its value is short; only a forget's closure
-    (``secret_reads.value_finder``) takes a short value beside its label alone."""
+    """Finds kept values: the union detector's spans, every registered long value by its
+    own characters (``exact``, ``exact_values.ExactValues``) wherever it stands, and every
+    token (`match_tokens`) whose digest is in ``digests``: the short values (`is_short`),
+    and values the registry holds by digest alone, so a value the model wrote again without
+    its label is still found. ``digests`` maps a digest to whether its value is short.
+    Without ``detect`` it finds only the given values, not what the detector recognizes."""
 
     key: ValueKey | None = None
     digests: Mapping[str, bool] = field(default_factory=dict[str, bool])
+    exact: ExactValues | None = None
+    detect: bool = True
 
     def spans(self, text: str) -> list[tuple[str, int, int]]:
-        found = secret_spans(text)
-        if self.key is None or not self.digests:
-            return found
-        key, digests = self.key, self.digests
-
-        def registered(value: str) -> bool:
-            return key.digest(value) in digests
-
+        found = secret_spans(text) if self.detect else []
         extra: list[tuple[str, int, int]] = []
-        known: dict[str, bool] = {}
-        for start, end in match_tokens(text):
-            token = text[start:end]
-            hit = known.get(token)
-            if hit is None:
-                hit = known[token] = value_if(token, registered) is not None
-            if hit:
-                extra.append(("registered", start, end))
+        if self.exact is not None:
+            extra.extend(("registered", start, end) for start, end in self.exact.spans(text))
+        if self.key is not None and self.digests:
+            key, digests = self.key, self.digests
+
+            def registered(value: str) -> bool:
+                return key.digest(value) in digests
+
+            known: dict[str, bool] = {}
+            for start, end in match_tokens(text):
+                token = text[start:end]
+                hit = known.get(token)
+                if hit is None:
+                    hit = known[token] = value_if(token, registered) is not None
+                if hit:
+                    extra.append(("registered", start, end))
         return merge([*found, *extra]) if extra else found
 
     def values(self, text: str) -> list[tuple[str, str]]:
