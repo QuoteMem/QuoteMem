@@ -9,6 +9,20 @@
 
 [![npm](https://img.shields.io/npm/v/quotemem)](https://www.npmjs.com/package/quotemem) [![PyPI](https://img.shields.io/pypi/v/quotemem)](https://pypi.org/project/quotemem/) [![CI](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml)
 
+<p align="center">
+  <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-cosmos-play.gif"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/memory-universe-cosmos-play.webp" width="49%" alt="The same Memory universe in the Cosmos look, in 3D: lanes of light around the user's planet, with new people joining as time plays"></a>
+  <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-play.gif"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/memory-universe-play.webp" width="49%" alt="The Memory universe in the Comic look, playing time: the user's trace runs through the middle, each person is a lane beside it, each memory a notch, and new people rise from the memories that brought them in"></a>
+  <br>
+  <sub><b>Memory universe</b>, Cosmos and Comic looks: play time, and each new person rises from the memory that brought them in.</sub>
+</p>
+
+<p align="center">
+  <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-play.gif"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/memory-web-play.webp" width="49%" alt="The Memory web in the Cosmos look, playing time: the user is the star at the centre, people and projects join as planets, and the links of shared memories grow between them"></a>
+  <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-comic-play.gif"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/memory-web-comic-play.webp" width="49%" alt="The same Memory web in the Comic look: the user's sun at the centre, planets with name plates, and ink links growing as time plays"></a>
+  <br>
+  <sub><b>Memory web</b>, Cosmos and Comic looks: who is connected to whom, growing as time plays. Click any clip for the full run.</sub>
+</p>
+
 QuoteMem is a long-term memory service for AI agents that keeps the exact words behind every memory.
 
 - **Every memory keeps its exact quote.** Each memory is a short statement
