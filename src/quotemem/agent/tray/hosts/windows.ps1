@@ -120,6 +120,7 @@ try {
 $script:queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
 $script:shared = [hashtable]::Synchronized(@{ eof = $false })
 $script:notify = New-Object System.Windows.Forms.NotifyIcon
+$script:activated = New-Object System.Diagnostics.Stopwatch
 $script:iconPath = ''
 $script:currentIcon = $null
 $script:reportedSize = 0
@@ -205,6 +206,30 @@ function Set-Menu($items) {
   $old = $script:notify.ContextMenuStrip
   $script:notify.ContextMenuStrip = $strip
   if ($null -ne $old) { $old.Dispose() }
+}
+
+# What a press on the icon does. As with other notification area icons, a left click opens
+# the console ("activate") and the right button shows the menu, which Windows Forms opens
+# itself from the ContextMenuStrip. A double-click is a click and a second press: Windows
+# Forms reports MouseClick for the first and MouseDoubleClick for the second, so the second
+# opens nothing when the first opened the console within the double-click time, and a
+# double-click opens it once. A click on a notice opens it too. $since is the milliseconds
+# since the last "activate", or -1 before the first. Pure, so tests can call it alone.
+function Test-TrayActivate([string]$press, [string]$button, [long]$since, [int]$window) {
+  if ($press -eq 'notice') { return $true }
+  if ($button -ne 'Left') { return $false }
+  if ($press -eq 'click') { return $true }
+  if ($press -eq 'double') { return ($since -lt 0 -or $since -gt $window) }
+  return $false
+}
+
+function Send-Activate([string]$press, [string]$button) {
+  $since = -1
+  if ($script:activated.IsRunning) { $since = $script:activated.ElapsedMilliseconds }
+  $window = [System.Windows.Forms.SystemInformation]::DoubleClickTime
+  if (-not (Test-TrayActivate $press $button $since $window)) { return }
+  $script:activated.Restart()
+  Send-Event @{ event = 'activate' }
 }
 
 # The small icon size at a DPI as Windows computes it (SM_CXSMICON: 16 pixels at 96 DPI,
@@ -372,8 +397,15 @@ function Invoke-Pump {
 }
 
 try {
-  $script:notify.add_DoubleClick({ try { Send-Event @{ event = 'activate' } } catch { } })
-  $script:notify.add_BalloonTipClicked({ try { Send-Event @{ event = 'activate' } } catch { } })
+  $script:notify.add_MouseClick({
+    param($source, $arguments)
+    try { Send-Activate 'click' ([string]$arguments.Button) } catch { }
+  })
+  $script:notify.add_MouseDoubleClick({
+    param($source, $arguments)
+    try { Send-Activate 'double' ([string]$arguments.Button) } catch { }
+  })
+  $script:notify.add_BalloonTipClicked({ try { Send-Activate 'notice' '' } catch { } })
   $script:timer = New-Object System.Windows.Forms.Timer
   $script:timer.Interval = 100
   $script:timer.add_Tick({

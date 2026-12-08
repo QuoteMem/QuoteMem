@@ -293,13 +293,13 @@ body.skin-comic:where(:not([data-view="transit"])) .pick-clear {
   background: var(--c-balloon); color: var(--c-ink); border: 2px solid var(--c-ink); border-radius: 2px; box-shadow: 2px 2px 0 var(--c-ink);
 }
 body.skin-comic:where(:not([data-view="transit"])) .pick-clear:hover { color: var(--c-tag); }
-body.skin-comic:where(:not([data-view="transit"])) .u-mode, body.skin-comic:where(:not([data-view="transit"])) .u-best {
+body.skin-comic:where(:not([data-view="transit"])) .u-mode, body.skin-comic:where(:not([data-view="transit"])) .u-look, body.skin-comic:where(:not([data-view="transit"])) .u-best {
   background: var(--c-ink); color: #ffffff; border: 2px solid var(--c-paper); border-radius: 3px;
   box-shadow: 3px 3px 0 var(--c-pink); font-family: var(--c-letter); font-weight: 800;
 }
 body.skin-comic:where(:not([data-view="transit"])) .u-mode-opt { border-radius: 2px; color: rgba(255, 255, 255, 0.78); }
 body.skin-comic:where(:not([data-view="transit"])) .u-mode-opt.is-on { background: var(--c-paper-hi); color: var(--c-ink); box-shadow: none; }
-body.skin-comic:where(:not([data-view="transit"])) .u-mode:hover, body.skin-comic:where(:not([data-view="transit"])) .u-best:hover { background: #23104e; border-color: var(--c-paper-hi); color: #ffffff; }
+body.skin-comic:where(:not([data-view="transit"])) .u-mode:hover, body.skin-comic:where(:not([data-view="transit"])) .u-look:hover, body.skin-comic:where(:not([data-view="transit"])) .u-best:hover { background: #23104e; border-color: var(--c-paper-hi); color: #ffffff; }
 /* the first-load hint: an ink caption panel */
 body.skin-comic:where(:not([data-view="transit"])) .gesture-hint {
   background: var(--c-ink); border: 2px solid var(--c-paper); border-radius: 3px; box-shadow: 3px 3px 0 var(--c-pink);

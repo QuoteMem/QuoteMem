@@ -56,7 +56,7 @@ async function loadCore() {
 const core = await loadCore();
 
 const SERVER_NAME = 'quotemem';
-const SERVER_VERSION = '0.5.1';
+const SERVER_VERSION = '0.5.2';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const MAX_ID_CHARS = 1024;

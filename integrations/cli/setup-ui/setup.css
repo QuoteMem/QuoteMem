@@ -1,0 +1,46 @@
+:root {
+  color-scheme: light dark;
+  --fg: #1d1d1f;
+  --muted: #6b6b70;
+  --bg: #fbfbfa;
+  --line: #d8d8dc;
+  --accent: #1f5fbf;
+  --good: #1c7c3a;
+  --bad: #b3261e;
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --fg: #ececee; --muted: #a0a0a8; --bg: #1c1c1e; --line: #3a3a3e; --accent: #7aa7ff; --good: #6fcf8a; --bad: #ff8a80; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); }
+main { max-width: 720px; margin: 0 auto; padding: 24px 28px 48px; }
+header { display: flex; align-items: baseline; justify-content: space-between; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 16px; margin: 0 0 10px; }
+section { border-top: 1px solid var(--line); padding: 16px 0; }
+label { display: block; margin: 10px 0 4px; }
+label.choice { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; }
+label.choice input { margin-top: 4px; }
+label.sub { margin-left: 26px; color: var(--muted); }
+input[type="text"], input[type="url"], input[type="password"], select {
+  width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; font: inherit;
+}
+select option { color: #1d1d1f; }
+.wrong { border-color: var(--bad) !important; }
+.why { display: block; font-size: 13px; }
+.hint { color: var(--muted); font-size: 13px; margin: 4px 0; }
+.file { color: var(--muted); font-size: 12px; margin-left: 26px; word-break: break-all; }
+.app { margin: 8px 0 14px; }
+.app .name { font-weight: 600; }
+pre { background: rgba(127, 127, 127, 0.12); padding: 8px; border-radius: 6px; font-size: 12px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+.row { display: flex; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+.actions { border-top: 1px solid var(--line); padding-top: 16px; }
+button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.link { border: none; padding: 0; color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: default; }
+a { color: var(--accent); }
+.good { color: var(--good); }
+.bad { color: var(--bad); }
+#result p { margin: 4px 0; }

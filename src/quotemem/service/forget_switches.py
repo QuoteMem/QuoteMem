@@ -45,7 +45,7 @@ class ForgetSwitchesV1(StrictModel):
     """The request parse on the Add side: a sentence the parse settles as a request stores no
     fact, and one it cannot settle stores its facts hidden from recall."""
     adjudicate: bool = False
-    """The masked judgment of what the delta still shows. Off in 0.5.1: its transport is not
+    """The masked judgment of what the delta still shows. Off in 0.5.2: its transport is not
     frozen, so what it would judge stays a remain."""
 
 

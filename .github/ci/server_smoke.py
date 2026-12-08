@@ -13,11 +13,16 @@ that the startup probe makes, so the test needs no network and no API key. It ch
   be sent a Ctrl+C on its own, it is stopped with Ctrl+Break in its own process group,
   and the check is that it stops.
 
-Usage: python .github/ci/server_smoke.py   (run inside the project environment)
+Usage: python .github/ci/server_smoke.py [--python <interpreter>]
+
+Without --python it runs the `quotemem` command on PATH (run it inside the project environment).
+With --python it runs `<interpreter> -I -X utf8 -m quotemem`, the way the desktop bundle starts
+the service (.github/ci/bundle_smoke.py), so a bundled Python is tested as it is used.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
@@ -145,10 +150,29 @@ def _environment(stub_url: str, token: str) -> dict[str, str]:
     return environment
 
 
-def main() -> None:
-    quotemem = shutil.which("quotemem")
-    _check(quotemem is not None, "the quotemem command is installed")
-    assert quotemem is not None
+def quotemem_command(python: str | None) -> list[str]:
+    """The command that runs QuoteMem: the installed `quotemem`, or `python -m quotemem`."""
+    if python is not None:
+        _check(Path(python).is_file(), f"the interpreter {python} exists")
+        return [python, "-I", "-X", "utf8", "-m", "quotemem"]
+    found = shutil.which("quotemem")
+    _check(found is not None, "the quotemem command is installed")
+    assert found is not None
+    return [found]
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="QuoteMem server smoke test (stub provider)")
+    parser.add_argument("--python", help="run `<python> -I -X utf8 -m quotemem` instead of the "
+                        "quotemem command on PATH")
+    args = parser.parse_args(argv)
+    quotemem = quotemem_command(args.python)
+    # The bench tool needs the `bench` extra, which the desktop bundle does not install.
+    commands = [["--help"], ["serve", "--help"]]
+    if args.python is None:
+        commands.insert(1, ["bench", "serve", "--help"])
+    # `-X utf8` makes the bundled Python write UTF-8 whatever the console code page is.
+    encoding = "utf-8" if args.python is not None else None
     stub = ThreadingHTTPServer(("127.0.0.1", 0), StubProvider)
     threading.Thread(target=stub.serve_forever, daemon=True).start()
     stub_url = f"http://127.0.0.1:{stub.server_address[1]}/v1"
@@ -159,18 +183,20 @@ def main() -> None:
     root = Path(tempfile.mkdtemp(prefix="qm-smoke-"))
     data_dir = root / "data"
     try:
-        for command in (["--help"], ["bench", "serve", "--help"], ["serve", "--help"]):
-            result = subprocess.run([quotemem, *command], env=environment, capture_output=True,
-                                    text=True, timeout=120)
+        for command in commands:
+            result = subprocess.run([*quotemem, *command], env=environment, capture_output=True,
+                                    timeout=120, text=True, encoding=encoding, errors="replace")
             _check(result.returncode == 0, f"quotemem {' '.join(command)} exits 0")
-        check = subprocess.run([quotemem, "check", "--data-dir", str(data_dir)],
-                               env=environment, capture_output=True, text=True, timeout=180)
+        check = subprocess.run([*quotemem, "check", "--data-dir", str(data_dir)],
+                               env=environment, capture_output=True, timeout=180, text=True,
+                               encoding=encoding, errors="replace")
         _check(check.returncode == 0, "quotemem check passes against the stub provider")
         _check(not data_dir.exists(), "quotemem check creates nothing")
 
         server = subprocess.Popen(
-            [quotemem, "serve", "--data-dir", str(data_dir), "--port", "0"],
+            [*quotemem, "serve", "--data-dir", str(data_dir), "--port", "0"],
             env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            encoding=encoding, errors="replace",
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0,
         )
         lines: list[str] = []

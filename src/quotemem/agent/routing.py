@@ -98,6 +98,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 import httpx
 
 from quotemem.agent.pii import Scrubbing
+from quotemem.agent.proxy import provider_options
 from quotemem.agent.secrets import (
     ExtractionTexts,
     SecretMatcher,
@@ -917,10 +918,14 @@ def _usage(role: Role, values: dict[str, Any], request: httpx.Request) -> dict[s
 
 
 class RoutedClient(httpx.Client):
-    """A synchronous client that sends canonical provider requests through ``routes``."""
+    """A synchronous client that sends canonical provider requests through ``routes``.
+
+    Without a transport of its own it reaches the providers by the system-proxy rules of
+    `quotemem.agent.proxy` (`provider_options`).
+    """
 
     def __init__(self, routes: ProviderRoutes, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
+        super().__init__(**provider_options(kwargs))
         self.routes = routes
 
     def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
@@ -968,7 +973,7 @@ class RoutedAsyncClient(httpx.AsyncClient):
     """The asynchronous counterpart, used for the core's bounded calls."""
 
     def __init__(self, routes: ProviderRoutes, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
+        super().__init__(**provider_options(kwargs, asynchronous=True))
         self.routes = routes
 
     async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:

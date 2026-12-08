@@ -8,13 +8,16 @@ name: Release
 # It builds the release files once from the tagged checkout, then publishes
 # those same files to PyPI and npm and attaches them, with SHA256SUMS, to a
 # GitHub Release, and lists server.json in the official MCP Registry once npm
-# serves the new version. No token is stored anywhere: PyPI and npm trust this
-# workflow file through OpenID Connect (Trusted Publishing), and only in the
+# serves the new version. The desktop app (bundle-windows: a zip for Windows x64;
+# bundle-macos-arm64: a disk image for Apple silicon) is built from the same
+# files and attached to the GitHub Release too. No token is
+# stored anywhere: PyPI and npm trust this workflow file through OpenID Connect
+# (Trusted Publishing), and only in the
 # `pypi` and `npm` environments, which are limited to v* tags; the MCP Registry
 # trusts the GitHub OIDC token of this repository's owner.
 #
-# Nothing is published until the `verify`, `node-tests` and
-# `validate-server-json` jobs pass: the npm tests on Node 20 and 24, the
+# Nothing is published until the `verify`, `node-tests`, `validate-server-json`
+# and desktop bundle jobs pass: the npm tests on Node 20 and 24, the
 # package contents, the server smoke test, the built wheel installed in a fresh
 # environment with every dependency resolved from PyPI alone, so a dependency
 # that is not on PyPI yet stops the release before anything is uploaded, and
@@ -25,8 +28,9 @@ name: Release
 # Every job can be rerun safely. A registry that already holds this version is
 # compared by checksum: PyPI files and the npm tarball that match this build are
 # skipped, and any difference fails the job, because a published version can
-# never be replaced. An existing GitHub Release is updated in place. A version
-# the MCP Registry already lists is skipped.
+# never be replaced. An existing GitHub Release is updated in place, but a desktop
+# binary it already has is kept with its published checksum, never replaced by a
+# rebuild. A version the MCP Registry already lists is skipped.
 
 on:
   push:
@@ -247,10 +251,142 @@ jobs:
       - name: Validate server.json with the registry
         run: '"${RUNNER_TEMP}/mcp-publisher" validate server.json'
 
+  bundle-windows:
+    # The Windows zip: QuoteMem.exe beside the release's own wheel and npm
+    # tarball, a python-build-standalone CPython and the official node.exe
+    # (packaging/build_bundle.py). The zip is tested as a user gets it: unpacked
+    # into a folder whose name holds a space and Chinese characters, then
+    # started through the bundled Node and through QuoteMem.exe
+    # (.github/ci/bundle_smoke.py). Its SHA256SUMS line goes to github-release
+    # through the job output, like the build's.
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      sums: ${{ steps.zip.outputs.sums }}
+    steps:
+      # Keep the files' LF line endings: the bundle copies them as they are.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.11.21'
+          python-version: '3.12'
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ github.ref_name }}
+          path: ${{ runner.temp }}/dist
+      - name: Build the QuoteMem folder from the release files
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          [ -n "$SUMS" ] || { echo "::error::the build job gave no digest of SHA256SUMS"; exit 1; }
+          # build_bundle.py checks SHA256SUMS (and its digest) before it uses a file, and
+          # compiles QuoteMem.exe with the .NET Framework compiler every Windows has.
+          uv run --no-project --python 3.12 -- python -I packaging/build_bundle.py build \
+            --platform windows-x64 --dist "$RUNNER_TEMP/dist" --out "$RUNNER_TEMP/tree/QuoteMem" \
+            --inputs "$RUNNER_TEMP/inputs" --sums-sha256 "$SUMS" --uv uv
+      - name: Pack the zip and test an unpacked copy
+        id: zip
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          zip="QuoteMem-${VERSION}-windows-x64.zip"
+          # Every entry gets the tagged commit's time, so a rebuild differs only where the
+          # compiler does.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" uv run --no-project --python 3.12 -- \
+            python -I packaging/build_bundle.py zip --tree "$RUNNER_TEMP/tree/QuoteMem" --out "$RUNNER_TEMP/out"
+          uv run --no-project --python 3.12 -- python -I .github/ci/bundle_smoke.py \
+            --zip "$RUNNER_TEMP/out/$zip" --work "$RUNNER_TEMP/smoke"
+          cd "$RUNNER_TEMP/out"
+          # Written by hand: Git for Windows' sha256sum may mark the name with a binary '*'.
+          printf '%s  %s\n' "$(sha256sum < "$zip" | cut -c 1-64)" "$zip" > SHA256SUMS-windows-x64
+          sha256sum --check --strict SHA256SUMS-windows-x64
+          echo "sums=$(sha256sum < SHA256SUMS-windows-x64 | cut -c 1-64)" >> "$GITHUB_OUTPUT"
+          ls -l
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-windows-x64-${{ github.ref_name }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          retention-days: 30
+
+  bundle-macos-arm64:
+    # QuoteMem.app for Apple silicon, in a disk image: the release's own wheel
+    # and npm tarball beside a python-build-standalone CPython and the official
+    # Node (packaging/build_bundle.py), signed ad hoc and checked from the
+    # mounted image (packaging/macos/build_dmg.sh). Its SHA256SUMS line goes to
+    # github-release through the job output, like the build's.
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      sums: ${{ steps.dmg.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.11.21'
+          python-version: '3.12'
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ github.ref_name }}
+          path: ${{ runner.temp }}/dist
+      - name: Build QuoteMem.app from the release files
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          [ -n "$SUMS" ] || { echo "::error::the build job gave no digest of SHA256SUMS"; exit 1; }
+          # build_bundle.py checks SHA256SUMS (and its digest) before it uses a file.
+          uv run --no-project --python 3.12 -- python -I packaging/build_bundle.py build \
+            --platform macos-arm64 --dist "$RUNNER_TEMP/dist" --out "$RUNNER_TEMP/app/QuoteMem.app" \
+            --inputs "$RUNNER_TEMP/inputs" --sums-sha256 "$SUMS" --uv uv
+      - name: Sign it ad hoc, make the disk image and check the mounted copy
+        id: dmg
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          dmg="QuoteMem-${VERSION}-macos-arm64.dmg"
+          sh packaging/macos/build_dmg.sh "$RUNNER_TEMP/app/QuoteMem.app" "$RUNNER_TEMP/out/$dmg"
+          cd "$RUNNER_TEMP/out"
+          shasum -a 256 "$dmg" > SHA256SUMS-macos-arm64
+          echo "sums=$(shasum -a 256 SHA256SUMS-macos-arm64 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          ls -l
+      - name: Test the app from the mounted disk image
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          mount="$RUNNER_TEMP/mnt"
+          mkdir -p "$mount"
+          hdiutil attach "$RUNNER_TEMP/out/QuoteMem-${VERSION}-macos-arm64.dmg" -readonly -nobrowse -noautoopen -mountpoint "$mount"
+          trap 'hdiutil detach "$mount" -quiet || true' EXIT
+          uv run --no-project --python 3.12 -- python -I .github/ci/bundle_smoke.py \
+            --tree "$mount/QuoteMem.app/Contents/Resources" --work "$RUNNER_TEMP/smoke"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-macos-arm64-${{ github.ref_name }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          retention-days: 30
+
   publish-pypi:
     # PyPI Trusted Publishing: PyPI trusts this workflow file (release.yml) in
-    # this repository, running in the `pypi` environment.
-    needs: [build, verify, node-tests, validate-server-json]
+    # this repository, running in the `pypi` environment. The desktop bundle
+    # jobs gate it too: they are the release's first run of the wheel on
+    # Windows and macOS. publish-npm runs after it, so they gate npm as well.
+    needs: [build, verify, node-tests, validate-server-json, bundle-windows, bundle-macos-arm64]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
@@ -395,7 +531,7 @@ jobs:
           npm publish "./${tarball}" --access public
 
   github-release:
-    needs: [build, publish-pypi, publish-npm]
+    needs: [build, publish-pypi, publish-npm, bundle-windows, bundle-macos-arm64]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -405,21 +541,76 @@ jobs:
         with:
           name: release-${{ github.ref_name }}
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle-windows-x64-${{ github.ref_name }}
+          path: bundles
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle-macos-arm64-${{ github.ref_name }}
+          path: bundles
       - name: Create or update the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
           SUMS: ${{ needs.build.outputs.sums }}
+          WINDOWS_SUMS: ${{ needs.bundle-windows.outputs.sums }}
+          MACOS_SUMS: ${{ needs.bundle-macos-arm64.outputs.sums }}
         run: |
           cd dist
           [ -n "$SUMS" ] || { echo "::error::the build job gave no digest of SHA256SUMS"; exit 1; }
           printf '%s  SHA256SUMS\n' "$SUMS" | sha256sum --check --strict
           sha256sum --check SHA256SUMS
+          cd ../bundles
+          [ -n "$WINDOWS_SUMS" ] || { echo "::error::the Windows bundle job gave no digest of its SHA256SUMS"; exit 1; }
+          printf '%s  SHA256SUMS-windows-x64\n' "$WINDOWS_SUMS" | sha256sum --check --strict
+          sha256sum --check SHA256SUMS-windows-x64
+          [ -n "$MACOS_SUMS" ] || { echo "::error::the macOS bundle job gave no digest of its SHA256SUMS"; exit 1; }
+          printf '%s  SHA256SUMS-macos-arm64\n' "$MACOS_SUMS" | sha256sum --check --strict
+          sha256sum --check SHA256SUMS-macos-arm64
           cd ..
-          files=("dist/quotemem-${VERSION}-py3-none-any.whl" "dist/quotemem-${VERSION}.tar.gz" "dist/quotemem-${VERSION}.tgz" dist/SHA256SUMS)
+          files=("dist/quotemem-${VERSION}-py3-none-any.whl" "dist/quotemem-${VERSION}.tar.gz" "dist/quotemem-${VERSION}.tgz")
+          binaries=("QuoteMem-${VERSION}-windows-x64.zip" "QuoteMem-${VERSION}-macos-arm64.dmg")
+          # The attached SHA256SUMS lists the package files (the build's SHA256SUMS, which the
+          # publish jobs checked) and the desktop binaries.
+          mkdir release
+          cp dist/SHA256SUMS release/SHA256SUMS
+          # Rerun rule: a binary is not rebuilt byte for byte, so one the release already has is
+          # kept, with the line the published SHA256SUMS gives it; only a missing one is attached.
+          published=""
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            published="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"
+            if grep -qx SHA256SUMS <<< "$published"; then
+              gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS --output published-SHA256SUMS
+            fi
+          fi
+          for binary in "${binaries[@]}"; do
+            if grep -qxF "$binary" <<< "$published"; then
+              line="$(grep -E "^[0-9a-f]{64}  ${binary}\$" published-SHA256SUMS 2>/dev/null || true)"
+              if [ -z "$line" ]; then
+                # An earlier attempt attached the binary and stopped before SHA256SUMS. A rerun
+                # of the failed job uses the same bundle artifacts, so the attached file is this
+                # run's own: its line is kept. Any other file must be deleted by hand.
+                line="$(grep -hE "^[0-9a-f]{64}  ${binary}\$" bundles/SHA256SUMS-*)"
+                mkdir -p attached
+                gh release download "$GITHUB_REF_NAME" --pattern "$binary" --dir attached --clobber
+                if [ "$(cd attached && sha256sum "$binary")" != "$line" ]; then
+                  echo "::error::${binary} is attached, the published SHA256SUMS has no line for it, and it is not this run's file; delete that asset from the release by hand, then rerun"
+                  exit 1
+                fi
+              fi
+              echo "${binary} is already attached; the published file is kept"
+            else
+              line="$(grep -hE "^[0-9a-f]{64}  ${binary}\$" bundles/SHA256SUMS-*)"
+              files+=("bundles/${binary}")
+            fi
+            printf '%s\n' "$line" >> release/SHA256SUMS
+          done
+          files+=(release/SHA256SUMS)
+          cat release/SHA256SUMS
           ls -l "${files[@]}"
-          notes="QuoteMem ${VERSION}: \`pip install quotemem==${VERSION}\` (PyPI) and \`npm install quotemem@${VERSION}\` (npm). SHA256SUMS lists the checksums of the attached files, which are the files published to PyPI and npm."
+          notes="QuoteMem ${VERSION}: \`pip install quotemem==${VERSION}\` (PyPI) and \`npm install quotemem@${VERSION}\` (npm). Desktop app, no Python or Node needed: QuoteMem-${VERSION}-windows-x64.zip for Windows 10 and 11 (unzip it, then double-click QuoteMem.exe) and QuoteMem-${VERSION}-macos-arm64.dmg for a Mac with Apple silicon. Neither is code-signed: README.txt in each shows how to open it the first time. SHA256SUMS lists the checksums of the attached files; the wheel, the sdist and the .tgz are the files published to PyPI and npm."
           # Only the highest vX.Y.Z tag becomes Latest, so a backport or a rerun of an old tag does not.
           highest="$(gh api --paginate "repos/${GH_REPO}/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
           latest=false

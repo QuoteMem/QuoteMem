@@ -170,14 +170,30 @@ function realTarget(file) {
   return target;
 }
 
+// On Windows a rename over a file fails while another program (an antivirus
+// scan, an app reading its settings) has it open for a moment. Try again for
+// up to two seconds before giving up.
+function renameRetrying(from, to) {
+  for (let waited = 0; ; waited += 100) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || waited >= 2000) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+}
+
 /**
  * Replace a config file safely: through symlinks to the real file, keeping
  * its permission bits (a 0600 file holding other servers' keys stays 0600),
  * and after a copy of the old text to `<file>.quotemem.bak` with the same
- * bits. A new file gets `mode` (default 0644).
+ * bits. A new file gets `mode` (default 0644). With `backupOnce`, an existing
+ * backup is kept: it holds the file as it was before QuoteMem first changed it.
  * @returns {string|null} the backup path, or null when there was no old file.
  */
-export function writeConfigFile(file, text, { mode = null } = {}) {
+export function writeConfigFile(file, text, { mode = null, backupOnce = false } = {}) {
   const target = realTarget(file);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   let old = null;
@@ -192,14 +208,16 @@ export function writeConfigFile(file, text, { mode = null } = {}) {
   let backup = null;
   if (old !== null) {
     backup = `${target}.quotemem.bak`;
-    fs.writeFileSync(backup, old, { mode: bits & 0o666 });
-    fs.chmodSync(backup, bits & 0o666);
+    if (!(backupOnce && fs.existsSync(backup))) {
+      fs.writeFileSync(backup, old, { mode: bits & 0o666 });
+      fs.chmodSync(backup, bits & 0o666);
+    }
   }
   const tmp = `${target}.quotemem-${process.pid}.tmp`;
   try {
     fs.writeFileSync(tmp, text, { mode: bits });
     fs.chmodSync(tmp, bits);
-    fs.renameSync(tmp, target);
+    renameRetrying(tmp, target);
   } catch (error) {
     try { fs.unlinkSync(tmp); } catch { /* none */ }
     throw error;

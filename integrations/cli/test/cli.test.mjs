@@ -635,6 +635,56 @@ test('service commands without uvx: one line saying how to get it', async () => 
   }
 });
 
+test('service commands run with the desktop app\'s Python that runtime.json records for this version; bench, which needs its extra, still goes to uvx', { skip: process.platform === 'win32' ? 'POSIX shell fake' : false }, async () => {
+  const home = freshHome();
+  const cwd = path.join(home, 'project');
+  const python = path.join(home, 'QuoteMem 应用', 'python', 'bin', 'python3');
+  fs.mkdirSync(path.dirname(python), { recursive: true });
+  fs.writeFileSync(python, '#!/bin/sh\nprintf "%s\\n" "$@" > "$QM_FAKE_UVX_ARGS"\nprintf "%s" "$NO_PROXY" > "$QM_FAKE_NO_PROXY"\nexit 4\n', { mode: 0o755 });
+  const record = path.join(home, '.quotemem', 'runtime.json');
+  fs.mkdirSync(path.dirname(record), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(record, JSON.stringify({ release: VERSION, python }), { mode: 0o600 });
+  const argsFile = path.join(home, 'args');
+  const noProxyFile = path.join(home, 'no-proxy');
+  const env = {
+    PATH: `${fakeUvx(home)}${path.delimiter}${process.env.PATH}`, HOME: home, USERPROFILE: home,
+    QM_FAKE_UVX_ARGS: argsFile, QM_FAKE_UVX_STDIN: path.join(home, 'stdin'), QM_FAKE_NO_PROXY: noProxyFile, HTTPS_PROXY: 'http://proxy.example:8080',
+  };
+  const sent = () => fs.readFileSync(argsFile, 'utf8').split('\n').slice(0, -1);
+  const check = await quotemem(['check'], { env, cwd });
+  assert.equal(check.code, 4, 'the exit code is the app Python\'s');
+  assert.deepEqual(sent(), ['-I', '-X', 'utf8', '-m', 'quotemem', 'check']);
+  assert.equal(fs.readFileSync(noProxyFile, 'utf8'), '127.0.0.1,localhost,::1');
+  const served = await quotemem(['serve', '--port', '9000'], { env, cwd });
+  assert.equal(served.code, 4);
+  assert.deepEqual(sent(), ['-I', '-X', 'utf8', '-m', 'quotemem', 'serve', '--port', '9000']);
+  const bench = await quotemem(['bench', '--help'], { env, cwd });
+  assert.equal(bench.code, 0, 'the fake uvx');
+  assert.deepEqual(sent().slice(0, 4), ['--from', `quotemem[bench]==${VERSION}`, 'quotemem', 'bench']);
+  fs.writeFileSync(record, JSON.stringify({ release: '0.0.1', python }), { mode: 0o600 });
+  const other = await quotemem(['check'], { env, cwd });
+  assert.equal(other.code, 0, 'another release\'s app is not used');
+  assert.deepEqual(sent(), ['--from', `quotemem==${VERSION}`, 'quotemem', 'check']);
+});
+
+test('start: listed in the help, has its own, takes no arguments, and asks for setup first', async () => {
+  const home = freshHome();
+  const cwd = path.join(home, 'project');
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home };
+  const help = await quotemem(['--help'], { env, cwd });
+  assert.match(help.out, /\n {2}quotemem start {2,}start the memory service now and wait until\n {20,}it serves \(the desktop app does at sign-in\)\n/);
+  const own = await quotemem(['start', '--help'], { env, cwd });
+  assert.equal(own.code, 0);
+  assert.match(own.out, /^usage: quotemem start\n/);
+  const extra = await quotemem(['start', 'now'], { env, cwd });
+  assert.equal(extra.code, 2);
+  assert.match(extra.err, /^usage: quotemem start\n/);
+  const notSetUp = await quotemem(['start'], { env, cwd });
+  assert.equal(notSetUp.code, 3);
+  assert.equal(notSetUp.err, 'quotemem start: QuoteMem is not set up yet: run `quotemem setup` once\n');
+  assert.ok(!fs.existsSync(path.join(home, '.quotemem', 'runtime.json')), 'a package outside the desktop app records no runtime');
+});
+
 test('help lists the plugin commands and the service commands; doctor reports uvx and the service', { skip: process.platform === 'win32' ? 'POSIX shell fake' : false }, async () => {
   const home = freshHome();
   const cwd = path.join(home, 'project');

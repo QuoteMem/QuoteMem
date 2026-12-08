@@ -99,9 +99,8 @@ a.seg { text-decoration: none; }
 .view-switch .seg { min-width: 0; white-space: nowrap; }
 .view-switch .seg span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .view-switch .seg-short { display: none; }
-/* Tablets and small laptops: the brand's words and the tabs' icons go (up to 1100 px, where the
-   English bar with the look switch needs that room), and the tools keep their own size so only
-   the tabs' labels can give way */
+/* Tablets and small laptops: the brand's words and the tabs' icons go (up to 1100 px), and the tools
+   keep their own size so only the tabs' labels can give way */
 @media (min-width: 761px) and (max-width: 1100px) {
   .topbar { gap: 10px; padding: 0 12px; }
   .brand-text { display: none; }
@@ -113,27 +112,14 @@ a.seg { text-decoration: none; }
 }
 @media (min-width: 761px) and (max-width: 900px) {
   .topbar .entity-pick select { max-width: 128px; }
-  .topbar .skin-switch .seg.small { padding: 4px 7px; }
 }
-/* the short labels up to 1200 px (the widest bar, English with the look switch, needs that room for
-   the long ones), and wherever a long one would still be cut (main.js sets .is-compact) */
-@media (max-width: 1200px) {
-  .view-switch .seg > span:not(.seg-short) { display: none; }
-  .view-switch .seg-short { display: inline; }
-}
+/* the short labels wherever a long one would be cut (main.js sets .is-compact) */
 .topbar.is-compact .view-switch .seg > span:not(.seg-short) { display: none; }
 .topbar.is-compact .view-switch .seg-short { display: inline; }
 /* the brand's words and the language button stay on one line; only the tabs give way */
 .brand-name, .brand-sub, .chip-btn { white-space: nowrap; }
 @media (min-width: 761px) { .brand, .topbar-tools { flex: none; } }
 .topbar-tools { display: flex; align-items: center; gap: 8px; }
-/* The look (skin.js): cosmos or comic */
-.skin-switch {
-  display: inline-flex; padding: 2px; gap: 1px;
-  border: 1px solid var(--panel-line); border-radius: 999px; background: rgba(127, 182, 196, 0.05);
-}
-.skin-switch .seg.small { padding: 4px 9px; white-space: nowrap; }
-@media (max-width: 760px) { .skin-switch .seg.small { padding: 3px 7px; font-size: 11.5px; } }
 .entity-pick {
   display: inline-flex; align-items: center; gap: 6px; color: var(--muted);
   border: 1px solid var(--panel-line); border-radius: 999px; padding: 0 4px 0 10px;
@@ -518,8 +504,6 @@ body.lab { display: block; }
 .label.no-sub .label-sub { display: none; }
 .label.is-dot .label-main, .label.is-dot .label-sub { display: none; }
 .label.is-dot .label-dot { display: block; }
-.label.u-unnamed .label-main, .label.u-unnamed .label-sub { display: none; }
-.label.u-unnamed .label-dot { display: block; }
 
 /* The card: what happens after the scrubbed time is folded away under "Later". */
 .card-later { margin-top: 12px; border-top: 1px dashed var(--panel-line); padding-top: 8px; }
@@ -624,13 +608,13 @@ body.has-legend .u-telemetry, body.has-legend .web-tele { opacity: 0; }
 .u-controls {
   position: absolute; right: 16px; bottom: 16px; z-index: 4; display: flex; align-items: center; gap: 8px;
 }
-.u-mode, .u-best {
+.u-mode, .u-look, .u-best {
   height: 36px; display: inline-flex; align-items: center; border-radius: 999px; cursor: pointer;
   font-family: inherit; font-size: 12.5px; font-weight: 560; line-height: 1; letter-spacing: 0.01em; white-space: nowrap;
   background: rgba(5, 8, 18, 0.62); border: 1px solid rgba(147, 160, 242, 0.32); color: rgba(214, 220, 245, 0.86);
   transition: background 160ms var(--ease), border-color 160ms var(--ease), color 160ms var(--ease);
 }
-.u-mode { padding: 3px; gap: 2px; }
+.u-mode, .u-look { padding: 3px; gap: 2px; }
 .u-mode-opt {
   min-width: 34px; height: 28px; padding: 0 9px; display: inline-flex; align-items: center; justify-content: center;
   border-radius: 999px; color: rgba(214, 220, 245, 0.62); transition: background 220ms var(--ease), color 220ms var(--ease);
@@ -639,16 +623,30 @@ body.has-legend .u-telemetry, body.has-legend .web-tele { opacity: 0; }
 .u-best { gap: 7px; padding: 0 13px 0 10px; }
 .u-best .icon { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .u-best .icon .dot { fill: currentColor; stroke: none; }
-.u-mode:hover, .u-best:hover { background: rgba(30, 36, 70, 0.8); border-color: rgba(147, 160, 242, 0.55); color: #fff; }
+.u-mode:hover, .u-look:hover, .u-best:hover { background: rgba(30, 36, 70, 0.8); border-color: rgba(147, 160, 242, 0.55); color: #fff; }
 .u-mode:focus-visible, .u-best:focus-visible { outline: 2px solid rgba(147, 160, 242, 0.85); outline-offset: 2px; }
+/* 840 px and narrower: the time HUD (bottom left) is wider than the room beside all three pills, so the
+   look takes its own row above 2D / 3D and Best view (wider, even a landscape phone keeps one row) */
+@media (max-width: 840px) {
+  .u-controls { flex-wrap: wrap-reverse; justify-content: flex-end; max-width: 240px; row-gap: 6px; }
+  .u-look { order: 1; }
+}
 @media (max-width: 760px) {
   .u-controls { right: 10px; bottom: 10px; gap: 6px; }
-  .u-mode, .u-best { height: 34px; font-size: 12px; }
+  .u-mode, .u-look, .u-best { height: 34px; font-size: 12px; }
   .u-mode-opt { height: 26px; min-width: 30px; padding: 0 7px; }
 }
 @media (max-width: 520px) { /* phones: the best view's icon alone (its name in the tooltip and aria-label) */
-  /* no room left in the top bar for the look switch: the look is picked with #skin= there */
-  .skin-switch { display: none; }
   .u-best { width: 34px; padding: 0; justify-content: center; }
   .u-best-text { display: none; }
+  .u-controls { max-width: 170px; }
+  .u-look .u-mode-opt { padding: 0 5px; } /* the English pill then stays clear of the time HUD at 390 px */
 }
+/* The look (skin.js): Cosmos or Comic, a pill like 2D / 3D at the head of the shown view's controls
+   (main.js moves it there); out of sight before a view takes it, and never on the transit map */
+.u-look { cursor: default; }
+.stage > .u-look { display: none; }
+.u-look .u-mode-opt { border: 0; font: inherit; cursor: pointer; }
+.u-look .u-mode-opt:not(.is-on) { background: transparent; }
+.u-look .u-mode-opt:hover { color: #fff; }
+.u-look .u-mode-opt:focus-visible { outline: 2px solid rgba(147, 160, 242, 0.85); outline-offset: 1px; }

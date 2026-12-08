@@ -21,7 +21,8 @@
 
    Layout: a 3D force layout (flattened into the disc) solved at keyframes every two weeks,
    each warm-started from the one before and held to a global layout by a weak spring, so the
-   web grows without jumping; the shown moment glides to the chosen one.
+   web grows without jumping; the shown moment glides to the chosen one. 2D has its own
+   arrangement in the plane (solveFlat), started from that layout seen from above and kept near it.
 
    Interface: create(container, state) → {show(), hide(), resize(), dispose()}.
    Keys while the view has focus: ↑/↓ move the focus between planets (largest first), Enter
@@ -29,7 +30,7 @@
 
 import {
   THREE, PALETTE, DAY, NOISE_GLSL, createStage, createPlanet, createArcField,
-  createFilamentField, createSpriteField, createLabelLayer, createHud,
+  createFilamentField, createSpriteField, createBodyMask, underBodies, createLabelLayer, createHud,
   LIGHT_LAYER, onLightLayer, stageHaze, typeColor, arcLook, arcOrbit, filamentLook, planetRadius,
   nebulaMix, nebulaTexture, pickPlanet, strength, hash01,
 } from "./web-kit.js";
@@ -78,11 +79,16 @@ const PAST = TOWARD.clone().multiplyScalar(-0.72).addScaledVector(SCREEN_RIGHT, 
 /* Two modes, as in the Universe (2D, 3D and a best view):
    3D, the default, is the angled view with the free orbit; 2D is the web seen straight from above as a
    flat graph through a long lens (near-orthographic: pan and zoom only), its screen-up the far side
-   of the angled view, so the switch only tilts the camera up over the web while the lens narrows. */
-const MODE_MS = 1500;         // the live switch (camera, lens and wakes together, eased), as in the Universe
+   of the angled view, so the switch tilts the camera up over the web while the lens narrows. Seen from
+   above, the 3D layout tangles (ring systems that miss each other in depth overlap, lines run through
+   planets), so 2D lays the planets out again in the plane near where 3D has them (solveFlat), and
+   during the switch each planet slides the short way between its two places, as the Universe's
+   lanes swing between the plane and their arms. */
+const MODE_MS = 1500;         // the live switch (camera, lens, planets and wakes together, eased), as in the Universe
 const FOV_FLAT = 14;          // 2D: the long lens; the disc's slight depth barely scales anything
 const WAKE_MONTHS_FLAT = 4;   // 2D: each wake a short tail in the plane
 const TOP_UP = TOWARD.clone().negate(); // 2D: the screen's up (the far side of the angled view)
+const FLAT_RIGHT = new THREE.Vector3().crossVectors(TOP_UP, UP).normalize(); // 2D: the screen's right
 const tanHalf = (fov) => Math.tan(THREE.MathUtils.degToRad(fov) / 2);
 // The sky: a soft violet nebula, the reference gain through the reference lens
 // (FOV3, 46°: the 2D view's 14° sees one magnified patch), its gas streaks thin (never round). Over the
@@ -309,9 +315,94 @@ function solveLayout(data, E, M, userK, camDir, cap = E.length) {
       relaxOne(f, k, 30);
       clearSightLine(f.P, f, k);
       from = f.P;
+      if (f.P2) { flatOne(f, k); } // the 2D layout is already made: a place in it too
     }
     finalGraph.mass[k] = frames[frames.length - 1].mass[k];
     finalGraph.present[k] = frames[frames.length - 1].present[k];
+  }
+  // The 2D layout (solveFlat), made once, when 2D is first needed, in slices of work (flatStep). Its
+  // input: every entity laid out so far (the candidates and any added since) and the memories drawn
+  // now, grouped by their anchors as the filaments group them; unit: world units per px at the 2D
+  // best view of this viewport (the size of the names).
+  let flatStats = null;
+  let flatJob = null;
+  function flatStart(unit) {
+    const count = E.length;
+    const groups = new Map();
+    for (const mm of M) {
+      if (mm.m.created_at_ms > data.now) { break; }
+      if (mm.off || mm.anchors.length < 2) { continue; }
+      const st = strength(mm.m, data.now);
+      if (!st || st.value <= 0) { continue; }
+      const members = mm.anchors.filter((k) => k !== userK).sort((a, b) => a - b);
+      const hub = members.length < mm.anchors.length;
+      const key = (hub ? "h" : "w") + members.join(".");
+      if (!groups.has(key)) { groups.set(key, { members, hub, w: 0 }); }
+      groups.get(key).w += st.value;
+    }
+    const names = E.map((ent) => String(data.displayName(ent.id)));
+    flatJob = { count, ms: 0, steps: flatSteps({ frames, count, userK, extent, unit, names, bundles: [...groups.values()] }) };
+  }
+  // Works on the 2D layout for about `ms` (Infinity: to the end; the result does not depend on how it
+  // is sliced) and says whether it is made. Then every keyframe has its P2, and an entity added while
+  // it was being made gets its place in it as addNode gives one (flatOne).
+  const flatClock = typeof performance === "object" ? () => performance.now() : () => Date.now();
+  function flatStep(ms, unit) {
+    if (flatStats) { return true; }
+    if (!flatJob) { flatStart(unit); flatJob.startedAt = flatClock(); }
+    const t0 = flatClock();
+    let r = flatJob.steps.next();
+    while (!r.done && flatClock() - t0 < ms) { r = flatJob.steps.next(); }
+    const spent = flatClock() - t0;
+    flatJob.ms += spent;
+    flatJob.slices = (flatJob.slices || 0) + 1;
+    flatJob.longest = Math.max(flatJob.longest || 0, spent);
+    if (!r.done) { return false; }
+    frames.forEach((f, i) => { f.P2 = r.value.P2[i]; });
+    for (let k = flatJob.count; k < E.length; k++) {
+      for (const f of frames) { if (f.present[k]) { flatOne(f, k); } }
+    }
+    const round = (v) => Math.round(v * 1000) / 1000;
+    // ms: the work in all; slices, longest: how it was spread (the longest slice in ms); startedAt,
+    // madeAt: the page clock when it began and ended
+    flatStats = {
+      ...r.value.stats, ms: round(flatJob.ms), slices: flatJob.slices, longest: round(flatJob.longest),
+      startedAt: round(flatJob.startedAt), madeAt: round(flatClock()),
+    };
+    flatStats.planets = frames[frames.length - 1].present.reduce((a, b) => a + b, 0);
+    flatJob = null;
+    return true;
+  }
+  // An entity added after the 2D layout: at each keyframe its place seen from above, then a short
+  // push off the others in the plane (they do not move), held near that place.
+  function flatOne(f, k) {
+    const x0 = f.P[k * 3] * FLAT_RIGHT.x + f.P[k * 3 + 2] * FLAT_RIGHT.z;
+    const y0 = f.P[k * 3] * TOP_UP.x + f.P[k * 3 + 2] * TOP_UP.z;
+    let x = x0;
+    let y = y0;
+    const reachK = ringReach(f.mass[k]);
+    const clearR = f.present[userK] ? 2.6 * planetRadius(f.mass[userK]) + 2.2 : 4;
+    const P2 = f.P2;
+    for (let it = 0; it < 12; it++) {
+      let fx = 0.08 * (x0 - x);
+      let fy = 0.08 * (y0 - y);
+      for (let j = 0; j < E.length; j++) {
+        if (j === k || !f.present[j]) { continue; }
+        const dx = x - (P2[j * 3] * FLAT_RIGHT.x + P2[j * 3 + 2] * FLAT_RIGHT.z);
+        const dy = y - (P2[j * 3] * TOP_UP.x + P2[j * 3 + 2] * TOP_UP.z);
+        const gap = (reachK + ringReach(f.mass[j])) * 0.8 + 0.3;
+        if (Math.abs(dx) >= gap || Math.abs(dy) >= gap) { continue; }
+        const d = Math.sqrt(dx * dx + dy * dy) || 1e-3;
+        if (d < gap) { fx += (dx / d) * (gap - d) * 0.5; fy += (dy / d) * (gap - d) * 0.5; }
+      }
+      x += fx; y += fy;
+      const rr = Math.hypot(x, y);
+      const want = clearR + 0.6 * reachK;
+      if (rr < want) { const q = want / Math.max(rr, 1e-3); x *= q; y *= q; }
+    }
+    P2[k * 3] = x * FLAT_RIGHT.x + y * TOP_UP.x;
+    P2[k * 3 + 1] = f.P[k * 3 + 1];
+    P2[k * 3 + 2] = x * FLAT_RIGHT.z + y * TOP_UP.z;
   }
   function relaxOne(f, k, iters) {
     const P = f.P;
@@ -346,12 +437,455 @@ function solveLayout(data, E, M, userK, camDir, cap = E.length) {
       if (rr < want) { const q = want / Math.max(rr, 1e-3); P[k * 3] *= q; P[k * 3 + 2] *= q; }
     }
   }
-  return { frames, extent, slab, mass: finalGraph.mass, addNode };
+  // flatStep(ms, unit): works on the 2D layout (frames[i].P2), true once it is made; flatStats(): its
+  // counts, or null before it is made
+  return { frames, extent, slab, mass: finalGraph.mass, addNode, flatStep, flatStats: () => flatStats };
+}
+
+/* The 2D layout --------------------------------------------------------------------------------
+   The 3D layout seen from straight above tangles: ring systems that miss each other in depth
+   overlap, lines run through planets and names, and nothing in it looks at crossings. 2D lays the
+   planets out again in the plane, starting from the 3D web seen from above (as of now) and staying
+   near it, so the switch moves each planet only a short way, and every planet keeps its side of the
+   star and its neighbours:
+   1. a short collision relax in the plane, held to the projection by a spring;
+   2. a local search, planet by planet (the worst placed first, then the heaviest, then by index),
+      over a few spots round each, that lowers crossings (between the web's lines 1, a line from the
+      star against one 0.35), ring systems and names on each other or on a body, lines through a body
+      or a name, plus the squared distance from the projection; at most 3 passes, bounded by a count
+      of operations (not a clock), so the same store always gives the same picture. A large store
+      counts crossings among its strongest lines only (FLAT_SEGMENTS), and there a move costs more
+      (by the square root of all its lines over those counted), as the lines it does not count cross
+      what they cross wherever the planet goes;
+   3. back in time, keyframe by keyframe: each starts from its projection plus the correction of the
+      keyframe after it (a planet's 2D place minus its projection), then a short relax off ring
+      systems, bodies and names, the correction changing by at most FLAT_STEP per keyframe, so the 2D
+      web changes over time as calmly as the 3D one and an earlier moment gets no overlaps the
+      correction would bring.
+   Lines are modelled straight (the filaments bow a little), a name as a box under its body at the
+   size it has in this viewport's 2D best view (unit), a little apart from the other names; the
+   label layer still places the names.
+   In: frames ({P, present, mass} per keyframe, the last one now), count (the entities laid out),
+   userK, extent (the web's radius), unit (world units per px at the 2D best view; by default the
+   desktop's), names (by index), bundles ({members (sorted, not the user),
+   hub (the user is an anchor too), w (summed strength)}: the memories drawn now, grouped as the
+   filaments group them). Out: {P2 (per keyframe: x, z in the plane, y kept from 3D), stats}. */
+const FLAT_SEGMENTS = 220;   // lines in the crossing count (the star's own lines first, then the strongest)
+const FLAT_BUDGET = 6e6;     // operations of the local search (pair tests), whatever the store's size
+const FLAT_REACH = 2.2;      // the farthest a planet moves from its projection, in ring reaches
+const FLAT_STEP = 0.5;       // the most a planet's correction changes from one keyframe to the one before
+const FLAT_NAME_GAP = 4;     // px between two names
+const FLAT_WEIGHTS = Object.freeze({
+  cross: 1, crossStar: 0.35, ring: 2, name: 1.5, thruBody: 0.5, thruName: 0.3, thruNameStar: 0.15, move: 0.12,
+});
+export function solveFlat(opts) {
+  const clock = typeof performance === "object" ? () => performance.now() : () => Date.now();
+  const tStart = clock();
+  const steps = flatSteps(opts);
+  let r = steps.next();
+  while (!r.done) { r = steps.next(); }
+  r.value.stats.ms = Math.round((clock() - tStart) * 1000) / 1000;
+  return r.value;
+}
+// solveFlat's work as a generator: it yields after each step (a ring of spots or a planet in the
+// search, a keyframe), so the page can spread it over idle moments (flatStep)
+function* flatSteps({ frames, count: n, userK, extent, unit, names, bundles: groups }) {
+  const W = FLAT_WEIGHTS;
+  const last = frames[frames.length - 1];
+  const cap = last.present.length;
+  const mass = last.mass;
+  const pres = last.present;
+  const RX = FLAT_RIGHT;
+  const TU = TOP_UP;
+  const sx = (P, k) => P[k * 3] * RX.x + P[k * 3 + 2] * RX.z;
+  const sy = (P, k) => P[k * 3] * TU.x + P[k * 3 + 2] * TU.z;
+
+  // footprints: the ring system as the best view frames it, the body, the name's box below it
+  const u = unit > 0 ? unit : extent / 370; // world units per px at the 2D best view (the desktop's: about extent / 370)
+  const nameGap = (FLAT_NAME_GAP * u) / 2; // each name's half of the room kept between two names
+  const reach = new Float64Array(n);
+  const body = new Float64Array(n);
+  const nameW = new Float64Array(n);
+  const nameOff = new Float64Array(n);
+  const nameH = 17 * u;
+  for (let k = 0; k < n; k++) {
+    reach[k] = ringReach(mass[k]) * 0.8;
+    body[k] = planetRadius(mass[k]);
+    let px = 10;
+    for (const ch of names[k] || "") { px += ch.codePointAt(0) > 0x2e80 ? 13 : 7.4; }
+    nameW[k] = Math.min(px, 300) * u;
+    nameOff[k] = body[k] * 1.12 + 0.25;
+  }
+  const clearR = pres[userK] ? 2.6 * planetRadius(mass[userK]) + 2.2 : 4;
+  const clearOf = (k) => clearR + 0.6 * ringReach(mass[k]);
+  const shown = [];
+  for (let k = 0; k < n; k++) { if (pres[k]) { shown.push(k); } }
+
+  // the lines: a memory with the user and one other is a line from the star; two others, a line
+  // between them; more, or the user and two or more, branches to a junction (id cap + bundle), the
+  // user's with a spoke from the star
+  const radial = groups.filter((g) => g.hub && g.members.length === 1);
+  const rest = groups.filter((g) => g.members.length >= 2)
+    .sort((a, b) => b.w - a.w || (a.members.join(".") < b.members.join(".") ? -1 : 1));
+  const bundles = [];
+  let segN = radial.length;
+  let segAll = radial.length;
+  for (const g of rest) {
+    const add = !g.hub && g.members.length === 2 ? 1 : g.members.length + (g.hub ? 1 : 0);
+    segAll += add;
+    if (segN + add > FLAT_SEGMENTS) { continue; }
+    bundles.push(g);
+    segN += add;
+  }
+  // a store with more lines than the search sees: moving a planet far costs more, as the lines it
+  // does not see cross what they cross wherever it goes
+  const moveW = W.move * Math.sqrt(segAll / Math.max(1, segN));
+  const sA = []; const sB = []; const sK = [];
+  bundles.forEach((g, bi) => {
+    if (!g.hub && g.members.length === 2) { sA.push(g.members[0]); sB.push(g.members[1]); sK.push(0); return; }
+    for (const k of g.members) { sA.push(k); sB.push(cap + bi); sK.push(0); }
+    if (g.hub) { sA.push(userK); sB.push(cap + bi); sK.push(1); }
+  });
+  for (const g of radial) { sA.push(userK); sB.push(g.members[0]); sK.push(1); }
+  const S = sA.length;
+  // the lines that move with each planet: its own and those of every junction it branches to
+  const segOf = Array.from({ length: n }, () => []);
+  const junctionsOf = Array.from({ length: n }, () => []);
+  bundles.forEach((g, bi) => { if (g.members.length > 2 || g.hub) { for (const k of g.members) { junctionsOf[k].push(bi); } } });
+  for (let s = 0; s < S; s++) {
+    const seen = new Set();
+    for (const e of [sA[s], sB[s]]) {
+      for (const k of e < cap ? [e] : bundles[e - cap].members) { if (!seen.has(k)) { seen.add(k); segOf[k].push(s); } }
+    }
+  }
+
+  const X = new Float64Array(n); const Y = new Float64Array(n);
+  const pX = new Float64Array(n); const pY = new Float64Array(n);
+  for (let k = 0; k < n; k++) { X[k] = pX[k] = sx(last.P, k); Y[k] = pY[k] = sy(last.P, k); }
+  const JX = new Float64Array(bundles.length); const JY = new Float64Array(bundles.length);
+  function placeJ(bi) {
+    const ms = bundles[bi].members;
+    let x = 0; let y = 0;
+    for (const k of ms) { x += X[k]; y += Y[k]; }
+    x /= ms.length; y /= ms.length;
+    if (bundles[bi].hub) { x *= 0.84; y *= 0.84; } // as placeBonds: a hub junction leans 0.16 toward the star
+    JX[bi] = x; JY[bi] = y;
+  }
+  const ex = (e) => (e < cap ? X[e] : JX[e - cap]);
+  const ey = (e) => (e < cap ? Y[e] : JY[e - cap]);
+  // each line's box, kept up to date as its ends move
+  const bx0 = new Float64Array(S); const bx1 = new Float64Array(S); const by0 = new Float64Array(S); const by1 = new Float64Array(S);
+  function boxSeg(s) {
+    const ax = ex(sA[s]); const ay = ey(sA[s]); const bx = ex(sB[s]); const by = ey(sB[s]);
+    bx0[s] = Math.min(ax, bx); bx1[s] = Math.max(ax, bx); by0[s] = Math.min(ay, by); by1[s] = Math.max(ay, by);
+  }
+  function moved(i) {
+    for (const bi of junctionsOf[i]) { placeJ(bi); }
+    for (const s of segOf[i]) { boxSeg(s); }
+  }
+
+  let ops = 0;
+  const orient = (ax, ay, bx, by, cx, cy) => (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  function crossW(s, t) { // two lines that cross (not at a shared end; two lines from the star never count)
+    const a1 = sA[s]; const b1 = sB[s]; const a2 = sA[t]; const b2 = sB[t];
+    if (a1 === a2 || a1 === b2 || b1 === a2 || b1 === b2 || (sK[s] && sK[t])) { return 0; }
+    if (bx1[s] < bx0[t] || bx1[t] < bx0[s] || by1[s] < by0[t] || by1[t] < by0[s]) { return 0; }
+    const ax = ex(a1); const ay = ey(a1); const bx = ex(b1); const by = ey(b1);
+    const cx = ex(a2); const cy = ey(a2); const dx = ex(b2); const dy = ey(b2);
+    if (orient(ax, ay, bx, by, cx, cy) * orient(ax, ay, bx, by, dx, dy) >= 0) { return 0; }
+    if (orient(cx, cy, dx, dy, ax, ay) * orient(cx, cy, dx, dy, bx, by) >= 0) { return 0; }
+    return sK[s] || sK[t] ? W.crossStar : W.cross;
+  }
+  function through(s, j) { // the line passes through body j (not one of its ends) or the name under it
+    if (sA[s] === j || sB[s] === j) { return 0; }
+    let c = 0;
+    const r = body[j] * 1.3 + 0.2;
+    const x = X[j]; const y = Y[j];
+    if (bx0[s] < x + r && bx1[s] > x - r && by0[s] < y + r && by1[s] > y - r) {
+      const ax = ex(sA[s]); const ay = ey(sA[s]); const vx = ex(sB[s]) - ax; const vy = ey(sB[s]) - ay;
+      const l2 = vx * vx + vy * vy || 1e-9;
+      const q = Math.max(0, Math.min(1, ((x - ax) * vx + (y - ay) * vy) / l2));
+      const dx = ax + q * vx - x; const dy = ay + q * vy - y;
+      if (dx * dx + dy * dy < r * r) { c += W.thruBody; }
+    }
+    // the name's box (Liang-Barsky clip of the line against it)
+    const nx0 = x - nameW[j] / 2; const nx1 = x + nameW[j] / 2; const ny1 = y - nameOff[j]; const ny0 = ny1 - nameH;
+    if (bx1[s] < nx0 || bx0[s] > nx1 || by1[s] < ny0 || by0[s] > ny1) { return c; }
+    const ax = ex(sA[s]); const ay = ey(sA[s]); const dx = ex(sB[s]) - ax; const dy = ey(sB[s]) - ay;
+    let t0 = 0; let t1 = 1;
+    const clip = (p, q) => {
+      if (p === 0) { return q >= 0; }
+      const r2 = q / p;
+      if (p < 0) { if (r2 > t1) { return false; } if (r2 > t0) { t0 = r2; } } else { if (r2 < t0) { return false; } if (r2 < t1) { t1 = r2; } }
+      return true;
+    };
+    if (clip(-dx, ax - nx0) && clip(dx, nx1 - ax) && clip(-dy, ay - ny0) && clip(dy, ny1 - ay)) { c += sK[s] ? W.thruNameStar : W.thruName; }
+    return c;
+  }
+  const ovl = (ax0, ax1, ay0, ay1, bx0_, bx1_, by0_, by1_) => {
+    const w = Math.min(ax1, bx1_) - Math.max(ax0, bx0_); const h = Math.min(ay1, by1_) - Math.max(ay0, by0_);
+    if (w <= 0 || h <= 0) { return 0; }
+    return (w * h) / Math.min((ax1 - ax0) * (ay1 - ay0), (bx1_ - bx0_) * (by1_ - by0_));
+  };
+  function overlap(i, j) { // ring systems on each other, a name on the other's body, names on each other
+    const ri = reach[i]; const rj = reach[j];
+    const hi = Math.max(ri, nameW[i] / 2 + nameGap); const hj = Math.max(rj, nameW[j] / 2 + nameGap);
+    if (Math.abs(X[i] - X[j]) >= hi + hj) { return 0; }
+    const lowI = Math.max(ri, nameOff[i] + nameH + nameGap); const lowJ = Math.max(rj, nameOff[j] + nameH + nameGap);
+    if (Y[i] - lowI >= Y[j] + rj || Y[j] - lowJ >= Y[i] + ri) { return 0; }
+    let c = W.ring * ovl(X[i] - ri, X[i] + ri, Y[i] - ri, Y[i] + ri, X[j] - rj, X[j] + rj, Y[j] - rj, Y[j] + rj);
+    const ix0 = X[i] - nameW[i] / 2; const ix1 = X[i] + nameW[i] / 2; const iy1 = Y[i] - nameOff[i]; const iy0 = iy1 - nameH;
+    const jx0 = X[j] - nameW[j] / 2; const jx1 = X[j] + nameW[j] / 2; const jy1 = Y[j] - nameOff[j]; const jy0 = jy1 - nameH;
+    c += W.name * ovl(ix0, ix1, iy0, iy1, X[j] - body[j], X[j] + body[j], Y[j] - body[j], Y[j] + body[j]);
+    c += W.name * ovl(jx0, jx1, jy0, jy1, X[i] - body[i], X[i] + body[i], Y[i] - body[i], Y[i] + body[i]);
+    c += W.name * ovl(ix0 - nameGap, ix1 + nameGap, iy0 - nameGap, iy1 + nameGap, jx0 - nameGap, jx1 + nameGap, jy0 - nameGap, jy1 + nameGap);
+    return c;
+  }
+  const meanReach = reach.reduce((a, b) => a + b, 0) / Math.max(1, n);
+  const sc2 = meanReach * meanReach || 1;
+  const mark = new Int32Array(S);
+  let stamp = 0;
+  function nodeCost(i, withMove) { // everything planet i takes part in
+    stamp += 1;
+    const mine = segOf[i];
+    for (const s of mine) { mark[s] = stamp; }
+    let c = 0;
+    for (const s of mine) {
+      for (let t = 0; t < S; t++) { if (mark[t] !== stamp || t > s) { c += crossW(s, t); } }
+      for (const j of shown) { c += through(s, j); }
+      ops += S + shown.length;
+    }
+    for (let t = 0; t < S; t++) { if (mark[t] !== stamp) { c += through(t, i); } }
+    for (const j of shown) { if (j !== i) { c += overlap(i, j); } }
+    ops += S + shown.length;
+    if (withMove) { c += (moveW * ((X[i] - pX[i]) ** 2 + (Y[i] - pY[i]) ** 2)) / sc2; }
+    return c;
+  }
+  function totals() { // the counts, for the debug readout and the tests
+    let crossWeb = 0; let crossStar = 0; let rings = 0; let thru = 0; let thruName = 0;
+    for (let s = 0; s < S; s++) { for (let t = s + 1; t < S; t++) { const w = crossW(s, t); if (w === W.cross) { crossWeb += 1; } else if (w) { crossStar += 1; } } }
+    for (let a = 0; a < shown.length; a++) {
+      for (let b = a + 1; b < shown.length; b++) {
+        const i = shown[a]; const j = shown[b];
+        const ri = reach[i]; const rj = reach[j];
+        if (ovl(X[i] - ri, X[i] + ri, Y[i] - ri, Y[i] + ri, X[j] - rj, X[j] + rj, Y[j] - rj, Y[j] + rj) > 0) { rings += 1; }
+      }
+    }
+    for (let s = 0; s < S; s++) {
+      for (const j of shown) {
+        const c = through(s, j);
+        if (c >= W.thruBody) { thru += 1; }
+        if (c > 0 && Math.abs(c - W.thruBody) > 1e-9) { thruName += 1; }
+      }
+    }
+    return { crossWeb, crossStar, rings, thru, thruName };
+  }
+
+  // 1. a collision relax in the plane (footprints that missed each other only in depth), held near
+  // the projection
+  function collide(Xa, Ya, ax, ay, iters, present, ms) {
+    const rch = new Float64Array(n);
+    for (let k = 0; k < n; k++) { rch[k] = ringReach(ms[k]); }
+    const cr = present[userK] ? 2.6 * planetRadius(ms[userK]) + 2.2 : 4;
+    for (let it = 0; it < iters; it++) {
+      for (let i = 0; i < n; i++) {
+        if (!present[i] || i === userK) { continue; }
+        let fx = 0.08 * (ax[i] - Xa[i]); let fy = 0.08 * (ay[i] - Ya[i]);
+        for (let j = 0; j < n; j++) {
+          if (j === i || !present[j]) { continue; }
+          const dx = Xa[i] - Xa[j]; const dy = Ya[i] - Ya[j];
+          const gap = (rch[i] + rch[j]) * 0.8 + 0.3;
+          if (dx >= gap || dx <= -gap || dy >= gap || dy <= -gap) { continue; }
+          const d = Math.sqrt(dx * dx + dy * dy) || 1e-3;
+          if (d < gap) { fx += (dx / d) * (gap - d) * 0.5; fy += (dy / d) * (gap - d) * 0.5; }
+        }
+        Xa[i] += fx; Ya[i] += fy;
+        const rr = Math.hypot(Xa[i], Ya[i]); const want = cr + 0.6 * rch[i];
+        if (rr < want) { const q = want / Math.max(rr, 1e-3); Xa[i] *= q; Ya[i] *= q; }
+      }
+    }
+  }
+  // a keyframe's relax (step 3): ring systems off each other, each name off the other bodies and
+  // names (pushed the shorter way out), the star's clear disc kept, held to (ax, ay). Only overlaps
+  // that the 3D web seen from above (qx, qy) does not have are undone (two ring systems that overlap
+  // there need only be as far apart as they are there): the correction must not add any, and a
+  // crowded store is not pushed about at every keyframe.
+  function settle(Xa, Ya, ax, ay, qx, qy, present, ms) {
+    const rch = new Float64Array(n); const bod = new Float64Array(n); const low = new Float64Array(n);
+    const hw = new Float64Array(n); const up = new Float64Array(n); const dn = new Float64Array(n); // each footprint's box
+    for (let k = 0; k < n; k++) {
+      rch[k] = ringReach(ms[k]) * 0.8;
+      bod[k] = planetRadius(ms[k]);
+      low[k] = bod[k] * 1.12 + 0.25;
+      hw[k] = Math.max(rch[k] + 0.15, nameW[k] / 2 + nameGap, bod[k] * 1.1);
+      up[k] = Math.max(rch[k] + 0.15, bod[k] * 1.1);
+      dn[k] = Math.max(rch[k] + 0.15, low[k] + nameH + nameGap);
+    }
+    const cr = present[userK] ? 2.6 * planetRadius(ms[userK]) + 2.2 : 4;
+    const acc = new Float64Array(2); // the push on the planet being moved (x, y)
+    // box a (x a0..a1, y b0..b1) out of box c (c0..c1, d0..d1), unless a moved by (rx, ry), as it
+    // sits against c seen from above, overlaps c too
+    const push = (a0, a1, b0, b1, c0, c1, d0, d1, rx, ry) => {
+      const w = Math.min(a1, c1) - Math.max(a0, c0); const h = Math.min(b1, d1) - Math.max(b0, d0);
+      if (w <= 0 || h <= 0) { return; }
+      if (Math.min(a1 + rx, c1) - Math.max(a0 + rx, c0) > 0 && Math.min(b1 + ry, d1) - Math.max(b0 + ry, d0) > 0) { return; }
+      if (w < h) { acc[0] += 0.5 * w * (a0 + a1 >= c0 + c1 ? 1 : -1); } else { acc[1] += 0.5 * h * (b0 + b1 >= d0 + d1 ? 1 : -1); }
+    };
+    // the first pass looks at every planet, each later one only at those still pushed off another
+    const live = [];
+    for (let k = 0; k < n; k++) { if (present[k]) { live.push(k); } }
+    let active = live.filter((k) => k !== userK);
+    for (let it = 0; it < 6 && active.length; it++) {
+      const next = [];
+      for (const i of active) {
+        acc[0] = 0; acc[1] = 0;
+        const xi = Xa[i]; const yi = Ya[i];
+        const ix0 = xi - nameW[i] / 2 - nameGap; const ix1 = xi + nameW[i] / 2 + nameGap;
+        const iy1 = yi - low[i] + nameGap; const iy0 = yi - low[i] - nameH - nameGap;
+        for (const j of live) {
+          if (j === i) { continue; }
+          const xj = Xa[j]; const yj = Ya[j];
+          const dx = xi - xj; const dy = yi - yj; const lim = hw[i] + hw[j];
+          if (dx >= lim || dx <= -lim || dy >= dn[i] + up[j] || -dy >= dn[j] + up[i]) { continue; }
+          const rx = qx[i] - xi - (qx[j] - xj); const ry = qy[i] - yi - (qy[j] - yj);
+          const full = rch[i] + rch[j] + 0.3; const d2 = dx * dx + dy * dy;
+          if (d2 < full * full) {
+            const qdx = qx[i] - qx[j]; const qdy = qy[i] - qy[j];
+            const gap = Math.min(full, Math.sqrt(qdx * qdx + qdy * qdy));
+            const d = Math.sqrt(d2) || 1e-3;
+            if (d < gap) { acc[0] += (dx / d) * (gap - d) * 0.5; acc[1] += (dy / d) * (gap - d) * 0.5; }
+          }
+          const bj = bod[j] * 1.1; const bi = bod[i] * 1.1;
+          const jx0 = xj - nameW[j] / 2 - nameGap; const jx1 = xj + nameW[j] / 2 + nameGap;
+          const jy1 = yj - low[j] + nameGap; const jy0 = yj - low[j] - nameH - nameGap;
+          push(ix0, ix1, iy0, iy1, xj - bj, xj + bj, yj - bj, yj + bj, rx, ry); // i's name off j's body
+          push(xi - bi, xi + bi, yi - bi, yi + bi, jx0, jx1, jy0, jy1, rx, ry); // i's body off j's name
+          push(ix0, ix1, iy0, iy1, jx0, jx1, jy0, jy1, rx, ry); // the two names apart
+        }
+        let still = Math.abs(acc[0]) < 1e-4 && Math.abs(acc[1]) < 1e-4;
+        Xa[i] += acc[0] + 0.05 * (ax[i] - xi); Ya[i] += acc[1] + 0.05 * (ay[i] - yi);
+        const rr = Math.hypot(Xa[i], Ya[i]); const want = cr + 0.75 * rch[i];
+        if (rr < want) { const q = want / Math.max(rr, 1e-3); Xa[i] *= q; Ya[i] *= q; still = false; }
+        if (!still) { next.push(i); }
+      }
+      active = next;
+    }
+  }
+  bundles.forEach((g, bi) => placeJ(bi));
+  for (let s = 0; s < S; s++) { boxSeg(s); }
+  const before = totals();
+  collide(X, Y, pX, pY, 40, pres, mass);
+  for (const k of shown) { // never farther than FLAT_REACH from the projection
+    const far = FLAT_REACH * ringReach(mass[k]);
+    const d = Math.hypot(X[k] - pX[k], Y[k] - pY[k]);
+    if (d > far) { X[k] = pX[k] + ((X[k] - pX[k]) * far) / d; Y[k] = pY[k] + ((Y[k] - pY[k]) * far) / d; }
+  }
+  bundles.forEach((g, bi) => placeJ(bi));
+  for (let s = 0; s < S; s++) { boxSeg(s); }
+
+  yield;
+
+  // 2. the local search: each planet tries its projection and spots round where it is (8
+  // directions; 4 radii in the first pass, the 2 nearest after), within reach of its projection
+  const RADII = [0.3, 0.6, 1.0, 1.6];
+  let passes = 0;
+  for (let pass = 0; pass < 3 && ops < FLAT_BUDGET; pass++) {
+    passes += 1;
+    const order = [];
+    for (const i of shown) { if (i !== userK) { order.push([nodeCost(i, false), mass[i], i]); } }
+    order.sort((a, b) => b[0] - a[0] || b[1] - a[1] || a[2] - b[2]);
+    const radii = pass === 0 ? RADII : RADII.slice(0, 2);
+    let improved = 0;
+    for (const [bad, , i] of order) {
+      if (bad <= 1e-9 || ops >= FLAT_BUDGET) { continue; }
+      const x0 = X[i]; const y0 = Y[i];
+      let best = nodeCost(i, true); let bx = x0; let by = y0;
+      const far = FLAT_REACH * ringReach(mass[i]);
+      const step = reach[i] * 2;
+      const tryAt = (cx, cy) => {
+        if (Math.hypot(cx, cy) < clearOf(i) || Math.hypot(cx - pX[i], cy - pY[i]) > far) { return; }
+        X[i] = cx; Y[i] = cy;
+        moved(i);
+        const c = nodeCost(i, true);
+        if (c < best - 1e-6) { best = c; bx = cx; by = cy; }
+      };
+      if (x0 !== pX[i] || y0 !== pY[i]) { tryAt(pX[i], pY[i]); }
+      for (const r of radii) {
+        for (let a = 0; a < 8; a++) { tryAt(x0 + Math.cos((a * Math.PI) / 4) * r * step, y0 + Math.sin((a * Math.PI) / 4) * r * step); }
+        yield; // (a pause between rings of spots: nothing outside reads X, Y meanwhile)
+      }
+      X[i] = bx; Y[i] = by;
+      moved(i);
+      if (bx !== x0 || by !== y0) { improved += 1; }
+      yield;
+    }
+    if (!improved) { break; }
+  }
+  const after = totals();
+  let moveSum = 0; let moveMax = 0; let moveN = 0;
+  for (const k of shown) {
+    if (k === userK) { continue; }
+    const d = Math.hypot(X[k] - pX[k], Y[k] - pY[k]);
+    moveSum += d; moveMax = Math.max(moveMax, d); moveN += 1;
+  }
+
+  // 3. back in time from now (see above): the correction now is the search's result
+  const offX = new Float64Array(n); const offY = new Float64Array(n);
+  for (let k = 0; k < n; k++) { offX[k] = X[k] - pX[k]; offY[k] = Y[k] - pY[k]; }
+  const fx = new Float64Array(n); const fy = new Float64Array(n);
+  const ax = new Float64Array(n); const ay = new Float64Array(n);
+  const qx = new Float64Array(n); const qy = new Float64Array(n); // the keyframe seen from above
+  const P2 = new Array(frames.length);
+  let changeSum = 0; let changeMax = 0; let changeN = 0;
+  for (let fi = frames.length - 1; fi >= 0; fi--) {
+    const f = frames[fi];
+    if (fi === frames.length - 1) {
+      fx.set(X); fy.set(Y);
+    } else {
+      for (let k = 0; k < n; k++) {
+        qx[k] = sx(f.P, k); qy[k] = sy(f.P, k);
+        ax[k] = fx[k] = qx[k] + offX[k];
+        ay[k] = fy[k] = qy[k] + offY[k];
+      }
+      settle(fx, fy, ax, ay, qx, qy, f.present, f.mass);
+      for (let k = 0; k < n; k++) {
+        if (!f.present[k] || k === userK) { continue; }
+        let cx = fx[k] - qx[k] - offX[k]; let cy = fy[k] - qy[k] - offY[k];
+        const c = Math.hypot(cx, cy);
+        if (c > FLAT_STEP) { cx *= FLAT_STEP / c; cy *= FLAT_STEP / c; }
+        let ox = offX[k] + cx; let oy = offY[k] + cy;
+        const far = FLAT_REACH * ringReach(mass[k]); const d = Math.hypot(ox, oy);
+        if (d > far) { ox *= far / d; oy *= far / d; }
+        const ch = Math.hypot(ox - offX[k], oy - offY[k]);
+        changeSum += ch; changeMax = Math.max(changeMax, ch); changeN += 1;
+        offX[k] = ox; offY[k] = oy;
+        fx[k] = qx[k] + ox; fy[k] = qy[k] + oy;
+      }
+    }
+    const out = Float64Array.from(f.P);
+    for (let k = 0; k < n; k++) {
+      out[k * 3] = fx[k] * RX.x + fy[k] * TU.x;
+      out[k * 3 + 2] = fx[k] * RX.z + fy[k] * TU.z;
+    }
+    P2[fi] = out;
+    yield;
+  }
+  const round = (v) => Math.round(v * 1000) / 1000;
+  return {
+    P2,
+    stats: {
+      before, after, passes, ops, segments: S, nodes: shown.length,
+      moveMean: round(moveSum / Math.max(1, moveN)), moveMax: round(moveMax),
+      // how much the corrections changed from keyframe to keyframe going back in time (step 3)
+      carryMean: round(changeSum / Math.max(1, changeN)), carryMax: round(changeMax),
+    },
+  };
 }
 
 /* Each entity's worldline: its keyframe positions, each pushed into the past along the time
-   axis by how long before now it was. The planet sits on it; its wake follows it back. */
-function buildPath(entity, frames, k, now) {
+   axis by how long before now it was. The planet sits on it; its wake follows it back.
+   key "P2": the same through the 2D layout's keyframes. */
+function buildPath(entity, frames, k, now, key = "P") {
   const pts = [];
   const times = [];
   const push = (tau, P) => {
@@ -364,9 +898,9 @@ function buildPath(entity, frames, k, now) {
     if (!f.present[k]) { continue; }
     if (!started) {
       started = true;
-      if (entity.first < f.tau - DAY) { push(entity.first, f.P); }
+      if (entity.first < f.tau - DAY) { push(entity.first, f[key]); }
     }
-    push(f.tau, f.P);
+    push(f.tau, f[key]);
   }
   if (pts.length < 2) { // known only for the last few days: a short stub into the past
     pts.unshift(pts[0].clone().addScaledVector(PAST, 0.4));
@@ -541,8 +1075,8 @@ function createFabric(stage, { radius, y, grid }) {
    current moment) lives in one row of a small float texture; its particles are shed at the
    planet, drift back along that path for about half a minute, spread and churn (value-noise
    turbulence) and fade. One particle in ten is a large faint puff, so the wake reads as a
-   diffuse volume. Cool blue-violet: the colour of time. */
-function createWakes(stage, rows, perRow) {
+   diffuse volume. Cool blue-violet: the colour of time. Drawn under the bodies (mask). */
+function createWakes(stage, rows, perRow, mask) {
   const COLS = 8;
   const texData = new Float32Array(COLS * rows * 4);
   const tex = new THREE.DataTexture(texData, COLS, rows, THREE.RGBAFormat, THREE.FloatType);
@@ -569,6 +1103,7 @@ function createWakes(stage, rows, perRow) {
     uPath: { value: tex }, uTime: stage.uniforms.uTime, uDpr: { value: 1 }, uPuff: { value: 1 },
     uHead: { value: COLORS.wakeHead }, uTail: { value: COLORS.wakeTail }, uHaze: stageHaze(stage), uGain: { value: 1 },
     ...(COMIC ? COMIC_U : {}),
+    ...mask.uniforms,
   };
   const material = new THREE.ShaderMaterial({
     uniforms,
@@ -611,17 +1146,18 @@ function createWakes(stage, rows, perRow) {
         vColor = mix(uHead, uTail, smoothstep(0.0, 0.85, s));
         vPuff = puff;
       }`,
-    fragmentShader: COMIC ? WEB_WAKE_FRAG : `
+    fragmentShader: underBodies(COMIC ? WEB_WAKE_FRAG : `
       varying vec3 vColor; varying float vAlpha; varying float vPuff;
       void main() {
         vec2 d = gl_PointCoord - 0.5;
         float r2 = dot(d, d);
         float prof = mix(exp(-r2 * 18.0), exp(-r2 * 9.0) * (1.0 - smoothstep(0.12, 0.25, r2)), vPuff);
         gl_FragColor = vec4(vColor * prof * vAlpha, 1.0);
-      }`,
+      }`, mask),
     transparent: true, depthWrite: false, blending: COMIC ? THREE.NormalBlending : THREE.AdditiveBlending,
   });
   const points = new THREE.Points(geo, material);
+  mask.watch(points);
   points.frustumCulled = false;
   points.renderOrder = 0;
   const offF = stage.onFrame(() => { uniforms.uDpr.value = stage.renderer.getPixelRatio(); });
@@ -639,8 +1175,9 @@ function createWakes(stage, rows, perRow) {
 
 /* Dust: what a memory dissolves into -----------------------------------------------------
    A ring buffer of GPU particles. spawn() releases a few along a memory's light, in its warm
-   colour; they drift apart, cool to blue-violet and fade within two seconds. */
-function createDust(stage, capacity = 1800) {
+   colour; they drift apart, cool to blue-violet and fade within two seconds. Drawn under the
+   bodies (mask). */
+function createDust(stage, mask, capacity = 1800) {
   const start = new Float32Array(capacity * 3);
   const vel = new Float32Array(capacity * 3);
   const info = new Float32Array(capacity * 4);
@@ -655,7 +1192,7 @@ function createDust(stage, capacity = 1800) {
   geo.setAttribute("aVel", aVel);
   geo.setAttribute("aInfo", aInfo);
   geo.setAttribute("aColor", aColor);
-  const uniforms = { uTime: stage.uniforms.uTime, uDpr: { value: 1 }, uCool: { value: COLORS.dust }, uHaze: stageHaze(stage) };
+  const uniforms = { uTime: stage.uniforms.uTime, uDpr: { value: 1 }, uCool: { value: COLORS.dust }, uHaze: stageHaze(stage), ...mask.uniforms };
   const material = new THREE.ShaderMaterial({
     uniforms,
     vertexShader: `
@@ -675,15 +1212,16 @@ function createDust(stage, capacity = 1800) {
         vAlpha = pow(1.0 - k, 1.6) * smoothstep(0.0, 0.08, k) * (1.0 - uHaze.z * smoothstep(uHaze.x, uHaze.y, -mv.z));
         vColor = mix(aColor, uCool, smoothstep(0.0, 0.75, k)) * aInfo.w;
       }`,
-    fragmentShader: COMIC ? WEB_DUST_FRAG : `
+    fragmentShader: underBodies(COMIC ? WEB_DUST_FRAG : `
       varying vec3 vColor; varying float vAlpha;
       void main() {
         vec2 d = gl_PointCoord - 0.5;
         gl_FragColor = vec4(vColor * exp(-dot(d, d) * 16.0) * vAlpha, 1.0);
-      }`,
+      }`, mask),
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
   });
   const points = new THREE.Points(geo, material);
+  mask.watch(points);
   points.frustumCulled = false;
   points.renderOrder = 3;
   let head = 0;
@@ -943,10 +1481,15 @@ export function create(container, state) {
 
   /* Scene ------------------------------------------------------------------------------------ */
   const fabric = createFabric(stage, { radius: extent * 1.5, y: -(slab + 3.2), grid: 2.0 });
-  const wakes = createWakes(stage, cap, (k) => (k === userK ? 360 : 190));
-  const dust = createDust(stage);
-  const arcs = createArcField(stage, ARC_SLOTS);
-  const bonds = createFilamentField(stage, BOND_SLOTS);
+  // Bodies over lines (createBodyMask): a wake, dust, an arc or a bond passes behind every body it
+  // crosses, and a body's own start at its outline; the user's star always reads whole.
+  const mask = createBodyMask(stage, (visit) => {
+    for (const ent of E) { if (ent.planet && ent.planet.object.visible) { visit(ent.planet.object.position, ent.planet.radius); } }
+  });
+  const wakes = createWakes(stage, cap, (k) => (k === userK ? 360 : 190), mask);
+  const dust = createDust(stage, mask);
+  const arcs = createArcField(stage, ARC_SLOTS, { mask });
+  const bonds = createFilamentField(stage, BOND_SLOTS, { mask });
   const nebula = createSpriteField(stage, cap, { texture: nebulaTexture() });
   [fabric, wakes, dust, arcs, bonds, nebula].forEach((f) => stage.scene.add(onLightLayer(f.object)));
   const labels = createLabelLayer(container);
@@ -970,6 +1513,50 @@ export function create(container, state) {
     ent.path = buildPath(ent, frames, ent.k, data.now);
     makePlanet(ent);
   }
+  // The 2D layout's worldlines (ent.flat), made when 2D is first needed: at once when the view
+  // opens in 2D or switches to it, else a few ms at a time in idle moments while the 3D view is shown
+  // and no intro or fly-to is under way (so the work never holds up a frame of the intro). Nothing is
+  // drawn from them until the view leaves 3D (mb < 1).
+  let flatMade = false;
+  let flatIdle = null;
+  let flatMay = false; // the first frame is drawn: idle work may start
+  // world units per px at this viewport's 2D best view (as fitFlat frames a web of the layout's
+  // radius): the size the names have there
+  function flatUnit() {
+    const { width, height } = stage.size();
+    if (!(width > 0 && height > 0)) { return 0; }
+    const aspect = width / height;
+    const phone = aspect < 0.9;
+    return (Math.max(1 / (phone ? 0.66 : 0.82), 1 / ((phone ? 0.94 : 0.88) * aspect)) * layout.extent) / (height / 2);
+  }
+  function flatDone() {
+    flatMade = true;
+    for (const ent of E) { if (ent.path) { ent.flat = buildPath(ent, frames, ent.k, data.now, "P2"); } }
+  }
+  function makeFlat() {
+    if (flatMade) { return; }
+    flatStop();
+    layout.flatStep(Infinity, flatUnit());
+    flatDone();
+  }
+  function flatStop() {
+    if (flatIdle) { flatIdle.cancel.call(window, flatIdle.id); flatIdle = null; }
+  }
+  function makeFlatSoon() {
+    if (flatMade || flatIdle || !flatMay) { return; }
+    const idle = typeof window.requestIdleCallback === "function";
+    const run = (deadline) => {
+      flatIdle = null;
+      if (flatMade) { return; }
+      if (stage.flying) { flatIdle = { cancel: window.clearTimeout, id: window.setTimeout(() => { flatIdle = null; makeFlatSoon(); }, 250) }; return; }
+      const ms = deadline ? Math.min(8, Math.max(1, deadline.timeRemaining() - 1)) : 4;
+      if (layout.flatStep(ms, flatUnit())) { flatDone(); return; }
+      makeFlatSoon();
+    };
+    flatIdle = idle
+      ? { cancel: window.cancelIdleCallback, id: window.requestIdleCallback(run, { timeout: 1000 }) }
+      : { cancel: window.clearTimeout, id: window.setTimeout(run, 50) };
+  }
   // An entity a person turns to (a pick, the selection, the focus) that is not a candidate joins
   // them while there is room (SPARE): its memories reach it and it gets its own worldline.
   function admit(id) {
@@ -987,6 +1574,7 @@ export function create(container, state) {
     if (!Number.isFinite(ent.first)) { return true; }
     layout.addNode(ent.k);
     ent.path = buildPath(ent, frames, ent.k, data.now);
+    if (flatMade) { ent.flat = buildPath(ent, frames, ent.k, data.now, "P2"); }
     return true;
   }
   function admitForced() {
@@ -1003,16 +1591,29 @@ export function create(container, state) {
   const trans = new THREE.Vector3();
   const scratch = new THREE.Vector3();
   const scratch2 = new THREE.Vector3();
+  const scratchF = new THREE.Vector3();
   const camUp = new THREE.Vector3();
 
   function translationAt(at, out) { return out.copy(PAST).multiplyScalar(-((data.now - at) / MONTH) * TRAIL); }
 
+  // A worldline point at `at` into `out`: in 3D the 3D layout's, in 2D the 2D layout's, and during the
+  // switch between them as far along as the camera (mb).
+  function pathPoint(ent, at, out) {
+    ent.path.curve.getPoint(pathU(ent.path, at), out);
+    if (mb < 1 && ent.flat) { out.lerp(ent.flat.curve.getPoint(pathU(ent.flat, at), scratchF), 1 - mb); }
+    return out;
+  }
   // Where an entity is at `at`: its worldline point, pulled back into the present slice.
   function placeEntity(ent, at) {
     if (!ent.path || at < ent.first) { return false; }
-    ent.path.curve.getPoint(pathU(ent.path, at), scratch);
-    ent.pos.copy(scratch).add(translationAt(at, trans));
+    ent.pos.copy(pathPoint(ent, at, scratch)).add(translationAt(at, trans));
     return true;
+  }
+  // Where an entity is in the 2D layout at the shown moment (the 2D best view frames these).
+  const flatP = new THREE.Vector3();
+  function flatPos(ent) {
+    if (!ent.flat) { return ent.pos; }
+    return ent.flat.curve.getPoint(pathU(ent.flat, shownAt), flatP).add(translationAt(shownAt, trans));
   }
 
   /* Looks: strengths, sizes, colours, arcs and filaments as of shownAt -------------------- */
@@ -1438,7 +2039,7 @@ export function create(container, state) {
     }
     fabric.setTroughCount(c);
     // wakes: eight points over the last year of each worldline, at the shown moment (2D: the last
-    // few months, a short tail in the plane)
+    // few months, a short tail in the plane, along the 2D layout's worldline)
     translationAt(shownAt, trans);
     const wakeMonths = WAKE_MONTHS_FLAT + (WAKE_MONTHS - WAKE_MONTHS_FLAT) * mb;
     for (const ent of E) {
@@ -1446,7 +2047,7 @@ export function create(container, state) {
       const span = Math.min(1, Math.max(0, (shownAt - ent.first) / (wakeMonths * MONTH)));
       for (let col = 0; col < 8; col++) {
         const tau = Math.max(ent.first, shownAt - (col / 7) * wakeMonths * MONTH);
-        ent.path.curve.getPoint(pathU(ent.path, tau), scratch2).add(trans);
+        pathPoint(ent, tau, scratch2).add(trans);
         const meta = col === 0 ? ent.presence : col === 1 ? span : col === 2 ? ent.radius : col === 3 ? wakeEmphasis(ent) : 0;
         wakes.setRow(ent.k, col, scratch2.x, scratch2.y, scratch2.z, meta);
       }
@@ -1921,11 +2522,13 @@ export function create(container, state) {
       x0 = Math.min(x0, x - reach); x1 = Math.max(x1, x + reach);
       y0 = Math.min(y0, y - reach - 1.6); y1 = Math.max(y1, y + reach); // the name sits below the body
     };
-    for (const ent of E) { if (ent.planet && ent.present) { take(ent.pos, (2.1 * ent.radius + 1.2) * 0.8); } }
+    // where the planets are in 2D (during the switch from 3D they are not there yet)
+    for (const ent of E) { if (ent.planet && ent.present) { take(flatPos(ent), (2.1 * ent.radius + 1.2) * 0.8); } }
     if (x0 === Infinity) { // nothing yet at this moment: the web as it is now
+      const P = finalFrame.P2 || finalFrame.P;
       for (const ent of E) {
         if (!ent.path || !finalFrame.present[ent.k]) { continue; }
-        fitP.set(finalFrame.P[ent.k * 3], finalFrame.P[ent.k * 3 + 1], finalFrame.P[ent.k * 3 + 2]);
+        fitP.set(P[ent.k * 3], P[ent.k * 3 + 1], P[ent.k * 3 + 2]);
         take(fitP, ringReach(finalMass[ent.k]) * 0.8);
       }
     }
@@ -1964,9 +2567,10 @@ export function create(container, state) {
   // from straight above, 3D returns to the default angle
   function bestView(ms = 1100) { glideTo(bestPose(mode), ms); }
   // the live switch: the camera tilts up over the web (or back down to the angled view) while the lens
-  // narrows (or widens), the wakes shorten (or lengthen)
+  // narrows (or widens), the planets slide to their 2D (or 3D) places, the wakes shorten (or lengthen)
   function setMode(m) {
     if (m === mode || (m !== "2d" && m !== "3d")) { return; }
+    if (m === "2d") { makeFlat(); }
     mode = m;
     labelControls();
     stage.setIdleDrift(mode === "3d"); // 2D holds still
@@ -2130,6 +2734,7 @@ export function create(container, state) {
   });
 
   // First placement before the first frame, so the intro already shows the web.
+  if (mode === "2d") { makeFlat(); }
   measure(shownAt);
   troughList = topTroughs();
   placeAll(1);
@@ -2149,7 +2754,7 @@ export function create(container, state) {
     introTo(3200);
   }
   stage.setIdleDrift(mode === "3d"); // 2D holds still
-  stage.onFirstFrame(() => state.markReady("web"));
+  stage.onFirstFrame(() => { state.markReady("web"); flatMay = true; makeFlatSoon(); });
   if (state.options.debug) { // inspection only (#debug=1): the screenshot tool freezes a materialization still with it
     exposeSunDebug(); // the sun clock, for stills and the sun clip
     // the free orbit's pose: {dEl, dAz} (radians, from the angled view; elevation may pass ±90°), {dist} × the
@@ -2173,6 +2778,9 @@ export function create(container, state) {
     };
     window.__quotemem_web = {
       E, M, stage, fabric, redraw() { lookDirty = true; }, get mode() { return mode; }, get mb() { return mb; },
+      // the 2D layout's counts (crossings, overlaps, lines through bodies and names, before and after),
+      // how far it moved the planets and its time; null until it is made
+      flatInfo: () => layout.flatStats(),
       // what is built and drawn (the scale bench reads it)
       crowd: () => ({ ...crowdNow }), // the most arcs round one body and bonds ending at one body, drawn now
       objects: () => ({
@@ -2225,10 +2833,12 @@ export function create(container, state) {
       // Arriving from the Universe view: a short fly-in to the whole web.
       if (opts.arrive) { introTo(1900, 2.2); }
       stage.start();
+      makeFlatSoon();
     },
-    hide() { stage.stop(); setHover(null); },
+    hide() { stage.stop(); setHover(null); flatStop(); },
     resize() { stage.resize(); offset.dirty = true; offset.w = 0; },
     dispose() {
+      flatStop();
       offs.forEach((off) => off());
       offQ();
       offPointer();
@@ -2239,7 +2849,7 @@ export function create(container, state) {
       ctrl.remove();
       labels.dispose(); hover.dispose(); chosen.dispose(); tele.dispose();
       E.forEach((ent) => { if (ent.planet) { ent.planet.dispose(); } });
-      [arcs, bonds, nebula, wakes, dust, fabric, sky, stars].forEach((x) => x.dispose());
+      [arcs, bonds, nebula, wakes, dust, fabric, sky, stars, mask].forEach((x) => x.dispose());
       stage.dispose();
     },
   };

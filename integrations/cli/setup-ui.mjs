@@ -1,0 +1,517 @@
+// `quotemem setup --ui`: the setup page of the QuoteMem desktop app.
+//
+// For people without a terminal. It serves one page on 127.0.0.1 and opens
+// it in an app window (as `quotemem open` does): the models and the key,
+// a key check, the desktop apps to connect, and whether QuoteMem starts at
+// sign-in. Save writes ~/.quotemem/service.env as `quotemem setup` does,
+// connects the ticked apps (`quotemem install <app> --write`), sets the
+// start at sign-in, starts the memory service, and then opens the console.
+//
+// Guarding the page: it listens on 127.0.0.1 only, on a free port. Each
+// request must name 127.0.0.1:<port> as its Host. The window gets a one-time
+// code in the URL's fragment (which no request sends); the page trades it
+// once, in a header, for the page's session code (the first /api/state), and
+// every later /api/ request carries that one in the header. A code read from
+// the browser's command line is then worth nothing. A POST must also come
+// from the page's own origin. Keys are taken only from a POST body: never
+// from the command line, never printed, never sent back to the page. The
+// server stops after the console opens, when the page is closed with
+// "Close", or after 15 minutes without a request.
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { autostartState, setAutostart, transientPath } from './desktop.mjs';
+import { desktopEntry, detectApps, install } from './install.mjs';
+import { appWindowCommand, canShowWindow, cmdOpen, cmdStart, launchDetached, openerCommand } from './open.mjs';
+import {
+  CHAT_REASONING, DASHSCOPE_URL, DEFAULT_REVIEW, MANAGED, MODEL_STUDIO_CONSOLE, PRESETS, REVIEWS,
+  checkFailure, lastReport, presetOf, reviewOf, serialize, validUrl, writeServiceEnv,
+} from './service.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name)).href);
+const auto = await core('autostart.mjs');
+
+const ASSETS = path.join(here, 'setup-ui');
+const STATIC = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/setup.js': ['setup.js', 'text/javascript; charset=utf-8'],
+  '/setup.css': ['setup.css', 'text/css; charset=utf-8'],
+};
+/** The page stops after this long without a request. */
+export const IDLE_MS = 15 * 60_000;
+/** How long a key check may take (the first one starts the bundled Python). */
+export const CHECK_MS = 180_000;
+/** `quotemem setup --ui` could open no window and has no terminal to print the link to. */
+export const NO_WINDOW = 4;
+const MAX_BODY = 64 * 1024;
+const HEADER = 'x-quotemem-setup';
+/** The tools the page connects; Cherry Studio is shown as an entry to paste. */
+const WRITABLE = new Set(['workbuddy', 'claude-desktop', 'cursor']);
+const REASONING = { high: CHAT_REASONING.high, off: CHAT_REASONING.off, default: CHAT_REASONING.none };
+const STRUCTURED = new Set(['json_schema', 'json_object']);
+const KEYS = new Set(['QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_EMBED_API_KEY']);
+
+export const SETUP_UI_USAGE = `usage: quotemem setup --ui [--no-open]
+
+Opens the QuoteMem setup page in a window: the models and the key, a key
+check, the apps to connect (WorkBuddy, Claude Desktop, Cursor; Cherry Studio
+gets an entry to paste), and whether QuoteMem starts when you sign in (desktop
+app only). Save writes ~/.quotemem/service.env, connects the ticked apps,
+starts the memory service and opens the console. The page listens on
+127.0.0.1 only and stops after 15 minutes without use.
+--no-open prints the page's link instead of opening a window (use it on this
+computer; it works once). When no window opens and the output is not a
+terminal, it exits 4 at once and prints no link.
+`;
+
+const printable = (value) => /^[\x20-\x7e]+$/.test(value) && value.trim() === value;
+const text = (value) => (typeof value === 'string' ? value.trim() : '');
+const sameHost = (a, b) => {
+  try {
+    return new URL(a).host === new URL(b).host;
+  } catch {
+    return false;
+  }
+};
+const embedUrlOf = (values) => values.QUOTEMEM_EMBED_BASE_URL ?? values.QUOTEMEM_CHAT_BASE_URL;
+const nonKeys = (values) => Object.fromEntries(MANAGED.filter((name) => !KEYS.has(name) && values[name]).map((name) => [name, values[name]]));
+
+/** The saved key of `name` when the saved settings send it to the same URL as `values`. */
+function savedKey(previous, values, name) {
+  const url = name === 'QUOTEMEM_CHAT_API_KEY' ? (v) => v.QUOTEMEM_CHAT_BASE_URL : embedUrlOf;
+  return previous[name] && url(previous) === url(values) ? previous[name] : '';
+}
+
+/** Whether the service's memory store exists (its review is then fixed). */
+function storeExists(env, previous, paths) {
+  const dataDir = auto.dataDirOf(auto.serviceEnvironment(env, previous), paths.dir);
+  return fs.existsSync(path.join(dataDir, 'workspace'));
+}
+
+/**
+ * The service.env values a page form gives, over the saved ones: {values}
+ * or {problems: [{field, code}]}. A key left empty keeps the saved key for
+ * the same URL. A preset's two models share one key.
+ * @param {object} form - {preset, key, chatUrl, chatModel, structured,
+ *   reasoning, embedUrl, embedModel, chatKey, embedKey, review}.
+ */
+export function formValues(form, previous, { storeReview = null } = {}) {
+  const problems = [];
+  const bad = (field, code) => problems.push({ field, code });
+  const preset = text(form?.preset);
+  let values;
+  if (PRESETS[preset]) {
+    values = { ...PRESETS[preset].values };
+    const key = text(form.key) || savedKey(previous, values, 'QUOTEMEM_CHAT_API_KEY');
+    if (!key) bad('key', 'missing');
+    else if (!printable(key) || /\s/.test(key)) bad('key', 'invalid');
+    values.QUOTEMEM_CHAT_API_KEY = key;
+    values.QUOTEMEM_EMBED_API_KEY = key;
+  } else if (preset === 'custom') {
+    values = {};
+    const url = (field, name) => {
+      const value = text(form[field]).replace(/\/+$/, '');
+      if (!value) bad(field, 'missing');
+      else if (!validUrl(value)) bad(field, 'url');
+      else values[name] = value;
+    };
+    const name = (field, variable) => {
+      const value = text(form[field]);
+      if (!value) bad(field, 'missing');
+      else if (!printable(value)) bad(field, 'invalid');
+      else values[variable] = value;
+    };
+    url('chatUrl', 'QUOTEMEM_CHAT_BASE_URL');
+    name('chatModel', 'QUOTEMEM_CHAT_MODEL');
+    const structured = text(form.structured) || 'json_schema';
+    if (!STRUCTURED.has(structured)) bad('structured', 'invalid');
+    else values.QUOTEMEM_CHAT_STRUCTURED_OUTPUT = structured;
+    const reasoning = text(form.reasoning) || 'default';
+    if (!Object.hasOwn(REASONING, reasoning)) bad('reasoning', 'invalid');
+    else values.QUOTEMEM_CHAT_REASONING = REASONING[reasoning];
+    if (text(form.embedUrl)) url('embedUrl', 'QUOTEMEM_EMBED_BASE_URL');
+    else if (values.QUOTEMEM_CHAT_BASE_URL) values.QUOTEMEM_EMBED_BASE_URL = values.QUOTEMEM_CHAT_BASE_URL;
+    name('embedModel', 'QUOTEMEM_EMBED_MODEL');
+    // A saved pattern of reported model ids is kept for the same model at the same URL.
+    if (previous.QUOTEMEM_CHAT_MODEL_PATTERN && previous.QUOTEMEM_CHAT_MODEL === values.QUOTEMEM_CHAT_MODEL && previous.QUOTEMEM_CHAT_BASE_URL === values.QUOTEMEM_CHAT_BASE_URL) {
+      values.QUOTEMEM_CHAT_MODEL_PATTERN = previous.QUOTEMEM_CHAT_MODEL_PATTERN;
+    }
+    const chatKey = text(form.chatKey) || savedKey(previous, values, 'QUOTEMEM_CHAT_API_KEY');
+    const embedKey = text(form.embedKey) || savedKey(previous, values, 'QUOTEMEM_EMBED_API_KEY')
+      || (!text(form.embedUrl) || sameHost(embedUrlOf(values), values.QUOTEMEM_CHAT_BASE_URL) ? chatKey : '');
+    for (const [field, key, variable] of [['chatKey', chatKey, 'QUOTEMEM_CHAT_API_KEY'], ['embedKey', embedKey, 'QUOTEMEM_EMBED_API_KEY']]) {
+      if (!key) bad(field, 'missing');
+      else if (!printable(key) || /\s/.test(key)) bad(field, 'invalid');
+      else values[variable] = key;
+    }
+  } else {
+    bad('preset', 'invalid');
+    return { problems };
+  }
+  const review = text(form.review).toLowerCase() || reviewOf(previous).value || DEFAULT_REVIEW;
+  if (!Object.hasOwn(REVIEWS, review)) bad('review', 'invalid');
+  else if (storeReview && review !== storeReview) bad('review', 'fixed');
+  else values.QUOTEMEM_REVIEW = review;
+  return problems.length > 0 ? { problems } : { values };
+}
+
+/** What the page shows when it opens: the saved settings without keys, apps, autostart. */
+export function pageState(env, { release, node = process.execPath, autostart = {} } = {}) {
+  const paths = auto.servicePaths(env);
+  const previous = auto.readServiceEnv(env) ?? {};
+  const saved = nonKeys(previous);
+  const savedPreset = Object.keys(saved).length === 0 ? null : presetOf(saved) ?? 'custom';
+  const store = storeExists(env, previous, paths);
+  const apps = detectApps({ node }).apps.map((app) => ({
+    tool: app.tool, name: app.name, file: app.file, dir: app.dir, action: WRITABLE.has(app.tool) ? app.action : 'snippet',
+    connected: app.connected, replaces: app.replaces, problem: app.problem, rule: app.rule ?? null,
+    snippet: JSON.stringify({ mcpServers: { quotemem: app.entry } }, null, 2),
+  }));
+  // WorkBuddy is the main app: when its folder is not found (not opened yet, or kept elsewhere)
+  // the page still shows its entry, to add in WorkBuddy by hand.
+  if (!apps.some((app) => app.tool === 'workbuddy')) {
+    apps.unshift({
+      tool: 'workbuddy', name: 'WorkBuddy', file: null, dir: null, action: 'snippet', missing: true,
+      connected: false, replaces: false, problem: null, rule: null,
+      snippet: JSON.stringify({ mcpServers: { quotemem: desktopEntry(node, { type: true }) } }, null, 2),
+    });
+  }
+  const reasoning = Object.entries(REASONING).find(([, value]) => value === (previous.QUOTEMEM_CHAT_REASONING || CHAT_REASONING.none))?.[0] ?? 'default';
+  return {
+    version: release,
+    platform: process.platform,
+    envFile: paths.envFile,
+    configured: Boolean(previous.QUOTEMEM_CHAT_API_KEY && previous.QUOTEMEM_CHAT_MODEL),
+    saved: {
+      preset: savedPreset,
+      review: reviewOf(previous).value ?? DEFAULT_REVIEW,
+      reviewFixed: store,
+      hasKey: Boolean(previous.QUOTEMEM_CHAT_API_KEY),
+      hasEmbedKey: Boolean(previous.QUOTEMEM_EMBED_API_KEY),
+      chatUrl: previous.QUOTEMEM_CHAT_BASE_URL ?? '',
+      chatModel: previous.QUOTEMEM_CHAT_MODEL ?? '',
+      structured: previous.QUOTEMEM_CHAT_STRUCTURED_OUTPUT ?? 'json_schema',
+      reasoning,
+      embedUrl: previous.QUOTEMEM_EMBED_BASE_URL ?? '',
+      embedModel: previous.QUOTEMEM_EMBED_MODEL ?? '',
+    },
+    presets: Object.fromEntries(Object.entries(PRESETS).map(([name, preset]) => [name, {
+      chatModel: preset.values.QUOTEMEM_CHAT_MODEL, embedModel: preset.values.QUOTEMEM_EMBED_MODEL, reasoning: preset.values.QUOTEMEM_CHAT_REASONING,
+    }])),
+    reviews: Object.keys(REVIEWS),
+    keyUrl: MODEL_STUDIO_CONSOLE,
+    dashscopeUrl: DASHSCOPE_URL,
+    apps,
+    autostart: autostartState({ env, ...autostart }),
+    // Run from inside the zip or the disk image: nothing may be saved that names these paths.
+    transient: transientPath(node, { env }),
+  };
+}
+
+/**
+ * The outcome of a key check, for the page: {ok} or {ok: false, kind,
+ * model, what, detail}. kind: key (refused), arrears (account overdue), rate
+ * (rate limit or quota), config (settings refused), runtime (nothing to run
+ * the check with), other.
+ */
+export function checkOutcome(report, code, preset) {
+  if (code === 0) return { ok: true };
+  const model = report?.role === 'embedding' ? 'embedding' : report?.role === 'chat' ? 'chat' : null;
+  const detail = checkFailure(report, code, preset).join(' ');
+  const plain = (value) => (typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value) ? value : null);
+  const http = /^http_([0-9]{3})$/.exec(plain(report?.code) ?? '')?.[1];
+  const providerCode = plain(report?.provider_code);
+  const what = [http ? `HTTP ${http}` : plain(report?.code), providerCode].filter(Boolean).join(' ') || `exit ${code}`;
+  let kind = 'other';
+  if (report?.status === 'failed') kind = 'config';
+  else if (/arrear/i.test(providerCode ?? '')) kind = 'arrears';
+  else if (http === '401' || http === '403' || /api.?key/i.test(providerCode ?? '')) kind = 'key';
+  else if (http === '429') kind = 'rate';
+  return { ok: false, kind, model, what, detail };
+}
+
+/**
+ * Run `quotemem check` with `values` (not saved) through what runs the
+ * service; the keys are only in the check's environment.
+ */
+export function runCheck(values, { env = process.env, release, timeoutMs = CHECK_MS, launcherOptions = {} } = {}) {
+  const previous = auto.readServiceEnv(env) ?? {};
+  const runEnv = auto.serviceEnvironment(env, { ...previous, ...values });
+  delete runEnv.QUOTEMEM_FLUSHER_SETTINGS;
+  const launcher = auto.serviceLauncher(runEnv, { release, ...launcherOptions });
+  const preset = presetOf(nonKeys(values));
+  if (!launcher) return Promise.resolve({ ok: false, kind: 'runtime', model: null, what: 'no runtime', detail: 'Nothing can run the check: the QuoteMem app\'s Python is missing and uvx is not on PATH.' });
+  const cwd = auto.servicePaths(env).dir;
+  fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(launcher.command, [...launcher.args, 'check'], {
+        env: auto.launchEnvironment(launcher, runEnv), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, cwd,
+      });
+    } catch {
+      resolve({ ok: false, kind: 'runtime', model: null, what: 'spawn failed', detail: 'The check could not be started.' });
+      return;
+    }
+    const read = { stdout: '', stderr: '' };
+    for (const stream of ['stdout', 'stderr']) {
+      child[stream].on('data', (chunk) => {
+        if (read[stream].length < 1 << 16) read[stream] += chunk.toString('utf8');
+      });
+    }
+    const timer = setTimeout(() => child.kill(), timeoutMs);
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve({ ok: false, kind: 'runtime', model: null, what: 'spawn failed', detail: 'The check could not be started.' });
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      const exit = signal ? 1 : code ?? 1;
+      resolve(checkOutcome(lastReport(read.stdout) ?? lastReport(read.stderr), exit, preset));
+    });
+  });
+}
+
+/** A writable stream that keeps what is written (for the start and open messages). */
+function collector() {
+  const chunks = [];
+  return { write(chunk) { chunks.push(String(chunk)); return true; }, text: () => chunks.join('').trim() };
+}
+
+/**
+ * Save the page's form: service.env, the apps, the start at sign-in, then
+ * start (or restart, when the settings changed) the memory service.
+ * @param {{form: object, apps?: object, autostart?: boolean}} body - apps:
+ *   {tool: {on: boolean, rule?: boolean}} for the detected apps.
+ */
+export async function saveSetup(body, { env = process.env, release, node = process.execPath, autostart = {}, start = cmdStart } = {}) {
+  if (transientPath(node, { env })) return { ok: false, transient: true };
+  const paths = auto.servicePaths(env);
+  const previous = auto.readServiceEnv(env) ?? {};
+  const store = storeExists(env, previous, paths);
+  const result = formValues(body?.form ?? {}, previous, { storeReview: store ? reviewOf(previous).value : null });
+  if (result.problems) return { ok: false, problems: result.problems };
+  const before = (() => {
+    try { return fs.readFileSync(paths.envFile, 'utf8'); } catch { return null; }
+  })();
+  const textOut = serialize(result.values, previous);
+  writeServiceEnv(paths, textOut);
+  const changed = before !== textOut;
+
+  const apps = [];
+  const wanted = body?.apps && typeof body.apps === 'object' ? body.apps : {};
+  for (const app of detectApps({ node }).apps) {
+    if (!WRITABLE.has(app.tool) || app.action !== 'write') continue;
+    const choice = wanted[app.tool];
+    if (!choice || typeof choice !== 'object') continue;
+    if (choice.on) {
+      const outcome = install(app.tool, { write: true, node, args: { rule: choice.rule !== false } });
+      apps.push({ tool: app.tool, name: app.name, done: outcome.ok ? 'connected' : 'failed', lines: outcome.lines });
+    } else if (app.connected || app.rule?.state === 'ours') {
+      const outcome = install(app.tool, { write: true, node, args: { remove: true } });
+      apps.push({ tool: app.tool, name: app.name, done: outcome.ok ? 'removed' : 'failed', lines: outcome.lines });
+    }
+  }
+
+  let autostartResult = null;
+  const state = autostartState({ env, ...autostart });
+  if (typeof body?.autostart === 'boolean' && (state.supported || state.on)) {
+    if (body.autostart !== state.current || (!body.autostart && state.on)) autostartResult = setAutostart(body.autostart, { env, ...autostart });
+  }
+
+  // A running service keeps the settings it started with: restart it.
+  if (changed && auto.serviceState(env).running) await auto.stopService(env);
+  const out = collector();
+  const err = collector();
+  const code = await start(env, { release, out, err });
+  return {
+    ok: true,
+    envFile: paths.envFile,
+    apps,
+    autostart: autostartResult,
+    service: { code, message: (code === 0 ? out.text() : err.text()) || out.text() },
+  };
+}
+
+/** Constant-time comparison of the page's code. */
+function sameCode(given, code) {
+  const a = Buffer.from(String(given ?? ''));
+  const b = Buffer.from(code);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+const SECURITY_HEADERS = {
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'x-frame-options': 'DENY',
+  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+};
+
+/**
+ * Start the setup page's server.
+ * @returns {Promise<{url: string, port: number, code: string, done: Promise<{saved: boolean}>, close: Function}>}
+ */
+export async function startSetupServer({ env = process.env, release, node = process.execPath, idleMs = IDLE_MS, port: wantedPort = 0, autostart = {}, open = cmdOpen, start = cmdStart, check = runCheck } = {}) {
+  const code = crypto.randomBytes(32).toString('hex');
+  const session = crypto.randomBytes(32).toString('hex');
+  let codeUsed = false;
+  let port = 0;
+  let saved = false;
+  let busy = false;
+  let finish;
+  const done = new Promise((resolve) => { finish = resolve; });
+  let idle = null;
+  const server = http.createServer();
+  const close = () => {
+    clearTimeout(idle);
+    server.close();
+    server.closeAllConnections?.();
+    finish({ saved });
+  };
+  const touch = () => {
+    clearTimeout(idle);
+    idle = setTimeout(close, idleMs);
+    idle.unref?.();
+  };
+
+  const send = (res, status, body, type = 'application/json; charset=utf-8') => {
+    const data = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
+    res.writeHead(status, { ...SECURITY_HEADERS, 'content-type': type });
+    res.end(data);
+  };
+  const readBody = (req) => new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY) {
+        reject(Object.assign(new Error('too large'), { status: 413 }));
+        req.destroy();
+      } else chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+      } catch {
+        reject(Object.assign(new Error('bad json'), { status: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+
+  server.on('request', async (req, res) => {
+    const origin = `http://127.0.0.1:${port}`;
+    if (req.headers.host !== `127.0.0.1:${port}`) return send(res, 421, { error: 'host' });
+    const url = new URL(req.url, origin);
+    if (req.method === 'GET' && Object.hasOwn(STATIC, url.pathname)) {
+      const [file, type] = STATIC[url.pathname];
+      try {
+        return send(res, 200, fs.readFileSync(path.join(ASSETS, file)), type);
+      } catch {
+        return send(res, 500, { error: 'asset' });
+      }
+    }
+    if (!url.pathname.startsWith('/api/')) return send(res, 404, { error: 'not found' });
+    const given = req.headers[HEADER];
+    const isState = req.method === 'GET' && url.pathname === '/api/state';
+    const byCode = isState && !codeUsed && sameCode(given, code);
+    if (!byCode && !sameCode(given, session)) return send(res, 403, { error: 'code' });
+    if (byCode) codeUsed = true;
+    if (req.method === 'POST') {
+      if (req.headers.origin !== origin) return send(res, 403, { error: 'origin' });
+      if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) return send(res, 415, { error: 'type' });
+    }
+    touch();
+    try {
+      if (isState) return send(res, 200, { ...pageState(env, { release, node, autostart }), session });
+      if (req.method !== 'POST') return send(res, 405, { error: 'method' });
+      if (busy) return send(res, 409, { error: 'busy' });
+      busy = true;
+      try {
+        const body = await readBody(req);
+        if (url.pathname === '/api/check') {
+          const previous = auto.readServiceEnv(env) ?? {};
+          const result = formValues(body?.form ?? {}, previous);
+          if (result.problems) return send(res, 200, { ok: false, problems: result.problems });
+          return send(res, 200, await check(result.values, { env, release }));
+        }
+        if (url.pathname === '/api/save') {
+          const result = await saveSetup(body, { env, release, node, autostart, start });
+          if (result.ok) saved = true;
+          return send(res, 200, result);
+        }
+        if (url.pathname === '/api/open') {
+          const out = collector();
+          const err = collector();
+          const exit = await open(env, { release, out, err });
+          send(res, 200, { code: exit, message: exit === 0 ? out.text() : err.text() });
+          if (exit === 0) setImmediate(close);
+          return undefined;
+        }
+        if (url.pathname === '/api/close') {
+          send(res, 200, { ok: true });
+          setImmediate(close);
+          return undefined;
+        }
+        return send(res, 404, { error: 'not found' });
+      } finally {
+        busy = false;
+      }
+    } catch (error) {
+      return send(res, error?.status ?? 500, { error: error?.status ? error.message : 'internal' });
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(wantedPort, '127.0.0.1', resolve);
+  });
+  port = server.address().port;
+  touch();
+  return { url: `http://127.0.0.1:${port}/#k=${code}`, port, code, done, close };
+}
+
+/**
+ * `quotemem setup --ui`.
+ * @returns {Promise<number>} 0 once the settings were saved, NO_WINDOW when no
+ *   window opened and nobody reads the output, else 1.
+ */
+export async function cmdSetupUi(argv, { env = process.env, release, out = process.stdout, err = process.stderr, launch = launchDetached, platform = process.platform } = {}) {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    out.write(SETUP_UI_USAGE);
+    return 0;
+  }
+  const unknown = argv.filter((arg) => !['--ui', '--no-open'].includes(arg));
+  if (unknown.length > 0) {
+    err.write(`quotemem setup --ui: unknown option ${unknown[0]}\n${SETUP_UI_USAGE}`);
+    return 2;
+  }
+  const { hostEnv } = await import(pathToFileURL(path.join(here, '..', 'hooks', 'env.mjs')).href);
+  const full = hostEnv(env).env;
+  const page = await startSetupServer({ env: full, release });
+  let opened = false;
+  if (!argv.includes('--no-open') && canShowWindow(platform, full)) {
+    const app = appWindowCommand(page.url, { platform, env: full });
+    if (app && await launch(app.argv)) opened = true;
+    else {
+      const opener = openerCommand(page.url, { platform, env: full });
+      if (opener && await launch(opener)) opened = true;
+    }
+  }
+  if (opened) out.write('The QuoteMem setup page is open.\n');
+  else if (!argv.includes('--no-open') && !out.isTTY) {
+    // Run by the desktop app, whose output goes to a log: nobody would see the link, and the
+    // link must not sit in a log. Say so at once; the launcher shows a message.
+    page.close();
+    err.write('No browser window could be opened for the setup page; run `quotemem setup --ui --no-open` in a terminal for its link.\n');
+    return NO_WINDOW;
+  } else out.write(`Open this link in a browser on this computer (it works once):\n${page.url}\n`);
+  const { saved } = await page.done;
+  return saved ? 0 : 1;
+}

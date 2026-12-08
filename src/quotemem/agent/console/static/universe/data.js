@@ -24,7 +24,9 @@ const ENTITY_TYPES = new Set(["user", "person", "pet", "project", "place", "orga
   "activity", "object", "event", "other"]);
 const STATUSES = new Set(["current", "past", "possibly_outdated"]);
 const KINDS = new Set(["state", "event"]);
-const NAME_KINDS = new Set(["name", "alias", "former"]);
+// The graph lists an entity's names in this order, so a label is the first ("descriptive": a
+// subject without a proper name, described as the user would, such as "my neighbor")
+const NAME_KINDS = new Set(["name", "alias", "former", "descriptive"]);
 const RELATIONS = new Set(["update", "correct", "retract"]);
 const ROLES = new Set(["user", "assistant"]);
 

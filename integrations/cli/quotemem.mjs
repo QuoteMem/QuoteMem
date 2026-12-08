@@ -4,6 +4,7 @@
 //   quotemem setup                      the memory service's model settings, once;
 //                                       the service then starts by itself
 //   quotemem open                       the memory console (memories, agents) in a window
+//   quotemem start                      start the memory service and wait until it serves
 //   quotemem status | stop              the memory service on this computer
 //   quotemem install <tool> [--write]   set up one agent (dry run by default)
 //   quotemem mcp                        the QuoteMem MCP server (stdio)
@@ -15,7 +16,9 @@
 //   quotemem serve | check | memories | export | rebuild | delete-user | repair | bench | cloud ...
 //                                       the service's own commands: run as
 //                                       `uvx quotemem <command> <args>` (the
-//                                       Python package `quotemem`), with the
+//                                       Python package `quotemem`; the desktop
+//                                       app's own Python when there is one,
+//                                       autostart.mjs serviceLauncher), with the
 //                                       settings of ~/.quotemem/service.env;
 //                                       memories, repair, delete-user and cloud also
 //                                       with the plugins' URL, user and token
@@ -29,7 +32,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { DEFAULT_PORT } from '../core/autostart.mjs';
+import { BUNDLE_FILE, DEFAULT_PORT, bundledRuntime, recordedRuntime } from '../core/autostart.mjs';
 import { nativeMarkers } from '../core/native.mjs';
 import { homeDir } from '../core/proc.mjs';
 import { CLI_CLIENT, cmdSetup, cmdStatus, cmdStop, doctorLines, runServiceCommand } from './service.mjs';
@@ -71,12 +74,16 @@ starts by itself whenever an agent needs it, and keeps running for all of them.
 
   quotemem setup                      give the memory service its models, keys,
                                       thinking and review, once
+  quotemem setup --ui                 the same in a window (the desktop app's setup page)
   quotemem open                       see and manage your memories: the memory
                                       console, in a window (starts the service
                                       first when it is not running)
+  quotemem start                      start the memory service now and wait until
+                                      it serves (the desktop app does at sign-in)
   quotemem status                     is the memory service running? pid, URL, log
   quotemem stop                       stop the service a plugin started (it starts
                                       again when needed unless QUOTEMEM_AUTOSTART=0)
+  quotemem autostart on|off|status    start the desktop app when you sign in
 
 plugin commands:
   quotemem install <tool> [--write]   set up one agent; a dry run unless --write
@@ -121,7 +128,7 @@ function parseArgs(argv) {
   const rest = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (['--write', '--help', '-h', '--yes', '--no-check'].includes(arg)) flags[arg.replace(/^-+/, '')] = true;
+    if (['--write', '--help', '-h', '--yes', '--no-check', '--remove', '--detect', '--json', '--all'].includes(arg)) flags[arg.replace(/^-+/, '')] = true;
     else if (arg.startsWith('--') && arg.includes('=')) flags[arg.slice(2, arg.indexOf('='))] = arg.slice(arg.indexOf('=') + 1);
     else if (['--codex-home', '--dir', '--project', '--node', ...SETUP_OPTIONS].includes(arg) && i + 1 < argv.length) flags[arg.slice(2)] = argv[++i];
     else rest.push(arg);
@@ -131,12 +138,28 @@ function parseArgs(argv) {
 
 async function cmdInstall(argv) {
   const { flags, rest } = parseArgs(argv);
-  const { install, toolList, toolOf } = await import('./install.mjs');
+  const { install, toolList, toolOf, detectApps, removeConnected } = await import('./install.mjs');
+  const node = flags.node ?? process.execPath;
+  if (flags.detect && !flags.help && !flags.h) {
+    const found = detectApps({ node });
+    if (flags.json) process.stdout.write(`${JSON.stringify(found, null, 2)}\n`);
+    else if (found.apps.length === 0) process.stdout.write('No desktop app with MCP settings was found (WorkBuddy, Claude Desktop, Cherry Studio, Cursor).\n');
+    else process.stdout.write(`${found.apps.map((a) => `${a.name.padEnd(15)} ${a.file ?? a.dir}${a.connected ? ' (connected)' : ''}${a.problem ? ` (${a.problem})` : ''}`).join('\n')}\n`);
+    return 0;
+  }
+  if (flags.remove && flags.all && !flags.help && !flags.h) {
+    const result = removeConnected({ write: Boolean(flags.write), node });
+    (result.ok ? process.stdout : process.stderr).write(`${result.lines.join('\n')}\n`);
+    return result.ok ? 0 : 1;
+  }
   if (flags.help || flags.h || rest.length === 0) {
     process.stdout.write([
-      'usage: quotemem install <tool> [--write]',
+      'usage: quotemem install <tool> [--write] [--remove]',
+      '       quotemem install --detect [--json]      the desktop apps found, with the entry each would get',
+      '       quotemem install --remove --all [--write]   take out every app entry this QuoteMem wrote',
       '',
       'Prints what it would do; --write writes the files. The token is never written.',
+      '--remove takes out the entry this QuoteMem wrote (workbuddy, claude-desktop, cursor), if unchanged.',
       'Options: --project DIR (Devin, Continue; default .), --codex-home DIR (Codex),',
       '         --dir DIR (Cline hooks folder), --node PATH (default: this node)',
       '',
@@ -152,7 +175,7 @@ async function cmdInstall(argv) {
   }
   const result = install(rest[0], {
     write: Boolean(flags.write),
-    node: flags.node ?? process.execPath,
+    node,
     project: path.resolve(flags.project ?? process.cwd()),
     args: flags,
   });
@@ -236,7 +259,7 @@ async function cmdService(command, argv) {
   if (command === 'memories' && !argv.some((arg) => arg === '--user' || arg.startsWith('--user='))) {
     argv = [...argv, '--user', await pluginUser()];
   }
-  const { child } = await runServiceCommand(command, argv, { release: VERSION });
+  const { child, launcher } = await runServiceCommand(command, argv, { release: VERSION });
   if (!child) {
     process.stderr.write(`quotemem: \`quotemem ${command}\` runs the Python service through uvx, which is not on PATH; install uv (https://docs.astral.sh/uv/) or run \`pipx run --spec '${serviceSpec(command)}' quotemem ${command}\`\n`);
     return 127;
@@ -256,7 +279,7 @@ async function cmdService(command, argv) {
   for (const [signal, handler] of Object.entries(handlers)) process.on(signal, handler);
   const [code, signal] = await new Promise((resolve) => {
     child.on('error', (error) => {
-      process.stderr.write(`quotemem: could not start uvx (${error.code ?? error.name})\n`);
+      process.stderr.write(`quotemem: could not start ${launcher.kind === 'uvx' ? 'uvx' : `the QuoteMem app's Python (${launcher.command})`} (${error.code ?? error.name})\n`);
       resolve([127, null]);
     });
     child.on('exit', (exitCode, exitSignal) => resolve([exitCode, exitSignal]));
@@ -311,10 +334,14 @@ async function cmdDoctor() {
   line(true, `memory owner (QUOTEMEM_USER_ID): ${settings.userId}${env.QUOTEMEM_USER_ID ? '' : ' (the OS user name, the default in every agent)'}`);
   for (const note of notes) line(null, note);
   for (const warning of settings.warnings) line(null, warning);
+  const app = appRuntimeLine(env);
+  if (app) line(true, app);
   const uvx = uvxPath(env);
-  line(uvx ? true : null, uvx
-    ? `uvx at ${uvx} (runs \`quotemem serve\` and the other service commands)`
-    : 'uvx not on PATH: `quotemem serve` and the other service commands need uv (https://docs.astral.sh/uv/); a service started another way is not affected');
+  if (uvx || !app) {
+    line(uvx ? true : null, uvx
+      ? `uvx at ${uvx} (runs \`quotemem serve\` and the other service commands${app ? ' the app does not' : ''})`
+      : 'uvx not on PATH: `quotemem serve` and the other service commands need uv (https://docs.astral.sh/uv/); a service started another way is not affected');
+  }
   if (settings.url) {
     const http = await import(pathToFileURL(path.join(here, '..', 'core', 'http.mjs')).href);
     // A service on this computer is reached at one address (`localhost` is 127.0.0.1).
@@ -357,6 +384,33 @@ async function cmdDoctor() {
   if (native.length > 0) line(true, `agents seen with their own adapter: ${native.join(', ')}`);
   process.stdout.write(`${lines.join('\n')}\n`);
   return ok ? 0 : 1;
+}
+
+/**
+ * The doctor's line about the QuoteMem desktop app's runtime, when it runs
+ * the service (this package runs from the app, or ~/.quotemem/runtime.json
+ * records the app of this release), with what the app's bundle.json says
+ * (its versions and the digests of the package files it holds); else null.
+ */
+function appRuntimeLine(env) {
+  const app = bundledRuntime();
+  const recorded = app ? null : recordedRuntime(env, { release: VERSION });
+  if (!app && !recorded) return null;
+  const python = app?.python ?? recorded.python;
+  let about = '';
+  if (app) {
+    try {
+      const bundle = JSON.parse(fs.readFileSync(path.join(app.root, BUNDLE_FILE), 'utf8'));
+      const fields = Object.entries(bundle && typeof bundle === 'object' ? bundle : {})
+        .filter(([, value]) => ['string', 'number'].includes(typeof value))
+        .slice(0, 12)
+        .map(([name, value]) => `${name} ${String(value).slice(0, 80)}`);
+      if (fields.length > 0) about = `; ${BUNDLE_FILE}: ${fields.join(', ')}`;
+    } catch {
+      about = `; ${BUNDLE_FILE} could not be read`;
+    }
+  }
+  return `the QuoteMem app's Python at ${python} runs \`quotemem serve\` and the other service commands (${app ? 'this package runs from the app' : `recorded in ${recorded.file}`})${about}`;
 }
 
 /** What /agent/status says of the background scrub and of the store's freed pages. */
@@ -492,7 +546,22 @@ async function main() {
       }
       return cmdOpen(process.env, { release: VERSION });
     }
-    case 'setup': return cmdSetup(parseArgs(argv).flags, { release: VERSION });
+    case 'start': {
+      const { START_USAGE, cmdStart } = await import('./open.mjs');
+      if (argv.includes('--help') || argv.includes('-h')) {
+        process.stdout.write(START_USAGE);
+        return 0;
+      }
+      if (argv.length > 0) {
+        process.stderr.write(START_USAGE);
+        return 2;
+      }
+      return cmdStart(process.env, { release: VERSION });
+    }
+    case 'setup':
+      if (argv.includes('--ui')) return (await import('./setup-ui.mjs')).cmdSetupUi(argv, { release: VERSION });
+      return cmdSetup(parseArgs(argv).flags, { release: VERSION });
+    case 'autostart': return (await import('./desktop.mjs')).cmdAutostart(argv);
     case 'status': return cmdStatus(process.env, { release: VERSION, probe });
     case 'stop': return cmdStop(process.env);
     case '--version': case '-v': case 'version':

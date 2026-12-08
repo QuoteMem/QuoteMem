@@ -18,11 +18,11 @@ service: ``{"event": "ready"}`` (the icon shows; ``"notify": false`` when its ho
 notifications), ``{"event": "waiting"}`` (the Linux
 StatusNotifierItem: the host runs, and shows the icon once it has its picture and a tray
 takes it; the controller sends the picture, and ``ready`` follows when the icon shows),
-``{"event": "activate"}`` (a double-click on Windows, a click on a Linux
-StatusNotifierItem, the "open" item elsewhere), ``{"event": "menu", "id"}``, ``{"event":
-"closed"}``, ``{"event": "error", "message"}``, ``{"event": "unavailable", "reason"}`` (no
-tray can show the icon now; a later ``ready`` means it shows again, and a host that exits
-after it is not started again). The host exits when its input closes.
+``{"event": "activate"}`` (a click on the icon, or the "open" item of its menu, which
+opens on the right button or a Control-click on macOS), ``{"event": "menu", "id"}``,
+``{"event": "closed"}``, ``{"event": "error", "message"}``, ``{"event": "unavailable",
+"reason"}`` (no tray can show the icon now; a later ``ready`` means it shows again, and a
+host that exits after it is not started again). The host exits when its input closes.
 
 Every few seconds the controller reads the service's status and its clients and updates
 the icon: ``starting`` while the service probes its providers or opens its store,
@@ -692,7 +692,7 @@ class TrayController:
             return
         except Exception as error:  # noqa: BLE001
             self._fail_once("welcome", error)
-        key = "welcome.double" if self._platform == "win32" else "welcome.click"
+        key = "welcome.windows" if self._platform == "win32" else "welcome.click"
         self._send({"op": "notify", "title": text(self._language, "welcome.title"),
                     "text": text(self._language, key)})
 

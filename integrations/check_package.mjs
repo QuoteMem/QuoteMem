@@ -32,7 +32,7 @@ const SERVER_COPIES = ['claude-code/server.mjs', 'codex/server.mjs', 'gemini-cli
 // reads the owner's executable bit.
 const SERVER_FILES = [SERVER, ...SERVER_COPIES.map((copy) => path.join(here, copy))];
 const EXECUTABLE = 0o755;
-const TOOLS = ['claude-code', 'dsh', 'codex', 'opencode', 'cursor', 'gemini', 'cline', 'goose', 'devin', 'continue', 'openclaw'];
+const TOOLS = ['claude-code', 'dsh', 'codex', 'opencode', 'cursor', 'gemini', 'cline', 'goose', 'devin', 'continue', 'openclaw', 'workbuddy', 'claude-desktop', 'cherry-studio'];
 
 const problems = [];
 const ok = (value, message) => { if (!value) problems.push(message); };
@@ -164,7 +164,7 @@ if (process.argv.includes('--pack') || process.argv.includes('--install')) {
     ...Object.values(pkg.bin ?? {}), pkg.main, patch.replace(/^\.\//, ''),
     ...Object.values(pkg.exports ?? {}).map((target) => target.replace(/^\.\//, '')),
     ...coreFiles().map((name) => `integrations/core/${name}`),
-    'integrations/cli/install.mjs', 'integrations/cli/service.mjs', 'integrations/cli/open.mjs', 'integrations/dsh/automem.mjs', 'integrations/dsh/skills/quotemem/SKILL.md',
+    'integrations/cli/install.mjs', 'integrations/cli/service.mjs', 'integrations/cli/open.mjs', 'integrations/cli/setup-ui.mjs', 'integrations/cli/setup-ui/index.html', 'integrations/cli/setup-ui/setup.js', 'integrations/cli/setup-ui/setup.css', 'integrations/cli/desktop.mjs', 'integrations/dsh/automem.mjs', 'integrations/dsh/skills/quotemem/SKILL.md',
     'integrations/hooks/hosts.mjs', 'integrations/hooks/env.mjs', 'integrations/hooks/mcp.mjs', 'integrations/hooks/core/index.mjs',
     'integrations/claude-code/scripts/hook.mjs', 'integrations/claude-code/core/index.mjs', 'integrations/claude-code/server.mjs',
     'integrations/codex/hook.mjs', 'integrations/codex/install.mjs', 'integrations/codex/server.mjs', 'integrations/codex/core/index.mjs',

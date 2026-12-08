@@ -365,6 +365,7 @@ const LensShader = {
    createStage(container, {quality, reducedMotion, fov, minDistance, maxDistance, bloomStrength}) → stage
    stage.scene · camera · controls · renderer · canvas · uniforms.uTime (frozen under reduced motion)
    stage.onFrame(fn(dt, elapsed)) → off     every frame while running
+   stage.onRender(fn()) → off               just before each render, after the camera has moved
    stage.onPointer({hover(x, y), click(x, y), dblclick(x, y), leave()}) → off   (a drag is not a click)
    stage.onQuality(fn(tier)) → off          called now and whenever the tier changes
    stage.quality                            the current tier object (QUALITY.*)
@@ -422,6 +423,7 @@ export function createStage(container, opts = {}) {
 
   const uniforms = { uTime: { value: 0 } };
   const frameFns = new Set();
+  const renderFns = new Set(); // just before each render, once the camera has moved
   const firstFrameFns = new Set();
   const qualityFns = new Set();
   let running = false;
@@ -587,6 +589,7 @@ export function createStage(container, opts = {}) {
     controls.autoRotate = idle && !reduced && !flight && now - lastInput > 8000;
     frameFns.forEach((fn) => fn(dt, elapsed));
     controls.update(dt);
+    renderFns.forEach((fn) => fn());
     const jsEnd = performance.now();
     composer.render(dt);
     sampleFrame(raw || dt);
@@ -598,6 +601,7 @@ export function createStage(container, opts = {}) {
     if (COMIC) { comicFrame(renderer, width, height, elapsed, reduced); comicPassFrame(comic, renderer, width, height, reduced); }
     controls.update();
     frameFns.forEach((fn) => fn(0, elapsed));
+    renderFns.forEach((fn) => fn());
     composer.render(0);
   }
 
@@ -663,6 +667,7 @@ export function createStage(container, opts = {}) {
     scene, camera, controls, renderer, composer, bloom, lens, canvas, uniforms,
     get flying() { return Boolean(flight); }, // the Memory web's free orbit waits while an intro or fly-to owns the camera
     onFrame(fn) { frameFns.add(fn); return () => frameFns.delete(fn); },
+    onRender(fn) { renderFns.add(fn); return () => renderFns.delete(fn); },
     onFirstFrame(fn) { if (rendered) { fn(); } else { firstFrameFns.add(fn); } },
     onPointer(handlers) { pointerFns.add(handlers); return () => pointerFns.delete(handlers); },
     onQuality(fn) { qualityFns.add(fn); fn(tier); return () => qualityFns.delete(fn); },
@@ -1087,8 +1092,132 @@ function distToSegment(px, py, ax, ay, bx, by) {
   return { d: Math.sqrt(x * x + y * y), k };
 }
 
+/* Bodies over lines: the Memory web's lines never cross a body -----------------------------
+   Every body's screen disc and its rim cover the lines round it (the bonds and their knots, the
+   arcs, the wakes, the dust), whatever their depth: a line passes behind any body it crosses, and
+   a body's own lines start at its outline, so a planet (the user's star above all) always reads
+   whole. Bodies and labels draw as before.
+   createBodyMask(stage, eachBody) → mask; eachBody(visit) calls visit(position, radius) for every
+   body drawn (world units). Just before each render (stage.onRender, the camera of that frame)
+   the mask measures every body's disc on screen and prints the discs into a screen-sized mask in
+   one instanced draw; a line reads it once per pixel, whatever the number of bodies. A line
+   material adds mask.uniforms and wraps its fragment shader with underBodies(frag, mask);
+   mask.watch(object) gives it the viewport it is drawn into (the bloom draws at its own size).
+   mask.measure(camera, width, height, dpr) → [[x, y, edge, ramp], …] device px: the discs. */
+// outside the silhouette, CSS px: Comic covers its ink rim (2.8 px) and ends in a hard print edge;
+// Cosmos lets its faint additive dust fade out from the silhouette, more widely round a large body
+const MASK_EDGE = COMIC ? { pad: 3, ramp: 1, grow: 0 } : { pad: 0.5, ramp: 2, grow: 0.12 };
+const BODY_MASK_GLSL = `
+  uniform sampler2D uBodyMask; uniform vec4 uBodyVp; // the mask; this render's viewport (device px)
+  float bodyMask() { return 1.0 - texture2D(uBodyMask, (gl_FragCoord.xy - uBodyVp.xy) / uBodyVp.zw).r; }
+`;
+
+export function createBodyMask(stage, eachBody) {
+  const target = new THREE.WebGLRenderTarget(1, 1, {
+    depthBuffer: false, generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+  });
+  const uniforms = { uBodyMask: { value: target.texture }, uBodyVp: { value: new THREE.Vector4(0, 0, 1, 1) } };
+  const v = new THREE.Vector3();
+  function measure(camera, width, height, dpr) {
+    const ortho = Boolean(camera.isOrthographicCamera);
+    const p11 = camera.projectionMatrix.elements[5];
+    const discs = [];
+    eachBody((pos, radius) => {
+      v.copy(pos).applyMatrix4(camera.matrixWorldInverse);
+      const w = -v.z;
+      if (!(radius > 0) || (!ortho && w <= radius)) { return; }
+      v.applyMatrix4(camera.projectionMatrix); // to NDC (divided by w)
+      const r = radius * p11 * 0.5 * height / (ortho ? 1 : Math.sqrt(w * w - radius * radius)); // the silhouette
+      const x = (v.x * 0.5 + 0.5) * width;
+      const y = (v.y * 0.5 + 0.5) * height;
+      const edge = r + MASK_EDGE.pad * dpr;
+      const ramp = MASK_EDGE.ramp * dpr + MASK_EDGE.grow * r;
+      const far = edge + ramp;
+      if (x + far < 0 || x - far > width || y + far < 0 || y - far > height) { return; }
+      discs.push([x, y, edge, ramp]);
+    });
+    return discs;
+  }
+
+  // the print: one quad per disc, its coverage kept at the maximum where discs overlap
+  const scene = new THREE.Scene();
+  const flat = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const material = new THREE.ShaderMaterial({
+    uniforms: { uRes: { value: new THREE.Vector2(1, 1) } },
+    vertexShader: `
+      attribute vec4 iDisc; uniform vec2 uRes; varying vec4 vDisc;
+      void main() {
+        vDisc = iDisc;
+        gl_Position = vec4((iDisc.xy + position.xy * (iDisc.z + iDisc.w + 1.0)) / uRes * 2.0 - 1.0, 0.0, 1.0);
+      }`,
+    fragmentShader: `
+      varying vec4 vDisc;
+      void main() {
+        float cover = 1.0 - smoothstep(vDisc.z, vDisc.z + vDisc.w, distance(gl_FragCoord.xy, vDisc.xy));
+        gl_FragColor = vec4(cover, cover, cover, 1.0);
+      }`,
+    depthTest: false, depthWrite: false, transparent: true,
+    blending: THREE.CustomBlending, blendEquation: THREE.MaxEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+  });
+  let quads = null;
+  function quadsFor(n) {
+    if (quads && quads.geometry.attributes.iDisc.count >= n) { return quads; }
+    if (quads) { scene.remove(quads); quads.geometry.dispose(); }
+    const geo = new THREE.InstancedBufferGeometry();
+    geo.setIndex([0, 1, 2, 0, 2, 3]);
+    geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
+    const capacity = Math.max(64, 2 ** Math.ceil(Math.log2(n)));
+    geo.setAttribute("iDisc", new THREE.InstancedBufferAttribute(new Float32Array(capacity * 4), 4).setUsage(THREE.DynamicDrawUsage));
+    quads = new THREE.Mesh(geo, material);
+    quads.frustumCulled = false;
+    scene.add(quads);
+    return quads;
+  }
+  const size = new THREE.Vector2();
+  const clear = new THREE.Color();
+  function draw() {
+    const { renderer, camera } = stage;
+    renderer.getDrawingBufferSize(size);
+    if (target.width !== size.x || target.height !== size.y) { target.setSize(size.x, size.y); }
+    camera.updateMatrixWorld();
+    const discs = measure(camera, size.x, size.y, renderer.getPixelRatio());
+    const mesh = quadsFor(discs.length);
+    const at = mesh.geometry.attributes.iDisc;
+    discs.forEach((d, i) => at.setXYZW(i, d[0], d[1], d[2], d[3]));
+    at.needsUpdate = true;
+    mesh.geometry.instanceCount = discs.length;
+    material.uniforms.uRes.value.copy(size);
+    const prev = renderer.getRenderTarget();
+    renderer.getClearColor(clear);
+    const alpha = renderer.getClearAlpha();
+    renderer.setRenderTarget(target);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear(true, false, false);
+    if (discs.length) { renderer.render(scene, flat); }
+    renderer.setClearColor(clear, alpha);
+    renderer.setRenderTarget(prev);
+  }
+  const off = stage.onRender ? stage.onRender(draw) : () => {};
+  const vp = new THREE.Vector4();
+  return {
+    uniforms,
+    measure,
+    watch(object) { object.onBeforeRender = (renderer) => { renderer.getCurrentViewport(vp); uniforms.uBodyVp.value.copy(vp); }; },
+    dispose() { off(); target.dispose(); material.dispose(); if (quads) { quads.geometry.dispose(); } },
+  };
+}
+
+// a line's fragment shader under the bodies: its alpha is cut inside every disc (additive and
+// normal blending alike take the colour through the alpha); without a mask it is unchanged
+export function underBodies(frag, mask) {
+  if (!mask) { return frag; }
+  return `${BODY_MASK_GLSL}${frag.replace("void main()", "void qmLine()")}
+  void main() { qmLine(); gl_FragColor.a *= bodyMask(); }
+`;
+}
+
 /* Ring arcs: memories about one entity ------------------------------------------
-   createArcField(stage, capacity) → field
+   createArcField(stage, capacity, {mask}) → field (mask: createBodyMask, the arcs pass behind bodies)
    field.set(i, {center, orbit, look, color, highlight, id, birth})
        center     Vector3, the planet's position (field.setCenter moves one arc cheaply)
        orbit      {radius, theta0, sweep, axisX, axisY} from arcOrbit()
@@ -1099,7 +1228,7 @@ function distToSegment(px, py, ax, ay, bx, by) {
    field.pointOn(i, u, out) · field.idOf(i) · field.object · field.dispose()
    The shader: soft-edged additive band, aurora shimmer from animated noise, light flowing
    forward along the orbit, a hover pulse. */
-export function createArcField(stage, capacity = 512) {
+export function createArcField(stage, capacity = 512, { mask = null } = {}) {
   const SEG = 56;
   const geo = new THREE.InstancedBufferGeometry();
   geo.setIndex(stripIndex(SEG));
@@ -1122,6 +1251,7 @@ export function createArcField(stage, capacity = 512) {
   geo.instanceCount = 0;
 
   const uniforms = ribbonUniforms(stage, { maxPx: 18, nearFade: 1.4 });
+  if (mask) { Object.assign(uniforms, mask.uniforms); }
   const material = new THREE.ShaderMaterial({
     uniforms,
     vertexShader: `
@@ -1146,7 +1276,7 @@ export function createArcField(stage, capacity = 512) {
         vAlpha = iLook.x * energy;
         vLen = iOrbit.x * iOrbit.z;
       }`,
-    fragmentShader: COMIC ? ARC_FRAG : `
+    fragmentShader: underBodies(COMIC ? ARC_FRAG : `
       uniform float uTime; uniform vec3 uAmber;
       varying vec2 vUV; varying vec3 vColor; varying float vAlpha; varying float vHaze;
       varying float vHi; varying float vSeed; varying float vLen; varying float vBirth;
@@ -1167,12 +1297,13 @@ export function createArcField(stage, capacity = 512) {
         vec3 c = mix(vColor, uAmber, step(0.5, vHi) * 0.45 + step(1.5, vHi) * 0.4);
         c += vec3(core * core * 0.18);
         gl_FragColor = vec4(c * a, a);
-      }`,
+      }`, mask),
     transparent: true, depthWrite: false, blending: COMIC ? THREE.NormalBlending : THREE.AdditiveBlending,
   });
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
   mesh.renderOrder = 2;
+  if (mask) { mask.watch(mesh); }
   const offFrame = trackPxScale(stage, uniforms);
 
   const params = new Array(capacity);
@@ -1238,7 +1369,7 @@ export function createArcField(stage, capacity = 512) {
 }
 
 /* Filament bonds: memories shared by two or more entities ----------------------------
-   createFilamentField(stage, capacity) → field
+   createFilamentField(stage, capacity, {mask}) → field (mask: createBodyMask; the bonds and knots pass behind bodies)
    field.setBond(i, {ends: [Vector3, …], colors: [Color, …], look, highlight, id, junction, birth})
        ends    the planets' positions (2 or more); three or more branch through a junction
        colors  each planet's colour: each branch blends from its planet's colour into starlight
@@ -1252,7 +1383,7 @@ export function createArcField(stage, capacity = 512) {
    memory id, so the bonds between two planets braid into a bundle. The shader: a thin bright
    core inside a wide, grainy halo of stardust, a slow shimmer, light flowing along it, and the
    hover pulse. Junctions are drawn by the field itself as soft knots of light. */
-export function createFilamentField(stage, capacity = 512) {
+export function createFilamentField(stage, capacity = 512, { mask = null } = {}) {
   const SEG = 48;
   const maxSegments = capacity * 3;
   const geo = new THREE.InstancedBufferGeometry();
@@ -1278,6 +1409,7 @@ export function createFilamentField(stage, capacity = 512) {
   geo.instanceCount = 0;
 
   const uniforms = ribbonUniforms(stage, { maxPx: 26, nearFade: 3.0 });
+  if (mask) { Object.assign(uniforms, mask.uniforms); }
   const material = new THREE.ShaderMaterial({
     uniforms,
     vertexShader: `
@@ -1308,7 +1440,7 @@ export function createFilamentField(stage, capacity = 512) {
         vAlpha = iLook.y * energy;
         vLen = length(iP2 - iP0);
       }`,
-    fragmentShader: COMIC ? FILAMENT_FRAG : `
+    fragmentShader: underBodies(COMIC ? FILAMENT_FRAG : `
       uniform float uTime; uniform vec3 uAmber;
       varying vec2 vUV; varying vec3 vColor; varying float vAlpha; varying float vHaze;
       varying float vHi; varying float vSeed; varying float vLen; varying vec2 vEnds; varying float vBirth;
@@ -1342,15 +1474,16 @@ export function createFilamentField(stage, capacity = 512) {
         vec3 c = mix(vColor, uAmber, step(0.5, vHi) * 0.45 + step(1.5, vHi) * 0.4);
         c += vec3(core * 0.2);
         gl_FragColor = vec4(c * a, a);
-      }`,
+      }`, mask),
     transparent: true, depthWrite: false, blending: COMIC ? THREE.NormalBlending : THREE.AdditiveBlending,
   });
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
   mesh.renderOrder = 1;
+  if (mask) { mask.watch(mesh); }
   const group = new THREE.Group();
   group.add(mesh);
-  const knots = createSpriteField(stage, capacity, { renderOrder: 1 });
+  const knots = createSpriteField(stage, capacity, { renderOrder: 1, mask });
   group.add(knots.object);
   const offFrame = trackPxScale(stage, uniforms);
 
@@ -1483,9 +1616,9 @@ export function createFilamentField(stage, capacity = 512) {
 }
 
 /* Sprite field: soft camera-facing glows (junction knots, the nebula level of detail) ---
-   createSpriteField(stage, capacity, {texture, renderOrder}) → field
+   createSpriteField(stage, capacity, {texture, renderOrder, mask}) → field (mask: createBodyMask)
    field.set(i, {position, size, color, alpha, rotation}) · setAlpha(i, a) · setCount(n) · commit() · dispose() */
-export function createSpriteField(stage, capacity = 128, { texture = glowTexture(), renderOrder = 0 } = {}) {
+export function createSpriteField(stage, capacity = 128, { texture = glowTexture(), renderOrder = 0, mask = null } = {}) {
   const geo = new THREE.InstancedBufferGeometry();
   geo.setIndex([0, 1, 2, 0, 2, 3]);
   geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
@@ -1500,7 +1633,7 @@ export function createSpriteField(stage, capacity = 128, { texture = glowTexture
   const iMisc = attr("iMisc", 3); // size, alpha, rotation
   geo.instanceCount = 0;
   const material = new THREE.ShaderMaterial({
-    uniforms: { uMap: { value: texture }, uHaze: stageHaze(stage), ...(COMIC ? COMIC_U : {}) },
+    uniforms: { uMap: { value: texture }, uHaze: stageHaze(stage), ...(COMIC ? COMIC_U : {}), ...(mask ? mask.uniforms : {}) },
     vertexShader: `
       attribute vec3 iPos; attribute vec3 iColor; attribute vec3 iMisc;
       uniform vec3 uHaze;
@@ -1514,18 +1647,19 @@ export function createSpriteField(stage, capacity = 128, { texture = glowTexture
         vUv = position.xy * 0.5 + 0.5; vColor = iColor;
         vAlpha = iMisc.y * (1.0 - uHaze.z * smoothstep(uHaze.x, uHaze.y, -mv.z));
       }`,
-    fragmentShader: COMIC ? SPRITE_FRAG : `
+    fragmentShader: underBodies(COMIC ? SPRITE_FRAG : `
       uniform sampler2D uMap;
       varying vec2 vUv; varying vec3 vColor; varying float vAlpha;
       void main() {
         float a = texture2D(uMap, vUv).a * vAlpha;
         gl_FragColor = vec4(vColor * a, a);
-      }`,
+      }`, mask),
     transparent: true, depthWrite: false, blending: COMIC ? THREE.NormalBlending : THREE.AdditiveBlending,
   });
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
   mesh.renderOrder = renderOrder;
+  if (mask) { mask.watch(mesh); }
   let count = 0;
   return {
     object: mesh,

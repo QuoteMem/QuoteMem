@@ -26,9 +26,9 @@ STRINGS: Final[Mapping[Language, Mapping[str, str]]] = {
         "agents.one": "1 agent active",
         "agents.many": "{n} agents active",
         "welcome.title": "QuoteMem",
-        "welcome.double": "QuoteMem is running in the background. Click this notice or "
-                          "double-click the QuoteMem icon to see your memories. If the icon "
-                          "is not on the taskbar, it is under the ^ arrow.",
+        "welcome.windows": "QuoteMem is running in the background. Click this notice or "
+                           "the QuoteMem icon to see your memories. If the icon is not on the "
+                           "taskbar, it is under the ^ arrow.",
         "welcome.click": "QuoteMem is running in the background. Click the icon to see your "
                          "memories.",
         "reason.chat_failing": "the chat model is failing",
@@ -79,8 +79,8 @@ STRINGS: Final[Mapping[Language, Mapping[str, str]]] = {
         "agents.one": "1 个 Agent 正在使用",
         "agents.many": "{n} 个 Agent 正在使用",
         "welcome.title": "QuoteMem",
-        "welcome.double": "QuoteMem 正在后台运行。点击此通知或双击 QuoteMem 图标查看你的记忆；"
-                          "任务栏上没有图标时，它在 ^ 箭头里。",
+        "welcome.windows": "QuoteMem 正在后台运行。点击此通知或 QuoteMem 图标查看你的记忆；"
+                           "任务栏上没有图标时，它在 ^ 箭头里。",
         "welcome.click": "QuoteMem 正在后台运行，点击图标查看你的记忆。",
         "reason.chat_failing": "对话模型调用失败",
         "reason.embedding_failing": "向量模型调用失败",

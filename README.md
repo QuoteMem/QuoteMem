@@ -36,7 +36,9 @@ QuoteMem is a long-term memory service for AI agents that keeps the exact words 
 
 <p align="center"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/how-quotemem-works.svg" width="900" alt="Conversation, extraction with a byte-range quote, review against the nearby memories, memory with versions, then recall with the quote, or forget with a tombstone"></p>
 
-To install it, go to the [Quick start](#quick-start). The next section shows
+To install it, go to the [Quick start](#quick-start). If you use a desktop app
+such as WorkBuddy or Claude Desktop and have no Python or Node, take the
+[desktop app](#desktop-app-windows-and-mac) instead. The next section shows
 what happens inside, step by step.
 
 ## How it works
@@ -213,7 +215,32 @@ settings or a newer release.
 follows a message in nine steps, from the Add to reads and forgets, and
 covers every file, table, read route, forget and rebuild.
 
+## Desktop app (Windows and Mac)
+
+For WorkBuddy, Claude Desktop, Cherry Studio and Cursor, with no Python, Node
+or terminal. Download one file from the
+[latest release](https://github.com/QuoteMem/QuoteMem/releases/latest):
+
+- **Windows 10 and 11 (x64):** `QuoteMem-<version>-windows-x64.zip`. Right-click
+  it, choose Extract All, and double-click `QuoteMem.exe` in the folder. The
+  app is not signed, so Windows says "Windows protected your PC": click More
+  info, then Run anyway.
+- **Mac with Apple silicon (M1 or later):** `QuoteMem-<version>-macos-arm64.dmg`.
+  Drag QuoteMem to Applications and open it. The first time, macOS cannot
+  verify the developer: click Done, then in System Settings > Privacy &
+  Security click Open Anyway.
+
+The first time, a setup page opens. Enter your Model Studio key and click
+Check key, tick the apps to connect (the ones found on your computer are
+ticked), choose whether QuoteMem starts when you sign in, and click Save and
+start. In WorkBuddy, click Trust next to quotemem once, then restart it.
+Later, opening QuoteMem shows the memory console.
+[The desktop app](https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md) has every step, in Chinese and English.
+
 ## Quick start
+
+The Quick start uses the npm package, for terminal agents such as Claude Code,
+Codex and Cursor.
 
 You need Node 20.3 or later and [uv](https://docs.astral.sh/uv/) on `PATH`.
 The default preset uses DeepSeek v4.1 Flash and `qwen3.7-text-embedding` on
@@ -279,10 +306,11 @@ While the service runs on a desktop, a QuoteMem icon sits in the taskbar
 yourself needs the `tray` extra: `uvx --from "quotemem[tray]" quotemem serve`;
 GNOME shows it with the AppIndicator extension, see
 [Tray icon](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#tray-icon)).
-Double-click it on Windows (click it on macOS and Linux) to open the console. Its menu opens the data folder, stops the
+Click it to open the console. Right-click it (Control-click on macOS) for its menu, which opens the data folder, stops the
 service, or hides the icon; the service keeps running without it, and
-`quotemem open` shows it again. Nothing is installed to start at login: the
-service still starts the first time an agent needs it.
+`quotemem open` shows it again. The npm package installs nothing to start at
+login: the service still starts the first time an agent needs it. The desktop
+app asks whether to start QuoteMem when you sign in.
 
 ## Works with your tools, and they share one memory
 
@@ -302,12 +330,17 @@ defaults to your OS user name.
 | goose | `quotemem install goose --write`, then set `GOOSE_MOIM_MESSAGE_FILE` as it prints |
 | OpenClaw | `quotemem install openclaw` prints the `openclaw plugins install` command |
 | DSH | `dsh plugin --profile quotemem add quotemem` (needs [pnpm](https://pnpm.io) on `PATH`), then start `dsh --profile quotemem` |
+| WorkBuddy, Claude Desktop | The [desktop app](https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md) connects them; with the npm package, `quotemem install workbuddy --write` or `quotemem install claude-desktop --write` |
+| Cherry Studio | The desktop app shows the entry to import; `quotemem install cherry-studio` prints it |
 
 The service runs on `127.0.0.1:28765`. To use a port of your own, put
 `QUOTEMEM_URL=http://127.0.0.1:<port>` in `~/.quotemem/env` and in the
 environment Claude Code, Codex and DSH start in. The service keeps the proxy settings of the tool
 or shell that starts it; if your proxy is only for downloads, add the model
-host to `NO_PROXY` (`.aliyuncs.com` for the default preset). More tools and details:
+host to `NO_PROXY` (`.aliyuncs.com` for the default preset). On Windows, with
+no proxy variable set, the service uses the system proxy only when that proxy
+is running, and never for hosts in the system's bypass list or for this
+computer. More tools and details:
 [Use with your agents](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md).
 
 ## Use it from code
@@ -373,6 +406,7 @@ The [docs](https://github.com/QuoteMem/QuoteMem/blob/main/docs/README.md) have t
 [the service and its routes](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md),
 [configuration and review](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md), [forgetting](https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md),
 [commands and the memory list](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md), [agents](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md),
+[the desktop app](https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md),
 [benchmarks](https://github.com/QuoteMem/QuoteMem/blob/main/docs/benchmarks.md) and [development](https://github.com/QuoteMem/QuoteMem/blob/main/docs/development.md).
 Changes are in the [changelog](https://github.com/QuoteMem/QuoteMem/blob/main/CHANGELOG.md).
 

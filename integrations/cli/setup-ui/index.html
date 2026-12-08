@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuoteMem setup</title>
+<link rel="stylesheet" href="/setup.css">
+<script src="/setup.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <h1>QuoteMem <span data-t="title"></span></h1>
+    <button type="button" id="lang" class="link"></button>
+  </header>
+  <p id="intro" data-t="intro"></p>
+  <p id="fatal" class="bad" hidden></p>
+
+  <section id="models">
+    <h2 data-t="models"></h2>
+    <label class="choice"><input type="radio" name="preset" value="fast"> <span data-t="presetFast"></span></label>
+    <label class="choice"><input type="radio" name="preset" value="default"> <span data-t="presetDefault"></span></label>
+    <label class="choice"><input type="radio" name="preset" value="custom"> <span data-t="presetCustom"></span></label>
+
+    <div id="presetKey">
+      <label for="key" data-t="key"></label>
+      <input id="key" type="password" autocomplete="off" spellcheck="false">
+      <p class="hint"><span data-t="keyWhere"></span> <a id="keyUrl" target="_blank" rel="noopener noreferrer"></a></p>
+    </div>
+
+    <div id="custom" hidden>
+      <label for="chatUrl" data-t="chatUrl"></label>
+      <input id="chatUrl" type="url" placeholder="https://.../v1" spellcheck="false">
+      <label for="chatModel" data-t="chatModel"></label>
+      <input id="chatModel" type="text" spellcheck="false">
+      <label for="chatKey" data-t="chatKey"></label>
+      <input id="chatKey" type="password" autocomplete="off" spellcheck="false">
+      <label for="structured" data-t="structured"></label>
+      <select id="structured">
+        <option value="json_schema">json_schema</option>
+        <option value="json_object">json_object</option>
+      </select>
+      <label for="reasoning" data-t="reasoning"></label>
+      <select id="reasoning">
+        <option value="default" data-t="reasoningDefault"></option>
+        <option value="off" data-t="reasoningOff"></option>
+        <option value="high" data-t="reasoningHigh"></option>
+      </select>
+      <label for="embedUrl" data-t="embedUrl"></label>
+      <input id="embedUrl" type="url" spellcheck="false">
+      <label for="embedModel" data-t="embedModel"></label>
+      <input id="embedModel" type="text" spellcheck="false">
+      <label for="embedKey" data-t="embedKey"></label>
+      <input id="embedKey" type="password" autocomplete="off" spellcheck="false">
+    </div>
+
+    <label for="review" data-t="review"></label>
+    <select id="review">
+      <option value="standard" data-t="reviewStandard"></option>
+      <option value="fast" data-t="reviewFast"></option>
+      <option value="full" data-t="reviewFull"></option>
+    </select>
+    <p id="reviewFixed" class="hint" data-t="reviewFixed" hidden></p>
+
+    <div class="row">
+      <button type="button" id="check" data-t="check"></button>
+      <span id="checkResult" role="status"></span>
+    </div>
+  </section>
+
+  <section id="apps">
+    <h2 data-t="apps"></h2>
+    <p class="hint" data-t="appsHint"></p>
+    <div id="appList"></div>
+  </section>
+
+  <section id="autostartBox" hidden>
+    <h2 data-t="autostart"></h2>
+    <label class="choice"><input type="checkbox" id="autostart"> <span data-t="autostartLabel"></span></label>
+    <p id="autostartOther" class="hint" hidden></p>
+  </section>
+
+  <div class="row actions">
+    <button type="button" id="save" class="primary" data-t="save"></button>
+    <button type="button" id="close" class="link" data-t="close"></button>
+  </div>
+  <div id="result" role="status"></div>
+</main>
+</body>
+</html>

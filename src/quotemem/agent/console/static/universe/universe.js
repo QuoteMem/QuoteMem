@@ -52,6 +52,7 @@ import {
   entityHues, bodyRadius, strandLookPlus, createStrandField, snippetText, countLabel, ownQuote, strengthFrom,
 } from "./common.js";
 import { exposeSunDebug } from "./sun.js";
+import { COMIC } from "./skin.js";
 import { cue } from "./sound.js";
 
 const LENGTH = 150;          // world units across the whole time range (about 6.25 per month)
@@ -63,6 +64,8 @@ const MONTH_R = 2.0;         // the month arcs' radius around the axis
 const MONTH_SPAN = 0.4;      // their half-angle (radians): a short bent tick on the camera's side, never a ring
 const TUNNEL_SPAN = 1.25;    // end-on: the month arcs open into the tunnel's floor ribs (half-angle)
 const RIB_FADE_DAYS = 300;
+const OWN_LEAN = 0.6;        // 2D: the plane of the subject's own ribs leans this far (rad) toward the camera, which sees it edge-on (a hairline) otherwise
+const OWN_LIFT = 0.3;        // 2D: the subject's own ribs are this much brighter, as the lean still leaves them short strokes
 const CROWD_R = 1;           // ribs within this of a rib (world units along the trace) share CROWD_LIGHT of brightness
 const CROWD_LIGHT = 50;      // (shareCrowd; a store of the demo's density stays far below it)
 const WAKE_FADE_DAYS = 300;
@@ -156,6 +159,21 @@ const pad2 = (n) => String(n).padStart(2, "0");
 function radial(theta, out) { return out.set(0, Math.sin(theta), Math.cos(theta)); }
 function camDir(roll, yaw, out) { return out.set(Math.sin(yaw), Math.cos(yaw) * Math.sin(roll), Math.cos(yaw) * Math.cos(roll)); }
 function camUp(roll, out) { return out.set(0, Math.cos(roll), -Math.sin(roll)); }
+
+/* The plane of the subject's own ribs, turned by `lean` (rad) about the 2D view's screen-up
+   camUp(ROLL0) so that its face turns toward that view's camera. At 0 it is the tube's
+   cross-section, the plane of every rib (axisX +z, axisY +y), which the 2D camera sees edge-on.
+   The plane's normal n then meets camDir(ROLL0, yaw) at |n·camDir| = sin(lean + yaw): the switch,
+   which takes yaw to 0 while lean grows, never shows the plane edge-on. */
+const leanD = new THREE.Vector3();
+const leanU = new THREE.Vector3();
+export function ownRibAxes(lean, axisX, axisY) {
+  radial(ROLL0, leanD).multiplyScalar(Math.cos(lean));
+  leanD.x = -Math.sin(lean);
+  camUp(ROLL0, leanU);
+  axisX.copy(leanD).multiplyScalar(Math.cos(ROLL0)).addScaledVector(leanU, -Math.sin(ROLL0));
+  axisY.copy(leanD).multiplyScalar(Math.sin(ROLL0)).addScaledVector(leanU, Math.cos(ROLL0));
+}
 
 function el(tag, cls, parent) {
   const node = document.createElement(tag);
@@ -326,6 +344,21 @@ export function create(container, state) {
 
   const RIB_AXIS_X = new THREE.Vector3(0, 0, 1);
   const RIB_AXIS_Y = new THREE.Vector3(0, CURRENT_FLAT, 0);
+  // the subject's own ribs: the same plane, leant toward the 2D camera (buildRibs; none in 3D or the comic)
+  const OWN_AXIS_X = RIB_AXIS_X.clone();
+  const OWN_AXIS_Y = RIB_AXIS_Y.clone();
+  let ownLean = 0;
+  function leanOwnRibs(lean) {
+    if (lean === ownLean) { return; }
+    ownLean = lean;
+    if (lean === 0) { // exactly the shared plane, so 3D after a switch matches a 3D load
+      OWN_AXIS_X.copy(RIB_AXIS_X);
+      OWN_AXIS_Y.copy(RIB_AXIS_Y);
+      return;
+    }
+    ownRibAxes(lean, OWN_AXIS_X, OWN_AXIS_Y);
+    OWN_AXIS_Y.multiplyScalar(CURRENT_FLAT);
+  }
 
   /* Each partner's lane has two places, and the mode blend mb glides it between them:
      - in the tube (3D, layoutTube): two spiral arms. Partners alternate between the arm
@@ -355,14 +388,22 @@ export function create(container, state) {
     const bottom = height - (phone ? 80 : 116);
     return { top: top + 9, bottom: bottom - 9 }; // a name's half height
   }
-  // More partners than LANE_CAP: the lanes shown (laneSlots) take the first places in order; a
-  // partner left without a lane (capped) goes last. With fewer partners nothing moves.
-  const laneSeq = (order) => (E.capping ? order.filter((p) => !p.capped).concat(order.filter((p) => p.capped)) : order);
-  const laneSlots = (order) => (order.length > LANE_CAP ? Math.max(LANE_CAP, E.laneN || 0) : order.length);
+  // More partners than LANE_CAP: each lane shown stands in its own slot (p.slotK, assignSlots), a
+  // slot left by a lane stays empty (null), and a partner left without a lane (capped) goes after
+  // the slots. With fewer partners the order is the slots.
+  const laneSlots = (order) => (order.length > LANE_CAP ? Math.max(LANE_CAP, E.laneN || 0, E.slotN || 0) : order.length);
+  const laneSeq = (order) => {
+    if (!E.capping) { return order; }
+    const seq = new Array(laneSlots(order)).fill(null);
+    for (const p of order) { if (!p.capped) { seq[p.slotK] = p; } }
+    for (const p of order) { if (p.capped) { seq.push(p); } }
+    return seq;
+  };
   function layoutTube(order, snap = false) {
     let outer = LANE_R0;
     const slots = laneSlots(order);
     laneSeq(order).forEach((p, k) => {
+      if (!p) { return; }
       const arm = k % 2;
       const j = (k - arm) / 2;
       const a = ARM_A0 + j * ARM_STEP;
@@ -385,7 +426,7 @@ export function create(container, state) {
     // the partners tied by the layout's time (lay.T: the last best view or entity change) take the
     // slots nearest the trace in their order; the later ones continue outward, so a partner that
     // appears while time plays has its own line too (lanes never reshuffle in play)
-    // (more partners than LANE_CAP: the lanes shown first, in their order, then the rest)
+    // (more partners than LANE_CAP: each lane shown in its slot, assignSlots)
     const lo = laneSeq(order);
     const seq = E.capping ? lo : lo.filter((p) => p.ties[0].m.created_at_ms <= lay.T).concat(lo.filter((p) => p.ties[0].m.created_at_ms > lay.T));
     const { height } = stage.size();
@@ -399,8 +440,10 @@ export function create(container, state) {
     // staggered columns, every other lane of an arm in the second (phones: too narrow). Decided
     // first: "now" leaves room for both columns, which sets the frame
     lay.stagger = !phone && (half - (phone ? 34 : 40)) / Math.max(1, nUp - 1) < LANE_GAP_MIN - 0.5;
-    lay.colW[0] = 0; lay.colW[1] = 0;
-    seq.forEach((p, k) => { if (k >= slots) { return; } const j = (k - (k % 2)) / 2; lay.colW[j % 2] = Math.max(lay.colW[j % 2], nameWidth(p)); });
+    // (the lanes shown changed while time moves: the columns only widen, so no name shifts sideways
+    // and "now" keeps its place; measured afresh at the next layout)
+    if (!(E.capping && sameBand)) { lay.colW[0] = 0; lay.colW[1] = 0; }
+    seq.forEach((p, k) => { if (!p || k >= slots) { return; } const j = (k - (k % 2)) / 2; lay.colW[j % 2] = Math.max(lay.colW[j % 2], nameWidth(p)); });
     const ppu = height / (2 * flatDistance() * Math.tan(THREE.MathUtils.degToRad(FOV_FLAT) / 2)); // px per world unit in the best 2D view
     const h0 = Math.min(half * 0.3, Math.max(phone ? 34 : 40, LANE_H0 * ppu));
     const gap = Math.max(10, Math.min(LANE_GAP_MAX, (half - h0) / Math.max(1, nUp - 1)));
@@ -409,6 +452,7 @@ export function create(container, state) {
     lay.axisPx = height / 2 - (band.top + half); // the axis this far above the frame's centre
     lay.all = gap >= (phone ? LANE_GAP_MIN_PHONE : LANE_GAP_MIN) - 0.5;
     seq.forEach((p, k) => {
+      if (!p) { return; }
       const arm = k % 2; // 0 above the trace, 1 below it
       const j = (k - arm) / 2;
       p.h2T = ((arm ? -1 : 1) * (h0 + j * gap)) / ppu; // its height in the plane (world units)
@@ -470,6 +514,32 @@ export function create(container, state) {
     for (const p of E.partnerOrder) { if (!p.capped) { key += p.rank + ","; } }
     const changed = key !== laneKey;
     laneKey = key;
+    return changed;
+  }
+  /* The lanes' slots over LANE_CAP (p.slotK; -1 capped). The lanes never reshuffle while time moves:
+     a lane still shown keeps its slot, one that goes leaves its slot empty, and one newly shown takes
+     the free slot nearest the trace (a hole a lane left, else the next outward) and starts there. At
+     an entity change and a new layout (Best view, the mode switch, arriving: relayFlat) the lanes
+     shown are packed again in their order, the busiest nearest the trace. Between those moments the
+     lanes stand in the order they came in: after a play from the first day the busiest are not all
+     nearest the trace until Best view, the price of no lane moving in play. True when a slot changed. */
+  function assignSlots(repack) {
+    const used = [];
+    let n = 0;
+    let changed = false;
+    for (const p of E.partnerOrder) {
+      const k = p.capped ? -1 : repack ? n++ : p.slotK;
+      if (k !== p.slotK) { p.slotK = k; changed = true; }
+      if (k >= 0) { used[k] = true; }
+    }
+    let free = 0;
+    for (const p of E.partnerOrder) {
+      if (p.capped || p.slotK >= 0) { continue; }
+      while (used[free]) { free += 1; }
+      p.slotK = free; used[free] = true; changed = true;
+      p.h2 = NaN; p.r3 = NaN; // (the layouts place it at once)
+    }
+    E.slotN = used.length;
     return changed;
   }
 
@@ -551,7 +621,8 @@ export function create(container, state) {
     E.stranded = []; // the shared memories given stubs by the last buildLanes
     // Every memory: one arc round the trace where it was made (a corridor; no ring at the planet).
     for (const info of E.info.values()) {
-      info.ribOrbit = { axisX: RIB_AXIS_X, axisY: RIB_AXIS_Y, radius: info.ribRadius, theta0: 0, sweep: 0 };
+      const own = info.single;
+      info.ribOrbit = { axisX: own ? OWN_AXIS_X : RIB_AXIS_X, axisY: own ? OWN_AXIS_Y : RIB_AXIS_Y, radius: info.ribRadius, theta0: 0, sweep: 0 };
     }
     E.quotes.sort((a, b) => a.at - b.at);
     E.quotes.forEach((q, k) => {
@@ -601,6 +672,7 @@ export function create(container, state) {
     if (E.capping) { // the lanes of the layout's time
       for (const p of order) { p.tieN = 0; for (const info of p.ties) { if (info.m.created_at_ms <= lay.T) { p.tieN += 1; } } }
       chooseLanes();
+      assignSlots(true);
       for (const p of order) { if (!p.capped) { partnerPlanet(p); } } // the bodies of the lanes shown now
     }
     layoutTube(order, true);
@@ -879,7 +951,8 @@ export function create(container, state) {
     const since = (now - shownAt) / 1000;
     shownT = T; shownAt = now;
     const playStep = state.playing && T > stepFrom && T - stepFrom <= (Math.min(0.1, since) + PLAY_SLACK_S) * PLAY_DAYS_PER_SECOND * DAY;
-    if (E.capping && chooseLanes()) { // other lanes now: they glide to their new places
+    if (E.capping && chooseLanes()) { // other lanes now: each lane still shown keeps its slot, a new one takes a free slot
+      assignSlots(false);
       layoutTube(E.partnerOrder);
       layoutFlat(E.partnerOrder, false, true);
       E.partnerOrder.forEach(placeLane);
@@ -1036,6 +1109,9 @@ export function create(container, state) {
     lightGen += 1;
   }
   function buildRibs(T, now) {
+    // eased with the mode blend; the comic draws its own memories as a notch on the unleant arc
+    leanOwnRibs(COMIC ? 0 : OWN_LEAN * (1 - mb));
+    const ownLift = COMIC ? 1 : 1 + OWN_LIFT * (1 - mb); // their light, eased the same way; before shareCrowd
     const sel = selectedId();
     const hov = hoverHit ? hoverHit.id : null;
     const focusing = focusSet.size > 0;
@@ -1070,7 +1146,7 @@ export function create(container, state) {
       if (info.single) {
         bl.width = Math.max(0.08, look.width * 1.35); bl.haze = look.haze; bl.drift = 1;
         bl.sweep = (0.6 + 1.1 * Math.sqrt(st.value)) * grow;
-        bl.brightness = (hl ? 1.9 : 1.5) * look.brightness * (0.55 + 0.45 * Math.exp(-ageDays / RIB_FADE_DAYS)) * flash * (focusing && !hl ? 0.55 : 1);
+        bl.brightness = (hl ? 1.9 : 1.5) * look.brightness * (0.55 + 0.45 * Math.exp(-ageDays / RIB_FADE_DAYS)) * flash * (focusing && !hl ? 0.55 : 1) * ownLift;
       } else {
         // a plain rib: width, length and brightness of a shared memory's arc
         let lit = false;
@@ -1472,6 +1548,114 @@ export function create(container, state) {
     if (!v) { v = new THREE.Vector3(); snipAlts.set(info.m.id, v); }
     return v.copy(info.pos).addScaledVector(camUpV, 0.9);
   }
+  // Comic: an own memory's notch is opaque and so is its snippet's caption, which centred on the
+  // memory's point covered the newest notches round it (the strongest snippets are recent). There
+  // the caption stands left of the memory's time (near now its right is the sun and the names, so a
+  // caption flipping between the two sides would hop), just clear of the band of own notches there:
+  // above the band first and below it (and below the month tags) second, and only where it covers no
+  // partner's lane or stubs and its near edge stays within CAP_NEAR_PX of its own notch; with neither
+  // it hides. It keeps the side it took while it stays among the shown snippets: where that side is
+  // taken it hides rather than hop across the trace. Cosmos keeps the point: its veil only dims.
+  const CAP_NOTCH_PX = 13; // an own notch's reach from its middle: half its length (at most 17 px, comic.js OWN_L) plus half its width and keyline
+  const CAP_TOP_PX = 1.5; // a caption's ink keyline above it (comic.css)
+  const CAP_BOTTOM_PX = 4; // its keyline and offset shadow below it (comic.css)
+  const CAP_CLEAR_PX = 2; // between a caption's ink and a notch
+  const CAP_SIDE_PX = 10; // a caption stands this far left of its point (common.js, anchor "left")
+  const CAP_NEAR_PX = 40; // a caption's near edge at most this far from its own notch, or it reads as nobody's
+  const CAP_TAG_PX = 20; // a month tag's height with its keyline and shadow (it hangs below its point)
+  const CAP_LANE_PX = 2; // half a lane's or a stub's width on screen, at most
+  const snipPlaces = new Map();
+  const snipSides = new Map(); // a shown own snippet's side: 1 above the band, -1 below it
+  let capBelow = 0.95; // the month tags' distance below the axis (placeLabels)
+  const capAt = {};
+  const capMem = {};
+  const capNotch = {};
+  const laneA = {};
+  const laneB = {};
+  const tipA = {};
+  const tipB = {};
+  const capV = new THREE.Vector3();
+  // whether screen box x0..x1 × y0..y1 covers a partner's lane, or its stubs where it shows them,
+  // between world times xa and xb (a lane is a straight line, so is its stubs' row of tips)
+  function capOnLanes(x0, x1, y0, y1, xa, xb) {
+    const yAt = (a, b, X) => a.y + ((X - a.x) * (b.y - a.y)) / (b.x - a.x);
+    for (const p of E.partnerOrder) {
+      if (!p.visible || !p.tickX || !p.tickX.length) { continue; }
+      const a = Math.max(xa, p.tickX[0] - 0.4);
+      const b = Math.min(xb, p.x);
+      if (!(b > a)) { continue; }
+      const inward = p.stubs || p.lit ? p.stubLen : 0;
+      stage.project(lanePoint(p, a, capV), laneA);
+      stage.project(lanePoint(p, b, capV), laneB);
+      stage.project(lanePoint(p, a, capV).addScaledVector(radial(p.theta, radialV), -inward), tipA);
+      stage.project(lanePoint(p, b, capV).addScaledVector(radialV, -inward), tipB);
+      if (!(laneA.depth > 0 && laneB.depth > 0 && tipA.depth > 0 && tipB.depth > 0)) { continue; }
+      const sx0 = Math.max(x0, Math.min(laneA.x, laneB.x, tipA.x, tipB.x));
+      const sx1 = Math.min(x1, Math.max(laneA.x, laneB.x, tipA.x, tipB.x));
+      if (sx1 < sx0) { continue; }
+      // the lane and its tips at both ends of the stretch under the box (seen end on: their whole span)
+      let lo0 = Infinity;
+      let hi0 = -Infinity;
+      let lo1 = Infinity;
+      let hi1 = -Infinity;
+      for (const [u, w] of [[laneA, laneB], [tipA, tipB]]) {
+        const steep = Math.abs(w.x - u.x) < 1;
+        const ya = steep ? Math.min(u.y, w.y) : yAt(u, w, sx0);
+        const yb = steep ? Math.max(u.y, w.y) : yAt(u, w, sx1);
+        lo0 = Math.min(lo0, ya); hi0 = Math.max(hi0, steep ? yb : ya);
+        lo1 = Math.min(lo1, steep ? ya : yb); hi1 = Math.max(hi1, yb);
+      }
+      const below = lo0 - CAP_LANE_PX > y1 && lo1 - CAP_LANE_PX > y1;
+      const above = hi0 + CAP_LANE_PX < y0 && hi1 + CAP_LANE_PX < y0;
+      if (!below && !above) { return true; }
+    }
+    return false;
+  }
+  function snipPlace(info) {
+    if (!COMIC || !info.single) { return info.pos; }
+    const id = info.m.id;
+    let v = snipPlaces.get(id);
+    if (!v) { v = new THREE.Vector3(); snipPlaces.set(id, v); }
+    stage.project(info.made, capAt);
+    stage.project(capV.copy(info.made).add(camUpV), capNotch);
+    const up = capAt.y - capNotch.y; // screen px a world unit up, at the memory's time
+    stage.project(info.pos, capMem);
+    if (capAt.visible && capMem.visible && up > 0.5) {
+      const sz = labels.sizeOf("s:" + id);
+      const w = sz && sz.w ? sz.w : 200;
+      const h = sz && sz.h ? sz.h : 18;
+      const reach = (4 * (w + CAP_SIDE_PX)) / Math.max(1e-3, stage.pxPerUnit(info.made)); // in time, before the exact tests on screen
+      // the caption on screen: left of its point (its ink included)
+      const x0 = capAt.x - CAP_SIDE_PX - w - CAP_TOP_PX;
+      const x1 = capAt.x - CAP_SIDE_PX + CAP_BOTTOM_PX;
+      // the band of own notches over that stretch, and the month tags below it
+      let top = Math.min(capAt.y, capMem.y - CAP_NOTCH_PX);
+      let bottom = Math.max(capAt.y, capMem.y + CAP_NOTCH_PX);
+      for (const o of ribMem) {
+        if (!o.single || Math.abs(o.made.x - info.made.x) > reach) { continue; }
+        stage.project(o.pos, capNotch);
+        if (capNotch.visible && capNotch.x > x0 - CAP_NOTCH_PX && capNotch.x < x1 + CAP_NOTCH_PX) {
+          top = Math.min(top, capNotch.y - CAP_NOTCH_PX);
+          bottom = Math.max(bottom, capNotch.y + CAP_NOTCH_PX);
+        }
+      }
+      stage.project(capV.copy(info.made).addScaledVector(camUpV, -capBelow), capNotch);
+      bottom = Math.max(bottom, capNotch.y + CAP_TAG_PX);
+      const kept = snipSides.get(id);
+      for (const side of kept ? [kept] : [1, -1]) {
+        // the caption's middle on screen: its ink CAP_CLEAR_PX clear of the band
+        const cy = side > 0 ? top - CAP_CLEAR_PX - CAP_BOTTOM_PX - h / 2 : bottom + CAP_CLEAR_PX + CAP_TOP_PX + h / 2;
+        const y0 = cy - h / 2 - CAP_TOP_PX;
+        const y1 = cy + h / 2 + CAP_BOTTOM_PX;
+        const near = side > 0 ? capMem.y - y1 : y0 - capMem.y;
+        if (near > CAP_NEAR_PX || capOnLanes(x0, x1, y0, y1, info.made.x - reach, info.made.x + reach)) { continue; }
+        snipSides.set(id, side);
+        return v.copy(info.made).addScaledVector(camUpV, (capAt.y - cy) / up);
+      }
+    }
+    // no clear place: a point behind the camera, so the label layer leaves it hidden
+    return v.copy(camera.position).sub(camera.getWorldDirection(capV));
+  }
   function markOf(id) { const s = state.pickSlot(id); return s >= 0 ? { color: PALETTE.pick[s], text: String(s + 1) } : null; }
   // desktop: every partner's name (turned-away ones smaller and fainter); phones: every name when the
   // plane's lanes leave room for them, else the first LANES_FRONT_PHONE facing the camera (which alone keep a body)
@@ -1542,12 +1726,12 @@ export function create(container, state) {
     }
     snips.length = 0;
     for (let k = 0; k < top; k++) { snips.push([snipI[k], snipW[k]]); snipI[k] = null; }
-    snipShown.forEach((sid) => { if (!snips.some((s) => s[0].m.id === sid)) { labels.remove("s:" + sid); snipShown.delete(sid); } });
+    snipShown.forEach((sid) => { if (!snips.some((s) => s[0].m.id === sid)) { labels.remove("s:" + sid); snipShown.delete(sid); snipSides.delete(sid); } });
     for (const [info, w] of snips) {
       const other = info.single ? E.id : info.others[0];
       labels.set("s:" + info.m.id, {
-        text: snippetText(info.m.statement), position: info.pos, alt: snipAlt(info), priority: 300 + w * 50, kind: "snippet", dot: false,
-        hue: hues.css.get(other), anchor: "right", handlers: handlersFor(info), live: true,
+        text: snippetText(info.m.statement), position: snipPlace(info), alt: COMIC && info.single ? null : snipAlt(info), priority: 300 + w * 50, kind: "snippet", dot: false,
+        hue: hues.css.get(other), anchor: COMIC && info.single ? "left" : "right", handlers: handlersFor(info), live: true,
       });
       snipShown.add(info.m.id);
     }
@@ -1689,8 +1873,9 @@ export function create(container, state) {
     }
     const rOut = MONTH_R + (E.outerR + 1.4 - MONTH_R) * e * e;
     const below = 0.95 + (rOut + 0.4 - 0.95) * e;
+    capBelow = below;
     for (const tick of tickList) { tick.labelPos.set(tick.x, 0, 0).addScaledVector(camUpV, -below); }
-    for (const sid of snipShown) { const info = E.info.get(sid); if (info) { snipAlt(info); } }
+    for (const sid of snipShown) { const info = E.info.get(sid); if (info) { snipPlace(info); snipAlt(info); } }
   }
 
   /* The head: where "now" is ---------------------------------------------------------- */
@@ -1899,8 +2084,13 @@ export function create(container, state) {
   // "Best view" (the button, Home, Esc, a double-click on empty space): glide to the mode's best view,
   // eased, from wherever the camera is (a pan, a zoom, a turn, the tunnel). 2D lays the lanes out for
   // the current time first (they glide to their new lines).
+  // More partners than LANE_CAP: the lanes shown are packed again in their order, in the plane and
+  // in the tube (they glide there).
   function relayFlat() {
-    if (E && lay.T !== state.time) { lay.T = state.time; layoutFlat(E.partnerOrder); dirtyStructure = true; placeDirty = true; sepT = NaN; setReach(); }
+    if (!E) { return; }
+    const slotsMoved = E.capping && assignSlots(true);
+    if (slotsMoved) { layoutTube(E.partnerOrder); }
+    if (slotsMoved || lay.T !== state.time) { lay.T = state.time; layoutFlat(E.partnerOrder); dirtyStructure = true; placeDirty = true; sepT = NaN; setReach(); }
   }
   // The sky: each mode's best view sees what the reference camera sees (the orientation follows the blend mb), and
   // the further the camera turns from that best view, the fainter the nebula (SKY_TURNED).
@@ -2508,6 +2698,17 @@ export function create(container, state) {
       console.log("bench lanes " + JSON.stringify(res));
       return res;
     };
+    // The lanes' places (laneslots.mjs): each shown lane's place in the plane (h2T in world units,
+    // ppu px per unit in the best 2D view; its name column slotJ % 2) and on its arm (r3T, th3T from
+    // ROLL0), with its rank and where it stands now on the way there (h2, r3, th3); the partners
+    // tied by now but left without a lane (capped); the names' column widths.
+    window.__qmu_slots = () => ({
+      capping: E.capping, colW: lay.colW.slice(), ppu: lay.ppu,
+      shown: E.partnerOrder.filter((p) => p.visible).map((p) => ({
+        id: p.id, rank: p.rank, h2T: p.h2T, r3T: p.r3T, th3T: p.th3T - ROLL0, slotJ: p.slotJ, h2: p.h2, r3: p.r3, th3: p.th3 - ROLL0,
+      })),
+      capped: E.partnerOrder.filter((p) => p.capped && p.tieN > 0).map((p) => p.id),
+    });
     // The audit sweep of the tube (run in 3D whatever the mode): rolls × tilts round the best
     // 3D view. At each pose it counts label
     // boxes on bodies, bodies on bodies (dots excluded), the bright lanes and the closest pair of

@@ -242,11 +242,12 @@
   function build() {
     var root = QM.clear(dom.root);
     /* The four ways to look at memories: this list (whose Table/Cards switch is below), and the
-       memory universe page's three views. They open in this tab, which keeps the page key. */
+       memory universe page's three views, from wide to close. They open in this tab, which keeps
+       the page key. */
     root.appendChild(el("nav.seg.mem-views", { "aria-label": t("memories.views") },
       el("a", { href: "#memories", "aria-current": "page" }, icon("list", "icon-sm"), el("span", { text: t("view.list") })),
-      el("a", { href: "universe/#view=universe" }, icon("universe", "icon-sm"), el("span", { text: t("view.universe") })),
       el("a", { href: "universe/#view=web" }, icon("web", "icon-sm"), el("span", { text: t("view.web") })),
+      el("a", { href: "universe/#view=universe" }, icon("universe", "icon-sm"), el("span", { text: t("view.universe") })),
       el("a", { href: "universe/#view=transit" }, icon("transit", "icon-sm"), el("span", { text: t("view.transit") }))));
     /* Ask memory */
     dom.askInput = el("input.input", { type: "search", maxlength: "2000", autocomplete: "off",

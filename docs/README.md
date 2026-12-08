@@ -59,6 +59,7 @@ the conversation.
 | [Forgetting](forgetting.md) | Prepare and confirm, tombstones, what stays |
 | [Commands and the memory list](cli.md) | The `quotemem` command, reaching the service, listing memories |
 | [Use with your agents](agents.md) | Setup, the install matrix, what each agent does |
+| [The desktop app](desktop.md) | The Windows zip and the Mac app: no Python or Node; WorkBuddy, Claude Desktop, Cherry Studio |
 | [Benchmarks](benchmarks.md) | The AMLB result, the benchmark service and tools |
 | [Development](development.md) | Tests, CI and the changelog |
 

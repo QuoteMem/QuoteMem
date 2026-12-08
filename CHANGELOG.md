@@ -4,6 +4,76 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.5.2 - 2026-12-09
+
+### Added
+
+- **A desktop app for Windows and Mac: no Python, Node or terminal needed.**
+  Each release now attaches `QuoteMem-<version>-windows-x64.zip` (Windows 10
+  and 11, x64) and `QuoteMem-<version>-macos-arm64.dmg` (Apple silicon). The
+  release workflow builds both from the same wheel and npm package, with a
+  python-build-standalone Python and the official Node inside. Double-click
+  `QuoteMem.exe`, or open QuoteMem.app. The first time, a setup page asks for
+  the models and the key, checks the key, connects the apps it finds and
+  offers to start QuoteMem at sign-in. After that it opens the memory
+  console. The files are not signed yet: [The desktop app](docs/desktop.md)
+  shows the SmartScreen and Gatekeeper steps.
+- **WorkBuddy, Claude Desktop and Cherry Studio.** `quotemem install
+  workbuddy --write` and `quotemem install claude-desktop --write` add a
+  `quotemem` MCP server to the app's own settings file; `quotemem install
+  cherry-studio` prints the entry to import. For WorkBuddy it also writes
+  `~/.workbuddy/rules/quotemem.md`, so its model searches and saves memory
+  without being asked. `quotemem install <target> --remove` takes out
+  QuoteMem's entry only while it is unchanged, `install --remove --all`
+  takes out every entry QuoteMem recorded, and `install --detect` lists the
+  apps it finds. See [Desktop apps](docs/agents.md#desktop-apps).
+- `quotemem setup --ui` opens the setup page, `quotemem start` starts the
+  service and waits until it is ready, and `quotemem autostart
+  on|off|status` manages the desktop app's sign-in entry. The npm plugins
+  of the same release use the desktop app's Python when it is installed, so
+  they need no uv.
+
+### Changed
+
+- **A click on the tray icon opens the console** on Windows, macOS and
+  Linux, as with other taskbar and menu bar icons. A right-click (or a
+  Control-click on macOS) shows the menu. Before, a click on macOS showed
+  the menu and Windows needed a double-click. A double-click on Windows
+  still opens the console, once.
+- **The Transit map centres on the chosen subject.** With someone other
+  than you chosen, that subject is the hub, and its lines go to the subjects
+  it shares memories with, you among them. Click a line to move the hub
+  there. With you chosen, the map is unchanged. While time plays, the line
+  pane fills in new stations in place instead of moving the ones it shows.
+- **The views are ordered Memory web, Memory universe, Transit map,** from
+  the widest view to the closest. Keys 1, 2 and 3 follow that order, and
+  `/console/universe/` without a view in its address opens the Memory web.
+  The top bar holds only the views and is the same on every view; its
+  subtitle reads Memory console.
+- **The Cosmos · Comic switch moved to the view's own controls,** beside
+  2D / 3D and Best view at the bottom right of the Memory web and the Memory
+  universe, since it sets how those two views are drawn. It now shows on
+  phones too, on its own row. In Chinese the Cosmos look is now named 星空,
+  so it no longer shares a word with the Memory universe (记忆宇宙).
+- **The Memory web's 2D view has its own layout.** It starts from the 3D
+  layout seen from above and moves planets apart in the plane, so lines and
+  names no longer run through planets that were apart only in depth.
+- In the 2D Memory universe (Cosmos), the chosen subject's own memories turn
+  toward the camera, so they read as arcs instead of hairlines.
+
+### Fixed
+
+- On Windows, a dead or bypassed system proxy no longer blocks the model
+  calls (the service stayed at 503). With no proxy variable set, the service
+  uses the system proxy only while it is running, and never for hosts in
+  the system's bypass list or for this computer.
+- The Memory web draws every line behind every planet, in both looks, so
+  the star and the planets always read as whole discs.
+- With more people than the Memory universe shows at once, a lane keeps its
+  place while time moves, instead of shifting every lane after it.
+- A Comic caption of your own memory stands only in a clear place by its
+  notch, and no longer hops during playback.
+
 ## 0.5.1 - 2026-12-09
 
 ### Changed

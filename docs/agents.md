@@ -64,7 +64,9 @@ Quick start (to run a clone instead, follow "From a clone" below):
    lists the options.
 3. Done. When an agent first needs memory, its plugin starts the service in
    the background (`uvx --from quotemem==<plugin version> quotemem serve`,
-   so [uv](https://docs.astral.sh/uv/) must be installed). That turn goes on
+   so [uv](https://docs.astral.sh/uv/) must be installed). With the [desktop
+   app](desktop.md) on this computer, its own Python starts it instead
+   ([Desktop apps](#desktop-apps)). That turn goes on
    without memory; the next ones use it. The first start downloads the
    service and can take a few minutes; `~/.quotemem/service.log` shows its
    progress.
@@ -74,6 +76,9 @@ Quick start (to run a clone instead, follow "From a clone" below):
    `quotemem setup` and `quotemem check`. If your proxy is only for PyPI and
    the model host must be reached directly, add that host to `NO_PROXY`, for
    example `NO_PROXY=127.0.0.1,localhost,.aliyuncs.com` for Model Studio.
+   On Windows, with no proxy variable set, the service uses the system proxy
+   only when that proxy is running, and never for hosts in the system's
+   bypass list or for this computer.
 
 The service keeps running after the agents exit, because they all share it.
 `npx quotemem status` shows whether it runs, its pid, URL and log;
@@ -227,6 +232,9 @@ installed, the first one on `PATH` answers; `npx quotemem` always runs the npm o
 | Cursor | `quotemem install cursor --write`, plus the rule it prints, in each project | Cursor CLI in interactive mode, 2026.11.19 and later: seamless through the turn hooks. Cursor CLI in print mode (`-p`): recall is a session-start digest plus the tools; each run's turns are saved at its end, from the chat's transcript that `sessionEnd` names; forget through the tools or when the conversation is saved; the MCP tools need `--approve-mcps --force`. Keep `QUOTEMEM_*` settings in `~/.quotemem/env`, which both the hooks and the MCP tools read. App 3.20.17 and later: per-turn recall through the prompt hook, and a note to the model for each forget. Every app version saves its turns through the turn hooks; on versions before 3.20.17, recall is a session digest plus the tools |
 | Devin CLI and Desktop | `quotemem install devin --write` in each project | seamless; with Devin CLI 3000.5.20 and later, each turn is saved with the agent's reply |
 | Continue | `quotemem install continue --write` in each project | through the tools: the model saves and searches, guided by a rule |
+| WorkBuddy | the [desktop app](desktop.md), or `quotemem install workbuddy --write`; then Trust the server once in WorkBuddy ([Desktop apps](#desktop-apps)) | through the tools: the model saves and searches, guided by a rule |
+| Claude Desktop | the [desktop app](desktop.md), or `quotemem install claude-desktop --write` | through the tools (the model decides) |
+| Cherry Studio | the [desktop app](desktop.md) shows the entry to import, or `quotemem install cherry-studio` prints it | through the tools (the model decides) |
 | Any other MCP client | command `quotemem-mcp` (stdio) | tools only |
 
 **From a clone** (`git clone https://github.com/QuoteMem/QuoteMem.git`),
@@ -309,6 +317,53 @@ plugin, once confirmed or when nothing matched. Without one, only the time
 of such a forget is noted, with no words, so that the plugins on this
 computer give no recent message for a week.
 
+## Desktop apps
+
+WorkBuddy, Claude Desktop and Cherry Studio have no hooks: they reach the
+memory through the MCP tools, and their model decides when to call them. The
+[desktop app](desktop.md) connects them from its setup page and needs no
+Python, Node or terminal. With the npm package, the same targets are:
+
+| Target | What `quotemem install <target> --write` does |
+|---|---|
+| `workbuddy` | Merges a `quotemem` server into `~/.workbuddy/mcp.json` (else `~/.workbuddy-ai/mcp.json`), and writes the rule `~/.workbuddy/rules/quotemem.md`, which tells WorkBuddy's model to search memory before answering and to save what should be remembered. WorkBuddy then asks you to Trust the server once. |
+| `claude-desktop` | Merges a `quotemem` server into `claude_desktop_config.json` (`%APPDATA%\Claude`, or the Microsoft Store copy under `%LOCALAPPDATA%\Packages\Claude_*`, on Windows; `~/Library/Application Support/Claude` on macOS). Quit Claude Desktop fully and open it again. |
+| `cherry-studio` | Writes nothing: prints the entry to paste in Settings > MCP Servers > Add Server > Import from JSON. |
+
+The entry runs `<node> <package>/integrations/cli/quotemem.mjs mcp` with
+`QUOTEMEM_AUTO=0`, so the tools include `quotemem_add`, and carries the
+description "QuoteMem (added by the QuoteMem installer)". A file is written
+only when the app's folder exists. Everything else in it is kept, its first
+original is kept as `<file>.quotemem.bak`, and a file that is not plain JSON
+is never rewritten: the entry is printed to add by hand. Each write is
+recorded in `~/.quotemem/connected.json`.
+
+- `quotemem install <target> --remove --write` (`workbuddy`, `claude-desktop`,
+  `cursor`) takes out QuoteMem's entry only while it is unchanged, and the
+  WorkBuddy rule only while it is the one QuoteMem wrote; for Cursor it also
+  takes out QuoteMem's own hooks, and no others.
+- `quotemem install --remove --all --write` removes every recorded entry.
+- `quotemem install --detect [--json]` lists the apps found, with the file,
+  the entry and whether it is connected.
+
+The desktop app adds three commands to the same `quotemem` command:
+
+- `quotemem setup --ui` opens the setup page: the models, the key and its
+  check, the review, the apps to connect and sign-in start, in Chinese or
+  English, on `127.0.0.1` for this session only.
+- `quotemem start` starts the memory service now and waits until it is ready.
+  It exits 3 when nothing is set up yet.
+- `quotemem autostart on|off|status` adds or removes the desktop app's
+  sign-in entry: the `QuoteMem` value of the Windows `Run` key, or the
+  LaunchAgent `io.github.quotemem.start.plist` on macOS. `off` removes only an
+  entry that starts QuoteMem.
+
+**One service for both.** When the desktop app has started once, it records
+its Python in `~/.quotemem/runtime.json`. The npm plugins of the same release
+on that computer then start the service with that Python instead of `uvx`, so
+they need no uv and never start a second service. A plugin of another release
+uses `uvx` as before.
+
 ## Agent support at a glance
 
 | Agent | Silent capture | Silent recall | Silent forget | MCP tools |
@@ -324,6 +379,8 @@ computer give no recent message for a week.
 | OpenClaw | yes | yes | yes, with a note | yes |
 | Cursor | CLI print mode: at the end of each run, from the chat's transcript; CLI interactive mode and app: each turn | CLI interactive mode: yes, 2026.11.19 and later; app: yes, 3.20.17 and later; everywhere, a session-start digest, and the model can search | CLI print mode: when the conversation is saved, without a note, or through the tools; CLI interactive mode: with a note; app 3.20.17 and later: with a note | yes |
 | Continue | no | no | no | yes, with a rule (the model decides) |
+| WorkBuddy | no | no | no | yes, with a rule (the model decides) |
+| Claude Desktop, Cherry Studio | no | no | no | yes |
 | Any other MCP client | no | no | no | yes |
 
 Cursor's per-turn recall uses `additional_context` on its prompt hook.

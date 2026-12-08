@@ -52,6 +52,7 @@ export const RAMPS = Object.freeze({
   slate: ["#EEF1F5", "#AEB9C8", "#4F5F75", "#36435A", "#D2D9E3"],
   brown: ["#F6EEE6", "#D2B08C", "#7E5631", "#5A3B1F", "#E8D3BC"],
   plum: ["#F5ECF7", "#CBA6D6", "#7B4688", "#562E61", "#E5CDEC"],
+  olive: ["#F4F2DE", "#CFC97C", "#6D6817", "#4B470E", "#E4E0B2"],
 });
 const RANK_COLOURS = [
   { line: "#0F6E56", ramp: "teal" }, // the user
@@ -60,7 +61,9 @@ const RANK_COLOURS = [
   { line: "#D4537E", ramp: "pink" },
   { line: "#639922", ramp: "green" },
   { line: "#378ADD", ramp: "blue" },
-  { line: "#1D9E75", ramp: "teal" },
+  // the sketch's teal-2 (#1D9E75, the user's teal ramp) only ever drew a faded seventh arm; a
+  // subject's map can put this rank beside the user, so it takes a hue of its own
+  { line: "#9C9530", ramp: "olive" },
 ];
 const TAIL_COLOURS = [
   { line: "#6B7F99", ramp: "slate" },
@@ -171,7 +174,20 @@ export function subjectsIndex(data, env) {
       if (!finalPartners.has(id)) { finalPartners.set(id, index.partners(id)); }
       return finalPartners.get(id);
     },
+    // the memories of `hub` that are also about `other`, in told order: {ms, told}, cached per pair
+    shared(hub, other) {
+      const key = hub + "\u0000" + other;
+      let out = shared.get(key);
+      if (!out) {
+        const s = byId.get(hub);
+        const ms = s ? s.ms.filter((m) => anchors(m).includes(other)) : [];
+        out = { ms, told: ms.map((m) => m.created_at_ms) };
+        shared.set(key, out);
+      }
+      return out;
+    },
   };
+  const shared = new Map();
   function rankOf(id) { const s = byId.get(id); return s ? (s.id === userId ? 0 : s.rank || 1e9) : 1e9; }
   index.rankOf = rankOf;
   index.seals = sealsFor(index, env);
@@ -345,7 +361,13 @@ export function windowPage(T, range, cal) {
 const LINE = Object.freeze({
   sealX: 12, x0: 72, right: 28, top: 72, bottom: 44, axis: 22, notch: 24, gap: 10,
   lineH: 16, plateGapY: 16, barAbove: 28, barBelow: 16, foldH: 16, laneLead: 40,
+  strip: 32, // the route strip's band above the plot (planStrip), when the pane is tall enough
 });
+
+/* A following lens while time moves (a page that does not end where time stood still): its
+   smallest size (a step of the magnifier's growth, see planLine) and the room left after it,
+   before the pane's end. */
+const FOLLOW = Object.freeze({ grow: 0.08, gap: 44 });
 
 /* Lane widths: the trunk 3–8 px by its stations, a lane 3–6 px (and thinner than the trunk). */
 export function trunkWidth(n) { return half(clamp(2 + 0.8 * Math.sqrt(n), 3, 8)); }
@@ -453,27 +475,38 @@ function monthsBetween(from, to, cal) {
 }
 
 /* The plan of the left pane. opts: {subjectId, T, lens (null: the newest stations told by T;
-   {start}: the stations from that place on the line), revealId (a station the lens moves to show),
-   lanePick, selectedId, size {w, h}, phone,
+   {start}: the stations from that place on the line; {end}: the stations up to that place),
+   restT (where time last stood still: a following lens's pages are counted from the stations
+   told by then; the line's last station when not given), revealId (a station the lens moves to
+   show), lanePick, selectedId, size {w, h}, phone,
    trace (optional: an array that collects layout notes, for the dev tools)}. */
 export function planLine(index, opts, env) {
   // the magnifier grows wider (three times at most) while its names would be cut or take 3 lines or
-  // more; when even the widest cannot name three whole in 2 lines, it holds two (fewer, whole names)
+  // more; when even the widest cannot name three whole in 2 lines, it holds two (fewer, whole names).
+  // A following magnifier makes that choice once for its page: every try is laid out at the moment
+  // its page is full (pageEnd), so its size and its number of stations stay the same while the page
+  // fills, and the plan at T is then laid out with the chosen size
   let best = null;
   const tried = [];
-  const cache = { bodies: new Map(), widths: new Map() };
   const seen = new Set(); // the magnifiers laid out (stations and width)
   search: for (const plates of [null, 2]) {
-    if (plates && best.plan.lens.end - best.plan.lens.start < 3) { break; } // (a phone, a tablet or a short line)
+    if (plates && best.plan.lens.k < 3) { break; } // (a phone, a tablet or a short line)
+    // (station bodies depend on the moment: one cache for the tries laid out at one moment)
+    const cache = { bodies: new Map(), widths: new Map() };
     for (const grow of [0, 0.08, 0.16, 0.24]) {
       const trace = opts.trace ? [] : undefined;
-      const plan = layLine(index, { ...opts, trace, plates, cache, seen }, env, grow);
+      const plan = layLine(index, { ...opts, trace, plates, cache, seen, pageEnd: true }, env, grow);
       if (!plan) { continue; } // the same magnifier as an earlier try (its width clamped)
-      if (trace) { tried.push(`magnifier ${plan.lens.end - plan.lens.start} stops ${plan.lens.w} px: fit ${plan.fit}`); }
+      if (trace) { tried.push(`magnifier ${plan.lens.k} stops ${plan.lens.w} px: fit ${plan.fit}`); }
       if (plates && plan.fit >= 100) { continue; } // two names only when they are whole in 2 lines
-      if (!best || plan.fit < best.plan.fit) { best = { plan, trace }; }
+      if (!best || plan.fit < best.plan.fit) { best = { plan, trace, plates, grow }; }
       if (plan.fit < 100) { break search; }
     }
+  }
+  if (best.plan.T !== opts.T) { // the choice was laid out at its page's end: now at T itself
+    const trace = opts.trace ? [] : undefined;
+    const cache = { bodies: new Map(), widths: new Map() };
+    best = { plan: layLine(index, { ...opts, trace, plates: best.plates, cache, sides: best.plan.sides }, env, best.grow), trace };
   }
   if (opts.trace) { opts.trace.push(...best.trace, tried.join(", ")); }
   return best.plan;
@@ -488,7 +521,9 @@ function layLine(index, opts, env, grow) {
   const subject = index.byId.get(opts.subjectId) || index.byId.get(index.userId);
   const sid = subject.id;
   const page = windowPage(T, index.range, env.cal);
-  const top = LINE.top;
+  // the route strip takes a band above the plot when the plot keeps its lanes' height below it
+  const strip = H - LINE.bottom - LINE.top - LINE.strip >= 250;
+  const top = LINE.top + (strip ? LINE.strip : 0);
   const bottom = H - LINE.bottom;
   const span = bottom - top;
   const trunkY = half(top + 0.54 * span);
@@ -519,17 +554,35 @@ function layLine(index, opts, env, grow) {
   const maxLines = 4; // more than 2 only when no place in the lens takes the name whole in fewer
 
   // the lens: K consecutive stations; the newest told by T unless it was moved; a station to
-  // reveal (one just selected) is brought into it
-  let follows = !(opts.lens && Number.isFinite(opts.lens.start));
-  let start = follows ? nBy - K : Math.round(opts.lens.start);
+  // reveal (one just selected) is brought into it. A following lens holds a page of K stations
+  // counted from the stations told when time last stood still (opts.restT; the line's last
+  // station when not given): at rest the newest K; while time moves (a play, a scrub), a new
+  // station fills the page's next column in place and the page turns only every K stations, so
+  // the stations already shown keep their places
+  const N = subject.told.length;
+  const kPage = Math.max(1, Math.min(K, N));
+  const rest = Number.isFinite(opts.restT) ? upper(subject.told, opts.restT) : N;
+  // (a page ends at the rest count; the oldest page may be short)
+  const pageAt = rest + kPage * Math.floor((nBy - 1 - rest) / kPage);
+  const pinned = Boolean(opts.lens) && (Number.isFinite(opts.lens.start) || Number.isFinite(opts.lens.end));
+  let follows = !pinned;
+  // (a lens given by its end, a step back: its K stations end there, whatever K this layout holds)
+  let start = follows ? Math.max(0, pageAt) : Number.isFinite(opts.lens.end) ? Math.round(opts.lens.end) - K : Math.round(opts.lens.start);
   const selIdx = opts.revealId ? index.posOf(sid, opts.revealId) : -1;
   if (selIdx >= 0 && selIdx < nBy && (selIdx < start || selIdx >= start + K)) {
     start = selIdx < start ? selIdx : selIdx - K + 1;
     follows = false;
   }
-  start = clamp(start, 0, Math.max(0, nBy - K));
-  const end = Math.min(nBy, start + K);
+  const paged = follows && nBy > 0;
+  start = paged ? start : clamp(start, 0, Math.max(0, nBy - K));
+  const pageFull = Math.min(N, pageAt + kPage); // (the stations told once the page is full)
+  if (paged && opts.pageEnd && pageFull > nBy) {
+    // planLine chooses the lens's size at the moment its page is full
+    return layLine(index, { ...opts, T: subject.told[pageFull - 1], pageEnd: false }, env, grow);
+  }
+  const end = Math.min(nBy, paged ? pageFull : start + K);
   const nLens = end - start;
+  const cols = paged ? pageFull - start : nLens; // a following lens keeps a column for each station of its page
   const ta = nBy ? subject.told[start] : T;
   const tb = nBy ? subject.told[end - 1] : T;
   const L0 = Math.min(page.from, ta);
@@ -539,20 +592,30 @@ function layLine(index, opts, env, grow) {
   // (with room for its fold and the now line); the lens itself by station order
   const minLeft = start > 0 ? pillW(start) + 2 * LINE.gap + 12 : 0;
   const minRight = (end < nBy ? pillW(nBy - end) + 2 * LINE.gap + 12 : 0) + 18;
-  let lensW = phone ? clamp((0.62 + grow) * plotW, 160, 260 + 300 * grow) : clamp((0.6 + grow) * plotW, 240, 560 + 300 * grow);
+  const sizeAt = (g) => (phone ? clamp((0.62 + g) * plotW, 160, 260 + 300 * g) : clamp((0.6 + g) * plotW, 240, 560 + 300 * g));
+  // (a following lens on a page that does not end where time stood still, while time plays on
+  // from there or is scrubbed back before it, stands still: at least the size of the second
+  // growth step, ending FOLLOW.gap px before the pane's end, so its box changes only when a page
+  // turns to a size planLine chose anew; the page that ends where time stood still is placed by
+  // its time, as any lens at rest)
+  const still = paged && pageFull !== rest;
+  let lensW = sizeAt(still ? Math.max(grow, FOLLOW.grow) : grow);
   // a short line (every station in the lens) gives its names the room up to the now line
-  if (start === 0 && end === nBy) { lensW = Math.max(lensW, Math.min(plotW - minRight - 12, nLens * (phone ? 180 : 260))); }
+  if (start === 0 && (paged ? pageFull === N : end === nBy)) { lensW = Math.max(lensW, Math.min(plotW - minRight - 12, cols * (phone ? 180 : 260))); }
   lensW = half(Math.max(Math.min(lensW, 140), Math.min(lensW, plotW - minLeft - minRight)));
   const outside = Math.max(0, plotW - lensW);
+  // (a following lens's time: from its page's first station, ta, to its last, tPage, told or
+  // not; neither changes while the page fills)
+  const tPage = paged ? subject.told[pageFull - 1] : tb;
   const leftT = Math.max(0, ta - L0);
-  const rightT = Math.max(0, R1 - tb);
-  let leftPx = leftT + rightT > 0 ? (outside * leftT) / (leftT + rightT) : outside / 2;
+  const rightT = Math.max(0, R1 - tPage);
+  let leftPx = still ? outside - FOLLOW.gap : leftT + rightT > 0 ? (outside * leftT) / (leftT + rightT) : outside / 2;
   const lo = Math.min(minLeft, outside);
   leftPx = clamp(leftPx, lo, Math.max(lo, outside - minRight));
   // the newest stations in the lens with a long stretch after them where nothing was told: the lens
   // takes most of that stretch, so its names have room (the stretch keeps enough to show time
   // running on to now; the lens's left edge stays where its time puts it)
-  if (end === nBy && nLens > 0) {
+  if (still ? false : paged ? cols > 0 : end === nBy && nLens > 0) {
     const spare = outside - leftPx - Math.max(minRight, 64);
     if (spare > 0) { lensW = half(lensW + spare); }
   }
@@ -565,15 +628,24 @@ function layLine(index, opts, env, grow) {
   }
   const leftEnd = lensL - LINE.gap;
   const rightStart = lensR + LINE.gap;
-  const colW = nLens ? lensW / nLens : lensW;
+  const colW = cols ? lensW / cols : lensW;
   const txLeft = (t) => half(leftT > 0 ? xs + ((Math.max(L0, t) - L0) / leftT) * (leftEnd - xs) : (xs + leftEnd) / 2);
   // right of the lens: [tb, T] up to the now line, then the rest of the page; the now line keeps
   // room for the fold after the lens when there is one
   const needRight = end < nBy ? pillW(nBy - end) + 2 * LINE.gap + 8 : 0;
   const map = { xs, x1, L0, R1, ta, tb, lensL, lensR, leftEnd, rightStart, start, end, colW, needRight };
+  // a following lens: while its page fills, the now line runs through its columns (nowX); once
+  // the page is full, on in the right part's time (tPage to R1, fixed for the page), as for any
+  // lens; the names are laid out as far as the lens's end whatever the now line's place, so they
+  // stay put while it moves
+  const txPage = (t) => half(clamp(rightStart + (R1 > tPage ? (t - tPage) / (R1 - tPage) : 1) * (x1 - rightStart), rightStart, x1));
+  if (paged) {
+    map.paged = { k: cols, c0: lensL + colW / 2, times: subject.told.slice(start, pageFull) };
+  }
   const xT = nowX(map, T);
-  const txRight = (t) => half(t <= T ? (T > tb ? rightStart + ((t - tb) / (T - tb)) * (xT - rightStart) : rightStart)
-    : xT + (R1 > T ? ((t - T) / (R1 - T)) * (x1 - xT) : 0));
+  const xNames = paged ? rightStart : xT;
+  const txRight = (t) => (paged ? txPage(t) : half(t <= T ? (T > tb ? rightStart + ((t - tb) / (T - tb)) * (xT - rightStart) : rightStart)
+    : xT + (R1 > T ? ((t - T) / (R1 - T)) * (x1 - xT) : 0)));
 
   const tw = trunkWidth(nBy);
   const laneGuess = new Set(partners.slice(0, 2).map((p) => p.id));
@@ -606,6 +678,19 @@ function layLine(index, opts, env, grow) {
   const byStationId = new Map(stations.map((s) => [s.id, s]));
   const priority = (a, b) => b.score - a.score || byTie(a.m, b.m);
   const lensStations = stations.filter((s) => s.side === 0);
+  // a following lens's page stations not told by T: their names take the room they will take (as
+  // they read when told), so the names already shown keep their places when they come; they are
+  // not drawn
+  const ghosts = [];
+  for (let i = nBy; paged && i < pageFull; i++) {
+    const m = subject.ms[i];
+    const t = m.created_at_ms;
+    const anchors = index.anchors(m);
+    ghosts.push({
+      id: m.id, m, i, t, side: 0, anchors, x: half(lensL + colW * (i - start + 0.5)), glyph: glyphOf(m, t, anchors.length, env),
+      amber: Math.min(BUDGET.amber, ownBy(m, t, env)), assistant: assistantOnly(m, env), score: score(m, t, ctx, env), mode: "named", lanes: [], ghost: true,
+    });
+  }
 
   // the selected station's supersession partner (the arc's other end) gets a bar outside the lens
   let partnerId = null;
@@ -778,7 +863,10 @@ function layLine(index, opts, env, grow) {
   const lensMeets = (lane) => meetsFor(lane.id).filter((it) => it.st && it.st.side === 0).length;
   const byChoice = (a, b) => lensMeets(a) - lensMeets(b) || meetsFor(a.id).length - meetsFor(b.id).length;
   const shapeOf = (lane) => {
-    const all = meetsFor(lane.id);
+    // (a following lens's page stations not told yet compete too: a notch one of them will take
+    // is held for it, unseen, rather than given to a told neighbour first and moved when it comes)
+    const ahead = ghosts.filter((g) => g.anchors.includes(lane.id)).map((g) => ({ x: g.x, st: g, prio: 0 }));
+    const all = [...meetsFor(lane.id), ...ahead];
     const inLens = all.filter((it) => it.st && it.st.side === 0)
       .sort((a, b) => Number(notched.has(a.st.id)) - Number(notched.has(b.st.id)) || shortest(a.st, b.st) || priority(a.st, b.st));
     const rest = all.filter((it) => !(it.st && it.st.side === 0)).sort((a, b) => a.prio - b.prio || b.x - a.x);
@@ -787,19 +875,22 @@ function layLine(index, opts, env, grow) {
     // (a lens station another lane notched is met only by a lane with nothing else to meet)
     const freeIn = inLens.filter((it) => !notched.has(it.st.id));
     const items = [...freeIn.slice(0, 1), ...rest, ...freeIn.slice(1)];
-    const kept = [];
+    const picked = [];
     for (const it of items) {
-      if (kept.length >= BUDGET.notches) { break; }
-      if (it.x - LINE.notch < xs - 8 || kept.some((k) => Math.abs(k.x - it.x) < 56)) { continue; }
+      if (picked.length >= BUDGET.notches) { break; }
+      if (it.x - LINE.notch < xs - 8 || picked.some((k) => Math.abs(k.x - it.x) < 56)) { continue; }
       // a notch at the now edge leaves no room for the lane's return arm: only as its one notch
-      if (kept.length && xT - it.x < LINE.notch) { continue; }
-      kept.push(it);
+      if (picked.length && xNames - it.x < LINE.notch) { continue; }
+      picked.push(it);
       if (it.st) { notched.add(it.st.id); }
     }
-    if (!kept.length && inLens.length) { kept.push(inLens[0]); notched.add(inLens[0].st.id); }
+    const reserved = picked.filter((k) => k.st && k.st.ghost);
+    const kept = picked.filter((k) => !(k.st && k.st.ghost));
+    const told = inLens.find((it) => !it.st.ghost);
+    if (!kept.length && told) { kept.push(told); notched.add(told.st.id); }
     kept.sort((a, b) => a.x - b.x);
     // every line starts at the seal column, so the seals stand in one column as in the design
-    return { ...lane, start: xs, fade: start > 0 && firstPos > 0, kept, w: laneWidth(lane.n, tw), colour: laneColour(index, lane.id, subject) };
+    return { ...lane, start: xs, fade: start > 0 && firstPos > 0, kept, reserved, w: laneWidth(lane.n, tw), colour: laneColour(index, lane.id, subject) };
   };
   const shaped = new Map(lanes.slice().sort(byChoice).map((lane) => [lane, shapeOf(lane)]));
   const laneShapes = lanes.map((lane) => shaped.get(lane));
@@ -819,6 +910,11 @@ function layLine(index, opts, env, grow) {
       spurs.push({ x: k.x - 3, y: Math.min(tip, y2), w: 6, h: Math.abs(y2 - tip) });
       return s;
     });
+    // (a notch held for a station not told yet: its spur's room is kept clear of names, undrawn)
+    for (const k of lane.reserved) {
+      const y2 = half(trunkY - dir * glyphReach(k.st));
+      spurs.push({ x: k.x - 3, y: Math.min(tip, y2), w: 6, h: Math.abs(y2 - tip) });
+    }
   }
   for (const st of stations) { st.capH = st.glyph === "interchange" ? capOf(st) : 22; }
   function glyphReach(st) {
@@ -828,26 +924,26 @@ function layLine(index, opts, env, grow) {
 
   // plates: every lens station named inside the lens, clear of the lanes, the spurs, the trunk,
   // the now line and each other, each by its own station; 2 lines in every place first, then 3, then 4
-  const laneBands = laneShapes.map((l) => ({ x: l.start, y: l.y - l.w / 2 - 3, w: Math.max(0, xT - l.start), h: l.w + 6 }));
-  const trunkBand = { x: xs, y: trunkY - tw / 2 - 2, w: Math.max(0, xT - xs), h: tw + 4 };
+  const laneBands = laneShapes.map((l) => ({ x: l.start, y: l.y - l.w / 2 - 3, w: Math.max(0, xNames - l.start), h: l.w + 6 }));
+  const trunkBand = { x: xs, y: trunkY - tw / 2 - 2, w: Math.max(0, xNames - xs), h: tw + 4 };
   const barBoxes = bars.map((b) => b.bar.box);
-  const inLensBox = (box) => box.x >= lensL + 4 && box.x + box.w <= Math.min(lensR - 4, xT - 8)
+  const inLensBox = (box) => box.x >= lensL + 4 && box.x + box.w <= Math.min(lensR - 4, xNames - 8)
     && box.y >= top - 4 && box.y + box.h <= bottom + 4;
   const plates = [];
-  const order = lensStations.slice().sort((a, b) => Number(b.id === opts.selectedId) - Number(a.id === opts.selectedId) || a.i - b.i);
+  const order = [...lensStations, ...ghosts].sort((a, b) => Number(b.id === opts.selectedId) - Number(a.id === opts.selectedId) || a.i - b.i);
   // the sides: each name on the side its spur leaves free, and the names spread so that the
   // narrowest gets the most room (then the newest above); each name owns the stretch of its side
   // up to halfway to its neighbour there
   const spurSide = (st) => {
-    const up = laneShapes.some((l) => l.role === "up" && l.kept.some((k) => k.st === st));
-    const down = laneShapes.some((l) => l.role === "down" && l.kept.some((k) => k.st === st));
+    const up = laneShapes.some((l) => l.role === "up" && [...l.kept, ...l.reserved].some((k) => k.st === st));
+    const down = laneShapes.some((l) => l.role === "down" && [...l.kept, ...l.reserved].some((k) => k.st === st));
     return up && !down ? false : down && !up ? true : null; // true: above
   };
-  const sorted = lensStations.slice().sort((a, b) => a.i - b.i);
+  const sorted = [...lensStations, ...ghosts].sort((a, b) => a.i - b.i);
   const forcedSides = sorted.map(spurSide);
   const stretches = (above) => sorted.map((st, j) => {
     let lo = lensL + 4;
-    let hi = Math.min(lensR, xT - 4) - 4;
+    let hi = Math.min(lensR, xNames - 4) - 4;
     for (let k = j - 1; k >= 0; k--) { if (above[k] === above[j]) { lo = (sorted[k].x + st.x) / 2 + 5; break; } }
     for (let k = j + 1; k < sorted.length; k++) { if (above[k] === above[j]) { hi = (sorted[k].x + st.x) / 2 - 5; break; } }
     for (const s of spurs) { // a spur on that side bounds the stretch too
@@ -859,7 +955,7 @@ function layLine(index, opts, env, grow) {
   const widest = phone ? 200 : 380;
   const narrow = Math.max(56, Math.floor(colW - 10));
   const lensLo = lensL + 4;
-  const lensHi = Math.min(lensR - 4, xT - 8);
+  const lensHi = Math.min(lensR - 4, xNames - 8);
   const baseBars = barBoxes.slice();
   // a station's plate body at a width and a line count (the layouts of the sides share them)
   const bodies = opts.cache ? opts.cache.bodies : new Map(); // (shared by the magnifier's widths)
@@ -1030,11 +1126,19 @@ function layLine(index, opts, env, grow) {
     masks.push({ above, clash, geo: -1000 * clash + room + (above[sorted.length - 1] ? 1 : 0) });
   }
   masks.sort((a, b) => b.geo - a.geo);
+  // a following lens keeps the sides its page's names take once the page is full (planLine lays
+  // that moment out first: opts.sides), so a name does not hop to the other side when a neighbour
+  // comes; only where no lane's spur now stands on that side
+  const keep = opts.sides ? sorted.map((st) => opts.sides.above[st.id]) : null;
+  if (keep && keep.every((v) => typeof v === "boolean")) {
+    const m = masks.find((q) => q.above.every((v, j) => v === keep[j]));
+    if (m && m.clash === 0) { masks.splice(masks.indexOf(m), 1); masks.unshift(m); }
+  }
   // the names placed in their order on the line, then the longest first, each at once wherever it
   // fits (a long name takes its room before the short ones fill the gaps); the selected one first
   const longest = order.slice().sort((a, b) => Number(b.id === opts.selectedId) - Number(a.id === opts.selectedId)
     || widthFor(b, 2) - widthFor(a, 2) || a.i - b.i);
-  const orders = [[order, false], [longest, true]];
+  const orders = opts.sides && opts.sides.eager ? [[longest, true], [order, false]] : [[order, false], [longest, true]];
   let best = null;
   let last = null;
   search: for (const m of masks) {
@@ -1048,6 +1152,7 @@ function layLine(index, opts, env, grow) {
   }
   if (best !== last) { layoutFor(best.above, best.ord, best.eager); } // the arrays hold the last layout tried
   for (const st of order) {
+    if (st.ghost) { continue; }
     const plate = best.got.get(st.id);
     if (plate) { st.plate = plate; continue; }
     // no room for its name: a grey bar, as outside the lens
@@ -1113,7 +1218,7 @@ function layLine(index, opts, env, grow) {
   // the axis: month labels outside the lens, 52 px apart (years first, then quarters); the lens
   // shows its own dates under it
   const axis = [];
-  const marks = monthsBetween(L0, R1, env.cal).filter((ms) => ms > L0 - 1000 && (ms <= ta || ms >= tb))
+  const marks = monthsBetween(L0, R1, env.cal).filter((ms) => ms > L0 - 1000 && (ms <= ta || ms >= tPage))
     .map((ms) => ({ ms, x: ms <= ta ? txLeft(ms) : txRight(ms), month: env.monthOf(ms) }))
     .filter((a) => a.x >= xs - 4 && a.x <= x1 + 4 && (a.x < lensL - 34 || a.x > lensR + 34));
   const rank = (a) => (a.month === 0 ? 0 : a.month % 3 === 0 ? 1 : 2);
@@ -1134,17 +1239,23 @@ function layLine(index, opts, env, grow) {
 
   const result = {
     W, H, phone: Boolean(phone), subjectId: sid, T, page: { j: page.j, from: page.from, to: page.to },
-    x0, xs, x1, top, bottom, trunkY, upY, downY, xT, map, platePx, lineH,
+    x0, xs, x1, top, bottom, trunkY, upY, downY, xT, map, platePx, lineH, strip,
     lines, stations: stations.map(publicStation), folds: foldList, arc,
     lens: {
       x: lensL, w: half(lensR - lensL), top, bottom, from: ta, to: tb, start, end, total: nBy,
-      follows: follows && nBy > 0, tabY: top - 24,
+      follows: paged, k: paged ? cols : Math.max(1, end - start), tabY: top - 24,
+      // (for moves, lensTarget: the stations a full lens holds here, and where a following lens's
+      // page starts at T)
+      size: Math.max(1, Math.min(K, nBy)), followStart: nBy ? Math.max(0, pageAt) : 0, rest,
     },
+    shortFolds: short,
     now: { x: xT, top: top - 8, bottom, isNow: index.now - T < 86400000 },
     axis, axisY: H - LINE.axis,
     counts: { stops: nBy, before: firstPos },
     partners, moreLines: more, chip,
     empty: nBy === 0,
+    // (a following lens: the sides its names took, which planLine keeps while the page fills)
+    sides: paged && best && best.above ? { above: Object.fromEntries(sorted.map((st, j) => [st.id, best.above[j]])), eager: best.eager } : null,
     fit: best ? best.score : 0, // the names' layout: under 100 when every name is whole in 2 lines or fewer
   };
   result.key = lineKey(result, stations);
@@ -1166,13 +1277,51 @@ function laneColour(index, laneId, subject) {
   return TAIL_COLOURS.find((t) => t.line !== subject.colour.line);
 }
 
+/* Where a move of the line's lens takes it, as the lens to plan with next (planLine's opts.lens;
+   null: it follows the newest again). Moves: {page: ±n} n lenses on (the folds, the lens's keys;
+   a step back ends the new lens where this one starts, so no station is skipped when the next
+   lens holds fewer), {by: ±n} n stations on (the route strip's keys), {at: i} centred on station
+   i (a click on the route strip, Enter), {start: s} from station s (a drag), {home: true} the
+   line's first stations. A move that reaches the stations a following lens shows at this
+   moment (its page, which may not be full yet: lens.followStart) follows the newest again. */
+export function lensTarget(plan, move) {
+  const L = plan.lens;
+  const total = L.total;
+  if (!total) { return null; }
+  const k = L.size || 1; // (the stations a full lens holds)
+  const last = Math.max(0, total - k); // (the last start of a full lens)
+  const pin = (s) => ({ start: clamp(Math.round(s), 0, last) });
+  if (move.home) { return L.followStart <= 0 ? null : pin(0); }
+  if (Number.isFinite(move.at)) {
+    const i = clamp(Math.round(move.at), 0, total - 1);
+    return i >= L.followStart ? null : pin(i - Math.floor((k - 1) / 2));
+  }
+  if (Number.isFinite(move.start)) { return move.start >= L.followStart || move.start >= last ? null : pin(move.start); }
+  // (a step back from a following lens that cannot go further back still follows)
+  const back = (r) => (L.follows && Number.isFinite(r.start) && r.start >= L.followStart ? null : r);
+  if (Number.isFinite(move.by)) {
+    const s = L.start + Math.round(move.by);
+    if (move.by > 0) { return s >= L.followStart || s > last ? null : pin(s); }
+    return back(pin(Math.min(s, last)));
+  }
+  if (Number.isFinite(move.page) && move.page > 0) {
+    const s = L.end + (move.page - 1) * k;
+    return s >= L.followStart || s > last ? null : pin(s);
+  }
+  if (Number.isFinite(move.page) && move.page < 0) {
+    const e = L.start + (move.page + 1) * k;
+    return back(e <= 1 ? pin(0) : { end: e });
+  }
+  return L.follows ? null : { start: L.start };
+}
+
 /* Where the lens would start with its left edge dragged to x in a plan: the edge's place along
    the room outside the lens is its time's place along the page, as the layout puts it there (at
    the far left: the line's first station; at the far right: its newest). */
 export function lensStartAt(index, plan, x) {
   const s = index.byId.get(plan.subjectId);
   const m = plan.map;
-  const K = plan.lens.end - plan.lens.start || 1;
+  const K = plan.lens.k || 1;
   const n = plan.lens.total;
   const outside = m.x1 - m.xs - (m.lensR - m.lensL);
   const f = outside > 0 ? clamp((x - m.xs) / outside, 0, 1) : 0;
@@ -1306,33 +1455,49 @@ const SLOTS = [
 
 export function armWidth(n) { return half(clamp(1.5 + 0.6 * Math.sqrt(n), 2.5, 6)); }
 
-/* The arms in their slots at T: with the user, the subjects by final rank; with a subject, it and
-   its top partner first (the corridor), then the rest by final rank. */
+/* The arms in their slots at T. The selected subject is the hub. With the user, the arms are the
+   subjects by final rank. With a subject, they are its partners by final shared count (the user
+   first on a tie): slot 0 the strongest (the named arm), slot 1 the next (the corridor). The
+   user is never a faded arm of a subject's map: when it ranks third or lower it takes slot 1 and
+   the rest move down one. Final counts keep every slot while time moves. */
 function armOrder(index, sid) {
   if (sid === index.userId) { return index.ranked.slice(0, BUDGET.arms); }
-  const subj = index.byId.get(sid);
-  const partner = index.finalPartners(sid).find((p) => p.id !== index.userId && index.byId.get(p.id).ms.length > 0);
-  const second = partner ? index.byId.get(partner.id) : null;
-  return [subj, second, ...index.ranked.filter((s) => s.id !== sid && (!second || s.id !== second.id))].slice(0, BUDGET.arms);
+  const ids = index.finalPartners(sid).map((p) => p.id);
+  const u = ids.indexOf(index.userId);
+  if (u >= 2) { ids.splice(u, 1); ids.splice(1, 0, index.userId); }
+  return ids.slice(0, BUDGET.arms).map((id) => index.byId.get(id)).filter(Boolean);
+}
+
+/* An arm's memories: with the user at the hub, the subject's own; with a subject at the hub, the
+   hub's memories that are also about the arm's subject. */
+function armSource(index, sid, s) {
+  return sid === index.userId ? s : index.shared(sid, s.id);
 }
 
 /* The cheap key of the right pane at T (each arm's count, the selected arm's changes and own
-   words): the view plans the system map again only when it changes. */
+   words, and on a subject's map the hub's own count): the view plans the system map again only
+   when it changes. */
 export function systemKey(index, opts, env) {
   const sid = index.byId.has(opts.subjectId) ? opts.subjectId : index.userId;
   const order = armOrder(index, sid);
-  const counts = order.map((s) => (s ? upper(s.told, opts.T) : 0));
+  const counts = order.map((s) => (s ? upper(armSource(index, sid, s).told, opts.T) : 0));
   let changes = 0;
   let words = 0;
-  const s = index.byId.get(sid);
-  const n = upper(s.told, opts.T);
-  for (let i = Math.max(0, n - 400); i < n; i++) {
+  const hub = index.byId.get(sid);
+  const n = upper(hub.told, opts.T);
+  // the memories the named leg reads: the hub's own, or on a subject's map the slot-0 arm's (the
+  // hub's memories about its strongest partner), newest 400 of them as planSystem takes them
+  const s = sid === index.userId || !order[0] ? hub : armSource(index, sid, order[0]);
+  const ns = s === hub ? n : upper(s.told, opts.T);
+  for (let i = Math.max(0, ns - 400); i < ns; i++) {
     const m = s.ms[i];
     for (let k = 1; k < m.status_history.length; k++) { if (m.status_history[k].from_ms <= opts.T) { changes += 1; } }
     for (const q of m.quotes) { if (q.said_at_ms !== null && q.said_at_ms <= opts.T && env.ownQuote(q)) { words += 1; } }
   }
   if (!index.firsts) { index.firsts = index.ranked.map((r) => r.first).sort((a, b) => a - b); }
-  const present = upper(index.firsts, opts.T);
+  // with a subject at the hub, its partners not drawn (the others count) and the hub's empty state
+  // follow its own count
+  const present = sid === index.userId ? upper(index.firsts, opts.T) : n;
   return [sid, counts.join(","), changes, words, present, opts.selectedId || "", opts.size.w, opts.size.h, opts.phone ? 1 : 0, (opts.lensIds || []).join(",")].join("|");
 }
 
@@ -1357,7 +1522,8 @@ export function planSystem(index, opts, env) {
   let newestRetract = null;
   order.forEach((s, slot) => {
     if (!s) { return; }
-    const n = upper(s.told, T);
+    const src = armSource(index, sid, s);
+    const n = upper(src.told, T);
     if (n === 0) { return; }
     const def = SLOTS[slot];
     const off = def.offset || [0, 0];
@@ -1377,7 +1543,7 @@ export function planSystem(index, opts, env) {
     const end = pts[pts.length - 1];
     const last = pts[pts.length - 2];
     const dir = [Math.sign(end[0] - last[0]), Math.sign(end[1] - last[1])];
-    const newest = s.ms[n - 1];
+    const newest = src.ms[n - 1];
     const retracted = newest.relation === "retract";
     if (retracted && (!newestRetract || newest.created_at_ms > newestRetract.t)) { newestRetract = { t: newest.created_at_ms, id: s.id }; }
     const text = index.seals.get(s.id) || "#";
@@ -1434,15 +1600,18 @@ export function planSystem(index, opts, env) {
   let corridor = null;
   let corridorBox = null;
   if (sel && mate) {
-    const shared = latestShared(index, sel.id, mate.id, T);
+    const shared = latestShared(armSource(index, sid, index.byId.get(sel.id)), index, mate.id, T);
     if (shared) {
-      const f = 0.4;
+      // 0.4 along the shared leg, as in the sketch; on a short leg (a tablet, a phone) further out,
+      // so the hub's selection ring never covers it (35 px from the hub, as on a laptop)
+      const leg = Math.hypot(sel.points[1][0] - sel.points[0][0], sel.points[1][1] - sel.points[0][1]);
+      const f = clamp(35 / leg, 0.4, 0.8);
       const ccx = half(sel.points[0][0] + (sel.points[1][0] - sel.points[0][0]) * f + 3);
       const ccy = half(sel.points[0][1] + (sel.points[1][1] - sel.points[0][1]) * f - 3);
       const textEnd = half(ccx - 10);
       const base = half(ccy + 24);
       const room = Math.min(plateMax, textEnd - 8); // the plate never leaves the pane
-      const seals = sealRow(index.anchors(shared), index, sel.id, env);
+      const seals = sealRow(index.anchors(shared), index, sid, env);
       corridor = { id: shared.id, x: ccx, y: ccy, w: 24, h: 11, angle: -45, plate: null };
       // its name in 2 lines, a third when it is clear of the arms; a name that would still be
       // cut is left out (the capsule and the card say it)
@@ -1509,7 +1678,7 @@ export function planSystem(index, opts, env) {
   // stop, never a fold); when a name finds no room the leg names one fewer
   const items = [];
   if (sel && sel.points.length === 3) {
-    const s = index.byId.get(sel.id);
+    const s = armSource(index, sid, index.byId.get(sel.id));
     const n = upper(s.told, T);
     const ctx = { lanes: null, anchors: index.anchors };
     const from = Math.max(0, n - 400); // the newest 400 compete for a name
@@ -1589,20 +1758,30 @@ export function planSystem(index, opts, env) {
     if (items.some((i) => i.plate && overlaps(i.plate.box, corridorBox, 6, 2))) { corridor.plate = null; } else { obstacles.push(corridorBox); }
   }
   const drawn = new Set(arms.map((a) => a.id));
-  const present = index.ranked.filter((s) => s.told.length && s.told[0] <= T);
+  // the subjects present by T: with a subject at the hub, its partners by T
+  const present = userSubject ? index.ranked.filter((s) => s.told.length && s.told[0] <= T)
+    : index.partners(sid, T).map((p) => index.byId.get(p.id));
   const others = present.filter((s) => !drawn.has(s.id)).length;
-  const hub = { x: cx, y: cy, r: 18, ring: userSubject };
+  // the hub: the selected subject (the user, or a subject by its seal in its line colour); before
+  // the subject's first memory it stands alone
+  const hubSubject = index.byId.get(sid);
+  const hub = {
+    // a subject's hub keeps a wider gap to the amber ring, so a warm line colour (coral, orange)
+    // does not merge with the ring into one thick band; the user's teal hub keeps its sketch ring
+    x: cx, y: cy, r: 18, ring: true, ringR: userSubject ? 23 : 25, id: sid, text: index.seals.get(sid) || "#", colour: hubSubject.colour.line,
+    notYet: !userSubject && upper(hubSubject.told, T) === 0,
+  };
   return {
     W, H, k, subjectId: sid, T, hub, arms, corridor, items,
     others: others > 0 ? { n: others } : null,
     forgottenSlot,
     noSubjects: present.length === 0,
-    key: [sid, arms.map((a) => `${a.id}:${a.n}:${a.stop ? 1 : 0}`).join(","), corridor ? corridor.id : "", items.map((i) => i.kind + (i.ids || []).length).join(","), opts.selectedId || ""].join("|"),
+    key: [sid, arms.map((a) => `${a.id}:${a.n}:${a.stop ? 1 : 0}`).join(","), corridor ? corridor.id : "", items.map((i) => i.kind + (i.ids || []).length).join(","), opts.selectedId || "", hub.notYet ? "not-yet" : present.length === 0 ? "none" : ""].join("|"),
   };
 }
 
-function latestShared(index, a, b, T) {
-  const s = index.byId.get(a);
+/* The newest memory by T of an arm's memories (s: {ms, told}) that is also about b. */
+function latestShared(s, index, b, T) {
   for (let i = upper(s.told, T) - 1; i >= 0; i--) {
     if (index.anchors(s.ms[i]).includes(b)) { return s.ms[i]; }
   }
@@ -1611,6 +1790,20 @@ function latestShared(index, a, b, T) {
 
 /* The now line's x in a plan's axis at T (the cheap path moves it while time plays). */
 export function nowX(map, T) {
+  if (map.paged) {
+    // a following lens whose page is filling: from the newest station told toward the next
+    // column by the time to the next station (stopping short of that column until its station is
+    // told); once the page is full, on right of the lens as for any lens
+    const pg = map.paged;
+    const j = Math.min(upper(pg.times, T) - 1, pg.k - 1);
+    if (j < 0) { return half(pg.c0); }
+    if (j + 1 < pg.k) {
+      const here = pg.c0 + j * map.colW;
+      const next = pg.times[j + 1];
+      const f = next > pg.times[j] ? clamp((T - pg.times[j]) / (next - pg.times[j]), 0, 1) : 1;
+      return half(here + f * (map.colW - 14));
+    }
+  }
   const p = map.R1 > map.tb ? (T - map.tb) / (map.R1 - map.tb) : 1;
   return half(clamp(map.rightStart + p * (map.x1 - map.rightStart), Math.min(map.x1, map.rightStart + map.needRight), map.x1));
 }
@@ -1636,4 +1829,74 @@ const FORGOTTEN_WIDEST = 99999;
 function forgottenReserve(slot, env) {
   const { x, y, w, h } = forgottenChip(FORGOTTEN_WIDEST, slot, env);
   return { x, y, w, h };
+}
+
+/* The route strip above the line pane, like the strip map over a train's doors: the subject's
+   stations evenly spaced in their order (not by date), the magnifier's stations boxed, and the
+   now tick after the newest. A dot under a station marks a drawn lane it meets, unless that lane
+   meets most of the window's stations (then the dots would only repeat one colour). It shows a
+   window of S stations; windows step by half a window and are counted from the stations told
+   when time last stood still (the plan's lens.rest), so at rest the newest station takes the last
+   slot, a station keeps its slot while time moves, a new one takes the next slot at the now end,
+   and the window steps half a window at a time. The window always shows half a window of told
+   stations or more, and the magnifier's. Null when the pane has no room for it (plan.strip
+   false) or the line has no station yet. */
+export function planStrip(index, plan, env) {
+  if (!plan || plan.empty || !plan.strip) { return null; }
+  const s = index.byId.get(plan.subjectId);
+  const nBy = plan.lens.total;
+  const rest = Number.isFinite(plan.lens.rest) ? plan.lens.rest : s.told.length;
+  const y = plan.top - LINE.strip - 18;
+  const pitch = plan.phone ? 24 : 28;
+  const lanes = plan.lines.filter((l) => l.role !== "trunk");
+  // the folds say what the line's folds say ("⋯70 stops", or "⋯70" where the plot is short of room)
+  const foldText = (n) => env.foldText(n, plan.shortFolds);
+  const foldW = Math.max(40, Math.ceil(env.measure(foldText(s.told.length), 11)) + 16);
+  const xa = plan.x0;
+  const xb = plan.x1 - 16;
+  const S = Math.max(5, Math.floor((xb - xa - 2 * foldW) / pitch));
+  const lensEnd = plan.lens.end;
+  let w0 = 0;
+  if (nBy > S) {
+    const step = Math.ceil(S / 2);
+    const first = rest - S; // (a window start: the one that ends at the rest count)
+    // the first window that holds the newest station told (the fewest empty slots after it); a
+    // lens moved further back takes the last window that starts at or before it
+    w0 = first + step * Math.ceil((nBy - S - first) / step);
+    if (w0 > plan.lens.start) { w0 = first + step * Math.floor((plan.lens.start - first) / step); }
+    while (w0 + S < Math.min(nBy, lensEnd)) { w0 += step; }
+    w0 = Math.max(0, w0);
+  }
+  const sx = (i) => half(xa + foldW + (i - w0 + 0.5) * pitch);
+  const items = [];
+  const shown = [];
+  for (let i = w0; i < Math.min(nBy, w0 + S); i++) {
+    const m = s.ms[i];
+    const anchors = index.anchors(m);
+    shown.push(anchors);
+    items.push({
+      i, id: m.id, x: sx(i), glyph: glyphOf(m, plan.T, anchors.length, env), pips: [], inLens: i >= plan.lens.start && i < lensEnd,
+      lines: anchors.filter((a) => a !== plan.subjectId),
+    });
+  }
+  // (a lane that meets more than 60% of the window's stations gets no dots)
+  const dotted = lanes.filter((l) => shown.filter((a) => a.includes(l.id)).length <= 0.6 * shown.length);
+  items.forEach((it, j) => {
+    it.pips = dotted.filter((l) => shown[j].includes(l.id)).map((l) => ({ id: l.id, colour: l.colour.line }));
+  });
+  // a fold steps the magnifier into its stretch: to the station just before the window, or just after it
+  const folds = [];
+  if (w0 > 0) { folds.push({ side: -1, n: w0, cx: half(xa + foldW / 2), text: foldText(w0), target: w0 - 1 }); }
+  if (w0 + S < nBy) {
+    const n = nBy - w0 - S;
+    folds.push({ side: 1, n, cx: half(xa + foldW + S * pitch + foldW / 2), text: foldText(n), target: w0 + S });
+  }
+  const last = items.length ? items[items.length - 1] : null;
+  const showsNow = nBy <= w0 + S;
+  const endX = showsNow ? half((last ? last.x : sx(w0)) + pitch * 0.55) : folds[folds.length - 1].cx;
+  const startX = w0 > 0 ? folds[0].cx : (items.length ? items[0].x : sx(w0));
+  const ls = Math.max(plan.lens.start, w0);
+  const le = Math.min(lensEnd, w0 + S);
+  const lensBox = le > ls ? { x: half(sx(ls) - pitch / 2 + 2), w: half((le - ls) * pitch - 4) } : null;
+  return { y, pitch, items, folds, startX, endX, showsNow, lensBox, w0, S, total: nBy };
 }

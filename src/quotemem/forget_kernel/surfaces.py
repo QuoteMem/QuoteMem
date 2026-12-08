@@ -198,9 +198,10 @@ PLUGIN_FILES: Final[tuple[str, ...]] = (
     "recall-breaker.json", "state.json", "flusher.lock", "<owner>.json", "<owner>.time.json",
     "sessions/<id>.json", "folders/<id>.json", "results/<id>.json", "queue/<job>.json",
     "config.json", "direct-start.json", "forgets.json.lock", "hooks.json", "hooks.v1.json",
-    "secrets.json", "service.json", "service.lock",
+    "secrets.json", "service.json", "service.lock", "runtime.json", "bundle.json",
 )
-"""Plugin state files; the plugin's local check reads them (tier ``local``)."""
+"""Plugin state files; the plugin's local check reads them (tier ``local``). The desktop app's
+runtime record and its folder's ``bundle.json`` hold paths and versions only."""
 
 ENFORCED: Final[frozenset[Surface]] = frozenset({
     Surface.MEMORY_HEAD, Surface.REVISION, Surface.EVIDENCE, Surface.ENTITY_NAME,

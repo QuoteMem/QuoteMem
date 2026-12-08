@@ -21,9 +21,9 @@ const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name))
 /** The tool id the npm CLI names in its requests (x-quotemem-client). */
 export const CLI_CLIENT = 'quotemem-cli';
 
-const DASHSCOPE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+export const DASHSCOPE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
 /** Where the key of the default and fast presets comes from. */
-const MODEL_STUDIO_CONSOLE = 'https://bailian.console.aliyun.com';
+export const MODEL_STUDIO_CONSOLE = 'https://bailian.console.aliyun.com';
 
 /**
  * The QUOTEMEM_CHAT_REASONING values `setup` writes: `high` asks for
@@ -176,7 +176,7 @@ QUOTEMEM_JUDGE_BASE_URL, QUOTEMEM_JUDGE_API_KEY) name another. The memory
 console's Settings shows the models and changes them, checked and saved here.
 `;
 
-function validUrl(value) {
+export function validUrl(value) {
   if (!plainHttpUrl(value)) return false;
   try {
     const url = new URL(value);
@@ -380,7 +380,7 @@ async function askKey(ask, label, saved, fallbackLabel, out, where = null) {
 }
 
 /** The preset whose model values `values` holds, keys and the review aside, else null. */
-function presetOf(values) {
+export function presetOf(values) {
   for (const [name, preset] of Object.entries(PRESETS)) {
     const names = new Set([...Object.keys(preset.values), ...MANAGED.filter((n) => !KEYS.has(n) && n !== REVIEW)]);
     if ([...names].every((n) => (values[n] ?? '') === (preset.values[n] ?? ''))) return name;
@@ -388,7 +388,7 @@ function presetOf(values) {
   return null;
 }
 
-function serialize(values, previous) {
+export function serialize(values, previous) {
   const preset = presetOf(values);
   const lines = [
     '# QuoteMem memory service settings, written by `quotemem setup`.',
@@ -498,24 +498,25 @@ export async function clientEnvironment(env, serviceEnv, argv = []) {
 }
 
 /**
- * Run a service command through uvx with the saved service settings. By
- * default this environment, overlaid with service.env (a command typed in a
- * shell sees that shell's settings too), and for a client command the
+ * Run a service command with the saved service settings, through what
+ * starts the service (serviceLauncher: the desktop app's Python, else uvx).
+ * By default this environment, overlaid with service.env (a command typed in
+ * a shell sees that shell's settings too), and for a client command the
  * plugins' URL and token (clientEnvironment); `exact`: the environment a
  * plugin starts the service with (`setup` checks what will actually run).
+ * `launcherOptions`: serviceLauncher's options (tests).
  */
-export async function runServiceCommand(command, argv, { env = process.env, stdio = 'inherit', release, exact = false } = {}) {
-  const { findUvx, readServiceEnv, serviceEnvironment } = await core('autostart.mjs');
+export async function runServiceCommand(command, argv, { env = process.env, stdio = 'inherit', release, exact = false, launcherOptions = {} } = {}) {
+  const { launchEnvironment, readServiceEnv, serviceEnvironment, serviceLauncher } = await core('autostart.mjs');
   const serviceEnv = readServiceEnv(env);
   const client = !exact && CLIENT_COMMANDS.has(command) ? await clientEnvironment(env, serviceEnv, argv) : null;
   const runEnv = exact ? serviceEnvironment(env, serviceEnv) : client?.env ?? { ...env, ...(serviceEnv ?? {}) };
   if (client) argv = client.argv;
   delete runEnv.QUOTEMEM_FLUSHER_SETTINGS;
-  const uvx = findUvx(runEnv);
-  if (!uvx) return { code: 127, uvx: null };
-  const spec = `quotemem${command === 'bench' ? '[bench]' : ''}==${release}`;
-  const child = spawn(uvx, ['--from', spec, 'quotemem', command, ...argv], { stdio, env: runEnv });
-  return { child, uvx };
+  const launcher = serviceLauncher(runEnv, { release, extra: command === 'bench' ? 'bench' : null, ...launcherOptions });
+  if (!launcher) return { code: 127, uvx: null, launcher: null };
+  const child = spawn(launcher.command, [...launcher.args, command, ...argv], { stdio, env: launchEnvironment(launcher, runEnv) });
+  return { child, uvx: launcher.kind === 'uvx' ? launcher.command : null, launcher };
 }
 
 const embedUrlOf = (values) => values.QUOTEMEM_EMBED_BASE_URL ?? values.QUOTEMEM_CHAT_BASE_URL;
@@ -805,7 +806,7 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
 const REPORT_CHARS = 1 << 16;
 
 /** The last JSON object line of the check's output, else null. */
-function lastReport(text) {
+export function lastReport(text) {
   let found = null;
   for (const line of text.split('\n')) {
     try {
@@ -884,7 +885,10 @@ export async function cmdStatus(env = process.env, { release, probe }) {
   lines.push(`settings: ${fs.existsSync(paths.envFile) ? paths.envFile : 'none (run `quotemem setup`)'}`);
   lines.push(`review: ${reviewLine(auto.readServiceEnv(env))}`);
   const local = settings.localService;
-  lines.push(`autostart: ${!local ? 'off (QUOTEMEM_URL is not on this computer)' : local.autostart ? `on (quotemem==${release} through uvx)` : !local.configured ? 'off (run `quotemem setup`)' : 'off (QUOTEMEM_AUTOSTART=0)'}`);
+  const runEnv = auto.serviceEnvironment(env, auto.readServiceEnv(env));
+  const launcher = local?.autostart ? auto.serviceLauncher(runEnv, { release, extra: auto.wantsTrayExtra(runEnv) ? 'tray' : null }) : null;
+  const through = launcher && launcher.kind !== 'uvx' ? `the QuoteMem app's Python, ${launcher.command}` : 'uvx';
+  lines.push(`autostart: ${!local ? 'off (QUOTEMEM_URL is not on this computer)' : local.autostart ? `on (quotemem==${release} through ${through})` : !local.configured ? 'off (run `quotemem setup`)' : 'off (QUOTEMEM_AUTOSTART=0)'}`);
   const other = answering && local ? await otherUserNote(settings, env) : null;
   if (other) lines.push(`problem: ${other}`);
   process.stdout.write(`${lines.join('\n')}\n`);

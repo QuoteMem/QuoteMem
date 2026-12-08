@@ -78,7 +78,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const args = process.argv.slice(2);
-fs.appendFileSync(process.env.STUB_RECORD, JSON.stringify({ pid: process.pid, args }) + '\\n');
+fs.appendFileSync(process.env.STUB_RECORD, JSON.stringify({ pid: process.pid, args, noProxy: process.env.NO_PROXY ?? null }) + '\\n');
 const port = args.includes('--port') ? Number(args[args.indexOf('--port') + 1]) : 28765;
 setTimeout(() => {
   if (process.env.STUB_MODE === 'hang') { setInterval(() => {}, 1000); return; }
@@ -100,6 +100,7 @@ setTimeout(() => {
         return;
       }
       if (req.url === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"status":"ok"}'); return; }
+      if (req.url === '/agent/ready') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ready":true}'); return; }
       if (!ok) { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"code":"authentication_failed"}'); return; }
       if (req.url === '/memory/search') {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -160,13 +161,22 @@ function windowsShim() {
 
 /** The stub uvx in `bin` that runs `script` (Node, CommonJS); returns its path. */
 function writeUvx(bin, script) {
+  return writeProgram(bin, 'uvx', script);
+}
+
+/**
+ * A program `name` in `dir` that runs `script` (Node, CommonJS): `name` on
+ * POSIX, `name.exe` (the shim, running uvx.cjs beside it) on Windows.
+ */
+function writeProgram(dir, name, script) {
+  fs.mkdirSync(dir, { recursive: true });
   if (!windows) {
-    fs.writeFileSync(path.join(bin, 'uvx'), `#!${process.execPath}\n${script}`, { mode: 0o755 });
-    return path.join(bin, 'uvx');
+    fs.writeFileSync(path.join(dir, name), `#!${process.execPath}\n${script}`, { mode: 0o755 });
+    return path.join(dir, name);
   }
-  fs.copyFileSync(windowsShim(), path.join(bin, 'uvx.exe'));
-  fs.writeFileSync(path.join(bin, 'uvx.cjs'), script);
-  return path.join(bin, 'uvx.exe');
+  fs.copyFileSync(windowsShim(), path.join(dir, `${name}.exe`));
+  fs.writeFileSync(path.join(dir, 'uvx.cjs'), script);
+  return path.join(dir, `${name}.exe`);
 }
 
 // Windows keeps no POSIX mode bits (setup restricts nothing by mode there).
@@ -270,6 +280,8 @@ test('a refused call starts the service once, even with 5 callers at the same ti
   if (!windows) assert.equal(lock.pid, recorded[0].pid);
   assert.ok(Number.isInteger(lock.pid));
   assert.equal(lock.url, `http://127.0.0.1:${port}`);
+  assert.equal(lock.runtime, 'uvx');
+  assert.equal(recorded[0].noProxy, null, 'uvx gets the environment as it is');
   const log = fs.readFileSync(path.join(box.home, '.quotemem', 'service.log'), 'utf8');
   assert.match(log, /first start downloads the service/);
   assert.doesNotMatch(log, /sk-never-printed/);
@@ -1295,4 +1307,160 @@ test('a start asks for the tray extra from the environment the service runs with
     assert.deepEqual(calls.map((args) => args[1]), [`${from}==${auto.SERVICE_RELEASE}`], `${platform} ${JSON.stringify(extra)}`);
   }
   auto.resetAutostartMemo();
+});
+
+// The desktop app's folder (packaging): bundle.json, python/ (python.exe on
+// Windows, bin/python3 elsewhere) running `script`, and app/, the npm
+// package. It sits in a folder whose name has a space and Chinese
+// characters, as a user's may. With `app`, the package (package.json and
+// integrations/, without tests) is copied into app/, so its CLI runs from
+// the app; `from` is where its core would be.
+function fakeBundle(script, { app = false } = {}) {
+  seq += 1;
+  const bundleRoot = path.join(root, `安装 测试 ${seq}`, 'QuoteMem');
+  const python = writeProgram(windows ? path.join(bundleRoot, 'python') : path.join(bundleRoot, 'python', 'bin'), windows ? 'python' : 'python3', script);
+  fs.writeFileSync(path.join(bundleRoot, 'bundle.json'), JSON.stringify({ version: auto.SERVICE_RELEASE, python: '3.12' }));
+  const appDir = path.join(bundleRoot, 'app');
+  const from = path.join(appDir, 'integrations', 'core');
+  fs.mkdirSync(from, { recursive: true });
+  if (app) {
+    const pkg = path.resolve(CORE, '..', '..');
+    fs.copyFileSync(path.join(pkg, 'package.json'), path.join(appDir, 'package.json'));
+    fs.cpSync(path.join(pkg, 'integrations'), path.join(appDir, 'integrations'), {
+      recursive: true, filter: (source) => !['test', 'node_modules'].includes(path.basename(source)),
+    });
+  }
+  return { root: bundleRoot, python, app: appDir, from, cli: path.join(appDir, 'integrations', 'cli', 'quotemem.mjs') };
+}
+
+/** Run Node on `args` with `env`; its exit code and output. */
+function runNode(args, env, timeoutMs = 120_000) {
+  return new Promise((resolve, reject) => {
+    const child = held(spawn(process.execPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }));
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => stopChild(child), timeoutMs);
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', reject);
+    child.on('exit', (code) => { clearTimeout(timer); resolve({ code, out, err }); });
+  });
+}
+
+const APP_PYTHON_ARGS = ['-I', '-X', 'utf8', '-m', 'quotemem'];
+
+test('what runs the service: the app the package runs from, else the app runtime.json records for this release, else uvx', () => {
+  const box = sandbox();
+  const bundle = fakeBundle('process.exit(0);');
+  const env = envOf(box, 28765);
+  const uvxArgs = ['--from', `quotemem==${auto.SERVICE_RELEASE}`, 'quotemem'];
+  assert.deepEqual(auto.serviceLauncher(env, { from: bundle.from }), { kind: 'bundle', command: bundle.python, args: APP_PYTHON_ARGS });
+  assert.deepEqual(auto.BUNDLED_PYTHON_ARGS, APP_PYTHON_ARGS);
+  // An adapter's copy of the core in the app finds it too.
+  assert.equal(auto.serviceLauncher(env, { from: path.join(bundle.app, 'integrations', 'claude-code', 'core') }).kind, 'bundle');
+  // A package installed elsewhere (npx): uvx until the app records its runtime.
+  const elsewhere = path.join(box.home, 'npx', 'quotemem', 'integrations', 'core');
+  assert.deepEqual(auto.serviceLauncher(env, { from: elsewhere }), { kind: 'uvx', command: box.uvx, args: uvxArgs });
+  const runtime = auto.bundledRuntime({ from: bundle.from });
+  assert.deepEqual(runtime, { root: bundle.root, python: bundle.python, node: null, cli: bundle.cli });
+  const recordFile = auto.writeRuntimeRecord(runtime, env);
+  assert.equal(recordFile, path.join(box.home, '.quotemem', auto.RUNTIME_FILE));
+  assertMode(recordFile, 0o600, 'runtime.json is private');
+  assert.deepEqual(JSON.parse(fs.readFileSync(recordFile, 'utf8')), { release: auto.SERVICE_RELEASE, python: bundle.python, node: null, cli: bundle.cli });
+  assert.deepEqual(auto.serviceLauncher(env, { from: elsewhere }), { kind: 'runtime', command: bundle.python, args: APP_PYTHON_ARGS });
+  // Another release, or an extra the app's Python does not have: uvx.
+  assert.deepEqual(auto.serviceLauncher(env, { from: elsewhere, release: '0.0.1' }), { kind: 'uvx', command: box.uvx, args: ['--from', 'quotemem==0.0.1', 'quotemem'] });
+  assert.deepEqual(auto.serviceLauncher(env, { from: bundle.from, extra: 'bench' }).args, ['--from', `quotemem[bench]==${auto.SERVICE_RELEASE}`, 'quotemem']);
+  // Without uvx: the app still runs it; nothing at all: null.
+  const bare = { ...env, PATH: path.join(box.home, 'empty') };
+  assert.equal(auto.serviceLauncher(bare, { from: elsewhere }).kind, 'runtime');
+  assert.equal(auto.serviceLauncher(bare, { from: elsewhere, release: '0.0.1' }), null);
+  if (!windows) {
+    fs.chmodSync(recordFile, 0o666);
+    assert.equal(auto.serviceLauncher(env, { from: elsewhere }).kind, 'uvx', 'a runtime.json other users can write is not followed');
+    fs.chmodSync(recordFile, 0o600);
+  }
+  // Not the app: no bundle.json beside app/.
+  fs.renameSync(path.join(bundle.root, 'bundle.json'), path.join(bundle.root, 'bundle.off'));
+  assert.equal(auto.bundledRuntime({ from: bundle.from }), null);
+  fs.renameSync(path.join(bundle.root, 'bundle.off'), path.join(bundle.root, 'bundle.json'));
+  // A runtime.json naming a Python that is gone, or not by its full path: uvx.
+  for (const python of [path.join(box.home, 'gone', 'python3'), 'python3']) {
+    fs.writeFileSync(recordFile, JSON.stringify({ release: auto.SERVICE_RELEASE, python }), { mode: 0o600 });
+    assert.equal(auto.serviceLauncher(env, { from: elsewhere }).kind, 'uvx', python);
+  }
+});
+
+test('with a proxy variable set, the app\'s Python gets this computer\'s addresses in NO_PROXY; uvx, or no proxy variable: the environment as it is', () => {
+  const run = { NO_PROXY: 'corp.example, localhost', PATH: '/bin' };
+  assert.equal(auto.launchEnvironment({ kind: 'uvx' }, run), run);
+  assert.equal(auto.launchEnvironment({ kind: 'bundle' }, run).NO_PROXY, 'corp.example,localhost,127.0.0.1,::1');
+  assert.equal(run.NO_PROXY, 'corp.example, localhost', 'the given environment is not changed');
+  assert.equal(auto.launchEnvironment({ kind: 'runtime' }, { https_proxy: 'http://proxy.example:8080' }).NO_PROXY, '127.0.0.1,localhost,::1');
+  const both = auto.launchEnvironment({ kind: 'bundle' }, { no_proxy: 'a', NO_PROXY: 'b' });
+  assert.deepEqual([both.no_proxy, both.NO_PROXY], ['a,127.0.0.1,localhost,::1', 'b,127.0.0.1,localhost,::1']);
+  // No proxy variable: none is added, so Python on Windows still reads the system proxy.
+  const plain = { PATH: '/bin', HTTP_PROXY: ' ' };
+  assert.equal(auto.launchEnvironment({ kind: 'bundle' }, plain), plain);
+});
+
+test('in the desktop app a plugin starts the service with the app\'s Python, isolated and in UTF-8 mode, even with uvx on PATH', async () => {
+  const box = sandbox();
+  const bundle = fakeBundle(STUB);
+  const port = await freePort();
+  // A proxy variable (the stub, Node, ignores it): the service's loopback calls bypass it.
+  const env = envOf(box, port, { HTTPS_PROXY: 'http://127.0.0.1:9' });
+  const settings = resolveSettings({}, env, {});
+  auto.resetAutostartMemo();
+  const result = auto.ensureService(settings, { env, bundleFrom: bundle.from });
+  assert.equal(result.state, 'started');
+  await waitFor(() => starts(box).length === 1, LAUNCH_MS, 'the app\'s Python to start');
+  const [started] = starts(box);
+  assert.deepEqual(started.args, [...APP_PYTHON_ARGS, 'serve', '--port', String(port)]);
+  assert.equal(started.noProxy, '127.0.0.1,localhost,::1');
+  const lockFile = path.join(box.home, '.quotemem', 'service.lock');
+  await waitFor(() => { try { return JSON.parse(fs.readFileSync(lockFile, 'utf8')).runtime === 'bundle'; } catch { return false; } }, LAUNCH_MS, 'the start to be recorded');
+  const log = fs.readFileSync(path.join(box.home, '.quotemem', 'service.log'), 'utf8');
+  assert.ok(log.includes(`starting the memory service: "${bundle.python}" -I -X utf8 -m quotemem serve --port ${port}`), log);
+  assert.doesNotMatch(log, /downloads the service/);
+  let answer = null;
+  await waitFor(async () => { answer = await caller(env); return answer.status === 200; }, 30_000, 'the service to answer');
+  assert.equal(auto.serviceState({ HOME: box.home, USERPROFILE: box.home }).ours, true, 'its command line is the service\'s');
+  const stop = await auto.stopService({ HOME: box.home, USERPROFILE: box.home });
+  assert.equal(stop.stopped, true, stop.message);
+  const gone = () => { try { process.kill(started.pid, 0); return false; } catch (error) { return error?.code === 'ESRCH'; } };
+  await waitFor(gone, 10_000, 'the service the app\'s Python ran to end');
+  auto.resetAutostartMemo();
+});
+
+test('quotemem start in the desktop app: not set up yet exits 3; then it records the app\'s runtime, starts the service once and waits until it serves', async () => {
+  const bundle = fakeBundle(STUB, { app: true });
+  const port = await freePort();
+  const fresh = sandbox({ setup: false });
+  const notSetUp = await runNode([bundle.cli, 'start'], envOf(fresh, port));
+  assert.equal(notSetUp.code, 3, notSetUp.err);
+  assert.equal(notSetUp.err, 'quotemem start: QuoteMem is not set up yet: run `quotemem setup` once\n');
+  assert.equal(starts(fresh).length, 0);
+
+  const box = sandbox();
+  const env = envOf(box, port);
+  const first = await runNode([bundle.cli, 'start'], env);
+  assert.equal(first.code, 0, first.err);
+  assert.equal(first.out, `Starting the memory service...\nThe QuoteMem memory service is running at http://127.0.0.1:${port}.\n`);
+  assert.equal(starts(box).length, 1);
+  assert.deepEqual(starts(box)[0].args, [...APP_PYTHON_ARGS, 'serve', '--port', String(port)]);
+  const recordFile = path.join(box.home, '.quotemem', auto.RUNTIME_FILE);
+  assert.deepEqual(JSON.parse(fs.readFileSync(recordFile, 'utf8')), { release: auto.SERVICE_RELEASE, python: bundle.python, node: null, cli: bundle.cli });
+
+  const again = await runNode([bundle.cli, 'start'], env);
+  assert.equal(again.code, 0, again.err);
+  assert.equal(again.out, `The QuoteMem memory service is running at http://127.0.0.1:${port}.\n`);
+  assert.equal(starts(box).length, 1, 'a running service is not started again');
+
+  // A plugin installed another way (this package) now runs the service with the app's Python.
+  const status = await runNode([CLI, 'status'], env);
+  assert.ok(status.out.includes(`autostart: on (quotemem==${auto.SERVICE_RELEASE} through the QuoteMem app's Python, ${bundle.python})`), status.out);
+  const stopped = await runNode([bundle.cli, 'stop'], env);
+  assert.equal(stopped.code, 0, stopped.err);
+  assert.match(stopped.out, /^stopped the memory service \(pid \d+\)/);
 });

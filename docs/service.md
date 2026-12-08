@@ -447,10 +447,12 @@ memory, quote or query) are kept in `<data-dir>/console/clients.json`
 
 ### Memory universe and Memory web
 
-The switch above the memories, Memory list · Memory universe · Memory web,
-opens the other two views on a page of their own, `/console/universe/`, in
-the same tab and with the same sign-in; its own switch leads back to the
-Memory list. A memory's details in the list link to it ("Show in the Memory
+The switch above the memories, Memory list · Memory web · Memory universe ·
+Transit map, opens the other three views on a page of their own,
+`/console/universe/`, in the same tab and with the same sign-in; its own
+switch leads back to the Memory list. The views run from wide to close, and
+the keys `1`, `2` and `3` open the Memory web, the Memory universe and the
+Transit map. A memory's details in the list link to it ("Show in the Memory
 universe"), and a memory's card there opens it in the list ("Open in the
 table").
 
@@ -483,14 +485,15 @@ table").
   glow) and Comic (ink outlines, flat colours and halftone dots, with the
   scene's motion stepped at 12 frames a second). In Comic the memory card
   is a comic panel too: your own words sit in speech balloons and the
-  assistant's in square narration boxes. The Cosmos · Comic switch
-  in the page's top bar remembers the choice in this browser and reloads
-  the page; on a phone-width screen (520 px or narrower) the switch is
-  hidden to keep the top bar on screen. `#skin=comic` or `#skin=cosmos`
-  in the address picks one for that load and remembers it too; `#twos=0`
-  keeps the Comic look's motion smooth. When the system asks for reduced
-  motion, the Comic look neither steps nor shifts its print. The Comic
-  look's files are loaded only while it is on.
+  assistant's in square narration boxes. The Cosmos · Comic switch sits
+  with the view's own controls at the bottom right of the Memory web and
+  the Memory universe, beside 2D / 3D and Best view (on a screen 840 px
+  wide or narrower, on its own row above them). It remembers the choice in
+  this browser and reloads the page. `#skin=comic` or `#skin=cosmos` in the
+  address picks one for that load and remembers it too; `#twos=0` keeps the
+  Comic look's motion smooth. When the system asks for reduced motion, the
+  Comic look neither steps nor shifts its print. The Comic look's files are
+  loaded only while it is on.
 
 ### Transit map
 
@@ -522,15 +525,20 @@ subject, and the time bar (and Play) sets the moment both panes show.
   move it by its own width, Shift+← and Shift+→ by ten times that, Home
   goes to the oldest stops, End back to the newest, and Enter centres it on
   the selected memory.
-- **The system map (right pane).** You are the hub, and every subject with
-  memories by the moment is a line from it, thicker for more remembered: at
-  most seven, the chosen subject's and six others, which keep their places
-  while time moves. The chosen subject's line names up to two of its stops,
-  newest nearest the hub, with folds between them that move the
-  magnifier on the left; the newest stop it shares with its top partner is
-  named too. A line whose newest memory is a retraction ends in a buffer
-  stop. The hub selects you. The bottom-right corner shows how many of the
-  user's memories have been forgotten: the number only, never what they were.
+- **The system map (right pane).** The chosen subject is the hub. With you
+  chosen, every subject with memories by the moment is a line from it,
+  thicker for more remembered: at most seven, which keep their places while
+  time moves, and the top lines name their newest stop. With another subject
+  chosen, its lines are the subjects it shares memories with (you among
+  them), at most seven, strongest first, and each holds the chosen subject's
+  memories about that partner (its label counts those). The strongest line
+  names up to two of its stops, newest nearest the hub, with folds between
+  them that move the magnifier on the left; the newest memory about the hub
+  and its two strongest partners is named too, and the other lines are
+  faded. A line whose newest memory is a retraction ends in a buffer stop.
+  The hub selects its subject, and a line moves the hub to its own subject.
+  The bottom-right corner shows how many of the user's memories have been
+  forgotten: the number only, never what they were.
 - **Selecting.** Click a stop, a name, a grey bar or a dot, or press Enter
   or Space on it, to open the memory's card (the same card as in the other
   views); the selected stop is ringed in amber. Click a line, an arm or a
@@ -540,8 +548,8 @@ subject, and the time bar (and Play) sets the moment both panes show.
   the Line · System map tabs switch them (← and → on the tabs too), and
   the magnifier holds two stops.
 - **Its own look.** The Transit map is drawn flat in either look, Cosmos
-  or Comic (the look switch is hidden on this view and comes back on the
-  other two), and follows the console's light or dark theme.
+  or Comic (it has no look switch; the other two views have it), and
+  follows the console's light or dark theme.
 
 ### Which tool saved a memory
 

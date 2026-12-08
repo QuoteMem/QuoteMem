@@ -41,6 +41,13 @@
 // The token is never read into a log or a command line. When none is
 // configured, the plugins use the service's own: `<data-dir>/token`, which
 // the service creates on its first start.
+//
+// What runs the service (serviceLauncher): the desktop app's own Python when
+// this package runs from the app (it unpacks the npm package into
+// `<app folder>/app`, beside `python/`, `node/` and `bundle.json`); else the
+// app's Python that ~/.quotemem/runtime.json records, when it is of this
+// release (a plugin installed through npx on the same computer then starts
+// the same service); else uvx.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -51,7 +58,7 @@ import { lockOwned, readJson, tryLock, writeFileAtomic } from './lock.mjs';
 import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, powershellEnv, powershellPath, recordOutlived, spawnDetached } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
-export const SERVICE_RELEASE = '0.5.1';
+export const SERVICE_RELEASE = '0.5.2';
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 export const DEFAULT_PORT = 28765;
 /** The service URL when nothing else names one. */
@@ -401,6 +408,157 @@ export function serviceUrl(env = process.env) {
   return { url: DEFAULT_URL, source: 'default' };
 }
 
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+/** The file the desktop app keeps beside its runtimes: it marks the app's folder. */
+export const BUNDLE_FILE = 'bundle.json';
+/** The record in ~/.quotemem of the desktop app's runtime (recordedRuntime). */
+export const RUNTIME_FILE = 'runtime.json';
+const MAX_RUNTIME_BYTES = 8192;
+// How many folders above this module the app's `app` folder may be: the
+// core's own (app/integrations/core) or an adapter's copy
+// (app/integrations/<adapter>/core).
+const APP_DEPTH = 4;
+/**
+ * What runs the service's package with the desktop app's Python, before the
+ * command: isolated from the user's PYTHON* variables and site-packages
+ * (-I), with UTF-8 input and output whatever the system code page (-X utf8).
+ */
+export const BUNDLED_PYTHON_ARGS = Object.freeze(['-I', '-X', 'utf8', '-m', 'quotemem']);
+
+function regularFile(file) {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function runnable(file, platform) {
+  if (!regularFile(file)) return false;
+  if (platform === 'win32') return true;
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Where the app's Python and Node are in its folder. */
+function runtimeFiles(root, platform) {
+  return platform === 'win32'
+    ? { python: path.join(root, 'python', 'python.exe'), node: path.join(root, 'node', 'node.exe') }
+    : { python: path.join(root, 'python', 'bin', 'python3'), node: path.join(root, 'node', 'bin', 'node') };
+}
+
+/**
+ * The desktop app this package runs from, or null: the nearest folder named
+ * `app` above `from` (this module's folder), at most APP_DEPTH up, whose
+ * parent holds bundle.json and the app's Python.
+ * @returns {{root: string, python: string, node: string|null, cli: string}|null}
+ */
+export function bundledRuntime({ from = HERE, platform = process.platform } = {}) {
+  let dir = path.resolve(from);
+  for (let up = 0; up < APP_DEPTH; up += 1) {
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+    if (path.basename(dir).toLowerCase() !== 'app') continue;
+    const root = path.dirname(dir);
+    const { python, node } = runtimeFiles(root, platform);
+    if (!regularFile(path.join(root, BUNDLE_FILE)) || !runnable(python, platform)) return null;
+    return { root, python, node: regularFile(node) ? node : null, cli: path.join(dir, 'integrations', 'cli', 'quotemem.mjs') };
+  }
+  return null;
+}
+
+/**
+ * The desktop app's runtime that `<dir>/runtime.json` records (dir:
+ * ~/.quotemem), or null: only when it is of `release` and its Python is
+ * there. Taken only from a regular file (not a link) of at most 8 KiB that,
+ * on POSIX, this user owns and no other user can write.
+ * @returns {{python: string, release: string, file: string}|null}
+ */
+export function recordedRuntime(env = process.env, { dir = servicePaths(env).dir, release = SERVICE_RELEASE, platform = process.platform } = {}) {
+  const file = path.join(dir, RUNTIME_FILE);
+  let record;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > MAX_RUNTIME_BYTES) return null;
+    if (platform !== 'win32' && ((stat.mode & 0o022) !== 0 || (typeof process.getuid === 'function' && stat.uid !== process.getuid()))) return null;
+    record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (record?.release !== release || typeof record.python !== 'string' || !path.isAbsolute(record.python)) return null;
+  if (!runnable(record.python, platform)) return null;
+  return { python: record.python, release, file };
+}
+
+/**
+ * Record the desktop app's runtime in ~/.quotemem/runtime.json (0600), so
+ * plugins of the same release installed another way start the app's
+ * service. Rewritten only when it changed. Returns the file.
+ */
+export function writeRuntimeRecord(runtime, env = process.env) {
+  const file = path.join(servicePaths(env).dir, RUNTIME_FILE);
+  const text = `${JSON.stringify({ release: SERVICE_RELEASE, python: runtime.python, node: runtime.node ?? null, cli: runtime.cli ?? null })}\n`;
+  try {
+    if (fs.readFileSync(file, 'utf8') === text) return file;
+  } catch {
+    // none yet
+  }
+  writeFileAtomic(file, text);
+  return file;
+}
+
+/**
+ * How to run a command of the Python service, in the environment `env` it
+ * runs with: the desktop app's Python when this package runs from the app
+ * (bundledRuntime), else the app's Python runtime.json records for
+ * `release` (recordedRuntime, in `dir`), else uvx on PATH; null when none
+ * is found. `extra`: a package extra the command needs (`tray`, `bench`);
+ * the app's Python has none, so such a command goes to uvx.
+ * @returns {{kind: 'bundle'|'runtime'|'uvx', command: string, args: string[]}|null}
+ *   `args`: what goes before the service command (`serve`, `check`, ...).
+ */
+export function serviceLauncher(env = process.env, { release = SERVICE_RELEASE, extra = null, dir, platform = process.platform, from = HERE } = {}) {
+  if (!extra) {
+    const bundle = release === SERVICE_RELEASE ? bundledRuntime({ from, platform }) : null;
+    if (bundle) return { kind: 'bundle', command: bundle.python, args: [...BUNDLED_PYTHON_ARGS] };
+    const recorded = recordedRuntime(env, { ...(dir ? { dir } : {}), release, platform });
+    if (recorded) return { kind: 'runtime', command: recorded.python, args: [...BUNDLED_PYTHON_ARGS] };
+  }
+  const uvx = findUvx(env);
+  if (!uvx) return null;
+  return { kind: 'uvx', command: uvx, args: ['--from', `quotemem${extra ? `[${extra}]` : ''}==${release}`, 'quotemem'] };
+}
+
+const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1'];
+
+const PROXY_NAME = /^(?:HTTP|HTTPS|ALL|NO)_PROXY$/i;
+
+/**
+ * The environment a launcher's program gets: `runEnv` as it is for uvx; for
+ * the app's Python, when a proxy variable is set, with this computer's
+ * addresses added to NO_PROXY (and to no_proxy when that is set too), so
+ * the proxy never carries the service's own loopback calls. Without a proxy
+ * variable nothing is added: on Windows any *_proxy variable, NO_PROXY
+ * alone included, makes Python ignore the system (registry) proxy.
+ */
+export function launchEnvironment(launcher, runEnv) {
+  if (!launcher || launcher.kind === 'uvx') return runEnv;
+  if (!Object.entries(runEnv).some(([name, value]) => PROXY_NAME.test(name) && String(value ?? '').trim())) return runEnv;
+  const out = { ...runEnv };
+  const names = Object.keys(out).filter((name) => name.toUpperCase() === 'NO_PROXY');
+  for (const name of names.length > 0 ? names : ['NO_PROXY']) {
+    const hosts = String(out[name] ?? '').split(',').map((host) => host.trim()).filter(Boolean);
+    for (const host of LOOPBACK_HOSTS) if (!hosts.includes(host)) hosts.push(host);
+    out[name] = hosts.join(',');
+  }
+  return out;
+}
+
 /**
  * The first executable named uvx on PATH, or null. On Windows only uvx.exe:
  * a .cmd shim cannot be started without a shell.
@@ -444,7 +602,12 @@ export function wantsTrayExtra(runEnv, platform = process.platform) {
  */
 export function serveArgs(local, { env = {}, platform = process.platform } = {}) {
   const from = wantsTrayExtra(env, platform) ? 'quotemem[tray]' : 'quotemem';
-  const args = ['--from', `${from}==${SERVICE_RELEASE}`, 'quotemem', 'serve'];
+  return ['--from', `${from}==${SERVICE_RELEASE}`, 'quotemem', ...serveCommand(local)];
+}
+
+/** `serve` and its address options for a local service record (after the launcher's arguments). */
+export function serveCommand(local) {
+  const args = ['serve'];
   if (local.host && local.host !== '127.0.0.1' && local.host !== 'localhost') args.push('--host', local.host);
   if (local.port !== DEFAULT_PORT) args.push('--port', String(local.port));
   return args;
@@ -474,7 +637,7 @@ export function commandLineOf(pid, { windows = true } = {}) {
   }
 }
 
-/** Whether a command line is a QuoteMem service started through uvx (or its stand-in). */
+/** Whether a command line is a QuoteMem service started through uvx, the app's Python (`-m quotemem serve`), or a stand-in. */
 export function isServiceCommand(commandLine) {
   return typeof commandLine === 'string' && /quotemem/i.test(commandLine) && /\bserve\b/.test(commandLine);
 }
@@ -685,20 +848,21 @@ let memo = null;
  * Called after a connection to the service URL was refused. Synchronous and
  * quick: it never waits for the service. The service is started by
  * spawnDetached and holds none of the caller's handles (on Windows the start
- * waits for PowerShell, about 0.2 s).
+ * waits for PowerShell, about 0.2 s). It runs through serviceLauncher.
  * @param {object} settings - `url` and `localService` (from resolveSettings).
- * @param {{env?: object, log?: object, spawnFn?: Function, now?: number}} options
- *   `spawnFn(command, args, options)`: as spawnDetached (tests).
+ * @param {{env?: object, log?: object, spawnFn?: Function, now?: number, bundleFrom?: string}} options
+ *   `spawnFn(command, args, options)`: as spawnDetached (tests);
+ *   `bundleFrom`: where serviceLauncher looks for the desktop app (tests).
  * @returns {{state: 'remote'|'disabled'|'no-setup'|'no-uvx'|'starting'|'backoff'|'started'|'failed'|'other-url', pid?: number, note?: string, url?: string}}
  *   `remote`: not a loopback URL; `starting`: an instance is already
  *   recorded (it may still be downloading); `started`: this call started it;
  *   `other-url`: the recorded instance serves another address (`url`).
  */
-export function ensureService(settings, { env = process.env, log, spawnFn = spawnDetached, platform = process.platform } = {}) {
+export function ensureService(settings, { env = process.env, log, spawnFn = spawnDetached, platform = process.platform, bundleFrom = HERE } = {}) {
   const local = settings?.localService;
   if (!local) return { state: 'remote' };
   if (memo && memo.key === `${local.dir}|${settings.url}` && Date.now() - memo.at < MEMO_MS) return memo.result;
-  const result = startService(settings, local, { env, log, spawnFn, platform });
+  const result = startService(settings, local, { env, log, spawnFn, platform, bundleFrom });
   if (result.note) log?.warnOnce?.(`autostart:${result.state}`, result.state === 'other-url' ? `${result.note} (it listens at ${result.url}; this tool uses ${settings.url})` : result.note);
   memo = { key: `${local.dir}|${settings.url}`, at: Date.now(), result };
   return result;
@@ -709,14 +873,14 @@ export function resetAutostartMemo() {
   memo = null;
 }
 
-function startService(settings, local, { env, log, spawnFn, platform }) {
+function startService(settings, local, { env, log, spawnFn, platform, bundleFrom }) {
   if (local.enabled === false) return { state: 'disabled' };
   const paths = pathsIn(local.dir);
   const serviceEnv = readEnvFile(paths.envFile);
   if (serviceEnv === null) return { state: 'no-setup', note: NOTES['no-setup'] };
   const runEnv = serviceEnvironment(env, serviceEnv);
-  const uvx = findUvx(runEnv);
-  if (!uvx) return { state: 'no-uvx', note: NOTES['no-uvx'] };
+  const launcher = serviceLauncher(runEnv, { dir: paths.dir, platform, from: bundleFrom, extra: wantsTrayExtra(runEnv, platform) ? 'tray' : null });
+  if (!launcher) return { state: 'no-uvx', note: NOTES['no-uvx'] };
 
   // An instance is recorded: still starting (uvx may be downloading), or gone.
   const current = stateOf(paths, { checkCommand: false });
@@ -736,7 +900,7 @@ function startService(settings, local, { env, log, spawnFn, platform }) {
           const line = commandLineOf(current.record.pid);
           if (line !== null && !isServiceCommand(line)) {
             removeLock(paths.lock, current.record.nonce);
-            return startService(settings, local, { env, log, spawnFn, platform });
+            return startService(settings, local, { env, log, spawnFn, platform, bundleFrom });
           }
         }
         // One lock serves every port: an instance for another address is not this tool's.
@@ -766,7 +930,8 @@ function startService(settings, local, { env, log, spawnFn, platform }) {
   // A service the tool followed (it is gone now) is started again on the
   // default address, as replaceOlder does: an address QuoteMem chose is not kept.
   const startUrl = settings.urlSource === 'recorded' || settings.urlSource === 'started' ? DEFAULT_URL : settings.url;
-  const args = serveArgs(startUrl === settings.url ? local : { ...local, host: '127.0.0.1', port: DEFAULT_PORT }, { env: runEnv, platform });
+  const args = [...launcher.args, ...serveCommand(startUrl === settings.url ? local : { ...local, host: '127.0.0.1', port: DEFAULT_PORT })];
+  const uvx = launcher.kind === 'uvx';
   let fd = null;
   let child = null;
   try {
@@ -774,11 +939,11 @@ function startService(settings, local, { env, log, spawnFn, platform }) {
     if (!lockOwned(handle)) return { state: 'starting' };
     capLog(paths.log, { rotate: true });
     fd = fs.openSync(paths.log, 'a', 0o600);
-    fs.writeSync(fd, `${new Date().toISOString()} quotemem: starting the memory service: uvx ${args.join(' ')} (settings from ${paths.envFile}).\n`
-      + 'The first start downloads the service and its dependencies through uvx and may take a few minutes; the agents use memory once it answers.\n');
+    fs.writeSync(fd, `${new Date().toISOString()} quotemem: starting the memory service: ${uvx ? 'uvx' : `"${launcher.command}"`} ${args.join(' ')} (settings from ${paths.envFile}).\n`
+      + (uvx ? 'The first start downloads the service and its dependencies through uvx and may take a few minutes; the agents use memory once it answers.\n' : ''));
     fs.closeSync(fd);
     fd = null;
-    child = spawnFn(uvx, args, { cwd: paths.dir, env: runEnv, logFile: paths.log, label: 'quotemem serve', log, mark: path.join(paths.dir, DIRECT_START_FILE) });
+    child = spawnFn(launcher.command, args, { cwd: paths.dir, env: launchEnvironment(launcher, runEnv), logFile: paths.log, label: 'quotemem serve', log, mark: path.join(paths.dir, DIRECT_START_FILE) });
     child.on?.('error', (error) => log?.warnOnce?.('autostart:spawn', `could not start the memory service (${error?.code ?? 'error'})`));
     // Started with no pid known (Windows: PowerShell stopped before telling
     // it): recorded without one, as starting, so no second one is started.
@@ -792,7 +957,7 @@ function startService(settings, local, { env, log, spawnFn, platform }) {
     }
     writeFileAtomic(paths.lock, JSON.stringify({
       host: hostName(), boot: bootTime(), pid, nonce: handle.nonce,
-      startedAt: Date.now(), url: startUrl, release: SERVICE_RELEASE, log: paths.log,
+      startedAt: Date.now(), url: startUrl, release: SERVICE_RELEASE, runtime: launcher.kind, log: paths.log,
       starter: process.pid, ...(child.via ? { via: child.via } : {}),
     }));
     child.unref?.();

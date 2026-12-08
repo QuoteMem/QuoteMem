@@ -24,7 +24,7 @@ export const TOKEN = 'qm-core-test-token-5d2b';
 // test file's process exits; a change fails it. QUOTEMEM_TEST_PROFILE_GUARD=off
 // turns the check off (a machine whose own plugins write there meanwhile).
 const REAL_QUOTEMEM = path.join(os.userInfo().homedir, '.quotemem');
-const GUARDED = ['service.env', 'service.lock', 'env', 'token', 'direct-start.json'];
+const GUARDED = ['service.env', 'service.lock', 'env', 'token', 'direct-start.json', 'connected.json'];
 // And the native-adapter markers (native/<host>.json) and the kept forgets
 // (forgotten/<owner>.json).
 const filesIn = (folder) => {

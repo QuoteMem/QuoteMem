@@ -9,9 +9,9 @@ import { wireSound } from "./sound.js";
 import { loadGraph, readMark, graphDigest, LoadError } from "./data.js";
 import { SKIN, TWOS, COMIC, switchSkin } from "./skin.js";
 
-const VIEW_MODULES = {
-  universe: () => import("./universe.js"),
+const VIEW_MODULES = { // in the tabs' order: wide to close
   web: () => import("./web.js"),
+  universe: () => import("./universe.js"),
   transit: () => import("./transit.js"),
 };
 const MODE_KEY = "quotemem.universe.mode"; // this viewer's last Universe mode (2D or 3D)
@@ -161,7 +161,7 @@ function createState(data) {
   const motion = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
   const state = {
     data,
-    view: "universe",
+    view: "web",        // the first tab: a hash without a view opens it
     universeMode: "2d", // the Universe view's mode: "2d" (one flat plane, the default) or "3d" (the tube of time)
     webMode: "3d",      // the Memory web's mode: "3d" (the free orbit, the default) or "2d" (the web seen straight from above)
     entityId: "user",
@@ -345,14 +345,16 @@ function wireLang(hash) {
     updateTitle();
   });
   $("lang-toggle").addEventListener("click", () => applyLang(getLang() === "zh" ? "en" : "zh"));
-  // the look: cosmos or comic (skin.js); choosing the other one reloads the page
+  // the look: cosmos or comic (skin.js); choosing the other one reloads the page. It sits with the
+  // shown view's own controls (showView moves it there), not among the view tabs.
   document.querySelectorAll("#skin-switch [data-skin]").forEach((btn) => {
     btn.setAttribute("aria-checked", String(btn.dataset.skin === SKIN));
+    btn.classList.toggle("is-on", btn.dataset.skin === SKIN);
     btn.addEventListener("click", () => switchSkin(btn.dataset.skin));
   });
 }
 
-let titleView = "universe";
+let titleView = "web";
 function updateTitle(view) {
   if (view) { titleView = view; }
   document.title = `QuoteMem · ${t(Object.hasOwn(VIEW_MODULES, titleView) ? "view." + titleView : "view.universe")}`;
@@ -475,7 +477,7 @@ async function boot() {
   // the comic skin's stylesheet before any label is measured (comic.js is already loaded by then)
   if (COMIC) { (await import("./comic.js")).ensureComicStyles(); }
   const hash = readHash();
-  if (hash.view === "web" || hash.view === "transit") { titleView = hash.view; }
+  if (Object.hasOwn(VIEW_MODULES, hash.view || "")) { titleView = hash.view; }
   wireLang(hash);
 
   let loaded;
@@ -584,8 +586,11 @@ let shownOnce = false;
 /* Switching views: the entering view fades in from the dark while its camera arrives (a short
    fly-in, shorter than the first-load intro). The first view of a visit plays the full intro. */
 async function showView(state, name) {
+  // a look button with focus (keys 1/2/3 pressed there) keeps it when the switch moves below;
+  // noted now, before hiding the old view blurs it
+  const lookFocus = $("skin-switch").contains(document.activeElement) ? document.activeElement : null;
   document.body.dataset.view = name;
-  fitTopbar(); // the look switch shows on some views only
+  fitTopbar(); // a view's stylesheet may change the bar
   updateTitle(name);
   document.body.dataset.ready = "0";
   const arriving = shownOnce;
@@ -605,6 +610,12 @@ async function showView(state, name) {
   }
   if (state.view !== name) { return; }
   const section = $("view-" + name);
+  // the look switch sits at the head of the shown view's own controls (the transit map has none)
+  const controls = section.querySelector(".u-controls");
+  if (controls) {
+    controls.prepend($("skin-switch"));
+    if (lookFocus) { lookFocus.focus({ preventScroll: true }); }
+  }
   section.classList.remove("is-entering");
   if (arriving && !state.reducedMotion) {
     void section.offsetWidth; // restart the fade
@@ -735,7 +746,7 @@ function wireTopbar(state) {
 }
 
 /* The tabs take their short labels wherever a long one would be cut: the bar's width, the language,
-   the entity names and the look switch (shown on some views only) all change the room they have.
+   the entity names and a view's own stylesheet all change the room they have.
    Measured with the long labels in place and settled before the next paint. */
 function fitTopbar() {
   const bar = document.querySelector(".topbar");
@@ -974,9 +985,9 @@ function wireKeys(state) {
       if (state.view === "web") { stepDays = state.granularity === "year" ? 365 : state.granularity === "month" ? 30.5 : stepDays; }
       state.setTime(state.time + sign * stepDays * DAY);
     } else if (ev.key === "1") {
-      state.setView("universe");
-    } else if (ev.key === "2") {
       state.setView("web");
+    } else if (ev.key === "2") {
+      state.setView("universe");
     } else if (ev.key === "3") {
       state.setView("transit");
     } else if ((ev.key === "m" || ev.key === "M") && sound && !ev.repeat) {

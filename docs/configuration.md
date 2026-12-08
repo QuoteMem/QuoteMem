@@ -197,9 +197,11 @@ kept there.
 ## Tray icon
 
 In a desktop session, `quotemem serve` shows an icon in the taskbar (Windows),
-the menu bar (macOS) or the system tray (Linux). Double-click it on Windows,
-click it on macOS and Linux, or choose "Open QuoteMem" from its menu, to open
-the memory console. Its menu
+the menu bar (macOS) or the system tray (Linux). Click it to open the memory
+console; on Windows a double-click opens it too. Right-click it (or
+Control-click it on macOS) to show its menu, whose first item, "Open
+QuoteMem", also opens the console. On macOS, a menu bar icon reached with the
+keyboard or VoiceOver shows the menu. The menu
 also opens the data folder, stops the service, and hides the icon. Hiding the
 icon leaves the service running; `quotemem open` or the next start of the
 service shows it again. The first start in a data folder shows one

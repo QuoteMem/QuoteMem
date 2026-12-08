@@ -1,0 +1,309 @@
+# The desktop app
+
+The desktop app is for people who use an AI app such as WorkBuddy, Claude
+Desktop, Cherry Studio or Cursor, and have no Python, Node or terminal. It
+needs nothing installed first. You download one file, open it, enter your
+model key, and tick the apps to connect.
+
+Each release has two desktop files on the
+[Releases page](https://github.com/QuoteMem/QuoteMem/releases/latest):
+
+| File | For |
+|---|---|
+| `QuoteMem-<version>-windows-x64.zip` | Windows 10 and 11, 64-bit (x64) |
+| `QuoteMem-<version>-macos-arm64.dmg` | Mac with Apple silicon (M1 or later), macOS 13.5 or later |
+
+There is no build for Windows on Arm, Intel Macs or Linux. On those, use the
+npm package and uv ([Quick start](../README.md#quick-start)).
+
+The files are built by GitHub Actions from the release tag. They hold the
+release's own Python package and npm package, unchanged, with a Python
+(python-build-standalone) and the official Node. Nothing else is downloaded
+later. The memories stay on your computer; only the model calls go to your
+model provider. `SHA256SUMS` on the same page lists each file's SHA-256.
+
+The files are not signed yet. Windows and macOS warn about that the first
+time; the steps below show what to click.
+
+## 中文说明
+
+1. 在 [Releases 页面](https://github.com/QuoteMem/QuoteMem/releases/latest)
+   下载：Windows 选 `QuoteMem-<版本>-windows-x64.zip`，Mac（M1 及更新的
+   Apple 芯片）选 `QuoteMem-<版本>-macos-arm64.dmg`。不需要安装 Python 或 Node。
+2. Windows：在 zip 上点右键 →“全部解压缩”，然后双击文件夹里的
+   `QuoteMem.exe`。如果提示“Windows 已保护你的电脑”，点“更多信息”→“仍要运行”。
+   Mac：把 QuoteMem 拖到“应用程序”，双击打开；如果提示无法验证开发者，点“完成”，
+   再到“系统设置”→“隐私与安全性”，点“仍要打开”。
+3. 第一次打开会出现设置页：填入阿里云百炼（中国内地地域）的 API Key，点“检查 Key”，
+   勾选要连接的应用，选择是否开机启动，点“保存并启动”。
+4. WorkBuddy：第一次连接时 WorkBuddy 会提示这个 MCP 服务器需要信任，在 quotemem
+   旁点“信任”，然后重启 WorkBuddy。Claude Desktop：完全退出后重新打开。
+5. 以后再打开 QuoteMem 会显示记忆控制台。更换 Key、连接新应用、开关开机启动：
+   Windows 双击 `QuoteMem Settings.exe`，Mac 打开 `QuoteMem Settings`。
+6. 移除：Windows 双击 `Uninstall QuoteMem.exe`，再删除文件夹；Mac 见下文“Remove”。
+   记忆和设置会保留。
+
+## Windows
+
+1. Download `QuoteMem-<version>-windows-x64.zip`.
+2. Right-click it and choose **Extract All** (全部解压缩). Do not run it from
+   inside the zip: it then only shows a message asking you to extract it.
+   Extract it to a short path, such as Documents or `D:\QuoteMem`. Any folder
+   name works, including Chinese characters and spaces.
+3. Open the extracted `QuoteMem` folder and double-click `QuoteMem.exe`.
+
+   Windows shows **Windows protected your PC** (Windows 已保护你的电脑) for an
+   unsigned program from the internet. Click **More info** (更多信息), then
+   **Run anyway** (仍要运行). If Windows asks "Do you want to run this file?"
+   (打开文件 - 安全警告), click **Run** (运行).
+
+   To skip these questions, unblock the zip before you extract it: right-click
+   the zip, choose **Properties** (属性), tick **Unblock** (解除锁定) and click
+   OK.
+4. The setup page opens in its own window (see [Setup page](#setup-page)).
+   Click **Save and start** (保存并启动) when you are done.
+5. The memory service runs in the background, with a QuoteMem icon in the
+   taskbar's notification area. No console window opens.
+
+In the `QuoteMem` folder:
+
+| File | What it does |
+|---|---|
+| `QuoteMem.exe` | Starts the memory service if it is not running and opens the memory console. The first time, it opens the setup page instead. |
+| `QuoteMem Settings.exe` | Opens the setup page again: change the key or the models, connect an app you installed later, turn sign-in start on or off. |
+| `Uninstall QuoteMem.exe` | Asks first, then removes QuoteMem from this computer (see **Remove** below). |
+| `README.txt` | These steps, in Chinese and English. |
+
+**Start at sign-in.** When it is ticked on the setup page, QuoteMem adds a
+`QuoteMem` value under
+`HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` that runs
+`QuoteMem.exe signin`. It starts the service and opens nothing. No
+administrator rights are needed.
+
+**Upgrade.** Extract the new zip and double-click its `QuoteMem.exe`. It stops
+the older version's memory service, and the sign-in entry and the connected
+apps move to the new folder by themselves. Then you can delete the old folder.
+A second copy of the same version keeps its own entries. There is no
+automatic update: watch the Releases page.
+
+**Remove.** Double-click `Uninstall QuoteMem.exe` in the `QuoteMem` folder
+and click **Yes** (是). It stops the service, removes the sign-in entry, and
+takes QuoteMem's entries out of the connected apps (`QuoteMem.exe --remove`
+does the same without asking). The sign-in entry and the service of a newer
+QuoteMem folder are left alone. Then delete the folder. Your memories and settings
+stay (see [Where things are](#where-things-are)).
+
+**Smart App Control.** On a Windows 11 computer where Smart App Control is on
+(Settings > Privacy & security > Windows Security > App & browser control),
+Windows blocks unsigned programs from the internet and offers no Run anyway.
+QuoteMem cannot run there until it is code-signed.
+
+**Antivirus.** Some antivirus programs warn about unsigned programs. The three
+small `.exe` files at the top of the folder are built from
+`packaging/windows/QuoteMem.cs` in this repository and only start
+`python\pythonw.exe launch.pyw`. To check a download, compare
+`certutil -hashfile QuoteMem-<version>-windows-x64.zip SHA256` with its line
+in `SHA256SUMS`.
+
+## Mac
+
+1. Download `QuoteMem-<version>-macos-arm64.dmg` and open it.
+2. Drag **QuoteMem** and **QuoteMem Settings** onto the **Applications**
+   folder beside them. Run QuoteMem from Applications, not from the disk
+   image: from there it asks you to move it.
+3. Open QuoteMem from Applications.
+
+   The first time, macOS says it cannot verify the developer, or that Apple
+   could not check QuoteMem for malicious software. Click **Done** (完成).
+   Then open **System Settings** > **Privacy & Security**, scroll down to
+   "QuoteMem was blocked", click **Open Anyway**, enter your login password,
+   and click **Open**. macOS does not ask again for this copy.
+
+   If macOS says QuoteMem "is damaged and can't be opened", the download was
+   changed on the way or a quarantine flag was kept. Download it again; if it
+   still says so, run `xattr -dr com.apple.quarantine /Applications/QuoteMem.app`
+   in Terminal once and open it again.
+4. The setup page opens in a browser window (see [Setup page](#setup-page)).
+5. The memory service runs in the background, with a QuoteMem icon in the
+   menu bar. QuoteMem has no Dock icon. Opening QuoteMem again opens the
+   memory console.
+
+**Start at sign-in.** When it is ticked, QuoteMem writes
+`~/Library/LaunchAgents/io.github.quotemem.start.plist`, which runs
+`QuoteMem --autostart` when you log in: it starts the service and opens
+nothing.
+
+**Change settings later.** Open **QuoteMem Settings** from Applications: it
+opens the setup page again (change the key or the models, connect an app
+installed later, turn the start at sign-in on or off). The first time, macOS
+asks about it as it did for QuoteMem: allow it the same way, with **Open
+Anyway**.
+
+**Upgrade.** Control-click (or right-click) the QuoteMem icon in the menu bar
+and choose **Stop memory service** (停止记忆服务); a plain click opens the
+console. Open the new disk image, drag QuoteMem onto Applications and replace
+the old one, then open it.
+
+**Remove.** Run this in Terminal, then drag QuoteMem and QuoteMem Settings to
+the Trash:
+
+```bash
+/Applications/QuoteMem.app/Contents/MacOS/QuoteMem --remove
+```
+
+It stops the service, removes the sign-in item, and takes QuoteMem's entries
+out of the connected apps. Your memories and settings stay.
+
+## Setup page
+
+The page runs on your own computer (`127.0.0.1`) and closes after you save,
+or after 15 idle minutes. It is in Chinese or English; the button at the top
+switches.
+
+- **Models.** **Fast** (recommended): `deepseek-v4.1-flash` without thinking
+  and the `qwen3.7-text-embedding` embeddings, both through Alibaba Cloud
+  Model Studio (DashScope); memories are saved in seconds. **Careful**: the
+  same models with thinking on; slower, and thinking is billed. **Custom**:
+  any OpenAI-compatible chat and embedding endpoints. The presets are the
+  `fast` and `default` presets of `quotemem setup`
+  ([Use with your agents](agents.md)).
+- **API key.** A Model Studio key from
+  [bailian.console.aliyun.com](https://bailian.console.aliyun.com) (China
+  region). A DeepSeek platform key or an international Model Studio key is
+  refused. Model Studio bills your own account. A saved key is kept when you
+  leave the field empty.
+- **Check key.** Calls each model once. It says "Key works.", or why not: a
+  refused key, an overdue account (Arrearage), a rate limit or refused
+  settings.
+- **Review.** How new memories are checked against the stored ones; fixed
+  once the memory store exists ([Review](configuration.md#review)).
+- **Connect your apps.** Each app found on this computer, ticked, with the
+  file QuoteMem would change (see [Connect your apps](#connect-your-apps)).
+  An app that already has a `quotemem` entry of its own is not ticked: tick
+  it to replace that entry (the backup keeps it). Unticking an app that is
+  connected takes QuoteMem out of it.
+- **Start at sign-in.** Ticked the first time.
+- **Save and start** (保存并启动). Saves the settings to
+  `~/.quotemem/service.env` (readable by you only), connects or disconnects
+  the apps, starts the memory service, and opens the memory console. It then
+  shows what to do in each connected app.
+
+The key never appears in a web address, a command line or a log.
+
+## Connect your apps
+
+QuoteMem adds one MCP server, `quotemem`, to each app you tick. The entry runs
+the desktop app's own Node; for a folder extracted to `D:\QuoteMem` it reads:
+
+```json
+{
+  "mcpServers": {
+    "quotemem": {
+      "command": "D:\\QuoteMem\\node\\node.exe",
+      "args": ["D:\\QuoteMem\\app\\integrations\\cli\\quotemem.mjs", "mcp"],
+      "env": { "QUOTEMEM_AUTO": "0" },
+      "description": "QuoteMem (added by the QuoteMem installer)"
+    }
+  }
+}
+```
+
+On a Mac the paths are inside `/Applications/QuoteMem.app/Contents/Resources`.
+The app gets 8 tools: search, add, history, provenance, the list of what is
+remembered, and a two-step forget. No token is written into the app's file.
+If the service is not running, the first tool call starts it.
+
+| App | File QuoteMem changes | Then |
+|---|---|---|
+| WorkBuddy | `~/.workbuddy/mcp.json` (else `~/.workbuddy-ai/mcp.json`; the folder `WORKBUDDY_CONFIG_DIR` names when it is set); on Windows `~` is `C:\Users\<you>`. When WorkBuddy is not found, the page shows the entry to add by hand | Click **Trust** (信任) next to quotemem, then restart WorkBuddy |
+| Claude Desktop | Windows: `%APPDATA%\Claude\claude_desktop_config.json` (the Microsoft Store version keeps it under `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude`); Mac: `~/Library/Application Support/Claude/claude_desktop_config.json` | Quit it fully (also from the tray or menu bar) and open it again |
+| Cursor | `~/.cursor/mcp.json` and `~/.cursor/hooks.json` | Restart Cursor |
+| Cherry Studio | none: it keeps its servers in its own store | Settings > MCP Servers > Add Server > Import from JSON, paste the entry the page shows, save, and turn it on |
+
+A file is changed only when the app's folder exists. Everything else in it is
+kept, and its first original copy is kept as `<file>.quotemem.bak`. A file
+that is not plain JSON (with comments, for example) is never rewritten: the
+page shows the entry to add by hand. Each change is recorded in
+`~/.quotemem/connected.json`, and removing QuoteMem takes out only entries it
+wrote and that nobody changed since.
+
+### WorkBuddy
+
+1. After **Save and start**, open WorkBuddy. In its MCP settings, quotemem
+   shows "This MCP server requires your trust before first connection". Click
+   **Trust** (信任). QuoteMem never clicks it for you.
+2. Restart WorkBuddy. quotemem turns green with 8 tools.
+
+WorkBuddy's model calls the memory tools only when it is told to. So
+connecting WorkBuddy also writes a rule file, `~/.workbuddy/rules/quotemem.md`
+(the setup page's "Let WorkBuddy use memory on its own" box, ticked). WorkBuddy
+applies the rules in that folder to every task. This one tells its model to
+search memory before answering anything that may depend on earlier tasks, to
+save what you ask it to remember or what is worth keeping, to forget only when
+you ask, and never to save passwords or keys. To stop it, untick the box, or
+delete the file. QuoteMem never overwrites or deletes a file of that name that
+it did not write.
+
+You can also ask outright: "用 quotemem 记住……" (remember with quotemem) or
+"用 quotemem 搜一下……" (search quotemem for ...).
+
+### How much is automatic
+
+In these apps memory works through the MCP tools: the app's model decides when
+to call them. The terminal agents in [Use with your agents](agents.md) save
+and recall every conversation through their hooks; these apps have no hooks,
+so a conversation is saved only when the model calls `quotemem_add`.
+
+## Behind a proxy
+
+On Windows, when no proxy variable (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`)
+is set, the service uses the system proxy only when that proxy is running, and
+never for hosts in the system's bypass list or for this computer. So a proxy
+app that was closed no longer blocks the model calls.
+
+## Where things are
+
+| What | Where |
+|---|---|
+| Settings and the key | `~/.quotemem/service.env` |
+| Logs | `~/.quotemem/launch.log` (the desktop app), `~/.quotemem/service.log` (the service) |
+| Connected apps | `~/.quotemem/connected.json` |
+| Memories | `~/.local/share/quotemem` (on Windows `C:\Users\<you>\.local\share\quotemem`) |
+
+These stay when you remove or upgrade the app. To delete the memories too, see
+[Run the memory service](service.md). The npm plugins of the terminal agents
+on the same computer use the same service: when the desktop app is set up,
+they start it with the desktop app's Python, so `uv` is not needed for them
+either.
+
+## Commands
+
+For support, `QuoteMem.exe` on Windows takes these arguments:
+
+| Argument | What it does |
+|---|---|
+| none | Start the service and open the console; the setup page the first time |
+| `--setup` | Open the setup page (what `QuoteMem Settings.exe` does) |
+| `--open` | Open the memory console |
+| `--start`, `--stop` | Start or stop the memory service |
+| `signin` | Start the service and open nothing (the sign-in entry runs this) |
+| `--remove` | Stop the service, remove the sign-in entry and the app entries |
+| `--uninstall` | The same, after asking (what `Uninstall QuoteMem.exe` does) |
+
+On a Mac, `/Applications/QuoteMem.app/Contents/MacOS/QuoteMem` takes none,
+`--setup` (what QuoteMem Settings runs), `--autostart` (what `signin` is on
+Windows) and `--remove`.
+
+The same `quotemem` command as the npm package is inside, run by the bundled
+Node. For example, on Windows, in the `QuoteMem` folder (on a Mac, the
+same with `Contents/Resources/node/bin/node` and
+`Contents/Resources/app/integrations/cli/quotemem.mjs`):
+
+```bat
+node\node.exe app\integrations\cli\quotemem.mjs status
+node\node.exe app\integrations\cli\quotemem.mjs doctor
+```
+
+`quotemem setup --ui`, `quotemem start`, `quotemem autostart on|off|status`
+and `quotemem install workbuddy|claude-desktop|cherry-studio` are described in
+[Use with your agents](agents.md#desktop-apps).

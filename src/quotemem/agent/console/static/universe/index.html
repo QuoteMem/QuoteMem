@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
-  <title>QuoteMem · Memory universe</title>
+  <title>QuoteMem · Memory console</title>
   <link rel="icon" href="../logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="app.css">
   <script type="module" src="main.js"></script>
@@ -19,7 +19,7 @@
       <img class="brand-mark" src="../logo.svg" alt="" width="30" height="30">
       <div class="brand-text">
         <span class="brand-name">QuoteMem</span>
-        <span class="brand-sub" data-i18n="app.sub">Memory universe</span>
+        <span class="brand-sub" data-i18n="app.sub">Memory console</span>
       </div>
     </a>
 
@@ -30,15 +30,15 @@
         <span class="seg-short" data-i18n="view.short.list">List</span>
       </a>
       <div class="view-tabs" role="tablist" data-i18n-aria="view.label" aria-label="View">
-        <button class="seg" type="button" role="tab" id="tab-universe" data-view="universe" aria-controls="view-universe" aria-selected="true">
-          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><ellipse cx="12" cy="12" rx="10" ry="3.6" transform="rotate(-18 12 12)"/></svg>
-          <span data-i18n="view.universe">Memory universe</span>
-          <span class="seg-short" data-i18n="view.short.universe">Universe</span>
-        </button>
-        <button class="seg" type="button" role="tab" id="tab-web" data-view="web" aria-controls="view-web" aria-selected="false">
+        <button class="seg" type="button" role="tab" id="tab-web" data-view="web" aria-controls="view-web" aria-selected="true">
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="7" r="2.4"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2.8"/><path d="M7 8l3.6 7.6M17.4 7.2L13.6 15.6M7.3 6.8l9.7-.7"/></svg>
           <span data-i18n="view.web">Memory web</span>
           <span class="seg-short" data-i18n="view.short.web">Web</span>
+        </button>
+        <button class="seg" type="button" role="tab" id="tab-universe" data-view="universe" aria-controls="view-universe" aria-selected="false">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><ellipse cx="12" cy="12" rx="10" ry="3.6" transform="rotate(-18 12 12)"/></svg>
+          <span data-i18n="view.universe">Memory universe</span>
+          <span class="seg-short" data-i18n="view.short.universe">Universe</span>
         </button>
         <button class="seg" type="button" role="tab" id="tab-transit" data-view="transit" aria-controls="view-transit" aria-selected="false">
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8h7l4 4h7M3 16h18"/><rect x="12" y="10" width="3" height="8" rx="1.5"/></svg>
@@ -49,10 +49,6 @@
     </div>
 
     <div class="topbar-tools">
-      <div class="skin-switch" id="skin-switch" role="radiogroup" data-i18n-aria="skin.label" aria-label="Look">
-        <button class="seg small" type="button" role="radio" data-skin="cosmos" aria-checked="true"><span data-i18n="skin.cosmos">Cosmos</span></button>
-        <button class="seg small" type="button" role="radio" data-skin="comic" aria-checked="false"><span data-i18n="skin.comic">Comic</span></button>
-      </div>
       <label class="entity-pick">
         <span class="sr-only" data-i18n="entity.label">Entity</span>
         <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><path d="M3 12h2M19 12h2M12 3v2M12 19v2"/></svg>
@@ -69,9 +65,16 @@
   </header>
 
   <main class="stage" id="stage" tabindex="-1">
-    <section class="view" id="view-universe" role="tabpanel" aria-labelledby="tab-universe" tabindex="0" data-i18n-aria="view.stage_label" aria-label="3D view"></section>
-    <section class="view" id="view-web" role="tabpanel" aria-labelledby="tab-web" tabindex="0" data-i18n-aria="view.stage_label" aria-label="3D view" hidden></section>
+    <section class="view" id="view-web" role="tabpanel" aria-labelledby="tab-web" tabindex="0" data-i18n-aria="view.stage_label" aria-label="3D view"></section>
+    <section class="view" id="view-universe" role="tabpanel" aria-labelledby="tab-universe" tabindex="0" data-i18n-aria="view.stage_label" aria-label="3D view" hidden></section>
     <section class="view" id="view-transit" role="tabpanel" aria-labelledby="tab-transit" tabindex="0" data-i18n-aria="view.transit_label" aria-label="Transit map" hidden></section>
+
+    <!-- The look: how the Memory web and the Memory universe draw their scene. main.js puts it at the
+         head of the shown view's controls, beside 2D / 3D and Best view; the transit map has none. -->
+    <div class="u-look" id="skin-switch" role="radiogroup" data-i18n-aria="skin.label" data-i18n-title="skin.label" aria-label="Look" title="Look">
+      <button class="u-mode-opt" type="button" role="radio" data-skin="cosmos" aria-checked="true"><span data-i18n="skin.cosmos">Cosmos</span></button>
+      <button class="u-mode-opt" type="button" role="radio" data-skin="comic" aria-checked="false"><span data-i18n="skin.comic">Comic</span></button>
+    </div>
 
     <div class="view-caption" aria-live="polite" data-label-avoid>
       <p class="caption-title" id="caption-title"></p>
@@ -102,7 +105,7 @@
 
     <div class="screen" id="screen">
       <img class="screen-mark" src="../logo.svg" alt="" width="56" height="56">
-      <p class="screen-line" id="screen-line" data-i18n="app.loading">Opening the memory universe…</p>
+      <p class="screen-line" id="screen-line" data-i18n="app.loading">Opening your memories…</p>
       <p class="screen-sub" id="screen-sub" hidden></p>
       <a class="screen-link" id="screen-link" href="../#memories" data-i18n="nav.back" hidden>Back to the console</a>
     </div>

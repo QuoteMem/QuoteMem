@@ -14,7 +14,7 @@
 import { t, tn, formatDate, number, locale } from "./i18n.js";
 import { statusAt, ownQuote } from "./common.js";
 import {
-  calendar, subjectsIndex, sealsFor, planLine, planSystem, quickKey, systemKey, lensStartAt, nowX, tailPoints, ownerOf,
+  calendar, subjectsIndex, sealsFor, planLine, planStrip, planSystem, quickKey, systemKey, lensStartAt, lensTarget, nowX, tailPoints, ownerOf,
   forgottenChip, BUDGET, RAMPS, PHONE_MAX,
 } from "./transit-model.js";
 
@@ -160,6 +160,13 @@ export function create(container, state) {
   // view-local state
   let theme = readTheme();
   let lens = null; // null: the newest stations told by T; {start}: from that place on the line
+  // where time last stood still (planLine's restT): a following lens's pages are counted from the
+  // stations told by then, so at rest the lens holds the newest stations, all named, and while
+  // time moves (a play, a scrub) the stations already shown keep their places. Time stands still
+  // when a play stops, or REST_MS after the last change of a scrub, a key step or a jump
+  let restT = state.time;
+  let restTimer = 0;
+  const REST_MS = 450;
   let lanePick = null;
   let subjectAt = null;
   let lastLine = null;
@@ -266,7 +273,7 @@ export function create(container, state) {
     lastQuick = quick;
     const trace = state.options.debug ? [] : undefined; // #debug=1: the layout notes, for the screenshot tool
     const plan = planLine(index, {
-      subjectId: state.entityId, T, lens, lanePick, selectedId: selectedId(), revealId: reveal, size: sizes.line, phone: phone(), trace,
+      subjectId: state.entityId, T, restT, lens, lanePick, selectedId: selectedId(), revealId: reveal, size: sizes.line, phone: phone(), trace,
     }, env);
     lastTrace = trace || [];
     reveal = null;
@@ -287,7 +294,7 @@ export function create(container, state) {
     const lensIds = lastLine && lastLine.subjectId === state.entityId
       ? lastLine.stations.filter((s) => s.mode === "named").map((s) => s.id) : [];
     const opts = { subjectId: state.entityId, T, size: sizes.system, phone: phone(), selectedId: selectedId(), lensIds };
-    right.title.textContent = t("transit.system_title", { date: formatDate(T, "day"), name: name(state.entityId) });
+    right.title.textContent = systemTitle(T);
     const key = systemKey(index, opts, env) + "|" + theme;
     if (!force && lastSys && key === lastSysKey) { return; }
     const plan = planSystem(index, opts, env);
@@ -302,7 +309,15 @@ export function create(container, state) {
   function writeHeaders(plan, T) {
     left.title.textContent = lineTitle(plan.subjectId);
     left.svg.setAttribute("aria-label", lineTitle(plan.subjectId));
-    right.svg.setAttribute("aria-label", t("transit.system_title", { date: formatDate(T, "day"), name: name(state.entityId) }));
+    right.svg.setAttribute("aria-label", systemTitle(T));
+  }
+
+  // the system map's title: the user selected, or the subject at its hub (an id the store does not
+  // know falls back to the user, as the plan's hub does)
+  function systemTitle(T) {
+    const hubId = index.byId.has(state.entityId) ? state.entityId : index.userId;
+    const key = hubId === index.userId ? "transit.system_title" : "transit.system_title_hub";
+    return t(key, { date: formatDate(T, "day"), name: name(hubId) });
   }
 
   /* Only the now line, its label and the line ends move. */
@@ -324,8 +339,13 @@ export function create(container, state) {
   }
 
   function nowLabel(T) { return data.now - T < DAY ? t("transit.now") : formatDate(T, "day"); }
-  // centred over the now line, but kept inside the pane
-  function nowLabelX(x, text, W) { const w = env.measure(text, 12); return Math.round(Math.max(w / 2 + 8, Math.min(W - 8 - w / 2, x)) * 2) / 2; }
+  // centred over the now line, but kept inside the pane (and right of the lens's tab while the now
+  // line runs through a following lens: labelFloor, set by drawLine)
+  let labelFloor = 0;
+  function nowLabelX(x, text, W) {
+    const w = env.measure(text, 12);
+    return Math.round(Math.max(w / 2 + 8, Math.min(W - 8 - w / 2, Math.max(x, labelFloor + w / 2))) * 2) / 2;
+  }
 
   function fadeGradient(d, id, x, colour) {
     const g = sv("linearGradient", { id, gradientUnits: "userSpaceOnUse", x1: x, y1: 0, x2: x + 24, y2: 0 }, d);
@@ -381,6 +401,12 @@ export function create(container, state) {
     return t("transit.station_label", { text: m.statement, date: formatDate(m.created_at_ms, "day"), status: t("status." + st) });
   }
 
+  // the names of the lines a station meets ("Mike, Paris"), for the route strip's tooltips
+  function lineList(ids) {
+    const names = ids.map((id) => name(id));
+    try { return new Intl.ListFormat(locale(), { type: "unit" }).format(names); } catch (e) { return names.join(", "); }
+  }
+
   function titled(g, text) { const node = sv("title", null, g); node.textContent = text; }
 
   /* Focus: every control gets an amber ring around what it draws (shown on keyboard focus),
@@ -402,11 +428,12 @@ export function create(container, state) {
   function focusedKey(svg) {
     const a = document.activeElement;
     if (!a || !svg.contains(a)) { return null; }
-    return a.getAttribute("data-k") || (a.getAttribute("data-lens") ? "lens" : null);
+    return a.getAttribute("data-k") || (a.getAttribute("data-lens") ? "lens" : a.getAttribute("data-strip") ? "strip" : null);
   }
   function refocus(svg, key) {
     if (!key) { return; }
-    const node = key === "lens" ? svg.querySelector(".tm-lens-tab") : svg.querySelector(`[data-k="${CSS.escape(key)}"]`);
+    const node = key === "lens" ? svg.querySelector(".tm-lens-tab") : key === "strip" ? svg.querySelector(".tm-strip")
+      : svg.querySelector(`[data-k="${CSS.escape(key)}"]`);
     if (node) { node.focus({ preventScroll: true }); } else { svg.focus({ preventScroll: true }); }
   }
 
@@ -433,11 +460,31 @@ export function create(container, state) {
     sv("path", { d: "M2 1L8 5L2 9", fill: "none", stroke: GREY, "stroke-width": 1.5 }, marker);
     const selected = selectedId();
 
-    // the now line and its label, the axis
+    // while the now line runs through a following lens (its page filling as time plays or is
+    // scrubbed), the lens's tab stands at the lens's left edge and the now label keeps right of
+    // the tab's wider face (its count, on hover or focus), so neither covers the other as the now
+    // line moves
+    const running = !plan.empty && plan.lens.follows && plan.now.x < plan.lens.x + plan.lens.w;
+    labelFloor = running ? plan.lens.x + Math.ceil(env.measure(lensTabText(plan), 12)) + 20 + 8 : 0;
+
+    // the route strip (the whole line in station order) over the pane
+    const strip = planStrip(index, plan, env);
+    if (strip) { drawStrip(svg, plan, strip); }
+
+    // the lens box (under the now line and the lines; its tab and dates are drawn after the now
+    // line, see below)
+    const lensBox = plan.empty ? null : sv("g", { class: "tm-lens-g" }, svg);
+    if (lensBox) {
+      sv("rect", { x: plan.lens.x, y: plan.lens.top, width: plan.lens.w, height: plan.lens.bottom - plan.lens.top, rx: 6, class: "tm-lens", "data-lens": "1" }, lensBox);
+    }
+
+    // the now line and its label, the axis (the now line over the lens box: inside a following
+    // lens whose page is filling it shows where time is; it takes no pointer, so the box keeps
+    // the drag)
     const nowText = nowLabel(plan.T);
     const nowX0 = nowLabelX(plan.now.x, nowText, plan.W);
     const nowW = env.measure(nowText, 12);
-    sv("line", { x1: plan.now.x, y1: plan.now.top, x2: plan.now.x, y2: plan.now.bottom, stroke: AMBER, "stroke-width": 1, "stroke-dasharray": "3 3", class: "tm-now" }, svg);
+    sv("line", { x1: plan.now.x, y1: plan.now.top, x2: plan.now.x, y2: plan.now.bottom, stroke: AMBER, "stroke-width": 1, "stroke-dasharray": "3 3", class: "tm-now", "pointer-events": "none" }, svg);
     svText(svg, nowX0, plan.now.top - 6, nowText, { "text-anchor": "middle", class: "tm-text tm-now-label", "font-size": 12 });
     for (const a of plan.axis) {
       svText(svg, a.x, plan.axisY, a.year ? String(new Date(a.ms).getFullYear()) : formatDate(a.ms, "mon"), {
@@ -450,9 +497,8 @@ export function create(container, state) {
       return;
     }
 
-    // the lens (under the lines), its tab (clear of the now label) and its dates under it
+    // the lens's tab (clear of the now label) and its dates under it (under the lines)
     const lensG = sv("g", { class: "tm-lens-g" }, svg);
-    sv("rect", { x: plan.lens.x, y: plan.lens.top, width: plan.lens.w, height: plan.lens.bottom - plan.lens.top, rx: 6, class: "tm-lens", "data-lens": "1" }, lensG);
     const tabText = lensTabText(plan);
     const nowL = nowX0 - nowW / 2 - 8;
     const tab = sv("g", {
@@ -465,7 +511,9 @@ export function create(container, state) {
     for (const [text, cls] of [[t("transit.lens"), "tm-tab-plain"], [tabText, "tm-tab-full"]]) {
       const tabW = Math.ceil(env.measure(text, 12)) + 20;
       let tabX = plan.lens.x + plan.lens.w / 2 - tabW / 2;
-      if (tabX + tabW > nowL) { tabX = Math.max(plan.lens.x, nowL - tabW); }
+      // (running: at the lens's left edge, or further left where a narrow pane leaves the now label
+      // no room right of it)
+      if (running) { tabX = Math.max(8, Math.min(plan.lens.x, nowL + 2 - tabW)); } else if (tabX + tabW > nowL) { tabX = Math.max(plan.lens.x, nowL - tabW); }
       const face = sv("g", { class: cls, "data-lens": "1" }, tab);
       sv("rect", { x: tabX, y: plan.lens.tabY, width: tabW, height: 24, rx: 6, class: "tm-lens-tabbox", "data-lens": "1" }, face);
       svText(face, tabX + tabW / 2, plan.lens.tabY + 16, text, { "text-anchor": "middle", class: "tm-muted tm-lens-text", "font-size": 12, "data-lens": "1" });
@@ -538,6 +586,57 @@ export function create(container, state) {
     refocus(svg, keep);
   }
 
+  /* The route strip: one slider over the line's stations (the arrow keys move the magnifier a
+     station at a time); a click on a station centres the magnifier on it, a click on a fold steps
+     the magnifier into the folded stretch. No names and no dates: the trunk's seal and the
+     trunk's glyphs, smaller. */
+  function drawStrip(svg, plan, strip) {
+    const trunk = plan.lines.find((l) => l.role === "trunk");
+    const col = trunk ? trunk.colour.line : GREY;
+    const y = strip.y;
+    const g = sv("g", {
+      class: "tm-strip tm-hit", "data-strip": "1", "data-slots": strip.S, role: "slider", tabindex: 0,
+      "aria-label": t("transit.strip_label", { name: name(plan.subjectId) }),
+      "aria-valuemin": 1, "aria-valuemax": Math.max(1, strip.total), "aria-valuenow": plan.lens.start + 1,
+      "aria-valuetext": t("transit.strip_value", { n: number(plan.lens.start + 1), total: number(strip.total) }),
+    }, svg);
+    if (strip.lensBox) {
+      sv("rect", { x: strip.lensBox.x, y: y - 12, width: strip.lensBox.w, height: 24, rx: 5, class: "tm-strip-lens" }, g);
+    }
+    sv("line", { x1: strip.startX, y1: y, x2: strip.endX, y2: y, stroke: col, "stroke-width": 3, "stroke-linecap": "round" }, g);
+    if (trunk) { seal(g, trunk.seal, trunk.seal.x, y - 8, trunk.seal.w, 16, 12); }
+    for (const f of strip.folds) {
+      const w = Math.ceil(env.measure(f.text, 11)) + 12;
+      const fg = sv("g", { class: "tm-strip-stop", "data-k": "rs:" + f.target }, g);
+      titled(fg, t(f.side < 0 ? "transit.fold_before" : "transit.fold_after", {
+        count: number(f.n), from: formatDate(index.byId.get(plan.subjectId).told[f.side < 0 ? 0 : f.target], "day"),
+        to: formatDate(index.byId.get(plan.subjectId).told[f.side < 0 ? f.target : strip.total - 1], "day"),
+      }));
+      sv("rect", { x: f.cx - w / 2, y: y - 7, width: w, height: 14, rx: 7, class: "tm-surface-fill", stroke: col, "stroke-width": 1.2 }, fg);
+      svText(fg, f.cx, y + 4, f.text, { "text-anchor": "middle", class: "tm-text", "font-size": 11 });
+    }
+    for (const it of strip.items) {
+      const ig = sv("g", { class: "tm-strip-stop", "data-k": "rs:" + it.i }, g);
+      titled(ig, it.lines.length ? t("transit.strip_stop", { label: memoryLabel(it.id), lines: lineList(it.lines) }) : memoryLabel(it.id));
+      sv("rect", { x: it.x - strip.pitch / 2, y: y - 12, width: strip.pitch, height: 30, fill: "transparent" }, ig);
+      if (it.glyph === "interchange" && it.inLens) { // (the capsule only where the lens names the stations; elsewhere a dot)
+        sv("rect", { x: it.x - 3.5, y: y - 6, width: 7, height: 12, rx: 3.5, class: "tm-surface-fill tm-outline-stroke", "stroke-width": 1.5 }, ig);
+      } else if (it.glyph === "interchange") {
+        sv("circle", { cx: it.x, cy: y, r: 3.5, class: "tm-surface-fill tm-outline-stroke", "stroke-width": 1.5 }, ig);
+      } else if (it.glyph === "past" || it.glyph === "doubt") {
+        sv("circle", { cx: it.x, cy: y, r: 3, class: "tm-surface-fill", stroke: it.glyph === "past" ? GREY : DOUBT, "stroke-width": 1.5 }, ig);
+      } else if (it.glyph === "event") {
+        sv("line", { x1: it.x, y1: y - 6, x2: it.x, y2: y + 6, stroke: col, "stroke-width": 2 }, ig);
+      } else {
+        sv("circle", { cx: it.x, cy: y, r: 3, class: "tm-surface-fill", stroke: it.glyph === "retract" ? GREY : col, "stroke-width": 1.5 }, ig);
+      }
+      it.pips.forEach((p, k) => sv("circle", { cx: it.x, cy: y + 11 + k * 5, r: 1.8, fill: p.colour }, ig));
+    }
+    if (strip.showsNow) {
+      sv("line", { x1: strip.endX, y1: y - 8, x2: strip.endX, y2: y + 8, stroke: AMBER, "stroke-width": 1.5 }, g);
+    }
+  }
+
   function drawPlate(g, st, plan) {
     const p = st.plate;
     const box = p.box;
@@ -572,12 +671,15 @@ export function create(container, state) {
     const sel = plan.arms.find((a) => a.selected);
     // faded arms first, then the full-colour ones
     const ordered = plan.arms.slice().sort((a, b) => Number(b.faded) - Number(a.faded) || b.slot - a.slot);
+    // on a subject's map an arm counts the hub's memories about that partner, not the partner's own
+    const armLabel = (arm) => (plan.hub.id === "user" ? tn("transit.line_label", arm.n, { name: name(arm.id) })
+      : tn("transit.arm_label_hub", arm.n, { name: name(arm.id), hub: name(plan.hub.id) }));
     for (const arm of ordered) {
       const g = sv("g", {
         class: "tm-arm tm-hit", "data-k": "e:" + arm.id, role: "button", tabindex: 0,
-        "aria-label": tn("transit.line_label", arm.n, { name: name(arm.id) }),
+        "aria-label": armLabel(arm),
       }, svg);
-      titled(g, tn("transit.line_label", arm.n, { name: name(arm.id) }));
+      titled(g, armLabel(arm));
       // faded: toward the page in the dark, toward the mid-grey line colour in the light (so the
       // other lines stay legible on the pale page)
       const light = theme === "light";
@@ -625,12 +727,14 @@ export function create(container, state) {
         if (it.amber) { amberRow(g, it.plate.box.x, it.plate.amberY, it.amber, 12); }
       }
     });
-    // the hub: the user
-    const hub = sv("g", { class: "tm-hub tm-hit", "data-k": "e:user", role: "button", tabindex: 0, "aria-label": name("user") }, svg);
-    if (plan.hub.ring) { sv("circle", { cx: plan.hub.x, cy: plan.hub.y, r: plan.hub.r + 5, fill: "none", stroke: AMBER, "stroke-width": 2 }, hub); }
-    sv("circle", { cx: plan.hub.x, cy: plan.hub.y, r: plan.hub.r, class: "tm-surface-fill", stroke: "#0F6E56", "stroke-width": 4 }, hub);
-    svText(hub, plan.hub.x, plan.hub.y + 5, t("entity.you"), { "text-anchor": "middle", class: "tm-text tm-hub-text", "font-size": 14 });
-    if (plan.noSubjects) {
+    // the hub: the selected subject (the user, or the subject the map is centred on, by its seal)
+    const hub = sv("g", { class: "tm-hub tm-hit", "data-k": "e:" + plan.hub.id, role: "button", tabindex: 0, "aria-label": name(plan.hub.id) }, svg);
+    if (plan.hub.ring) { sv("circle", { cx: plan.hub.x, cy: plan.hub.y, r: plan.hub.ringR, fill: "none", stroke: AMBER, "stroke-width": 2 }, hub); }
+    sv("circle", { cx: plan.hub.x, cy: plan.hub.y, r: plan.hub.r, class: "tm-surface-fill", stroke: plan.hub.colour, "stroke-width": 4 }, hub);
+    svText(hub, plan.hub.x, plan.hub.y + 5, plan.hub.id === "user" ? t("entity.you") : plan.hub.text, { "text-anchor": "middle", class: "tm-text tm-hub-text", "font-size": 14 });
+    if (plan.hub.notYet) {
+      svText(svg, plan.hub.x, plan.hub.y + plan.hub.r + 26, t("transit.not_yet", { name: name(plan.hub.id) }), { "text-anchor": "middle", class: "tm-muted", "font-size": 12 });
+    } else if (plan.noSubjects) {
       svText(svg, plan.hub.x, plan.hub.y + plan.hub.r + 26, t("transit.no_subjects"), { "text-anchor": "middle", class: "tm-muted", "font-size": 12 });
     }
     // how many memories forgets removed: only the number, the same at every time and subject;
@@ -649,11 +753,11 @@ export function create(container, state) {
 
   /* Interactions --------------------------------------------------------------------- */
 
-  const K = () => (lastLine ? Math.max(1, lastLine.lens.end - lastLine.lens.start) : 3);
-  function setLensStart(start, total = lastLine ? lastLine.lens.total : null, k = K()) {
-    if (total === null) { return; }
-    const s = Math.max(0, Math.min(Math.max(0, total - k), Math.round(start)));
-    lens = s >= total - k ? null : { start: s };
+  // a move of the lens (lensTarget in transit-model.js: a move that reaches the stations a
+  // following lens shows at this moment follows the newest again)
+  function moveLens(move) {
+    if (!lastLine) { return; }
+    lens = lensTarget(lastLine, move);
     schedule(true);
   }
 
@@ -670,7 +774,7 @@ export function create(container, state) {
       state.select({ kind: "entity", id });
     } else if (kind === "f" && lastLine) {
       // the fold before the lens shows the stations just before it; the one after, those after it
-      setLensStart(lastLine.lens.start + (Number(id) < 0 ? -K() : K()));
+      moveLens({ page: Number(id) < 0 ? -1 : 1 });
     } else if (kind === "sf" && lastSys) {
       // the system map's fold: the line's lens shows the newest of its stations that the lens does
       // not show yet, before the lens (or the oldest of them when none is before it). Without a
@@ -680,13 +784,20 @@ export function create(container, state) {
       if (!it || !it.ids.length) { return; }
       const line = lastLine && lastLine.subjectId === state.entityId ? lastLine : null;
       const total = line ? line.lens.total : index.countBy(state.entityId, state.time);
-      const k = line ? K() : Math.min(total, phone() ? BUDGET.phone.plates : BUDGET.desktop.plates);
+      const k = Math.min(total, phone() ? BUDGET.phone.plates : BUDGET.desktop.plates);
       const at = line ? line.lens : { start: total - k, end: total };
       const ps = it.ids.map((mid) => index.posOf(state.entityId, mid)).filter((p) => p >= 0).sort((a, b) => a - b);
       const before = ps.filter((p) => p < at.start);
       const target = before.length ? before[before.length - 1] : ps.find((p) => p >= at.end);
-      if (target !== undefined) { setLensStart(target - k + 1, total, k); }
+      // (the lens ends at that station, or follows the newest when following shows it)
+      if (target !== undefined) {
+        lens = line ? (target >= line.lens.followStart ? null : { end: target + 1 }) : (target + 1 >= total ? null : { end: target + 1 });
+        schedule(true);
+      }
       if (phone()) { setTab("line"); }
+    } else if (kind === "rs" && lastLine) {
+      // the route strip: the lens centred on that station (a fold: on the station next to the window)
+      moveLens({ at: Number(id) });
     } else if (kind === "more") {
       openPop(ev);
     }
@@ -702,20 +813,20 @@ export function create(container, state) {
 
   function onKey(ev) {
     const target = ev.target;
-    if (target.getAttribute && target.getAttribute("data-lens") && lastLine) {
-      const k = K();
-      const start = lastLine.lens.start;
+    if (target.getAttribute && (target.getAttribute("data-lens") || target.getAttribute("data-strip")) && lastLine) {
       if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
-        // a step is the lens's stations; Shift: ten of them (as the time bar's Shift takes a bigger step)
-        setLensStart(start + (ev.key === "ArrowLeft" ? -1 : 1) * (ev.shiftKey ? 10 * k : k));
+        // a step is the lens's stations (the route strip: one station); Shift: ten of them (as the
+        // time bar's Shift takes a bigger step)
+        const n = (ev.key === "ArrowLeft" ? -1 : 1) * (ev.shiftKey ? 10 : 1);
+        moveLens(target.getAttribute("data-strip") ? { by: n } : { page: n });
       } else if (ev.key === "Home") {
-        setLensStart(0);
+        moveLens({ home: true });
       } else if (ev.key === "End") {
         lens = null;
         schedule(true);
       } else if (ev.key === "Enter" && selectedId()) {
         const pos = index.posOf(state.entityId, selectedId());
-        if (pos >= 0) { setLensStart(pos - Math.floor((k - 1) / 2)); }
+        if (pos >= 0) { moveLens({ at: pos }); }
       } else { return; }
       ev.preventDefault();
       ev.stopPropagation();
@@ -748,8 +859,8 @@ export function create(container, state) {
     if (Math.abs(dx) > 2) { drag.moved = true; dragging = true; }
     if (!drag.moved) { return; }
     drag.dx = Math.max(p.xs - p.lens.x, Math.min(p.x1 - p.lens.x - p.lens.w, dx));
-    const g = left.svg.querySelector(".tm-lens-g");
-    if (g) { g.setAttribute("transform", `translate(${Math.round(drag.dx * 2) / 2} 0)`); g.classList.add("is-dragging"); }
+    // (the lens box and, over the now line, its tab and dates: two groups that move together)
+    for (const g of left.svg.querySelectorAll(".tm-lens-g")) { g.setAttribute("transform", `translate(${Math.round(drag.dx * 2) / 2} 0)`); g.classList.add("is-dragging"); }
     const label = left.svg.querySelector(".tm-tab-full .tm-lens-text");
     if (label) { label.textContent = lensCountText(dragStart(p, drag.dx), p.lens.end - p.lens.start, p.lens.total); }
   }
@@ -758,7 +869,7 @@ export function create(container, state) {
     try { left.svg.releasePointerCapture(ev.pointerId); } catch (e) { /* already released */ }
     const d = drag;
     drag = null;
-    if (d.moved) { setLensStart(dragStart(d.plan, d.dx)); } // the newest end follows the newest again
+    if (d.moved) { moveLens({ start: dragStart(d.plan, d.dx) }); } // the newest end follows the newest again
     window.setTimeout(() => { dragging = false; }, 0);
   }
   // the browser took the pointer (a scroll or a system gesture): the drag is dropped, the lens stays
@@ -766,8 +877,7 @@ export function create(container, state) {
     if (!drag) { return; }
     try { left.svg.releasePointerCapture(ev.pointerId); } catch (e) { /* already released */ }
     drag = null;
-    const g = left.svg.querySelector(".tm-lens-g");
-    if (g) { g.removeAttribute("transform"); g.classList.remove("is-dragging"); }
+    for (const g of left.svg.querySelectorAll(".tm-lens-g")) { g.removeAttribute("transform"); g.classList.remove("is-dragging"); }
     const label = left.svg.querySelector(".tm-tab-full .tm-lens-text");
     if (label && lastLine) { label.textContent = lensTabText(lastLine); }
     window.setTimeout(() => { dragging = false; }, 0);
@@ -917,7 +1027,23 @@ export function create(container, state) {
   /* Wiring ---------------------------------------------------------------------------- */
 
   offs.push(state.on("entity", () => { closePop(false); fillLegend(); schedule(true); }));
-  offs.push(state.on("time", () => schedule(false)));
+  // time stands still: a following lens's pages are counted from here on (a new layout only when
+  // that changes them: a play paused or a scrub ended halfway through a lens page)
+  function settle() {
+    window.clearTimeout(restTimer);
+    restTimer = 0;
+    if (state.playing || restT === state.time) { return; }
+    const was = index.countBy(state.entityId, restT);
+    restT = state.time;
+    if (was !== index.countBy(state.entityId, restT)) { schedule(true); }
+  }
+  offs.push(state.on("time", () => {
+    schedule(false);
+    window.clearTimeout(restTimer);
+    restTimer = state.playing ? 0 : window.setTimeout(settle, REST_MS);
+  }));
+  offs.push(state.on("play", () => { if (!state.playing) { settle(); } }));
+  offs.push(() => window.clearTimeout(restTimer));
   offs.push(state.on("select", (sel) => {
     if (Boolean(sel) !== legendFolded) { fillLegend(); }
     reveal = sel && sel.kind === "memory" ? sel.id : null;

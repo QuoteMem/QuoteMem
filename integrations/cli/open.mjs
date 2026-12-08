@@ -244,6 +244,87 @@ export function readyState(base, timeoutMs = PROBE_TIMEOUT_MS) {
 
 const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
+/** How long `quotemem start` waits for the service to serve. */
+export const START_WAIT_MS = 60_000;
+/** The exit code of `quotemem start` when QuoteMem is not set up yet. */
+export const NOT_SET_UP = 3;
+
+export const START_USAGE = `usage: quotemem start
+
+Starts the QuoteMem memory service on this computer when it is not running,
+and waits until it serves (at most a minute). The QuoteMem desktop app runs
+it when you sign in. Exit code: 0 once the service serves, ${NOT_SET_UP} when QuoteMem
+is not set up yet (run \`quotemem setup\`), 1 when it could not be started.
+`;
+
+/**
+ * `quotemem start`: start the service the way the plugins do (ensureService)
+ * when nothing answers, and wait until it serves. Run from the desktop app,
+ * it first records the app's runtime in ~/.quotemem/runtime.json.
+ * @param {object} env - the environment (completed from ~/.quotemem/env).
+ * @param {{release: string, out?: object, err?: object, waitMs?: number,
+ *   pollMs?: number, autostart?: Function, bundle?: object|null}} options -
+ *   `autostart(settings, env)`: starts the service (ensureService);
+ *   `bundle`: the app's runtime (bundledRuntime when not given).
+ * @returns {Promise<number>} the exit code.
+ */
+export async function cmdStart(env = process.env, {
+  release, out = process.stdout, err = process.stderr, waitMs = START_WAIT_MS, pollMs = 500, autostart = null, bundle,
+} = {}) {
+  const { hostEnv } = await import(pathToFileURL(path.join(here, '..', 'hooks', 'env.mjs')).href);
+  const { resolveSettings } = await core('config.mjs');
+  const { pinnedUrl } = await core('http.mjs');
+  const auto = await core('autostart.mjs');
+  const { CLI_CLIENT } = await import(pathToFileURL(path.join(here, 'service.mjs')).href);
+  const full = hostEnv(env).env;
+  const fail = (text, code = 1) => {
+    err.write(`quotemem start: ${text}\n`);
+    return code;
+  };
+  const runtime = bundle === undefined ? auto.bundledRuntime() : bundle;
+  if (runtime) {
+    try {
+      auto.writeRuntimeRecord(runtime, full);
+    } catch (error) {
+      err.write(`quotemem start: could not record the app's runtime in ${auto.servicePaths(full).dir} (${error?.code ?? 'error'})\n`);
+    }
+  }
+  const settings = resolveSettings({}, full, { client: CLI_CLIENT, version: release });
+  if (!settings.url) return fail(settings.problem ?? 'QUOTEMEM_URL is not a valid URL');
+  const local = settings.localService;
+  if (!local) return fail(`QUOTEMEM_URL (${settings.url}) is another computer's; start the memory service there`);
+  if (!local.configured) return fail('QuoteMem is not set up yet: run `quotemem setup` once', NOT_SET_UP);
+  if (!local.enabled) return fail('automatic start is off (QUOTEMEM_AUTOSTART=0); start the service with `quotemem serve`');
+  const log = { warn() {}, warnOnce() {}, debug() {} };
+  const base = pinnedUrl(settings.url);
+  const logFile = auto.servicePaths(full).log;
+  const deadline = Date.now() + waitMs;
+  let started = false;
+  for (;;) {
+    const state = await readyState(base);
+    if (state === 'ready') {
+      out.write(`The QuoteMem memory service is running at ${settings.url}.\n`);
+      return 0;
+    }
+    if (state === 'other') return fail(`a program that is not the current QuoteMem memory service answers at ${settings.url}; run \`quotemem doctor\``);
+    if (state === 'down') {
+      if (!started) {
+        const result = (autostart ?? ((s, e) => auto.ensureService(s, { env: e, log })))(settings, full);
+        started = true;
+        if (result?.state === 'backoff') return fail(`the memory service stopped soon after its last start; see ${logFile}`);
+        if (!['started', 'starting'].includes(result?.state)) return fail(auto.setupNote(result?.state) ?? `the memory service could not be started (${result?.state ?? 'unknown'}); see ${logFile}`);
+        if (result.state === 'started') out.write('Starting the memory service...\n');
+      } else if (!auto.serviceState(full, { checkCommand: false }).running) {
+        return fail(`the memory service stopped while it was starting; see ${logFile}`);
+      }
+    }
+    if (Date.now() + pollMs > deadline) {
+      return fail(`the memory service is not serving yet after ${Math.round(waitMs / 1000)} s; it may still be starting (see ${logFile})`);
+    }
+    await pause(pollMs);
+  }
+}
+
 /**
  * `quotemem open`.
  * @param {object} env - the environment (the plugins' settings are completed

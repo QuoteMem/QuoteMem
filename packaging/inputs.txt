@@ -1,0 +1,19 @@
+# Pinned inputs of the desktop bundles. packaging/build_bundle.py fetches them and refuses a file
+# whose SHA-256 differs. One input per line, fields separated by spaces:
+#
+#   name platform version sha256 file url [url ...]
+#
+# The URLs are tried in order. The first is the publisher's own; a later one is a mirror of the
+# same file (the SHA-256 decides, not the host). Bump a version here and in the same commit
+# rebuild the bundle and rerun its smoke tests.
+
+# python-build-standalone CPython, the relocatable "install_only_stripped" build.
+python windows-x64 3.12.16+20261201 952f83b16f7e8023bac5e1c48dba9e4c1b9a14d63341eb5433c05869093acb97 cpython-3.12.16+20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz https://registry.npmmirror.com/-/binary/python-build-standalone/20261201/cpython-3.12.16%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz
+
+# Node.js LTS, the official Windows zip (node.exe is signed by the OpenJS Foundation).
+node windows-x64 24.23.0 7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772 node-v24.23.0-win-x64.zip https://nodejs.org/dist/v24.23.0/node-v24.23.0-win-x64.zip https://registry.npmmirror.com/-/binary/node/v24.23.0/node-v24.23.0-win-x64.zip
+
+# macOS on Apple silicon (QuoteMem.app). The same python-build-standalone release, and Node's
+# official macOS archive (its node is signed and notarized by the OpenJS Foundation).
+python macos-arm64 3.12.16+20261201 36a3944fac60849b70a557f7b3ae6bbe71ffd8776a903b836e9517067de83f65 cpython-3.12.16+20261201-aarch64-apple-darwin-install_only_stripped.tar.gz https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-aarch64-apple-darwin-install_only_stripped.tar.gz https://registry.npmmirror.com/-/binary/python-build-standalone/20261201/cpython-3.12.16%2B20261201-aarch64-apple-darwin-install_only_stripped.tar.gz
+node macos-arm64 24.23.0 fceeebf57c1f4f18aa6aa92114e60e3a55fa8a31210fffac52a2886b24a957c6 node-v24.23.0-darwin-arm64.tar.gz https://nodejs.org/dist/v24.23.0/node-v24.23.0-darwin-arm64.tar.gz https://registry.npmmirror.com/-/binary/node/v24.23.0/node-v24.23.0-darwin-arm64.tar.gz
