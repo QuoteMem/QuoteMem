@@ -14,7 +14,8 @@ so the new window may come to the front.
 
 Service to host: ``{"op": "set", "state", "tooltip", "icon", "menu"}``, ``{"op":
 "notify", "title", "text"}``, ``{"op": "launch", "argv"}``, ``{"op": "quit"}``. Host to
-service: ``{"event": "ready"}`` (the icon shows), ``{"event": "waiting"}`` (the Linux
+service: ``{"event": "ready"}`` (the icon shows; ``"notify": false`` when its host cannot show
+notifications), ``{"event": "waiting"}`` (the Linux
 StatusNotifierItem: the host runs, and shows the icon once it has its picture and a tray
 takes it; the controller sends the picture, and ``ready`` follows when the icon shows),
 ``{"event": "activate"}`` (a double-click on Windows, a click on a Linux
@@ -25,11 +26,15 @@ after it is not started again). The host exits when its input closes.
 
 Every few seconds the controller reads the service's status and its clients and updates
 the icon: ``starting`` while the service probes its providers or opens its store,
-``running``, ``attention`` while a provider fails, the day's spend cap is reached, or a user
-is quarantined or has a forget that needs repair, and ``stopping``. "Hide this icon" ends
-only the host; the service keeps running, and `show` (``quotemem open``) or the next start
-of the service brings the icon back. The icon shows one notification the first
-time it shows for a data folder. The controller never raises into the service: a failure is
+``running``, ``syncing`` while the cloud copy is being made, ``attention`` while a provider
+fails, the day's spend cap is reached, a user is quarantined or has a forget that needs
+repair, or the cloud copy needs attention or is kept by another computer, and
+``stopping``. The menu also shows the cloud copy: its state, "Sync now" and its page in the
+console, or "Set up cloud copy" while it is off. "Hide this icon" ends only the host; the
+service keeps running, and `show` (``quotemem open``) or the next start of the service
+brings the icon back. The icon shows one notification the first time it shows for a data
+folder, and one each time the cloud copy starts to need attention or is taken over by
+another computer. The controller never raises into the service: a failure is
 written once as a JSON line (``{"event": "tray", ...}``) and leaves the icon unavailable
 with a reason.
 """
@@ -43,6 +48,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -50,9 +56,9 @@ from typing import IO, Final, Literal, cast
 
 from quotemem.agent.tray.browser import file_browser_argv, open_app_window
 from quotemem.agent.tray.session import gui_session, tray_mode
-from quotemem.agent.tray.strings import SEPARATOR, Language, text, ui_language
+from quotemem.agent.tray.strings import SEPARATOR, STRINGS, Language, text, ui_language
 
-type TrayState = Literal["starting", "running", "attention", "stopping"]
+type TrayState = Literal["starting", "running", "syncing", "attention", "stopping"]
 
 PACKAGE: Final = Path(__file__).resolve().parent
 HOSTS: Final = PACKAGE / "hosts"
@@ -70,19 +76,38 @@ NOT_AGENTS: Final = frozenset({"console", "quotemem-cli"})
 LINUX_EXTRA: Final = "install quotemem[tray]"
 
 _ATTENTION_ORDER: Final = ("chat_failing", "embedding_failing", "spend_cap", "quarantined",
-                           "forget_attention", "store_unavailable")
+                           "forget_attention", "store_unavailable", "cloud")
+CLOUD_ALERTS: Final = frozenset({"attention", "replaced"})
+"""Cloud copy states that turn the icon to ``attention`` and show a notification."""
 
 
 def _mapping(value: object) -> Mapping[str, object]:
     return cast(Mapping[str, object], value) if isinstance(value, Mapping) else {}
 
 
+def cloud_summary(snapshot: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    """The cloud copy summary of a ``/agent/status`` document while the copy is on, else None
+    (off, or a service without a cloud copy)."""
+    cloud = _mapping(_mapping(snapshot).get("cloud"))
+    if cloud.get("enabled") is not True or cloud.get("state") in (None, "off"):
+        return None
+    return cloud
+
+
+def _progress(cloud: Mapping[str, object] | None) -> float | None:
+    value = _mapping(cloud).get("progress")
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return min(1.0, max(0.0, float(value)))
+
+
 def tray_state(snapshot: Mapping[str, object] | None) -> tuple[TrayState, str | None]:
     """The icon's state for a ``/agent/status`` document, and why it needs attention.
 
     The reason is one of ``chat_failing``, ``embedding_failing``, ``spend_cap``,
-    ``quarantined``, ``forget_attention`` and ``store_unavailable`` (the first that
-    holds), else None.
+    ``quarantined``, ``forget_attention``, ``store_unavailable`` and ``cloud`` (the first
+    that holds), else None. The service's own reasons come before the cloud copy's; a
+    document without a cloud summary counts as the copy being off.
     """
     status = _mapping(snapshot)
     phase = status.get("phase")
@@ -105,9 +130,15 @@ def tray_state(snapshot: Mapping[str, object] | None) -> tuple[TrayState, str | 
         reasons.add("forget_attention")
     if store.get("unavailable"):
         reasons.add("store_unavailable")
+    cloud = cloud_summary(status)
+    cloud_state = _mapping(cloud).get("state")
+    if cloud_state in CLOUD_ALERTS:
+        reasons.add("cloud")
     for reason in _ATTENTION_ORDER:
         if reason in reasons:
             return "attention", reason
+    if cloud_state == "syncing":
+        return "syncing", None
     return "running", None
 
 
@@ -126,9 +157,18 @@ def active_agents(clients: Mapping[str, object] | None) -> int:
     return active if isinstance(active, int) and active >= 0 else 0
 
 
-def status_line(language: Language, state: TrayState, reason: str | None, agents: int) -> str:
-    """The tooltip and status item, such as "QuoteMem · running · 2 agents active"."""
-    parts = ["QuoteMem", text(language, f"state.{state}")]
+def _percent(progress: float) -> int:
+    return round(min(1.0, max(0.0, progress)) * 100)
+
+
+def status_line(language: Language, state: TrayState, reason: str | None, agents: int,
+                progress: float | None = None) -> str:
+    """The tooltip and status item, such as "QuoteMem · running · 2 agents active" or
+    "QuoteMem · copying 42%"."""
+    words = text(language, f"state.{state}")
+    if state == "syncing" and progress is not None:
+        words = f"{words} {_percent(progress)}%"
+    parts = ["QuoteMem", words]
     if state == "attention" and reason is not None:
         parts.append(text(language, f"reason.{reason}"))
     elif state == "running" and agents > 0:
@@ -137,12 +177,69 @@ def status_line(language: Language, state: TrayState, reason: str | None, agents
     return SEPARATOR.join(parts)
 
 
-def menu(language: Language, status: str) -> list[dict[str, object]]:
-    """The host's menu: open (the default), the status line, the folder, stop and hide."""
+def ago(language: Language, then_ms: int, now_ms: int) -> str:
+    """How long ago, such as "just now", "5 min ago", "3 h ago" or "2 d ago"."""
+    minutes = max(0, now_ms - then_ms) // 60_000
+    if minutes < 1:
+        return text(language, "time.just_now")
+    if minutes < 60:
+        return text(language, "time.minutes", n=minutes)
+    if minutes < 24 * 60:
+        return text(language, "time.hours", n=minutes // 60)
+    return text(language, "time.days", n=minutes // (24 * 60))
+
+
+def cloud_line(language: Language, cloud: Mapping[str, object], now_ms: int) -> str:
+    """The cloud copy's menu line, such as "Cloud copy: 5 min ago" or "Cloud copy: copying
+    42%", for a summary of a copy that is on."""
+    state = cloud.get("state")
+    if state == "syncing":
+        progress = _progress(cloud)
+        return text(language, "cloud.copying") if progress is None else text(
+            language, "cloud.syncing", percent=_percent(progress))
+    if state in ("waiting", "paused", "attention", "replaced"):
+        return text(language, f"cloud.{state}")
+    last = cloud.get("last_success_ms")
+    if isinstance(last, bool) or not isinstance(last, int):
+        return text(language, "cloud.none")
+    return text(language, "cloud.ok", ago=ago(language, last, now_ms))
+
+
+def cloud_notice(language: Language, cloud: Mapping[str, object], now_ms: int) -> str:
+    """The text of the notification when the cloud copy starts to need attention: its line
+    and, when known, the reason."""
+    line = cloud_line(language, cloud, now_ms)
+    code = cloud.get("attention")
+    key = f"cloud.why.{code}"
+    if not isinstance(code, str) or key not in STRINGS[language]:
+        return line
+    return f"{line}{SEPARATOR}{text(language, key)}"
+
+
+def cloud_menu(language: Language, cloud: Mapping[str, object] | None, now_ms: int, *,
+               can_sync: bool) -> list[dict[str, object]]:
+    """The cloud copy's menu items: its line, "Sync now" (only when a sync can start here) and
+    its settings while it is on; "Set up cloud copy" while it is off."""
+    if cloud is None:
+        return [{"id": "cloud_open", "label": text(language, "cloud.setup")}]
+    syncable = can_sync and cloud.get("state") not in ("paused", "replaced", "syncing")
+    return [
+        {"id": "cloud_status", "label": cloud_line(language, cloud, now_ms), "enabled": False},
+        {"id": "cloud_sync", "label": text(language, "cloud.sync"), "enabled": syncable},
+        {"id": "cloud_open", "label": text(language, "cloud.open")},
+    ]
+
+
+def menu(language: Language, status: str,
+         cloud: Sequence[Mapping[str, object]] = ()) -> list[dict[str, object]]:
+    """The host's menu: open (the default), the status line, the cloud copy's items
+    (`cloud_menu`), the folder, stop and hide."""
     return [
         {"id": "open", "label": text(language, "open"), "default": True},
         {"id": "status", "label": status, "enabled": False},
         {"sep": True},
+        *(dict(item) for item in cloud),
+        *([{"sep": True}] if cloud else []),
         {"id": "folder", "label": text(language, "folder")},
         {"id": "stop", "label": text(language, "stop")},
         {"id": "hide", "label": text(language, "hide")},
@@ -152,7 +249,7 @@ def menu(language: Language, status: str) -> list[dict[str, object]]:
 def icon_file(state: TrayState, *, platform: str, icons: Path = ICONS) -> Path:
     """The icon of a state: an ``.ico`` on Windows, a template PNG (with an ``@2x``
     sibling) on macOS, a 64-pixel PNG elsewhere."""
-    name = state if state in ("running", "attention") else "starting"
+    name = state if state in ("running", "syncing", "attention") else "starting"
     if platform == "win32":
         return icons / f"tray-{name}.ico"
     if platform == "darwin":
@@ -205,6 +302,9 @@ class TrayController:
         command: The host program instead of the platform's (tests).
         refresh_seconds: How often the icon is brought up to date.
         log: Writes one failure line (default: a JSON line on standard error).
+        sync_now: Starts a cloud copy now ("Sync now"); None leaves that item disabled.
+        section_link: A fresh one-time console link that opens a section of the console,
+            such as ``cloud``; None opens the console's first page with `link`.
     """
 
     def __init__(
@@ -214,6 +314,8 @@ class TrayController:
         platform: str | None = None, gui: bool | None = None,
         command: Sequence[str] | None = None, refresh_seconds: float = REFRESH_SECONDS,
         log: Callable[[dict[str, object]], None] = _log_line,
+        sync_now: Callable[[], object] | None = None,
+        section_link: Callable[[str], str] | None = None,
     ) -> None:
         self._snapshot = snapshot
         self._clients = clients
@@ -226,6 +328,8 @@ class TrayController:
         self._command = list(command) if command is not None else None
         self._refresh_seconds = refresh_seconds
         self._log = log
+        self._sync_now = sync_now
+        self._section_link = section_link
         self._language: Language = "en"
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
@@ -234,6 +338,8 @@ class TrayController:
         self._started = False
         self._available = False
         self._visible = False
+        self._notifies = True
+        """Whether the running host can show notifications (its `ready` event)."""
         self._hidden = False
         self._disabled: str | None = "not started"
         """Why the icon cannot be shown at all (off, no desktop, no host), else None."""
@@ -243,6 +349,8 @@ class TrayController:
         self._restarts = 0
         self._welcomed = False
         self._sent: dict[str, object] | None = None
+        self._cloud_state: object = None
+        """The cloud copy state the last notification decision saw."""
         self._logged: set[str] = set()
         self._refresher: threading.Thread | None = None
         self._stderr_tail: deque[str] = deque(maxlen=8)
@@ -294,6 +402,14 @@ class TrayController:
                 reason = self._disabled or self._unavailable or self._reason
             return {"available": self._available and self._unavailable is None,
                     "visible": self._visible, "reason": reason}
+
+    def show_cloud_approval(self, message: str) -> bool:
+        """Send an approval to the running native tray's notification surface; False when
+        the icon is not shown or its host cannot show notifications."""
+        with self._lock:
+            process = self._process if self._visible and self._notifies else None
+        return process is not None and self._write(process, {
+            "op": "notify", "title": text(self._language, "cloud.notify_title"), "text": message})
 
     def show(self) -> None:
         """Show the icon again after "Hide this icon" or after its host stopped.
@@ -480,12 +596,13 @@ class TrayController:
             if kind == "ready":
                 with self._lock:
                     self._visible = True
+                    self._notifies = event.get("notify") is not False
                     self._reason = None
                     self._unavailable = None
                 self._refresh(force=True)
                 self._welcome()
             elif kind == "waiting":
-                self._send(self._view())
+                self._send(self._view()[0])
             elif kind == "activate":
                 self._open()
             elif kind == "menu":
@@ -511,25 +628,44 @@ class TrayController:
     def _menu(self, item: object) -> None:
         if item == "open":
             self._open()
+        elif item == "cloud_open":
+            self._open("cloud")
+        elif item == "cloud_sync":
+            if self._sync_now is not None:
+                threading.Thread(target=self._sync, name="quotemem-tray-sync",
+                                 daemon=True).start()
         elif item == "folder":
             argv = file_browser_argv(self._data_dir, self._environ, platform=self._platform)
             if argv is not None:
                 self._send({"op": "launch", "argv": argv})
         elif item == "stop":
-            self._send(self._set_op("stopping", None, 0))
+            self._send(self._set_op("stopping", None, 0, cloud_items=False))
             threading.Thread(target=self._stop, name="quotemem-tray-stop", daemon=True).start()
         elif item == "hide":
             threading.Thread(target=self.hide, name="quotemem-tray-hide", daemon=True).start()
 
-    def _open(self) -> None:
+    def _open(self, section: str | None = None) -> None:
         try:
-            url = self._link()
+            if section is not None and self._section_link is not None:
+                url = self._section_link(section)
+            else:
+                url = self._link()
         except Exception as error:  # noqa: BLE001
             self._fail_once("link", error)
             return
         argv = open_app_window(url, self._environ, platform=self._platform)
         if argv is not None:
             self._send({"op": "launch", "argv": argv})
+
+    def _sync(self) -> None:
+        sync_now = self._sync_now
+        if sync_now is None:
+            return
+        try:
+            sync_now()
+        except Exception as error:  # noqa: BLE001
+            self._fail_once("sync", error)
+        self._refresh()
 
     def _stop(self) -> None:
         try:
@@ -561,33 +697,50 @@ class TrayController:
                     "text": text(self._language, key)})
 
     # Refresh ------------------------------------------------------------------------
-    def _set_op(self, state: TrayState, reason: str | None, agents: int) -> dict[str, object]:
-        line = status_line(self._language, state, reason, agents)
+    def _set_op(self, state: TrayState, reason: str | None, agents: int,
+                cloud: Mapping[str, object] | None = None, *,
+                cloud_items: bool = True) -> dict[str, object]:
+        line = status_line(self._language, state, reason, agents, _progress(cloud))
+        items = cloud_menu(self._language, cloud, int(time.time() * 1000),
+                           can_sync=self._sync_now is not None) if cloud_items else []
         return {"op": "set", "state": state, "tooltip": line,
                 "icon": str(icon_file(state, platform=self._platform)),
-                "menu": menu(self._language, line)}
+                "menu": menu(self._language, line, items)}
 
-    def _view(self) -> dict[str, object]:
+    def _view(self) -> tuple[dict[str, object], Mapping[str, object] | None]:
+        """The host's ``set`` operation and the cloud copy summary it shows."""
+        snapshot: Mapping[str, object] | None = None
         try:
-            state, reason = tray_state(self._snapshot())
+            snapshot = self._snapshot()
+            state, reason = tray_state(snapshot)
         except Exception as error:  # noqa: BLE001
             self._fail_once("snapshot", error)
             state, reason = "starting", None
+        cloud = cloud_summary(snapshot)
         agents = 0
         if state == "running":
             try:
                 agents = active_agents(self._clients())
             except Exception as error:  # noqa: BLE001
                 self._fail_once("clients", error)
-        return self._set_op(state, reason, agents)
+        return self._set_op(state, reason, agents, cloud), cloud
 
     def _refresh(self, *, force: bool = False) -> None:
-        op = self._view()
+        op, cloud = self._view()
         with self._lock:
-            if not self._visible or (not force and op == self._sent):
+            if not self._visible:
                 return
-            self._sent = op
-        self._send(op)
+            state = _mapping(cloud).get("state")
+            alert = state in CLOUD_ALERTS and state != self._cloud_state
+            self._cloud_state = state
+            changed = force or op != self._sent
+            if changed:
+                self._sent = op
+        if changed:
+            self._send(op)
+        if alert and cloud is not None:
+            self._send({"op": "notify", "title": text(self._language, "cloud.notify_title"),
+                        "text": cloud_notice(self._language, cloud, int(time.time() * 1000))})
 
     def _refresh_loop(self) -> None:
         while not self._closed.wait(self._refresh_seconds):

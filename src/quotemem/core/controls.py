@@ -839,6 +839,10 @@ MAX_SCRUB_QUEUE: Final = 100_000
 """The most scopes ``scrub:queue`` lists."""
 SCRUB_QUEUE_KEY: Final = "scrub:queue"
 SCRUB_DONE_KEY: Final = "scrub:v1"
+SCRUB_SEQ_KEY: Final = "scrub_seq"
+"""A store-wide `CounterV1`: advanced by each scrub transaction that deletes records, absent
+before the first. The cloud copy compares it, as it compares the forget marks
+(``records_scrub.scrub_seq``)."""
 
 
 class ScrubUpgradeV1(StrictModel):
@@ -903,6 +907,18 @@ class ScrubQueueV1(StrictModel):
         return self
 
 
+class ForgottenBaseV1(StrictModel):
+    """Where a deleted user's forgotten count starts again: ``forgotten_base:{s}``.
+
+    `api.memory_graph.forgotten_memories` counts the distinct memory targets of the scope's
+    succeeded ``forget`` Runs, which outlive the memories they forget; a deletion of the user
+    (``AgentStore.delete_user``) records here how many there were when it finished, and the
+    count is the targets beyond this many, so the deleted history is never counted again.
+    """
+
+    memories: NonNegativeInt
+
+
 class ScrubDoneV1(StrictModel):
     """That this version's first start scrubbed what earlier versions left: ``scrub:v1``.
 
@@ -959,6 +975,7 @@ ControlValue = (
     | ForgetHandledV1
     | ForgetAddV1
     | ForgetKeptV1
+    | ForgottenBaseV1
     | ScrubPendingV1
     | ScrubQueueV1
     | ScrubDoneV1
@@ -1035,6 +1052,7 @@ CONTROL_MODELS: dict[str, type[StrictModel]] = {
     "forget_handled": ForgetHandledV1,
     "forget_add": ForgetAddV1,
     "forget_kept": ForgetKeptV1,
+    "forgotten_base": ForgottenBaseV1,
     # The background scrub of records that showed forgotten words (``store.records_scrub``).
     "scrub:pending": ScrubPendingV1,
     "scrub:queue": ScrubQueueV1,
@@ -1097,9 +1115,10 @@ class ControlRowV1(StrictModel):
 
 
 # Every namespace whose value is a monotonic `CounterV1`. `tombstone_seq:{s}`
-# advances once per forget admission and per tombstone-deleting transaction.
+# advances once per forget admission and per tombstone-deleting transaction; `scrub_seq`
+# once per scrub transaction that deletes records.
 COUNTER_NAMESPACES = frozenset({
-    "commit_seq", "scope_seq", "tombstone_seq", "erase_epoch", "consent_epoch",
+    "commit_seq", "scope_seq", "tombstone_seq", "erase_epoch", "consent_epoch", SCRUB_SEQ_KEY,
 })
 
 _SCOPE_KEY_ADAPTER: TypeAdapter[str] = TypeAdapter(ScopeId)
@@ -1143,7 +1162,7 @@ def _control_key_parts(key: object) -> tuple[str, str | None]:
         "commit_seq",
     }:
         return key, None
-    if key in {SCRUB_QUEUE_KEY, SCRUB_DONE_KEY}:
+    if key in {SCRUB_QUEUE_KEY, SCRUB_DONE_KEY, SCRUB_SEQ_KEY}:
         return key, None
     if key == "scrub" or key.startswith("scrub:"):
         parts = key.split(":")
@@ -1251,6 +1270,7 @@ def _control_key_parts(key: object) -> tuple[str, str | None]:
         ("forget_handled", False),
         ("forget_add", False),
         ("forget_kept", False),
+        ("forgotten_base", False),
     ):
         if key != prefix and not key.startswith(prefix + ":"):
             continue

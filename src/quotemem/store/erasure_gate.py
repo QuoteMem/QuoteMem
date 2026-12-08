@@ -606,6 +606,13 @@ class ErasureGate:
         with self._cond:
             return (scope_id, key) in self._operations
 
+    def idle(self) -> bool:
+        """Whether no thread holds or waits for any scope's turn, no forget operation is
+        open and no accepted forget's withheld set is held (expired holds dropped)."""
+        with self._cond:
+            self._expire()
+            return not self._scopes and not self._holds and not self._operations
+
     def close(self) -> None:
         """Stop giving turns: every waiter answers ``erasure_in_progress`` at once."""
         with self._cond:

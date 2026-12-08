@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>QuoteMem · Memory universe</title>
+  <link rel="icon" href="../logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#timebar" data-i18n="app.skip">Skip to the controls</a>
+
+  <header class="topbar">
+    <a class="brand" href="../#memories" data-i18n-aria="nav.back" data-i18n-title="nav.back" aria-label="Back to the console" title="Back to the console">
+      <img class="brand-mark" src="../logo.svg" alt="" width="30" height="30">
+      <div class="brand-text">
+        <span class="brand-name">QuoteMem</span>
+        <span class="brand-sub" data-i18n="app.sub">Memory universe</span>
+      </div>
+    </a>
+
+    <div class="view-switch" role="group" data-i18n-aria="view.label" aria-label="View">
+      <a class="seg" href="../#memories" id="tab-list">
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 6.5h11M9 12h11M9 17.5h11"/><circle cx="4.75" cy="6.5" r="1.1"/><circle cx="4.75" cy="12" r="1.1"/><circle cx="4.75" cy="17.5" r="1.1"/></svg>
+        <span data-i18n="view.list">Memory list</span>
+        <span class="seg-short" data-i18n="view.short.list">List</span>
+      </a>
+      <div class="view-tabs" role="tablist" data-i18n-aria="view.label" aria-label="View">
+        <button class="seg" type="button" role="tab" id="tab-universe" data-view="universe" aria-controls="view-universe" aria-selected="true">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><ellipse cx="12" cy="12" rx="10" ry="3.6" transform="rotate(-18 12 12)"/></svg>
+          <span data-i18n="view.universe">Memory universe</span>
+          <span class="seg-short" data-i18n="view.short.universe">Universe</span>
+        </button>
+        <button class="seg" type="button" role="tab" id="tab-web" data-view="web" aria-controls="view-web" aria-selected="false">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="7" r="2.4"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2.8"/><path d="M7 8l3.6 7.6M17.4 7.2L13.6 15.6M7.3 6.8l9.7-.7"/></svg>
+          <span data-i18n="view.web">Memory web</span>
+          <span class="seg-short" data-i18n="view.short.web">Web</span>
+        </button>
+        <button class="seg" type="button" role="tab" id="tab-transit" data-view="transit" aria-controls="view-transit" aria-selected="false">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8h7l4 4h7M3 16h18"/><rect x="12" y="10" width="3" height="8" rx="1.5"/></svg>
+          <span data-i18n="view.transit">Transit map</span>
+          <span class="seg-short" data-i18n="view.short.transit">Transit</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="topbar-tools">
+      <div class="skin-switch" id="skin-switch" role="radiogroup" data-i18n-aria="skin.label" aria-label="Look">
+        <button class="seg small" type="button" role="radio" data-skin="cosmos" aria-checked="true"><span data-i18n="skin.cosmos">Cosmos</span></button>
+        <button class="seg small" type="button" role="radio" data-skin="comic" aria-checked="false"><span data-i18n="skin.comic">Comic</span></button>
+      </div>
+      <label class="entity-pick">
+        <span class="sr-only" data-i18n="entity.label">Entity</span>
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><path d="M3 12h2M19 12h2M12 3v2M12 19v2"/></svg>
+        <select id="entity-select"></select>
+      </label>
+      <button class="icon-btn sound-btn" id="sound-toggle" type="button" aria-pressed="false" aria-keyshortcuts="M" data-i18n-aria="sound.label" data-i18n-title="sound.label" aria-label="Sound" title="Sound">
+        <svg class="icon icon-sound-on" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9.5h3.2L12 5.6v12.8l-4.8-3.9H4z"/><path d="M15.4 9.2a4 4 0 0 1 0 5.6M18 6.6a7.6 7.6 0 0 1 0 10.8"/><circle class="dot" cx="20.6" cy="3.6" r="0.9"/></svg>
+        <svg class="icon icon-sound-off" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9.5h3.2L12 5.6v12.8l-4.8-3.9H4z"/><path d="M16 9.8l4.4 4.4M20.4 9.8L16 14.2"/></svg>
+      </button>
+      <button class="chip-btn" id="lang-toggle" type="button" data-i18n-aria="lang.label" aria-label="Language">
+        <span data-i18n="lang.switch">中文</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="stage" id="stage" tabindex="-1">
+    <section class="view" id="view-universe" role="tabpanel" aria-labelledby="tab-universe" tabindex="0" data-i18n-aria="view.stage_label" aria-label="3D view"></section>
+    <section class="view" id="view-web" role="tabpanel" aria-labelledby="tab-web" tabindex="0" data-i18n-aria="view.stage_label" aria-label="3D view" hidden></section>
+    <section class="view" id="view-transit" role="tabpanel" aria-labelledby="tab-transit" tabindex="0" data-i18n-aria="view.transit_label" aria-label="Transit map" hidden></section>
+
+    <div class="view-caption" aria-live="polite" data-label-avoid>
+      <p class="caption-title" id="caption-title"></p>
+      <p class="caption-hint" data-i18n="hint.controls">Drag to orbit · scroll to zoom · double-click to focus</p>
+      <p class="caption-note" id="caption-note" hidden></p>
+    </div>
+
+    <div class="picks" id="picks" role="group" data-i18n-aria="picks.group" aria-label="Picked planets" hidden></div>
+
+    <aside class="card-panel" id="card-panel" data-hud-avoid hidden aria-labelledby="card-heading" tabindex="-1"></aside>
+
+    <div class="legend" id="legend" hidden>
+      <h2 class="legend-title" data-i18n="legend.title">How to read it</h2>
+      <ul class="legend-list">
+        <li><span class="key key-star" aria-hidden="true"></span><span data-i18n="legend.star">Star: you.</span></li>
+        <li><span class="key key-planet" aria-hidden="true"></span><span data-i18n="legend.planet">Planet</span></li>
+        <li><span class="key key-memory" aria-hidden="true"></span><span data-i18n="legend.memory">Memory</span></li>
+        <li><span class="key key-arc" aria-hidden="true"></span><span data-i18n="legend.arc">Arc</span></li>
+        <li><span class="key key-filament" aria-hidden="true"></span><span data-i18n="legend.filament">Filament</span></li>
+        <li><span class="key key-time" aria-hidden="true"></span><span data-i18n="legend.time">Time</span></li>
+        <li><span class="key key-faded" aria-hidden="true"></span><span data-i18n="legend.faded">Faded</span></li>
+        <li><span class="key key-count" aria-hidden="true"></span><span data-i18n="legend.count">Count</span></li>
+        <li><span class="key key-picks" aria-hidden="true"></span><span data-i18n="legend.picks">Picks</span></li>
+      </ul>
+      <p class="legend-note" data-i18n="legend.strength">Strength</p>
+      <p class="legend-note" data-i18n="legend.derived">Status dates</p>
+    </div>
+
+    <div class="screen" id="screen">
+      <img class="screen-mark" src="../logo.svg" alt="" width="56" height="56">
+      <p class="screen-line" id="screen-line" data-i18n="app.loading">Opening the memory universe…</p>
+      <p class="screen-sub" id="screen-sub" hidden></p>
+      <a class="screen-link" id="screen-link" href="../#memories" data-i18n="nav.back" hidden>Back to the console</a>
+    </div>
+  </main>
+
+  <footer class="timebar" id="timebar">
+    <button class="icon-btn" id="legend-toggle" type="button" aria-expanded="false" aria-controls="legend" data-i18n-aria="legend.toggle" aria-label="How to read it">
+      <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.6"/><circle class="dot" cx="12" cy="17.2" r="0.6"/></svg>
+    </button>
+    <button class="icon-btn play" id="play" type="button" data-i18n-aria="time.play" aria-label="Play" aria-pressed="false">
+      <svg class="icon icon-play" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>
+      <svg class="icon icon-pause" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5.5v13M16 5.5v13"/></svg>
+    </button>
+    <div class="moment-switch" id="moment-switch" role="radiogroup" data-i18n-aria="time.moment" aria-label="Moment" hidden>
+      <button class="seg small" type="button" role="radio" data-g="year" aria-checked="false"><span data-i18n="time.year">Year</span></button>
+      <button class="seg small" type="button" role="radio" data-g="month" aria-checked="false"><span data-i18n="time.month">Month</span></button>
+      <button class="seg small" type="button" role="radio" data-g="day" aria-checked="true"><span data-i18n="time.day">Day</span></button>
+    </div>
+    <div class="scrub">
+      <div class="scrub-track" id="scrub-track" aria-hidden="true"></div>
+      <input id="scrubber" type="range" min="0" max="1" step="1" value="0" data-i18n-aria="time.scrubber" aria-label="Point in time">
+      <div class="scrub-ticks" id="scrub-ticks" aria-hidden="true"></div>
+    </div>
+    <output class="time-label" id="time-label" for="scrubber"></output>
+  </footer>
+</body>
+</html>

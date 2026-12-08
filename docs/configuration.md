@@ -199,6 +199,15 @@ icon leaves the service running; `quotemem open` or the next start of the
 service shows it again. The first start in a data folder shows one
 notification.
 
+The menu also shows the [cloud copy](service.md#cloud-copy): while it is on,
+a line with its state ("Cloud copy: 5 min ago", "copying 42%", "paused",
+"needs attention"), "Sync now", which starts a copy at once, and "Cloud copy
+settings…", which opens its page in the console; while it is off, "Set up
+cloud copy…". While a copy is being made the icon shows a ring in its corner
+(a hollow ring in the macOS menu bar), and the tooltip says how far it is.
+When the copy needs attention, or another computer has taken it over, the
+icon shows the amber dot and one notification.
+
 | Variable | Meaning | Default |
 |---|---|---|
 | `QUOTEMEM_TRAY` | `auto` shows the icon in a desktop session; `off` (or `0`) never shows it; `on` (or `1`) tries even when no desktop session is detected | `auto` |

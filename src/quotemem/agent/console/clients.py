@@ -43,7 +43,8 @@ from typing import Final, Literal, cast
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import ensure_private_directory, open_private_file
 
-type Kind = Literal["add", "search", "forget", "history", "provenance", "list", "admin", "other"]
+type Kind = Literal["add", "search", "forget", "history", "provenance", "list", "graph", "admin",
+                     "other"]
 type State = Literal["active", "connected", "idle"]
 
 CLIENT_HEADER: Final = b"x-quotemem-client"
@@ -70,14 +71,16 @@ ROUTE_KINDS: Final[dict[str, Kind]] = {
     "/memory/add": "add", "/memory/search": "search",
     "/memory/forget/prepare": "forget", "/memory/forget/confirm": "forget",
     "/memory/history": "history", "/memory/provenance": "provenance", "/memory/list": "list",
+    "/memory/graph": "graph",
     "/agent/admin/delete-user": "admin", "/agent/admin/repair": "admin",
 }
-"""The kind of each tracked route; any other is ``other``."""
+"""The kind of each tracked route; any other is ``other``. ``/memory/graph/mark``, which an
+open memory universe page asks every 30 seconds, is left out, so it never fills `events`."""
 TRACKED_ROUTES: Final = frozenset({*ROUTE_KINDS, "/agent/status", "/memory/add-results"})
 """The routes whose authenticated requests are tracked."""
 _COUNTED: Final[dict[Kind, str]] = {
     "add": "add", "search": "search", "forget": "forget",
-    "history": "read", "provenance": "read", "list": "read",
+    "history": "read", "provenance": "read", "list": "read", "graph": "read",
 }
 
 

@@ -599,6 +599,12 @@ class _ActivityTimestamp(StrictModel):
     last_activity: SystemTimestamp | None
 
 
+class _TargetCount(StrictModel):
+    """A count of distinct Run targets."""
+
+    targets: NonNegativeInt
+
+
 class _SourceCoordinate(StrictModel):
     """Exact receipt identity scalars, without Evidence content or liveness authority."""
 
@@ -1097,6 +1103,35 @@ class IndexedReader:
             return selected.order_by(key).limit(limit)
 
         return self._select("control", statement)
+
+    def forgotten_memory_count(self, scope: ScopeV1) -> int:
+        """Count the distinct memories the exact scope's succeeded memory forgets removed.
+
+        One aggregate over the scope's ``forget`` Runs (``ix_run_scope``) whose
+        target is a memory and whose status is ``succeeded``; no Run row is
+        decoded and no target id leaves this method. A forget of sentences alone
+        (a scope target) and a forget not yet completed are not counted.
+
+        Raises:
+            QuoteMemError: If the scope or the stored aggregate is invalid.
+            RuntimeError: If the workspace or its backend is closed.
+        """
+        query = ScopeV1.model_validate(scope.model_dump(mode="python"))
+
+        def statement(table: Table) -> Select[Any]:
+            return select(func.count(table.c.target_id.distinct()).label("targets")).where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id,
+                table.c.run_kind == "forget", table.c.target_kind == "memory",
+                table.c.status == "succeeded",
+            )
+
+        try:
+            rows = self._select("run", statement, complete=False)
+            if len(rows) != 1:
+                raise ValueError("The forgotten count is not exactly one scalar")
+            return _TargetCount.model_validate(rows[0]).targets
+        except (ValidationError, ValueError) as error:
+            raise QuoteMemError("schema_invalid", "Invalid stored forgotten count") from error
 
     def scope_fences(self, scope_id: str) -> list[dict[str, Any]]:
         """Read at most three fence owners in one exact canonical scope.

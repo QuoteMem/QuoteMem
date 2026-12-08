@@ -8,7 +8,9 @@
   <title>QuoteMem</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="cloud.css">
   <script src="i18n.js" defer></script>
+  <script src="i18n-cloud.js" defer></script>
   <script src="util.js" defer></script>
   <script src="api.js" defer></script>
   <script src="views-overview.js" defer></script>
@@ -16,6 +18,7 @@
   <script src="views-memories.js" defer></script>
   <script src="views-activity.js" defer></script>
   <script src="views-settings.js" defer></script>
+  <script src="views-cloud.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -49,6 +52,11 @@
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-activity"></use></svg>
           <span class="nav-label" data-i18n="nav.activity">Activity</span>
         </a>
+        <a class="nav-item" href="#cloud" data-section="cloud">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-cloud"></use></svg>
+          <span class="nav-label" data-i18n="nav.cloud">Cloud copy</span>
+          <span class="cloud-nav-dot" id="nav-cloud" hidden></span>
+        </a>
         <a class="nav-item" href="#settings" data-section="settings">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
           <span class="nav-label" data-i18n="nav.settings">Settings</span>
@@ -81,6 +89,7 @@
         <section class="view" id="view-agents" data-section="agents" hidden></section>
         <section class="view" id="view-memories" data-section="memories" hidden></section>
         <section class="view" id="view-activity" data-section="activity" hidden></section>
+        <section class="view" id="view-cloud" data-section="cloud" hidden></section>
         <section class="view" id="view-settings" data-section="settings" hidden></section>
       </main>
     </div>

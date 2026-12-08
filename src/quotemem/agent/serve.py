@@ -36,6 +36,12 @@ is attached once the port is bound (`start_tray`): in a desktop session it shows
 icon, its "Stop memory service" item stops the service as a signal would (`request_stop`),
 and it closes when the service stops. Without one the console says it is unavailable.
 
+So is the cloud copy (``quotemem.cloud``): its scheduler thread starts once the store is
+attached and is joined after the drain; the stop signal halts it at once
+(`CloudService.halt`: a run under way stops at its next piece), so the stop's time goes to
+the drain and what changed is copied after the next start. ``/agent/status``, the console
+overview and the tray read its summary.
+
 ``check`` resolves the same configuration read-only: it creates, binds and writes
 nothing, and probes the providers once.
 """
@@ -105,6 +111,7 @@ from quotemem.agent.spend import SPEND_FILE, CheckSpend, SpendGuard, SpendLimits
 from quotemem.agent.tray.controller import TrayController
 from quotemem.api.bench import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from quotemem.api.interactive_search import InteractiveSearch, SearchProfile
+from quotemem.cloud.service import CloudService
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
 from quotemem.core.model_identity import DEEPSEEK_FLASH_MODEL
@@ -192,6 +199,8 @@ class AgentService:
     """The early check's route view (`check_routes`): the same endpoints, PII scrubbing and
     secret placeholders, always without extended thinking, its own health record and its
     share of the spend guard."""
+    cloud: CloudService | None = None
+    """The cloud copy (``quotemem.cloud``); its scheduler starts once the store is attached."""
 
 
 def notice(value: dict[str, object], *, error: bool = False) -> None:
@@ -290,8 +299,13 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
         gateway, ConsoleAuth(), ClientTracker(data_dir / CLIENTS_FILE), STATIC_DIR,
         info=lambda: dict(facts), tray=None,
     )
+    from quotemem import __version__
+
+    cloud = CloudService(data_dir, store, release=__version__)
+    gateway.cloud = cloud
     return AgentService(options, workspace, config, routes, credentials, state, gateway,
-                        store, policy, early_search_enabled(environment), kept, check)
+                        store, policy, early_search_enabled(environment), kept, check,
+                        cloud)
 
 
 def check_routes(routes: ProviderRoutes) -> ProviderRoutes:
@@ -594,6 +608,8 @@ def agent_front(
     def front(app: ASGIApp) -> ASGIApp:
         service.store.attach(runtime.lifetime)
         repair.start()
+        if service.cloud is not None:
+            service.cloud.start()
         return service.gateway.serving(app)
 
     return front, repair
@@ -629,6 +645,8 @@ def tray_snapshot(service: AgentService) -> dict[str, object]:
         except QuoteMemError as error:
             details = {"unavailable": error.code}
         document["store"] = {**cast(dict[str, object], document["store"]), **details}
+    if service.cloud is not None:
+        document["cloud"] = service.cloud.summary()
     return document
 
 
@@ -658,18 +676,34 @@ def start_tray(service: AgentService, port: int,
     if console is None or not _reaches_loopback(host):
         return None
     auth, tracker = console.auth, console.tracker
+    link_host = host if is_loopback(host) else "127.0.0.1"
     tray = TrayController(
         snapshot=lambda: tray_snapshot(service),
         clients=lambda: {"clients": tracker.clients()},
-        link=lambda: console_link(port, auth.mint_code(),
-                                  host=host if is_loopback(host) else "127.0.0.1"),
+        link=lambda: console_link(port, auth.mint_code(), host=link_host),
+        section_link=lambda section: console_link(port, auth.mint_code(), host=link_host,
+                                                  section=section),
+        sync_now=None if service.cloud is None else service.cloud.request_sync,
         stop=request_stop,
         data_dir=service.options.data_dir.expanduser().resolve(),
         environ=os.environ if environ is None else environ,
     )
     console.tray = tray
     tray.start()
+    if service.cloud is not None:
+        service.cloud.approvals.present = lambda message: _present_approval(tray, message)
     return tray
+
+
+def _present_approval(tray: TrayController, message: str) -> bool:
+    """Show an approval on every local channel that is up: a native notification can be
+    dropped silently (notifications turned off, no notification daemon), so a foreground
+    terminal shows the code as well."""
+    from quotemem.cloud.approval import terminal_approval
+
+    notified = tray.show_cloud_approval(message)
+    printed = terminal_approval(message)
+    return notified or printed
 
 
 async def serve_agent(
@@ -753,14 +787,23 @@ async def _serve_bound(
             recorded.append(nonce)
         return wrapped
 
+    cloud = service.cloud
+
+    async def halt_cloud() -> None:
+        if cloud is not None:
+            cloud.halt()
+
     try:
         return await serve_bench(
             runtime, host=service.options.host, port=port, wrap_app=opened,
             listener=listener, on_failure=explain_failure,
+            before_drain=None if cloud is None else halt_cloud,
         )
     finally:
         if repair is not None:
             repair.stopped.set()
+        if cloud is not None:
+            await asyncio.to_thread(cloud.stop)
         for nonce in recorded:
             with contextlib.suppress(OSError):
                 remove_address(service.options.data_dir.expanduser().resolve(), nonce)

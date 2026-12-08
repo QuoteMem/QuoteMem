@@ -19,8 +19,9 @@
 
   function lastAction(route) {
     var map = { "/memory/add": "add", "/memory/search": "search", "/memory/history": "history",
-      "/memory/provenance": "provenance", "/memory/list": "list", "/memory/forget/prepare": "forget",
-      "/memory/forget/confirm": "forget", "/memory/add-results": "read", "/agent/status": "status",
+      "/memory/provenance": "provenance", "/memory/list": "list", "/memory/graph": "graph",
+      "/memory/forget/prepare": "forget", "/memory/forget/confirm": "forget",
+      "/memory/add-results": "read", "/agent/status": "status",
       "/agent/admin/delete-user": "admin", "/agent/admin/repair": "admin", "/health": "status" };
     var kind = map[route] || "other";
     return t("kind." + kind);

@@ -266,6 +266,7 @@ Routes:
 | `POST /memory/provenance` | The quotes and the review verdict behind one version |
 | `POST /memory/add-results` | Each fact of one Add, with its reason code and memories |
 | `POST /memory/list` | One page of a user's memories, with their status and quotes ([List the memories](cli.md#list-the-memories)) |
+| `POST /memory/graph`, `POST /memory/graph/mark` | The console's reads for the Memory universe and the Memory web: all of a user's memories with their entities; a mark that changes with each forget ([Memory graph](#memory-graph)) |
 | `POST /memory/forget/prepare` | Step 1 of a forget: the body names exactly one of `statement` (the user's words) or `memory_id` with `expected_revision_id` |
 | `POST /memory/forget/confirm` | Step 2: send back the prepare's `confirmation` unchanged |
 | `GET /agent/ready` | 200 once serving (no token) |
@@ -361,12 +362,14 @@ memories these are. It shows:
   the MCP server and the `quotemem` commands send one): whether it is using
   memory now, connected in the last 15 minutes or idle, its version, users,
   sessions, counts for today and in all, and its latest requests;
-- each user's memories in a table you can sort (or as cards), with the tool
-  that saved each ([Which tool saved a memory](#which-tool-saved-a-memory)),
-  their quotes, history and provenance, a search, and buttons to add,
-  correct or forget a memory, or erase a user. Until you pick a user, it opens on
+- each user's memories in three views: the Memory list, a table you can
+  sort (or cards), with the tool that saved each
+  ([Which tool saved a memory](#which-tool-saved-a-memory)), their quotes,
+  history and provenance, a search, and buttons to add, correct or forget
+  a memory, or erase a user. Until you pick a user, it opens on
   the default user, or on the first user with memories when the default
-  user has none.
+  user has none. The Memory universe and the Memory web draw the same
+  memories in 3D ([Memory universe and Memory web](#memory-universe-and-memory-web)).
 
 `quotemem open` ([Open the memory console](cli.md#open-the-memory-console))
 opens it with a fresh sign-in, and so does the tray icon the service shows in
@@ -399,7 +402,10 @@ It is protected so that only you, on this computer, can use it:
   send. Bodies are limited to 64 KiB (an Add to 256 KiB).
 - Every answer carries a strict `Content-Security-Policy` (no inline script,
   no other origin), `X-Frame-Options: DENY`, `nosniff` and `no-referrer`. The
-  page's files are a fixed list read when the service starts.
+  page's files are a fixed list read when the service starts: at most
+  16 MiB together. A file past that is not served, and the service writes
+  a JSON line `{"event": "console_file_skipped", "file", "bytes", "limit"}`
+  to its output naming it.
 - The console's own reads and changes run through the same routes as any
   tool's, with every check and the content-free request log. They are listed
   as the client `console`, which no other request can claim.
@@ -412,11 +418,111 @@ memory, quote or query) are kept in `<data-dir>/console/clients.json`
 |---|---|
 | `POST /agent/console/code` | A one-time sign-in code and the console URL (token required); `{"show_tray": true}` also shows the tray icon again |
 | `GET /console/` | The console page and its files |
+| `GET /console/universe/` | The Memory universe and Memory web page, answered `no-store`; `GET /console/universe` redirects there (302) |
 | `POST /console/api/session`, `POST /console/api/logout` | Trade a code for the session cookie and page key; end the session |
 | `GET /console/api/overview`, `clients`, `activity`, `users` | The service, the tools, the latest requests, the users |
 | `POST /console/api/memories`, `history`, `provenance`, `search` | The memory reads (`/memory/list`, `/memory/history`, `/memory/provenance`, `/memory/search`) |
+| `POST /console/api/graph`, `graph_mark` | The reads of the Memory universe and the Memory web (`/memory/graph`, `/memory/graph/mark`; [Memory graph](#memory-graph)) |
 | `POST /console/api/add`, `forget/prepare`, `forget/confirm`, `delete-user` | Add a memory in the user's words; forget; erase a user |
 | `POST /console/api/tray` | Show or hide the tray icon |
+
+### Memory universe and Memory web
+
+The switch above the memories, Memory list · Memory universe · Memory web,
+opens the other two views on a page of their own, `/console/universe/`, in
+the same tab and with the same sign-in; its own switch leads back to the
+Memory list. A memory's details in the list link to it ("Show in the Memory
+universe"), and a memory's card there opens it in the list ("Open in the
+table").
+
+- The Memory universe is the timeline of one person or thing you talked
+  about: each one it shares memories with has a lane along the time axis,
+  and you can play time or move through it.
+- The Memory web shows one moment: who is connected to whom, each shared
+  memory a filament of light between them.
+- The page shows the user the console tab shows. It reads the graph once
+  per load (`POST /console/api/graph`) and keeps memory text and names in
+  the page only, never in the browser's storage or the address. When its
+  session has ended it asks you to sign in again from the console.
+- For a large store, a load holds the newest 5,000 memories within 8 MiB,
+  and the page says so in a quiet notice. The Memory web draws at most 60
+  planets at once (first you, the one in focus, your picks and the selected
+  one, then those with the most remembered at that moment); the Memory
+  universe draws at most 48 lanes and names at most 40 of them at once, the
+  rest on hover.
+- The page loads again when what it shows may be stale: after an Add, a
+  forget or an erasure in another console tab of the same browser, when it
+  comes back into view or from the browser's back and forward cache, and
+  when the forget mark (`POST /console/api/graph_mark`, asked every 30
+  seconds while the page is visible) shows a forget made anywhere. The page
+  is answered `no-store`, so going back to it loads it again rather than
+  showing a copy that may hold a memory forgotten since.
+- The console's Activity lists a tool's `/memory/graph` reads as "Memory
+  universe" and counts them as reads; `/memory/graph/mark` reads are not
+  listed.
+- Two looks draw the same views: Cosmos (the default: space, light and
+  glow) and Comic (ink outlines, flat colours and halftone dots, with the
+  scene's motion stepped at 12 frames a second). In Comic the memory card
+  is a comic panel too: your own words sit in speech balloons and the
+  assistant's in square narration boxes. The Cosmos · Comic switch
+  in the page's top bar remembers the choice in this browser and reloads
+  the page; on a phone-width screen (520 px or narrower) the switch is
+  hidden to keep the top bar on screen. `#skin=comic` or `#skin=cosmos`
+  in the address picks one for that load and remembers it too; `#twos=0`
+  keeps the Comic look's motion smooth. When the system asks for reduced
+  motion, the Comic look neither steps nor shifts its print. The Comic
+  look's files are loaded only while it is on.
+
+### Transit map
+
+The fourth view, Transit map, lays the same memories out as a transit map,
+on the same page (`/console/universe/#view=transit`; the switch above the
+memories and the `3` key open it too). It uses the page's one load of the
+graph: nothing more is requested or kept. The entity picker chooses the
+subject, and the time bar (and Play) sets the moment both panes show.
+
+- **The line (left pane).** The chosen subject's memories up to the
+  time bar's moment, as stops on its line: each stop is one memory, named
+  by its sentence. Beside it run your lane and one partner's lane (your two
+  closest partners when the subject is you); a memory about several
+  subjects at once is an interchange, reached from the lane by a short
+  notch. "+N lines" lists the subject's other partners, and picking
+  one makes it the lane. A seal says who a memory is about; amber dashes
+  mark your own words (one for each time you said it), a grey box marked
+  Assistant a memory only the assistant said, a slashed stop one that is no
+  longer true (a dashed arrow leads to the stop that replaced it), "?" one
+  to be checked and "⊣" a retraction. The legend below the panes explains
+  the marks ("How to read it" on narrow screens and beside an open card).
+- **The magnifier.** A window of a few consecutive stops (three; two on a
+  phone or a tablet, or when three names would not each fit whole on two
+  lines), every one named in full. Outside it the line is time over a
+  12-month page, compressed on either side: a stop named there is a short
+  grey bar, and every other stop on one side folds into a capsule, "⋯N
+  stops". Activating a fold moves the magnifier to the stops beside it.
+  Drag the magnifier with a mouse or a finger; with it focused, ← and →
+  move it by its own width, Shift+← and Shift+→ by ten times that, Home
+  goes to the oldest stops, End back to the newest, and Enter centres it on
+  the selected memory.
+- **The system map (right pane).** You are the hub, and every subject with
+  memories by the moment is a line from it, thicker for more remembered: at
+  most seven, the chosen subject's and six others, which keep their places
+  while time moves. The chosen subject's line names up to two of its stops,
+  newest nearest the hub, with folds between them that move the
+  magnifier on the left; the newest stop it shares with its top partner is
+  named too. A line whose newest memory is a retraction ends in a buffer
+  stop. The hub selects you. The bottom-right corner shows how many of the
+  user's memories have been forgotten: the number only, never what they were.
+- **Selecting.** Click a stop, a name, a grey bar or a dot, or press Enter
+  or Space on it, to open the memory's card (the same card as in the other
+  views); the selected stop is ringed in amber. Click a line, an arm or a
+  seal to make that subject the line. Tab moves through the panes in
+  order, and Esc closes an open list, then the selection.
+- **On a phone** (760 px wide or narrower), one pane shows at a time:
+  the Line · System map tabs switch them (← and → on the tabs too), and
+  the magnifier holds two stops.
+- **Its own look.** The Transit map is drawn flat in either look, Cosmos
+  or Comic (the look switch is hidden on this view and comes back on the
+  other two), and follows the console's light or dark theme.
 
 ### Which tool saved a memory
 
@@ -465,3 +571,208 @@ Forgetting covers it. A row lives only as long as its memory:
 - Every 30 seconds while it serves, the service checks every user, so a
   forget that finished in the background or before a restart is covered too.
 - Erasing a user (`delete-user`) drops all of that user's rows at once.
+
+### Memory graph
+
+`POST /memory/graph` and `POST /memory/graph/mark` are the console's reads
+for the Memory universe and the Memory web. They are documented because any
+holder of the service token can call them, as with `/memory/list`, but their
+shape serves the console: it is schema 1 and may change.
+
+- `/memory/graph` takes `{"schema_version": 1, "user_id"}`, with optional
+  `limit` (1 to 5,000, the default) and `before_ms` (only memories told
+  before that time, in Unix milliseconds). It reads the user's
+  memories at one moment, with the same status and forget rules as
+  `/memory/list`, and answers `now_ms`, `forget_mark`, `truncated`, the
+  `counts` of each status, `forgotten`, `memories` and `entities`.
+- Each memory carries its `statement`, `status`, `kind`, its delivered
+  `quotes` (who said each, when, its text and which message it quotes), when
+  it was told (`told_at_ms`, the earliest said time of those quotes, else
+  when it was recorded, with `told_basis`), its anchors and `supersedes`
+  links, and, for a memory that is no longer current, when its status began
+  as far as the store can tell (`status_since_ms`, with `status_basis`
+  `ended`, `replaced` or `unknown`). It carries no `source`.
+- Each entity carries its `entity_type` (`user`, `person`, `pet`, `project`,
+  `place`, `organization`, `group`, `activity`, `object`, `event`, or
+  `other`) and the `names` the returned memories give it, so a name leaves
+  with the memory that gave it.
+- It keeps the newest memories, by when they were told, up to `limit` and
+  within 8 MiB of encoded memories; `truncated` says whether any were left
+  out. A user the store has never seen gets a graph with only the user.
+- `forgotten` is how many of the user's memories completed forgets have
+  removed. It is only that number: it names no memory, time or entity, it is
+  the same for any `limit` or `before_ms`, and another user's forgets never
+  count. A forget of sentences no memory stated, an erasure and an ended
+  memory are not counted; a forget counts once it has completed. Besides
+  the user's own forgets, it counts the memories removed when a kept secret
+  is forgotten (every memory holding its value), by the check that forgets a
+  forgotten fact told again in an Add, and by the safety pass of
+  `quotemem rebuild`. Deleting the user starts the count at 0 again, also
+  when the same user id is used again later. A store made with
+  `quotemem rebuild` counts only the forgets it ran itself, so the number
+  there is usually lower.
+- `/memory/graph/mark` takes `{"schema_version": 1, "user_id"}` and answers
+  `{"schema_version": 1, "mark"}`: a short digest that every committed forget
+  or erasure of the user changes (null when the store has no scope for the
+  user). The graph carries the same value in `forget_mark`, so a page that
+  holds a graph can tell when to load it again.
+- A body either route does not accept answers 422 `invalid_request`. The
+  service keeps the last graph it built for up to a minute while the store
+  is unchanged; every forget and user deletion drops it.
+
+## Cloud copy
+
+The service can keep an end-to-end encrypted copy of its store in a folder you
+choose: an external disk, a network drive, or a folder a cloud drive syncs
+(iCloud Drive, OneDrive, Dropbox). The store on this computer stays the only
+one that writes and the only one that calls your models; the folder only ever
+holds ciphertext, and only your recovery key opens it. Set it up with
+`quotemem cloud enable --folder PATH` ([Keep a cloud copy](cli.md#keep-a-cloud-copy))
+or on the console's Cloud copy page.
+
+What a copy holds: the two store databases (`memory.db`, `hb-system.db`), the
+secrets registry and the memory sources when present, and the small files the
+store needs to open (`workspace.json`, `tenant.key`, `agent.json`, and when
+present `journal.key`, `kept-secrets.json` and `compacted.json`). It never
+holds the service token, the spend record, the address record, the console's
+client records, the cloud copy's own keys and settings, lock files, boot
+proofs, write-ahead logs, files HeavenBase recreates, or your provider keys.
+A copy is taken while the service serves, at a moment when no forget, cleanup
+or Add is under way, and it reads the store without writing to it. In the
+staged copy, QuoteMem zeros the usable bytes on free leaf pages, the unused space in free-list
+trunks, and unused space on live pages. This includes gaps, fragments and
+freeblock bodies on table and index pages, and the unused tail of a live
+overflow chain. SQLite's page metadata, reserved bytes and live data stay
+intact.
+
+A damaged free list still lets a forget replace the copy and purge older
+copies. QuoteMem zeros the pages and byte ranges it can identify safely and
+leaves the damaged metadata and any ambiguous bytes in the encrypted copy.
+The Cloud copy page names the affected databases and shows the repair steps in
+the console language. Stop QuoteMem, run `quotemem doctor --compact` (or
+`quotemem compact` with the Python CLI) if a main database needs repair, and run
+the listed SQLite command from the data folder for each affected side database.
+Start QuoteMem again and make a new copy. If a database fails SQLite's integrity
+check during restore, the terminal shows the repair steps to run on the
+computer that made the copy.
+
+**Recovery key.** Setting up shows 24 words once (the BIP-39 English list).
+Write them on paper; QuoteMem never keeps them, and nobody can recover them
+for you. You type two of them back to finish the setup. `quotemem cloud
+verify` (or "Test recovery key" in the console) checks that your words open
+the copy, on this computer, without keeping them. `quotemem cloud recovery`
+replaces the key: the copy is made again under a new key, and the old words
+stop opening it once that copy is finished (until then, keep the old words).
+
+**How often.** `manual`, every 15 minutes, every hour (the default) or every
+day (`quotemem cloud frequency`); a timed copy runs only when the store
+changed. "Sync now" (`quotemem cloud sync`, the console, the tray menu) copies
+at once. A full copy packs the database pages into a few large encrypted
+files of equal size; a sync writes only the page groups that changed, packed
+into a small encrypted file, and folds small and mostly superseded files
+together from time to time. `quotemem cloud pause` stops copying, and
+`resume` starts again.
+
+**Forgetting reaches the copy.** A forget, an erase or a user's deletion
+replaces the copy at once, in every frequency, manual included: a new copy
+under a new key, then every older copy is deleted from the folder, with its
+key. The console and `quotemem cloud status` keep a receipt of each
+replacement: when, which users, and when the older copies were deleted. While
+the folder is unavailable (a disk unplugged), the replacement waits and the
+status says that the folder still holds what you forgot; it runs first when the
+folder returns. While copying is paused, a forget deletes the copy and nothing
+is uploaded; resuming makes a new copy. A forget whose cleanup has not
+finished after an hour deletes the older copy first and makes the new one
+once it is finished. A forget leaves in place the model records that a memory
+still waiting for review needs; when a later Add settles that memory, the
+cleanup deletes them and the copy is replaced again in the same way.
+
+**Restore on another computer.** Install the same release of QuoteMem,
+connect the folder, and run `quotemem cloud restore --folder PATH [--data-dir
+NEW]` with the service stopped; it asks for your 24 words. The restore makes
+no model call and gives back the exact store: the same memories, ids, history
+and provenance. Restore hashes a fresh full copy as it writes the databases.
+After incremental syncs, restore may read back page groups that arrived ahead
+of their place in those databases. A copy made by another release is refused
+before the words are asked for, with the command that runs that release. The
+new computer takes the copy over when its service first starts, and the old
+computer then stops copying ("Another computer restored this copy"). Your
+words certify the new computer: the old one stops only for a computer restored
+with them, and a restore refuses a copy that no computer your words set up has
+written. To test a restore without moving the copy to the test computer, add
+`--no-continue`.
+
+**Limits.**
+
+- Forgotten words that the store keeps sealed are in the copy too, encrypted.
+- Between two replacements, the copy's files may still hold earlier versions
+  of changed database pages until they are folded together. A forget, an
+  erase, a user's deletion or a compaction replaces the whole copy, and so does
+  the later cleanup of what a forget had to leave in place, so none of them
+  keeps what was forgotten.
+- A cloud drive's trash and version history, a network drive's recycle bin or
+  snapshots, and backups of the disk (Time Machine, File History) may keep
+  deleted copy files, including copies from before a forget. Only the recovery
+  key opens them, and a restore from such an old copy brings back what was
+  forgotten since. Keep the copy's folder out of other backups and snapshots
+  where you can, and keep a cloud drive's folder downloaded on this computer.
+- Someone who kept an old copy and later gets your recovery key can open that
+  old copy.
+- One computer keeps a copy up to date; a second one is refused unless it
+  restores the copy (and takes it over).
+- Anyone who can write the folder can damage or replace its files. A forget
+  still deletes this computer's own copy from the folder, turning off still
+  deletes it, and a damaged copy can be made again here ("Make a new copy
+  here"). Only a computer restored with your words takes the copy over.
+- A folder shared over a network without file locks must be written by only
+  one computer at a time: two computers could both replace the copy's pointer
+  at once. The certificates and counters limit the damage, and the planned
+  server will close the gap.
+- A store rebuilt with `quotemem rebuild` starts with the cloud copy off: turn
+  the old copy off and set up a new one.
+
+The service keeps its cloud keys, settings and progress in
+`<data-dir>/cloud/` (private files; never part of a copy). `quotemem cloud
+disable` turns the copy off. It normally deletes the copy from the folder.
+
+| Route | Purpose |
+|---|---|
+| `GET /agent/cloud/status` | The copy's state, folder, frequency, last copy, next copy, key version, progress, attention and receipts |
+| `GET /agent/cloud/places` | Folders offered for the copy (removable disks, network folders, cloud drives, home) |
+| `POST /agent/cloud/check-folder` | Whether a folder can hold the copy, with its warnings |
+| `POST /agent/cloud/approval` | Request a one-time approval for an exact cloud action |
+| `POST /agent/cloud/setup`, `setup/confirm`, `setup/cancel` | Set up: the 24 words, then two of them typed back |
+| `POST /agent/cloud/frequency`, `pause`, `resume`, `sync` | The frequency; pause and resume; copy now |
+| `POST /agent/cloud/recovery`, `recovery/confirm`, `recovery/verify` | Replace the recovery key; test it |
+| `POST /agent/cloud/disable`, `reupload` | Turn off the copy or make a new copy after loss or damage |
+
+These routes need the service token and answer only on a loopback address to
+a client on this computer; their bodies and answers are never logged. The
+console calls the same actions as `/console/api/cloud/<action>` using its
+session. Setting up, replacing a recovery key, turning off, pausing, resuming,
+and making a new copy after damage or loss all require a separate approval.
+To change folders, turn off and set up in the new folder. Each step requires
+its own approval. Frequency sets the schedule for an existing copy. A forget
+still applies to the copy even in manual mode.
+
+Request approval with `{"action": "<action>", "request": { ... }}`. Setup
+takes the chosen `path` and optional `mode`. Turn-off takes
+`{"confirm": "turn off", "keep_copy": false}`. Use `keep_copy: true` when
+the folder is unavailable, another computer keeps the copy, or the service
+cannot delete it. The other protected actions take an empty request object. The response contains a reference and an opaque
+`approval_id`. The service shows the code, action and folder in its tray
+notification or foreground terminal. Check the reference and the details,
+then enter the code in the dialog or CLI you started. Cancel or let the code
+expire to decline. The next request posts only `approval_id` and
+`approval_code` to the action route. A code expires after two minutes and is
+consumed on the first attempt for its action and session.
+
+A console sign-in obtained with the service token gives the usual read and
+Add access. Cloud approvals still require the code from the service. This
+boundary covers clients restricted to the HTTP routes. A program running as
+your user that can read service memory or local files, inspect or control
+your desktop or terminals, or replace the installed software can bypass it.
+Such a program can also delete copy files that your user can write.
+
+`/agent/status` and the console overview carry a short `cloud` summary with
+the state, frequency, last copy, progress and attention.

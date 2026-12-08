@@ -22,7 +22,9 @@ merged into ``scrub:records:{s}:{owner}`` (the replies' call coordinates and the
 positions and spans, their statement digests keyed), and each settled candidate whose proposal
 leaves stores its statement digest keyed (``WithheldSeal.forgotten_key``), the one change a
 settled candidate allows (``row_proofs._check_candidate``). Recovery of an owner and a repeated
-Add read that accounting as they read a privacy erase's (``extraction_erasure``).
+Add read that accounting as they read a privacy erase's (``extraction_erasure``). Every
+transaction that deletes records also advances the store-wide ``scrub_seq`` counter: a cloud
+copy taken before it may hold what it deleted, so the copy is replaced (``cloud.service``).
 
 The scrub is no erasure: it holds no fence and no erasure turn, so no read and no forget
 waits for it. It reads only ended owners' records, outside the Writer mutex, and writes one
@@ -63,6 +65,8 @@ from quotemem.core.controls import (
     MAX_SCRUB_OWNERS,
     SCRUB_DONE_KEY,
     SCRUB_QUEUE_KEY,
+    SCRUB_SEQ_KEY,
+    CounterV1,
     ScrubDoneV1,
     ScrubPendingV1,
     ScrubQueueV1,
@@ -180,6 +184,12 @@ def queued_scopes(writer: Writer) -> list[str]:
     """The scopes with a pending scrub, oldest first."""
     queue = writer.get_control(SCRUB_QUEUE_KEY)
     return [] if queue is None else list(ScrubQueueV1.model_validate(queue["value"]).scopes)
+
+
+def scrub_seq(writer: Writer) -> int:
+    """How many scrub transactions have deleted records (`SCRUB_SEQ_KEY`); 0 before the first."""
+    row = writer.get_control(SCRUB_SEQ_KEY)
+    return 0 if row is None else CounterV1.model_validate(row["value"]).seq
 
 
 def compacted_at(root: Path) -> int | None:
@@ -850,8 +860,8 @@ class RecordsScrub:
         *, pending: tuple[Row, ScrubPendingV1] | None = None,
     ) -> None:
         """One transaction: with ``record``, the owner's accounting and the keyed candidates
-        (the first transaction of an owner), then the deletes and, with ``pending``, the
-        pass's progress."""
+        (the first transaction of an owner), then the deletes with ``scrub_seq`` advanced
+        and, with ``pending``, the pass's progress."""
         from quotemem.store.writer import RowWrite
 
         writer = self._writer
@@ -893,6 +903,12 @@ class RecordsScrub:
                 key, value.model_dump(mode="json"), 0 if stored is None else stored["version"] + 1,
                 now)))
         removed = [pair for group in groups for pair in group]
+        if removed:
+            # A copy taken before this transaction may hold what it deletes (cloud.service).
+            counter = writer.get_control(SCRUB_SEQ_KEY)
+            rows.append(RowWrite("control", writer.materialize_control(
+                SCRUB_SEQ_KEY, {"seq": scrub_seq(writer) + 1},
+                0 if counter is None else counter["version"] + 1, now)))
         if pending is not None:
             self._write(rows, pending[0], pending[1], scope, removed, now)
         elif rows or removed:

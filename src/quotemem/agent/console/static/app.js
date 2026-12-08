@@ -3,7 +3,7 @@
   "use strict";
   var QM = window.QM;
   var el = QM.el, icon = QM.icon, t = QM.t;
-  var SECTIONS = ["overview", "agents", "memories", "activity", "settings"];
+  var SECTIONS = ["overview", "agents", "memories", "activity", "cloud", "settings"];
 
   var state = QM.state = {
     section: null,
@@ -116,7 +116,7 @@
       if (!view.mounted) { view.mount(document.getElementById("view-" + name)); view.mounted = true; }
       if (view.show) { view.show(); }
     }
-    document.getElementById("user-pick").hidden = name === "agents" || name === "activity" || name === "settings";
+    document.getElementById("user-pick").hidden = name === "agents" || name === "activity" || name === "cloud" || name === "settings";
     if (previous) { document.getElementById("main").focus({ preventScroll: true }); window.scrollTo(0, 0); }
     tick(true);
   }
@@ -139,9 +139,24 @@
     if (state.user) { select.value = state.user; }
   }
 
+  /* The user this tab shows, kept per tab (sessionStorage, never the URL) whenever it changes,
+     the automatic pick included: the memory universe page opened from this tab shows the same
+     user, and coming back from it opens on that user again. The saved choice (pref "user") is
+     written only when the viewer picks a user. */
+  var VIEW_USER = "quotemem.console.view_user";
+  function showUser(id) {
+    state.user = id;
+    try {
+      if (id) { window.sessionStorage.setItem(VIEW_USER, id); } else { window.sessionStorage.removeItem(VIEW_USER); }
+    } catch (e) { /* storage may be unavailable */ }
+  }
+  function shownBefore() {
+    try { return window.sessionStorage.getItem(VIEW_USER); } catch (e) { return null; }
+  }
+
   function setUser(id) {
     if (!id || id === state.user) { return; }
-    state.user = id;
+    showUser(id);
     pref("user", id);
     var select = document.getElementById("user-select");
     if (select.value !== id) { select.value = id; }
@@ -169,12 +184,14 @@
          it has some, else the first user that does. */
       var saved = has(users, pref("user")) ? pref("user") : null;
       var first = has(stored, def) ? def : (stored[0] && stored[0].user_id) || def;
-      var pick = state.user;
+      /* A page opened again in this tab (a reload, or back from the memory universe) keeps the
+         user the tab showed. */
+      var pick = state.user || (has(users, shownBefore()) ? shownBefore() : null);
       if (!has(users, pick) || (!saved && !has(stored, pick) && stored.length)) {
         pick = saved || first || null;
       }
       var changed = pick !== state.user;
-      state.user = pick;
+      showUser(pick);
       renderUsers();
       QM.emit("users");
       if (changed && pick) { QM.emit("user", pick); }

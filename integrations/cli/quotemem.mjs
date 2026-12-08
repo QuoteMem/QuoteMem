@@ -12,12 +12,12 @@
 //   quotemem doctor --compact           rewrite the stopped store without its free pages
 //   quotemem --version | --help
 //
-//   quotemem serve | check | memories | export | rebuild | delete-user | repair | bench ...
+//   quotemem serve | check | memories | export | rebuild | delete-user | repair | bench | cloud ...
 //                                       the service's own commands: run as
 //                                       `uvx quotemem <command> <args>` (the
 //                                       Python package `quotemem`), with the
 //                                       settings of ~/.quotemem/service.env;
-//                                       memories, repair and delete-user also
+//                                       memories, repair, delete-user and cloud also
 //                                       with the plugins' URL, user and token
 //
 // Everything runs on this computer. Plugin settings come from QUOTEMEM_*
@@ -52,7 +52,7 @@ const HOOKS = {
 const HOOK_ALIASES = { claude: 'claude-code', 'gemini-cli': 'gemini', windsurf: 'devin' };
 
 /** Commands of the Python service, handed to `uvx quotemem` unchanged. */
-const SERVICE_COMMANDS = ['serve', 'check', 'memories', 'export', 'rebuild', 'delete-user', 'repair', 'bench'];
+const SERVICE_COMMANDS = ['serve', 'check', 'memories', 'export', 'rebuild', 'delete-user', 'repair', 'bench', 'cloud'];
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 const SERVICE_PORT = String(DEFAULT_PORT);
 /** How long a SIGINT may take to reach the service on its own before it is passed on. */
@@ -101,14 +101,15 @@ service commands (run as \`uvx quotemem <command> ...\` with the settings of
   quotemem export | rebuild | delete-user | repair
                                       store maintenance; \`quotemem <command> --help\`
   quotemem bench ...                  the benchmark tools
+  quotemem cloud ...                  the encrypted cloud copy (see quotemem cloud --help)
 
 The plugins use the service on this computer, http://127.0.0.1:${SERVICE_PORT}, unless
 QUOTEMEM_URL says otherwise.
 The token is read from a file, never needed in the environment: a service on
 this computer is reached with its own token, another one with the file
 QUOTEMEM_TOKEN_FILE names. QUOTEMEM_USER_ID defaults to your OS user name
-everywhere, so every agent shares one memory. memories, delete-user and repair
-reach the service the same way, also with the settings of ~/.quotemem/env.
+everywhere, so every agent shares one memory. memories, delete-user, repair and
+cloud reach the service the same way, also with the settings of ~/.quotemem/env.
 Run \`quotemem install --help\` for the tools.
 `;
 

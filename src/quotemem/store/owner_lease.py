@@ -33,7 +33,7 @@ from quotemem.core.controls import (
     PreparingFinalizeLeaseV1,
     RequestCompletionPolicyV2,
 )
-from quotemem.core.errors import QuoteMemError
+from quotemem.core.errors import FinalizeCovered, QuoteMemError
 from quotemem.core.failure_reason import FailureReason, failure_reason
 from quotemem.core.identity import canonical_json, new_ulid
 from quotemem.ingestion.owner_recovery import ColdOwner, classify_cold_owner
@@ -174,7 +174,9 @@ def admit_finalize(
         resources: Optional bounded, content-free resource observer. Observer
             failure never changes the application's admission result.
         admission_trigger: Actual controller path for a new owner; reuse or an
-            earlier queued owner never acquires a new label.
+            earlier queued owner never acquires a new label. An Add's
+            completion (``add_completion``) never opens a cycle after a
+            released owner that already covers the scope's whole sequence.
         completion_policy: The scope's completion policy (the runtime
             controller passes its configured one; None selects the
             standard policy). This admission installs it when no
@@ -187,9 +189,11 @@ def admit_finalize(
     Raises:
         QuoteMemError: For stale authorization, ownership or an unsettled cycle;
             ``binding_mismatch`` / ``finalize_pending`` for a released
-            predecessor that ``released_history`` cannot prove; and
+            predecessor that ``released_history`` cannot prove;
             ``erasure_in_progress`` / ``binding_mismatch`` for a cancelled
-            predecessor ``cancelled_settled`` cannot prove yet.
+            predecessor ``cancelled_settled`` cannot prove yet; and
+            ``FinalizeCovered`` (``finalize_pending``) for an Add's completion
+            after a proved released predecessor with nothing left to finalize.
     """
     from quotemem.core.admission import admission_identity, finalize_admission
     from quotemem.ingestion.authorization import check_add_grant
@@ -275,6 +279,11 @@ def admit_finalize(
             dirty_predecessor = finalized.finalized_scope_seq < writer.get_counter(
                 f"scope_seq:{scope.scope_id}",
             )
+            if admission_trigger == "add_completion" and not dirty_predecessor:
+                # Every ordering commit writes Evidence and so advances
+                # scope_seq: the released owner covers every ordered Add,
+                # whose result its release already wrote.
+                raise FinalizeCovered("The released owner already covers the scope")
             cycle = value["lease_generation"] + 1
         else:
             dirty_predecessor = False

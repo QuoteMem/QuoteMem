@@ -154,7 +154,7 @@
   var view = QM.views.memories = {};
   var s = { filter: "all", items: [], counts: null, cursor: null, loading: false, loadingAll: false, error: null,
     query: "", loadedFor: null, gen: 0, layout: "table", sort: { key: "changed", dir: "desc" }, selected: null,
-    refocus: null };
+    refocus: null, linked: null };
   var dom = {};
   var filterTimer = null;
   var PAGE = 50, PAGE_MAX = 200;
@@ -170,7 +170,11 @@
     s.layout = QM.pref("memories.layout") === "cards" ? "cards" : "table";
     build();
     trackTopbar();
-    QM.on("user", function () { if (!root.hidden) { reload(); } else { s.loadedFor = null; } clearAsk(); });
+    QM.on("user", function () {
+      s.linked = null;  /* a memory linked for the user shown before */
+      if (!root.hidden) { reload(); } else { s.loadedFor = null; }
+      clearAsk();
+    });
     QM.on("lang", function () { build(); renderList(); });
     QM.on("serving", function () { if (s.error && !root.hidden) { reload(); } });
     QM.on("memories-changed", function () {
@@ -178,10 +182,53 @@
       clearAsk();  /* its hits may quote what was just forgotten or changed */
     });
     QM.on("overlays-closed", restoreRowFocus);
+    /* A link to a memory while this section is open already: the router does not show it again. */
+    window.addEventListener("hashchange", function () { if (!root.hidden && takeLink()) { openLinked(); } });
   };
   view.show = function () {
-    if (s.loadedFor !== QM.state.user + "|" + s.filter) { reload(); }
+    takeLink();
+    openLinked();
   };
+
+  /* A memory named by the page's link, #memories?memory=<id> ("Open in the table" on the memory
+     universe page): its detail opens once every page of the list is loaded, or a memory that is
+     gone (forgotten meanwhile) says it was not found. The link leaves the address at once, so
+     going back or reloading does not open it again. */
+  function linkedMemory() {
+    var match = /^#memories[?&/](?:[^#]*&)?memory=([^&#]*)/.exec(location.hash || "");
+    if (!match) { return null; }
+    var id = null;
+    try { id = decodeURIComponent(match[1]); } catch (e) { return null; }
+    return /^[0-9A-Za-z._:-]{1,128}$/.test(id) ? id : null;
+  }
+
+  function takeLink() {
+    var id = linkedMemory();
+    if (!id) { return false; }
+    try { history.replaceState(null, "", location.pathname + location.search + "#memories"); } catch (e) { /* kept */ }
+    s.linked = id;
+    if (s.filter !== "all") { s.filter = "all"; if (dom.seg) { updateSeg(); } }
+    return true;
+  }
+
+  function openLinked() {
+    if (s.loadedFor !== QM.state.user + "|" + s.filter) { reload(); } else { settleLink(); }
+  }
+
+  function settleLink() {
+    var id = s.linked;
+    if (!id || s.loading || !QM.state.user || (s.error && !s.items.length)) { return; }
+    var found = s.items.filter(function (m) { return m && m.memory_id === id; })[0];
+    if (found) {
+      s.linked = null;
+      QM.openMemory(id, found);
+    } else if (s.cursor) {
+      loadAll();
+    } else {
+      s.linked = null;
+      QM.toast("info", t("code.memory_not_found"));
+    }
+  }
 
   /* The table header sticks below the sticky top bar, whose height changes with its wrapping. */
   function trackTopbar() {
@@ -194,6 +241,13 @@
 
   function build() {
     var root = QM.clear(dom.root);
+    /* The four ways to look at memories: this list (whose Table/Cards switch is below), and the
+       memory universe page's three views. They open in this tab, which keeps the page key. */
+    root.appendChild(el("nav.seg.mem-views", { "aria-label": t("memories.views") },
+      el("a", { href: "#memories", "aria-current": "page" }, icon("list", "icon-sm"), el("span", { text: t("view.list") })),
+      el("a", { href: "universe/#view=universe" }, icon("universe", "icon-sm"), el("span", { text: t("view.universe") })),
+      el("a", { href: "universe/#view=web" }, icon("web", "icon-sm"), el("span", { text: t("view.web") })),
+      el("a", { href: "universe/#view=transit" }, icon("transit", "icon-sm"), el("span", { text: t("view.transit") }))));
     /* Ask memory */
     dom.askInput = el("input.input", { type: "search", maxlength: "2000", autocomplete: "off",
       placeholder: t("ask.placeholder"), "aria-label": t("ask.label") });
@@ -324,6 +378,7 @@
       s.loading = false; s.error = null;
       updateSeg();
       renderList();
+      settleLink();
     }, function (error) {
       if (gen !== s.gen) { return; }
       s.loading = false;
@@ -347,9 +402,11 @@
         s.loading = false; s.loadingAll = false;
         updateSeg();
         renderList();
+        settleLink();
       }, function (error) {
         if (gen !== s.gen) { return; }
         s.loading = false; s.loadingAll = false;
+        s.linked = null;
         QM.errorToast(error, "memories.load_failed");
         renderList();
       });
@@ -755,7 +812,9 @@
     if (knownSource) { showSource(memory.source); }
     body.appendChild(el("div", statement,
       el("div.drawer-id", el("span", { text: t("drawer.id") }), el("code", { text: memoryId }), QM.copyButton(memoryId, "drawer.copy_id")),
-      sourceRow));
+      sourceRow,
+      el("a.link-btn.drawer-universe", { href: "universe/#view=universe&sel=m:" + encodeURIComponent(memoryId) },
+        icon("universe", "icon-sm"), el("span", { text: t("memories.show_universe") }))));
 
     var quotes = el("section.drawer-section", el("h3", icon("quote"), el("span", { text: t("drawer.quotes") })));
     var quoteList = el("div");

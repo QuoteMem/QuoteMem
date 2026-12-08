@@ -235,7 +235,10 @@ class XembedIcon(View):
     def run(self) -> None:
         def setup(_icon: Any) -> None:
             threading.Thread(target=self.read, name="stdin", daemon=True).start()
-            send({"event": "ready"})
+            # An icon without notifications says so: the service then shows an approval code
+            # only on its terminal.
+            send({"event": "ready"} if getattr(self.icon, "HAS_NOTIFICATION", False)
+                 else {"event": "ready", "notify": False})
 
         self.icon.run(setup=setup)
 

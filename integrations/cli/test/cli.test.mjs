@@ -411,6 +411,7 @@ test('service commands: handed to `uvx --from quotemem==<this version> quotemem`
     ['delete-user', 'alice'],
     ['repair', 'alice', '--inspect'],
     ['bench', 'serve', '--workspace', './ws', '--help'],
+    ['cloud', 'status', '--json'],
   ];
   for (const [index, args] of cases.entries()) {
     const run = await quotemem(args, { env: { ...env, QM_FAKE_UVX_EXIT: String(index + 3) }, cwd, input: `stdin ${index}\n` });
@@ -510,7 +511,7 @@ test('service commands: memories, repair and delete-user get the plugins\' URL a
     assert.equal(`${run.out}${run.err}`, '', 'nothing is printed, no token either');
     return { vars, text, args: fs.readFileSync(argsOut, 'utf8').split('\n').slice(0, -1) };
   };
-  const CLIENT = [['memories'], ['repair', '--user-id', 'alice', '--inspect'], ['delete-user', '--user-id', 'alice', '--yes']];
+  const CLIENT = [['memories'], ['repair', '--user-id', 'alice', '--inspect'], ['delete-user', '--user-id', 'alice', '--yes'], ['cloud', 'sync']];
   const REMOTE = 'QUOTEMEM_URL=https://memory.example.com\nQUOTEMEM_USER_ID=bob\n';
   const leaked = (run) => ['service-env-token', 'service-env-secret'].filter((token) => run.text.includes(token));
 
@@ -642,7 +643,7 @@ test('help lists the plugin commands and the service commands; doctor reports uv
   assert.match(help.out, /plugin commands:\n {2}quotemem install/);
   assert.match(help.out, /service commands \(run as `uvx quotemem <command> \.\.\.` with the settings of\n~\/\.quotemem\/service\.env; they need uv\):/);
   assert.match(help.out, /quotemem setup +give the memory service its models, keys,\n +thinking and review, once/);
-  for (const command of ['setup', 'status', 'stop', 'serve', 'check', 'memories', 'export', 'rebuild', 'delete-user', 'repair', 'bench', 'install', 'mcp', 'hook', 'doctor']) {
+  for (const command of ['setup', 'status', 'stop', 'serve', 'check', 'memories', 'export', 'rebuild', 'delete-user', 'repair', 'bench', 'cloud', 'install', 'mcp', 'hook', 'doctor']) {
     assert.match(help.out, new RegExp(`quotemem ${command}\\b|\\| ${command}\\b`), command);
   }
 

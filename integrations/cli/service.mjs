@@ -422,7 +422,7 @@ export function writeServiceEnv(paths, text) {
 
 // The service commands that call the running service; the others work on a
 // store or check the model settings on this computer.
-export const CLIENT_COMMANDS = new Set(['memories', 'repair', 'delete-user']);
+export const CLIENT_COMMANDS = new Set(['memories', 'repair', 'delete-user', 'cloud']);
 // The settings the plugins take from the environment (and ~/.quotemem/env)
 // only, never from service.env.
 const PLUGIN_NAMES = ['QUOTEMEM_URL', 'QUOTEMEM_USER_ID', 'QUOTEMEM_TOKEN_FILE'];

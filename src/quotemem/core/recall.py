@@ -2585,6 +2585,7 @@ def agent_listing(
     context: AgentContext,
     cache: SnapshotRecallCache | None = None,
     withdrawn: Collection[str] = (),
+    replacers: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[ListedMemory, ...]:
     """Every memory of one scope an agent may see, each with its status (no ranking).
 
@@ -2610,6 +2611,8 @@ def agent_listing(
         context: The scope's marks, recorded shadow and request finder.
         cache: Optional same-root corpus cache.
         withdrawn: The scope's withdrawn summary-only memories.
+        replacers: When given, filled with what replaces or may replace each listed
+            memory (`Standing.replacers`); None reads the statuses alone.
 
     Returns:
         The memories, in corpus order.
@@ -2664,5 +2667,8 @@ def agent_listing(
                 for hit, scores in zip(wanted, rows.reaching(
                         [vectors[hit.key] for hit in wanted], CORRECTION_COSINE), strict=True):
                     reached[hit.key] = {keys[row]: score for row, score in scores.items()}
-        status.update(reader.read(batch).status)
+        read = reader.read(batch)
+        status.update(read.status)
+        if replacers is not None:
+            replacers.update(read.replacers)
     return tuple(ListedMemory(value, status[document.key[1]]) for document, value in listed)

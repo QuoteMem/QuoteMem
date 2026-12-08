@@ -63,7 +63,7 @@ from quotemem.core.controls import (
     RequestCompletionPolicyV2,
     ScopeRegistrationV1,
 )
-from quotemem.core.errors import QuoteMemError, RecoveryInProgress
+from quotemem.core.errors import FinalizeCovered, QuoteMemError, RecoveryInProgress
 from quotemem.core.failure_reason import FailureReason, describe, failure_reason
 from quotemem.core.identity import control_id, scope_id
 from quotemem.core.provider_budget import CallAllowanceEnded
@@ -1237,6 +1237,12 @@ class AddController:
             except QuoteMemError as error:
                 if error.code != "finalize_pending":
                     raise
+                if isinstance(error, FinalizeCovered):
+                    # The owner released between this pass's completion read
+                    # and the admission: its result is this request's.
+                    completed = self._completed_result(scope, receipt, grant, budget)
+                    if completed is not None:
+                        return completed
                 with budget.on_cancel(writer.add_admission.wake):
                     writer.add_admission.wait_for_change(
                         generation, deadline=admission_deadline, check=budget.check,

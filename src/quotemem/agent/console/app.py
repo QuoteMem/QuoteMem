@@ -11,7 +11,11 @@ service's listening address and the client's address are loopback ones, as
   icon, when there is one, to show itself again.
 - ``GET /console/`` and ``GET /console/<file>``: the files of ``static/``, listed once at
   start (`static_files`): plain names of known types only, no links, no directory listing;
-  ``GET /console`` redirects to ``/console/``.
+  ``GET /console`` redirects to ``/console/``. A folder with an ``index.html`` is a page of
+  its own: ``GET /console/<folder>/`` answers that file and ``GET /console/<folder>``
+  redirects there. The memory universe page (``universe/index.html``) is answered
+  ``no-store`` (`NO_STORE_FILES`), so going back to it loads it again instead of showing a
+  copy that may still hold a memory forgotten meanwhile.
 - ``POST /console/api/session`` ``{"code"}``: trades the code for the cookie
   ``qm_console`` (``HttpOnly; SameSite=Strict; Path=/console``, 12 hours) and the page key
   ``{"ok": true, "key"}``; 401 ``console_code_invalid`` for an unknown, used or expired
@@ -33,16 +37,19 @@ be ``http://`` and that host (else 403 ``console_origin_refused``). Bodies are a
 ``Content-Security-Policy`` (`SECURITY_HEADERS`), ``nosniff``, ``no-referrer`` and
 ``DENY`` framing; API answers are ``no-store``, files ``no-cache``.
 
-The memory routes are not served again here: ``memories``, ``history``, ``provenance``,
-``search``, ``add``, ``forget/prepare``, ``forget/confirm`` and ``delete-user`` build the
-body of ``/memory/list``, ``/memory/history``, ``/memory/provenance``, ``/memory/search``,
+The memory routes are not served again here: ``memories``, ``graph``, ``graph_mark``,
+``history``, ``provenance``, ``search``, ``add``, ``forget/prepare``, ``forget/confirm``
+and ``delete-user`` build the body of ``/memory/list``, ``/memory/graph``,
+``/memory/graph/mark``, ``/memory/history``, ``/memory/provenance``, ``/memory/search``,
 ``/memory/add``, the forget pair and ``/agent/admin/delete-user`` and run it through the
 gateway itself with the service token and ``x-quotemem-client: console`` (`_proxy`), so
 normalization, the request log, the client tracking and every check apply unchanged, and
 the answer comes back with its status. A History or Provenance answer also carries the
 ``source`` of each memory it names (`_with_sources`, ``AgentGateway.sources_of``), as
 the memory list does. ``overview``, ``clients``, ``activity``, ``users``
-and ``tray`` are the console's own reads. Nothing here logs a code, a session or a token.
+and ``tray`` are the console's own reads. ``cloud/<action>`` runs the cloud copy's actions
+(``quotemem.cloud.routes``), as ``/agent/cloud/<action>`` does. Nothing here logs a code, a
+session, a token or a cloud copy's request.
 """
 
 from __future__ import annotations
@@ -71,6 +78,7 @@ from quotemem.agent.console.clients import (
     local_day,
 )
 from quotemem.agent.gateway import is_loopback, plain_address, write_line
+from quotemem.cloud.routes import ACTIONS as CLOUD_ACTIONS
 from quotemem.core.errors import QuoteMemError
 
 if TYPE_CHECKING:
@@ -87,7 +95,11 @@ KEY_HEADER: Final = b"x-quotemem-console"
 MAX_BODY: Final = 65_536
 MAX_ADD_BODY: Final = 262_144
 MAX_STATIC_BYTES: Final = 16 * 1_048_576
-"""The most the page's files may hold together; files beyond it are not served."""
+"""The most the page's files may hold together; a file beyond it is not served, and
+`static_files` writes a ``console_file_skipped`` line for it."""
+NO_STORE_FILES: Final = frozenset({"universe/index.html"})
+"""Pages answered ``no-store`` instead of ``no-cache``: the browser keeps no copy of them,
+not even for going back, as they show memories that a forget may have removed since."""
 MAX_ACTIVITY: Final = 500
 CSP: Final = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -114,9 +126,15 @@ API_ROUTES: Final[Mapping[str, str]] = {
     "session": "POST", "logout": "POST", "overview": "GET", "clients": "GET",
     "activity": "GET", "users": "GET", "memories": "POST", "history": "POST",
     "provenance": "POST", "search": "POST", "add": "POST", "forget/prepare": "POST",
-    "forget/confirm": "POST", "delete-user": "POST", "tray": "POST",
+    "forget/confirm": "POST", "delete-user": "POST", "tray": "POST", "graph": "POST",
+    "graph_mark": "POST",
+    **{f"cloud/{action}": method for action, method in CLOUD_ACTIONS.items()},
 }
 """Each console API route and its method."""
+GRAPH_ROUTES: Final[Mapping[str, str]] = {
+    "graph": "/memory/graph", "graph_mark": "/memory/graph/mark"}
+"""The memory universe page's reads and the service routes whose body they pass on unchanged:
+a user's memories and their entities, and the short mark that changes with each forget."""
 INFO_FIELDS: Final = ("url", "data_dir", "pid", "default_user_id", "add_mode", "review",
                       "chat_model", "embedding_model", "chat_host", "embedding_host")
 """The ``console`` section of ``overview``: nonsecret facts of the running service."""
@@ -138,11 +156,17 @@ class TrayLike(Protocol):
         ...
 
 
-def console_link(port: int, code: str, *, host: str = "127.0.0.1") -> str:
-    """The console URL that signs in with ``code`` (in the fragment, never sent to a server)."""
+def console_link(port: int, code: str, *, host: str = "127.0.0.1",
+                 section: str | None = None) -> str:
+    """The console URL that signs in with ``code`` (in the fragment, never sent to a server);
+    with ``section`` (lower-case letters only) it opens that section of the console."""
     address = plain_address(host)
     netloc = f"[{address}]" if ":" in address else address
-    return f"http://{netloc}:{port}/console/#code={code}"
+    if section is None:
+        return f"http://{netloc}:{port}/console/#code={code}"
+    if not re.fullmatch(r"[a-z]+", section):
+        raise ValueError("A console section is lower-case letters")
+    return f"http://{netloc}:{port}/console/#{section}&code={code}"
 
 
 def static_files(directory: Path) -> dict[str, tuple[bytes, str]]:
@@ -150,7 +174,8 @@ def static_files(directory: Path) -> dict[str, tuple[bytes, str]]:
 
     Only regular files (no links) of the types in `MIME_TYPES`, named by `_NAME`, in the
     directory and its subdirectories one level down, are listed; up to `MAX_STATIC_BYTES`
-    together. A missing directory lists nothing.
+    together, and each file that would pass it is left out with a ``console_file_skipped``
+    line naming it, so a page that lost a file says why. A missing directory lists nothing.
     """
     found: dict[str, tuple[bytes, str]] = {}
     total = 0
@@ -176,6 +201,8 @@ def static_files(directory: Path) -> dict[str, tuple[bytes, str]]:
             except OSError:
                 continue
             if total + len(data) > MAX_STATIC_BYTES:
+                write_line({"event": "console_file_skipped", "file": prefix + entry.name,
+                            "bytes": len(data), "limit": MAX_STATIC_BYTES})
                 continue
             total += len(data)
             found[prefix + entry.name] = (data, kind)
@@ -330,7 +357,14 @@ class ConsoleApp:
         if path == CONSOLE_ROOT:
             await self._answer(send, 302, None, body=b"", headers=[(b"location", b"/console/")])
             return
-        name = path[len(CONSOLE_ROOT) + 1:] or "index.html"
+        name = path[len(CONSOLE_ROOT) + 1:]
+        if f"{name}/index.html" in self.files:
+            # A page folder named without its slash: its relative links need the slash.
+            await self._answer(send, 302, None, body=b"", headers=[
+                (b"location", f"{CONSOLE_ROOT}/{name}/".encode("ascii"))])
+            return
+        if name == "" or name.endswith("/"):
+            name += "index.html"
         found = self.files.get(name)
         if found is None:
             await self._error(send, 404, "not_found", "Not found")
@@ -339,7 +373,8 @@ class ConsoleApp:
         await send({"type": "http.response.start", "status": 200, "headers": [
             (b"content-type", kind.encode("ascii")),
             (b"content-length", str(len(data)).encode()),
-            (b"cache-control", b"no-cache"), *SECURITY_HEADERS,
+            (b"cache-control", b"no-store" if name in NO_STORE_FILES else b"no-cache"),
+            *SECURITY_HEADERS,
         ]})
         await send({"type": "http.response.body", "body": b"" if method == "HEAD" else data})
 
@@ -372,6 +407,9 @@ class ConsoleApp:
                               "Open QuoteMem from the tray icon, or run `quotemem open`")
             return
         if method == "GET":
+            if route.startswith("cloud/"):
+                await self._cloud(send, route, {})
+                return
             await self._read_route(scope, send, route)
             return
         types = _header(scope, b"content-type")
@@ -387,7 +425,7 @@ class ConsoleApp:
         if request is None:
             await self._error(send, 400, "invalid_request", "The body is one JSON object")
             return
-        await self._write_route(scope, send, route, request, host)
+        await self._write_route(scope, send, route, request, host, key)
 
     async def _session(self, scope: Scope, receive: Receive, send: Send) -> None:
         client = cast(tuple[str, int], scope["client"])
@@ -460,6 +498,24 @@ class ConsoleApp:
             {"user_id": user, "default": user == default}
             for user in [*first, *(user for user in known if user != default)]]})
 
+    async def _cloud(self, send: Send, route: str, request: dict[str, object], *,
+                     session_key: str | None = None) -> None:
+        """``cloud/<action>``: one cloud copy action (``quotemem.cloud.routes``); 404 without
+        a cloud copy."""
+        from quotemem.cloud.routes import answer
+
+        cloud = self.gateway.cloud
+        if cloud is None:
+            await self._error(send, 404, "not_found", "Not found")
+            return
+        store = self.gateway.store
+        opened = store is not None and self.gateway.inner is not None and store.open
+        status, document, headers = await asyncio.to_thread(
+            answer, cloud, route[len("cloud/"):], request, store_open=opened,
+            session_key=session_key)
+        await self._answer(send, status, document,
+                           headers=[(b"content-type", b"application/json"), *headers])
+
     async def _tray_call(self, action: str | None) -> dict[str, object]:
         """Show or hide the tray icon (None: neither); its state afterwards."""
         tray = self.tray
@@ -479,7 +535,11 @@ class ConsoleApp:
                 "reason": reason if isinstance(reason, str) else None}
 
     async def _write_route(self, scope: Scope, send: Send, route: str,
-                           request: dict[str, object], host: str) -> None:
+                           request: dict[str, object], host: str, key: str | None) -> None:
+        if route.startswith("cloud/"):
+            assert key is not None
+            await self._cloud(send, route, request, session_key=key)
+            return
         if route == "tray":
             visible = request.get("visible")
             if not isinstance(visible, bool):
@@ -487,6 +547,11 @@ class ConsoleApp:
                 return
             await self._answer(send, 200, {"tray": await self._tray_call(
                 "show" if visible else "hide")})
+            return
+        if route in GRAPH_ROUTES:
+            # The memory universe's reads: the gateway checks the body and scopes it to its
+            # user_id, as for the memory list.
+            await self._relay(scope, send, GRAPH_ROUTES[route], request)
             return
         if route == "memories":
             await self._relay(scope, send, "/memory/list", request)

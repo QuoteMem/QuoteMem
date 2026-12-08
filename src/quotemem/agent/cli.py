@@ -24,6 +24,10 @@ For ``memories`` the user is ``--user``, else ``QUOTEMEM_USER_ID``, else the OS 
 list, ``--html FILE`` writes one self-contained page. Keys and tokens come only from the
 environment, the file ``QUOTEMEM_TOKEN_FILE`` names or the data directory, and are never
 printed.
+
+``quotemem cloud ...`` keeps an end-to-end encrypted copy of the store in a folder the user
+picks, through the running service, and restores it on another computer
+(``quotemem.cloud.cli``).
 """
 
 from __future__ import annotations
@@ -201,11 +205,15 @@ def add_agent_commands(
                              "(a forget that needs repair is run again, never skipped)")
     repair.add_argument("--inspect", action="store_true", help="Only report the owner's state")
     delete.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
+    from quotemem.cloud.cli import add_cloud_commands
+
+    cloud = add_cloud_commands(operations, url_help)
     for name, command in (("serve", serve), ("check", check), ("export", export),
                           ("compact", compact), ("rebuild", rebuild), ("repair", repair),
                           ("delete-user", delete),
                           ("memories", memories), ("open", console)):
         command.set_defaults(agent_command=name)
+    cloud.set_defaults(agent_command="cloud")
 
 
 def _options(options: argparse.Namespace) -> object:
@@ -420,6 +428,10 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
             return _memories(options)
         if options.agent_command == "open":
             return _open(options)
+        if options.agent_command == "cloud":
+            from quotemem.cloud.cli import run_cloud
+
+            return run_cloud(options)
         resolved = _options(options)
         assert isinstance(resolved, AgentServeOptions)
         if options.agent_command == "check":

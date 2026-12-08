@@ -7,7 +7,7 @@
     "url": "https://github.com/QuoteMem/QuoteMem",
     "source": "github"
   },
-  "version": "0.4.0",
+  "version": "0.5.0",
   "websiteUrl": "https://github.com/QuoteMem/QuoteMem#readme",
   "icons": [
     {
@@ -21,7 +21,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "quotemem",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

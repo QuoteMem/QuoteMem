@@ -1,0 +1,60 @@
+/* Memory web view (web.js): the telemetry HUD, the scanning reticle and the spacetime
+   coordinate. Loaded by web.js with a <link> (same origin, allowed by the console CSP). Time
+   is cool blue-violet here, never the warm light of memories. */
+
+#view-web .label-time .label-main {
+  font: 600 11px/1.35 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "PingFang SC", monospace;
+  letter-spacing: 0.18em; color: rgba(184, 192, 246, 0.95); background: rgba(7, 10, 24, 0.6);
+}
+
+.web-hud { position: absolute; inset: 0; pointer-events: none; z-index: 2; overflow: hidden; }
+
+.web-tele {
+  position: absolute; left: 16px; bottom: 14px; min-width: 210px;
+  padding: 8px 14px 9px 12px; border-left: 1px solid rgba(147, 160, 242, 0.6);
+  background: linear-gradient(90deg, rgba(5, 8, 18, 0.62), rgba(5, 8, 18, 0));
+  font: 500 10.5px/1.5 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "PingFang SC", monospace;
+  letter-spacing: 0.12em; text-transform: uppercase; color: rgba(166, 176, 230, 0.75);
+}
+.tele-t { font-size: 18px; font-weight: 600; letter-spacing: 0.16em; color: rgba(228, 231, 252, 0.96); }
+.tele-g { margin-bottom: 3px; }
+.tele-counts { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.tele-cell { white-space: nowrap; }
+.tele-k { opacity: 0.62; margin-right: 5px; }
+.tele-v { color: rgba(236, 233, 222, 0.92); }
+.tele-scale { display: flex; align-items: center; gap: 8px; margin-top: 5px; }
+.tele-bar { display: block; width: 60px; height: 5px; border: 1px solid rgba(147, 160, 242, 0.7); border-top: 0; }
+.tele-bar-label { opacity: 0.8; }
+
+.web-scan { position: absolute; left: 0; top: 0; width: 200px; height: 200px; opacity: 0.85; }
+.scan-layer { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.scan-tick { stroke: rgba(147, 160, 242, 0.3); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.scan-tick.is-long { stroke: rgba(170, 180, 246, 0.4); }
+.scan-arc { fill: none; stroke: rgba(170, 180, 246, 0.32); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.scan-beam { stroke: rgb(170, 180, 246); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.scan-cross-line { fill: none; stroke: rgba(200, 206, 250, 0.5); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.scan-ticks { animation: web-spin 150s linear infinite; }
+.scan-sweep { animation: web-spin 16s linear infinite; opacity: 0.5; }
+@keyframes web-spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 760px) {
+  .web-tele { left: 10px; bottom: 8px; min-width: 0; padding: 6px 10px 7px 9px; font-size: 9.5px; }
+  .tele-t { font-size: 14px; }
+  .tele-counts { gap: 1px 9px; }
+  .web-hud.is-card .web-tele { display: none; }
+  .web-scan { opacity: 0.4; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scan-ticks, .scan-sweep { animation: none; }
+}
+
+/* The scanning dial's ticks, arc and sweep stay hidden (they read as a graph tool's widget, and
+   are too faint to see); the rest of the scan layer is faint. A soft scrim sits behind the telemetry. */
+.scan-ticks .scan-tick, .scan-arc, .scan-sweep { display: none; }
+.web-scan { opacity: 0.45; }
+.web-tele { background: linear-gradient(90deg, rgba(5, 8, 18, 0.82) 0%, rgba(5, 8, 18, 0.55) 60%, rgba(5, 8, 18, 0) 100%); border-radius: 0 10px 10px 0; }
+
+/* The view controls ("2D / 3D" and "Best view") are the Universe's (app.css, .u-controls). On phones the
+   telemetry wraps short of them. */
+@media (max-width: 520px) { .web-tele { max-width: calc(100vw - 168px); } }

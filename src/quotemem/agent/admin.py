@@ -12,6 +12,10 @@ runtime's request lifetime, as an HTTP request does, so a shutdown drains it.
   few seconds, from bounded control pages, never content.
 - ``user_ids``: the user ids of the registered user scopes, for the console's user
   picker; read fresh each time, from the same control pages.
+- ``list_memories`` and ``memory_graph``: one page of a user's memories
+  (``api.memory_list``) and the graph of all of them (``api.memory_graph``), each
+  read at one pinned Search root. The last graph is kept (``GraphCache``) while the
+  store is unchanged; ``forget_graphs`` drops it after every forget and deletion.
 - ``repair``: the existing explicit recovery of a quarantined user:
   ``resume`` re-runs the owner its receipt names (``CompletionResumeRequestV3``),
   which helps once the fault's cause is cleared; ``skip`` skips the quarantined
@@ -38,6 +42,9 @@ runtime's request lifetime, as an HTTP request does, so a shutdown drains it.
   embeddings and reception payloads citing it, and the forget tombstones whose
   sources are all erased). The report counts what remains, which should be
   nothing readable.
+- ``privacy_marks``, ``cloud_fingerprint_seq``, ``cloud_snapshot``, ``cloud_binding`` and
+  ``user_of``: the cloud copy's reads (``quotemem.cloud``); the snapshot runs inside the
+  request admission and writes nothing to the store.
 
 Every connection of the store's database runs with ``secure_delete`` on (deleted
 content is zeroed; ``store.hb_runtime``), each forget ends with a checkpoint that
@@ -54,7 +61,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Sequence, Set
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from quotemem.api.bench_recovery import BenchRecoveryService
 from quotemem.api.completion_recovery import (
@@ -64,9 +71,11 @@ from quotemem.api.completion_recovery import (
     QuarantineSkipRequestV1,
 )
 from quotemem.api.memory_forget import MemoryForgetPrepareRequestV1
+from quotemem.api.memory_graph import GraphCache, MemoryGraph, MemoryGraphRequestV1
 from quotemem.api.memory_list import MemoryListing, MemoryListRequestV1
 from quotemem.api.memory_retire import MemoryRetire, QuotedRange, memories_quoting
 from quotemem.core.bootstrap import InitializedWorkspace
+from quotemem.core.controls import ForgottenBaseV1
 from quotemem.core.entities import QuoteSpanV1, SupersedeRelation
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_state import MAX_RESTATING_SPANS
@@ -97,8 +106,24 @@ from quotemem.store.indexed import (
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.withheld_bytes import original_rows
 
+if TYPE_CHECKING:
+    from quotemem.cloud.snapshot import CloudCapture
+
 type RepairAction = Literal["inspect", "resume", "skip"]
 type RepairPolicy = Literal["off", "resume", "skip"]
+
+
+@dataclass(frozen=True)
+class PrivacyMarks:
+    """Every user scope's (erase epoch, tombstone sequence, consent epoch), when the store
+    was last compacted (``records_scrub.compacted_at``) and how many scrub transactions have
+    deleted records (``records_scrub.scrub_seq``); every committed forget, erasure or deletion
+    of a user advances one of the counters, and so does each deletion of what a forget left."""
+
+    scopes: dict[str, tuple[int, int, int]]
+    compacted_at_ms: int | None
+    scrubbed: int
+
 
 DETAILS_TTL_MS = 5_000
 FORGET_CONTROLS = ("forget_shadow", "forget_marks", "forget_withdrawn", "forget_kept",
@@ -157,6 +182,7 @@ class AgentStore:
         self._lock = threading.Lock()
         self._deleting: set[str] = set()
         self._repaired: dict[str, str] = {}
+        self._graphs = GraphCache(clock_ms)
 
     # Composition -----------------------------------------------------------------
     def capturing(self, factory: ControllerFactory) -> ControllerFactory:
@@ -312,6 +338,29 @@ class AgentStore:
                                  clock=self._clock_ms).encoded(request)
 
         return self._admitted(read)
+
+    def memory_graph(self, request: MemoryGraphRequestV1, mark: str | None) -> bytes:
+        """A user's memory graph as ``/memory/graph`` answers it (``api.memory_graph``).
+
+        Args:
+            request: The graph request.
+            mark: The digest of the user's forget mark, read before the build.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` while the store is not open or stopping;
+                the graph's refusals.
+        """
+        def read(captured: _Captured) -> bytes:
+            return MemoryGraph(captured.ready.writer, captured.publisher, captured.auth,
+                               clock=self._clock_ms, cache=self._graphs).encoded(request, mark)
+
+        return self._admitted(read)
+
+    def forget_graphs(self) -> None:
+        """Drop the kept graph: a forget, its confirmation or a user deletion may have
+        removed memories whose text it holds (a later read misses it anyway, since every
+        such change commits)."""
+        self._graphs.clear()
 
     # Repair ----------------------------------------------------------------------
     def repair(self, user_id: str, action: RepairAction) -> dict[str, object]:
@@ -496,6 +545,59 @@ class AgentStore:
             return erase, tombstones, consent
 
         return self._admitted(read)
+
+    # Cloud copy ------------------------------------------------------------------------
+    def privacy_marks(self) -> PrivacyMarks:
+        """Every user scope's `forget_mark` counters, the store's compaction time and its
+        `scrub_seq`, in one read; the cloud copy compares them with those of its copy
+        (``cloud.service``).
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` while the store is not open or stopping.
+        """
+        from quotemem.cloud.snapshot import read_marks
+        from quotemem.store.records_scrub import compacted_at, scrub_seq
+
+        def read(captured: _Captured) -> PrivacyMarks:
+            writer = captured.ready.writer
+            return PrivacyMarks(read_marks(writer), compacted_at(writer.runtime.root),
+                                scrub_seq(writer))
+
+        return self._admitted(read)
+
+    def cloud_fingerprint_seq(self) -> int:
+        """The store's ``commit_seq`` (the cloud copy's change fingerprint starts from it)."""
+        return self._admitted(lambda captured: captured.ready.writer.get_counter("commit_seq"))
+
+    def cloud_snapshot[T](self, take: Callable[[CloudCapture], T]) -> T:
+        """Run ``take`` over the store's Writer inside the request admission, so a shutdown
+        waits for the copy and no snapshot connection outlives the store
+        (``cloud.snapshot.take``)."""
+        from quotemem.cloud.snapshot import CloudCapture
+
+        def run(captured: _Captured) -> T:
+            writer = captured.ready.writer
+            return take(CloudCapture(writer, writer.runtime.root, self.deleting_any,
+                                     self._clock_ms))
+
+        return self._admitted(run)
+
+    def cloud_binding(self) -> dict[str, object]:
+        """The store's ``binding:workspace`` fields the cloud copy names."""
+        def read(captured: _Captured) -> dict[str, object]:
+            row = captured.ready.writer.get_control("binding:workspace")
+            value = {} if row is None else cast(dict[str, Any], row["value"])
+            return {"workspace_id": value.get("workspace_id"),
+                    "tenant_digest": value.get("tenant_digest")}
+
+        return self._admitted(read)
+
+    def user_of(self, scope_id: str) -> str | None:
+        """The user id of a user scope (the cloud copy's receipts name users by it); None for
+        an unknown scope."""
+        from quotemem.cloud.snapshot import user_of
+
+        return self._admitted(lambda captured: user_of(captured.ready.writer, scope_id))
 
     def existing_memories(self, user_id: str, memory_ids: Sequence[str]) -> frozenset[str]:
         """Which of ``memory_ids`` are memories of the user that no forget took: the memory
@@ -921,8 +1023,15 @@ class AgentStore:
         return sorted(found, key=lambda span: (span.evidence_id, span.byte_start))
 
     # Deletion --------------------------------------------------------------------
-    def delete_user(self, user_id: str) -> dict[str, object]:
+    def delete_user(self, user_id: str, *,
+                    then: Callable[[], object] | None = None) -> dict[str, object]:
         """Erase every memory and source of one user (see the module docstring).
+
+        Args:
+            user_id: The user.
+            then: Deletes the user's rows in the service's own files (secret values,
+                memory sources) after the store's part, while the user still counts as
+                being deleted, so no cloud copy is taken between the two.
 
         Raises:
             QuoteMemError: ``operation_conflict`` while the user is quarantined (repair
@@ -934,7 +1043,10 @@ class AgentStore:
                 raise QuoteMemError("operation_conflict", "The user is already being deleted")
             self._deleting.add(user_id)
         try:
-            return self._admitted(lambda captured: self._delete(captured, user_id))
+            result = self._admitted(lambda captured: self._delete(captured, user_id))
+            if then is not None:
+                then()
+            return result
         finally:
             with self._lock:
                 self._deleting.discard(user_id)
@@ -988,10 +1100,36 @@ class AgentStore:
             forgotten, refused = self._forget_all(captured, user_id, scope)
             self._wait_idle(captured, scope)
             erased = self._erase_all(captured, scope)
+            self._restart_forgotten(captured, scope)
             report.update(found=True, forgotten_memories=forgotten, forget_refusals=refused,
                           erased_sources=erased, remaining=self._remaining(captured, scope),
                           log_truncated=self._truncate_log(captured))
         return report
+
+    def _restart_forgotten(self, captured: _Captured, scope: ScopeV1) -> None:
+        """Start the user's forgotten count (`memory_graph.forgotten_memories`) at 0 again.
+
+        The forget Runs of the deleted history, this deletion's own included, outlive it;
+        ``forgotten_base:{s}`` records how many memories they removed, read and written in
+        one Writer scope, so no forget completes between the two, and only later forgets
+        count. While the deletion runs, a graph may still count its forgets, as it still
+        shows the memories not yet forgotten.
+        """
+        from quotemem.store.writer import RowWrite
+
+        writer = captured.ready.writer
+        key = f"forgotten_base:{scope.scope_id}"
+        with writer.write_scope():
+            counted = writer.indexed_reader().forgotten_memory_count(scope)
+            stored = writer.get_control(key)
+            if stored is not None and ForgottenBaseV1.model_validate(
+                    stored["value"]).memories == counted:
+                return
+            control = writer.materialize_control(
+                key, ForgottenBaseV1(memories=counted).model_dump(mode="json"),
+                0 if stored is None else stored["version"] + 1, self._clock_ms())
+            _, plan = writer.plan_rows([RowWrite("control", control)], None)
+            writer.write_plan(plan)
 
     def _truncate_log(self, captured: _Captured) -> bool:
         """Checkpoint and truncate the write-ahead log; False when readers kept it busy."""

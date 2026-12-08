@@ -102,6 +102,63 @@ quotemem memories --user u1 --html memories.html  # one read-only HTML page
   It holds no token and loads nothing from the network. A file already at
   `FILE` is replaced.
 
+## Keep a cloud copy
+
+`quotemem cloud` keeps an end-to-end encrypted copy of the store in a folder
+you choose: an external disk, a network drive, or a folder a cloud drive
+syncs ([Cloud copy](service.md#cloud-copy)). Every command but `restore` asks
+the running service, found as the other commands find it (`--data-dir`,
+`--url`, `--timeout-seconds`). A failure prints one JSON line on stderr and
+exits 1.
+
+| Command | What it does |
+|---|---|
+| `quotemem cloud enable --folder PATH [--frequency MODE]` | Checks the folder, shows your 24-word recovery key once, asks you to type two of the words back, and turns the copy on; the first copy starts at once |
+| `quotemem cloud status [--json]` | The state, folder and free space, frequency, last and next copy, key version and anything that needs attention; with the service stopped, what its settings say |
+| `quotemem cloud sync [--wait] [--wait-seconds N]` | Copies now (only what changed); while a forget, its cleanup or an Add is under way, the copy starts as soon as it ends. `--wait` follows the copy until it is up to date (at most an hour unless `--wait-seconds` says otherwise) and stops early when the folder is missing or the copy needs attention |
+| `quotemem cloud frequency manual\|15min\|hourly\|daily` | How often a copy is made; `manual` copies only when you run `sync` |
+| `quotemem cloud pause`, `resume` | Stops and restarts copying; a forget still deletes the copy at once while paused |
+| `quotemem cloud verify` | Checks that the 24 words you type open the copy (they are never kept) |
+| `quotemem cloud recovery` | Replaces the recovery key; the copy is made again under a new key, and until that copy is finished only the old words open it |
+| `quotemem cloud disable [--keep-copy] [--yes]` | Turns the copy off and deletes it from the folder; `--keep-copy` keeps it when the folder is unavailable, another computer keeps it, or the copy cannot be deleted |
+| `quotemem cloud reupload` | Makes a new copy in the configured folder when the existing copy is missing or damaged |
+| `quotemem cloud restore --folder PATH [--data-dir NEW] [--no-continue]` | Restores the store from the copy into a new data folder, offline, with your 24 words |
+
+Run `enable`, `recovery`, `disable`, `pause`, `resume` and `reupload` in an
+interactive terminal. Check the action, folder and reference in the QuoteMem
+tray notification or the terminal running `quotemem serve`. Enter the matching
+code in the CLI. The console uses the same approval. With `disable --yes`,
+the CLI skips the prompt to type “turn off” and still asks for the code. To
+change folders, approve turn-off, then approve setup in the new folder.
+
+On a headless Linux machine, run `quotemem serve` in a foreground terminal
+with its output attached. Run the cloud command from a second terminal on
+that machine. Over SSH, allocate a terminal to the service session and keep
+it open while you approve the command. If the service normally runs in the
+background without a tray, use its foreground invocation for the approval.
+Typed codes and recovery words are entered without echo.
+
+`enable` prints the words like this, then asks for two of them:
+
+```text
+Your recovery key. Write these 24 words on paper, in order, and keep it safe:
+
+   1 abandon      2 ability      3 able         4 about
+   ...
+QuoteMem does not keep these words. Without them nobody can open the copy, not even you.
+```
+
+`restore` runs with the service stopped. The target data folder must be
+missing or empty (by default the default data folder). It reads the copy's
+release first: a copy made by another release is refused with the
+`uvx --from quotemem==<version>` and `npx quotemem@<version>` commands that
+restore it. Then it asks for your 24 words, writes and checks every file,
+moves the store to its new folder and prints the embedding model the service
+on this computer must use. When the service starts there, this computer takes
+the copy over and the old computer stops copying; `--no-continue` only tests
+the copy and leaves it with the old computer. `npx quotemem cloud ...` runs
+the same commands.
+
 ## Reaching the service
 
 `quotemem memories`, `quotemem repair` and `quotemem delete-user` find the

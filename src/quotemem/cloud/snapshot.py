@@ -1,0 +1,297 @@
+"""A copy of the store at a quiet point, taken while the service keeps serving.
+
+``AgentStore.cloud_snapshot`` runs `take` inside the runtime's request admission, so a
+shutdown waits for it and no snapshot connection outlives the store. Under the Writer's
+mutex (its lock only; no write scope) `take` checks, in order, that the store is quiet:
+
+1. ``forget_open``: no forget or erasure turn is held or waited for and no accepted
+   forget's withheld set is held (`ErasureGate.idle`), no scope has an erasure or
+   maintenance fence, and no user is being deleted;
+2. ``scrub_pending``: no forget's records scrub is queued;
+3. ``add_open``: no Add owner holds a finalize lease, unless the wait for a quiet point
+   began `QUIET_FORCE_SECONDS` ago; the copy then proceeds and is marked not quiet.
+
+Still under the mutex it reads the privacy marks, ``commit_seq``, the compaction time and
+the fingerprint, and opens one read-only connection per main database with a read
+transaction. After the mutex is released, SQLite's backup copies each transaction's
+snapshot in one step while the Writer commits (a page copy: page numbers are kept, so
+unchanged page groups deduplicate between copies). Each staged copy then has its unused
+database bytes cleared. Privacy conditions are never forced. Nothing here writes to the
+store, checkpoints its log or vacuums it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, cast
+
+from quotemem.cloud.formats import COPIED_FILES, IDENTITY_FILES, REQUIRED_IDENTITY, CloudError
+from quotemem.cloud.sqlite_pages import ScrubResult, scrub_database
+from quotemem.core.platform_files import ensure_private_directory, open_private_file
+from quotemem.store.erasure_gate import known_gate
+from quotemem.store.records_scrub import compacted_at, queued_scopes, scrub_seq
+
+QUIET_FORCE_SECONDS: Final = 1800
+"""How long a copy waits for Adds in flight before it proceeds without a quiet point."""
+STAGING_MARGIN: Final = 16 * 1_048_576
+MAIN_DATABASES: Final = ("workspace/memory.db", "workspace/hb-system.db")
+SIDE_DATABASES: Final = ("secret-values.sqlite", "console/sources.sqlite3")
+FINGERPRINT_FILES: Final = (*MAIN_DATABASES, "workspace/memory.db-wal",
+                            "workspace/hb-system.db-wal", *SIDE_DATABASES, *IDENTITY_FILES)
+_PAGE: Final = 128
+_PIECE: Final = 1_048_576
+
+
+@dataclass(frozen=True)
+class CloudCapture:
+    """What a snapshot reads: the Writer, the workspace folder, whether a user is being
+    deleted, and the trusted clock."""
+
+    writer: Any
+    root: Path
+    deleting: Callable[[], bool]
+    clock_ms: Callable[[], int]
+
+
+@dataclass(frozen=True)
+class StagedFile:
+    """One database copied into staging."""
+
+    path: str
+    staged: Path
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """A finished snapshot: the staged databases, the identity files' bytes and what was
+    read under the mutex."""
+
+    files: tuple[StagedFile, ...]
+    identity: dict[str, bytes]
+    marks: dict[str, tuple[int, int, int]]
+    commit_seq: int
+    compacted_at_ms: int | None
+    scrubbed: int
+    fingerprint: str
+    quiet: bool
+    binding: dict[str, object]
+    taken_at_ms: int
+    repair_files: tuple[str, ...] = ()
+
+    @property
+    def bytes(self) -> int:
+        return sum(item.size for item in self.files) + sum(map(len, self.identity.values()))
+
+
+@dataclass(frozen=True)
+class Waiting:
+    """The store is not quiet; ``reason`` is the first condition that failed."""
+
+    reason: str
+
+
+def _scope_rows(writer: Any) -> Iterator[dict[str, Any]]:
+    reader = writer.indexed_reader()
+    after: str | None = None
+    while True:
+        page = cast(list[dict[str, Any]], reader.scope_controls("scope", after=after,
+                                                                limit=_PAGE))
+        yield from page
+        if len(page) < _PAGE:
+            return
+        after = cast(str, page[-1]["key"]).split(":", 1)[1]
+
+
+def read_marks(writer: Any) -> dict[str, tuple[int, int, int]]:
+    """Every user scope's erase epoch, tombstone sequence and consent epoch."""
+    marks: dict[str, tuple[int, int, int]] = {}
+    for row in _scope_rows(writer):
+        if cast(dict[str, Any], row["value"]).get("scope_kind") != "user":
+            continue
+        scope = cast(str, row["key"]).split(":", 1)[1]
+        erase, tombstones, consent = (writer.get_counter(f"{name}:{scope}")
+                                      for name in ("erase_epoch", "tombstone_seq",
+                                                   "consent_epoch"))
+        marks[scope] = (erase, tombstones, consent)
+    return marks
+
+
+def user_of(writer: Any, scope_id: str) -> str | None:
+    """The external user id of a user scope; None for another kind or an unknown scope."""
+    row = writer.get_control(f"scope:{scope_id}")
+    value = None if row is None else cast(dict[str, Any], row["value"])
+    if value is None or value.get("scope_kind") != "user":
+        return None
+    raw = value.get("raw_external_id")
+    return raw if isinstance(raw, str) else None
+
+
+def fingerprint(data_dir: Path, commit_seq: int) -> str:
+    """``commit_seq`` with the size and change time of every file a copy reads: some writes
+    (leases, scrub Controls) do not advance ``commit_seq``."""
+    stats: list[object] = [commit_seq]
+    for name in FINGERPRINT_FILES:
+        try:
+            found = (data_dir / name).stat()
+            stats.append([name, found.st_size, found.st_mtime_ns])
+        except OSError:
+            stats.append([name, None])
+    return hashlib.sha256(json.dumps(stats).encode("utf-8")).hexdigest()[:32]
+
+
+def quiet_reason(writer: Any, deleting: Callable[[], bool]) -> str | None:
+    """The first condition that keeps the store from being quiet; the caller holds the
+    Writer's mutex."""
+    gate = known_gate(writer)
+    if (gate is not None and not gate.idle()) or deleting():
+        return "forget_open"
+    reader = writer.indexed_reader()
+    for row in _scope_rows(writer):
+        if reader.scope_fences(cast(str, row["key"]).split(":", 1)[1]):
+            return "forget_open"
+    if queued_scopes(writer):
+        return "scrub_pending"
+    if reader.active_finalize_leases(limit=1):
+        return "add_open"
+    return None
+
+
+def _json_file(path: Path) -> dict[str, Any]:
+    try:
+        value: object = json.loads(_read_private(path))
+    except (OSError, ValueError):
+        return {}
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
+
+
+def _read_private(path: Path) -> bytes:
+    descriptor = open_private_file(path, os.O_RDONLY)
+    with os.fdopen(descriptor, "rb") as stream:
+        return stream.read()
+
+
+def binding(data_dir: Path, writer: Any) -> dict[str, object]:
+    """What the copy's store is bound to (restore messages; checked after a restore)."""
+    workspace = _json_file(data_dir / "workspace" / "workspace.json")
+    providers = cast(dict[str, Any], workspace.get("providers") or {})
+    agent = _json_file(data_dir / "agent.json")
+    control = writer.get_control("binding:workspace")
+    value = {} if control is None else cast(dict[str, Any], control["value"])
+    return {"workspace_id": value.get("workspace_id"),
+            "db_uuid": workspace.get("db_uuid"),
+            "tenant_digest": value.get("tenant_digest"), "job_id": agent.get("job_id"),
+            "embedding_model": agent.get("embedding_model"),
+            "embedding_dimensions": agent.get("embedding_dimensions"),
+            "add_mode": providers.get("add_mode"), "review": providers.get("review")}
+
+
+def _digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while piece := stream.read(_PIECE):
+            digest.update(piece)
+    return digest.hexdigest()
+
+
+def _backup(source: sqlite3.Connection, staged: Path) -> ScrubResult:
+    os.close(open_private_file(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    target = sqlite3.connect(staged)
+    try:
+        # Staging is discarded after an interrupted run and rebuilt before the next upload.
+        target.execute("PRAGMA synchronous = OFF")
+        # One step: SQLite restarts a multi-step backup when the source changes.
+        source.backup(target, pages=-1)
+    finally:
+        target.close()
+    return scrub_database(staged)
+
+
+def _uri(path: Path) -> str:
+    return f"{path.as_uri()}?mode=ro"
+
+
+def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
+         add_wait_since_ms: int | None) -> Snapshot | Waiting:
+    """Snapshot the store into ``staging`` (an empty private folder), or say why it waits.
+
+    Args:
+        capture: The store's objects (``AgentStore.cloud_snapshot``).
+        data_dir: The data folder.
+        staging: Where the database copies go.
+        add_wait_since_ms: When the current wait for Adds in flight began, if one did.
+
+    Raises:
+        CloudError: ``storage_full`` when the staging disk lacks the databases' sizes and
+            16 MiB.
+        sqlite3.OperationalError: When a side database stays busy past its timeout.
+    """
+    writer = capture.writer
+    now = capture.clock_ms()
+    held: list[tuple[str, sqlite3.Connection]] = []
+    repair_files: list[str] = []
+    try:
+        with writer.mutex:
+            reason = quiet_reason(writer, capture.deleting)
+            forced = reason == "add_open" and add_wait_since_ms is not None \
+                and now - add_wait_since_ms >= QUIET_FORCE_SECONDS * 1000
+            if reason is not None and not forced:
+                return Waiting(reason)
+            marks = read_marks(writer)
+            commit_seq = cast(int, writer.get_counter("commit_seq"))
+            compacted = compacted_at(capture.root)
+            scrubbed = scrub_seq(writer)
+            print_ = fingerprint(data_dir, commit_seq)
+            bound = binding(data_dir, writer)
+            for name in MAIN_DATABASES:
+                connection = sqlite3.connect(_uri(data_dir / name), uri=True,
+                                             isolation_level=None, check_same_thread=False)
+                held.append((name, connection))
+                connection.execute("BEGIN")
+                connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        needed = sum((data_dir / name).stat().st_size for name in MAIN_DATABASES) \
+            + STAGING_MARGIN
+        ensure_private_directory(staging)
+        if shutil.disk_usage(staging).free < needed:
+            raise CloudError("storage_full", needed_bytes=needed,
+                             free_bytes=shutil.disk_usage(staging).free)
+        files: list[StagedFile] = []
+        for number, (name, connection) in enumerate(held):
+            staged = staging / str(number)
+            if _backup(connection, staged).needs_repair:
+                repair_files.append(name)
+            connection.execute("COMMIT")
+            files.append(StagedFile(name, staged, staged.stat().st_size, _digest(staged)))
+    finally:
+        for _, connection in held:
+            with contextlib.suppress(sqlite3.Error):
+                connection.close()
+    for number, name in enumerate(SIDE_DATABASES, start=len(files)):
+        path = data_dir / name
+        if not path.is_file():
+            continue
+        connection = sqlite3.connect(_uri(path), uri=True, timeout=5.0)
+        try:
+            staged = staging / str(number)
+            if _backup(connection, staged).needs_repair:
+                repair_files.append(name)
+        finally:
+            connection.close()
+        files.append(StagedFile(name, staged, staged.stat().st_size, _digest(staged)))
+    identity: dict[str, bytes] = {}
+    for name in IDENTITY_FILES:
+        path = data_dir / name
+        if name in REQUIRED_IDENTITY or path.exists():
+            identity[name] = _read_private(path)
+    assert {item.path for item in files} <= set(COPIED_FILES)
+    return Snapshot(tuple(files), identity, marks, commit_seq, compacted, scrubbed, print_,
+                    reason is None, bound, now, tuple(repair_files))

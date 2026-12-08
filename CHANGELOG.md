@@ -4,6 +4,66 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-08
+
+### Added
+
+- **An encrypted copy of your memory, in a folder you choose.** `quotemem cloud
+  enable --folder PATH`, or the console's Cloud copy page, keeps an end-to-end
+  encrypted copy of the store on an external disk, a network drive or a folder a
+  cloud drive syncs, every hour by default (or every 15 minutes, daily, or only
+  when you choose "Sync now"); only changed parts are written again, and only
+  your 24-word recovery key opens it. A forget, an erase or a user's deletion
+  replaces the copy under a new key at once and deletes the older copies, with a
+  receipt. `quotemem cloud restore` gives the exact store back on another
+  computer, with your recovery key and no model calls; that computer then keeps
+  the copy up to date. `quotemem cloud status`, `sync`, `frequency`, `pause`,
+  `verify`, `recovery` and `disable` manage it, and `/agent/cloud/*` serves
+  the same actions to the console and the tray.
+- **The Memory universe and the Memory web.** The memory console shows a
+  user's memories in three views, chosen above the memories: the Memory list
+  (the table or cards), the Memory universe (the timeline of one person or
+  thing you talked about, and how its ties unfolded) and the Memory web (who
+  is connected to whom at one moment). The last two are drawn in 3D on a
+  page of their own, `/console/universe/`, in the same tab and sign-in. A
+  memory's details in the list link to it, and a memory's card there opens
+  it in the list. The page loads the newest 5,000 memories (within 8 MiB)
+  and says so when a user has more; it loads again after a forget, or after
+  an Add or an erasure in the console, and keeps no memory text in the
+  browser's storage (see [Memory universe and
+  Memory web](docs/service.md#memory-universe-and-memory-web)).
+  It bundles three.js 0.187.0 (MIT License), which the Python package ships
+  and the npm package does not.
+- **A second look for the Memory universe and web, Comic.** Next to the
+  default Cosmos, Comic draws the same views with ink outlines, flat colours
+  and halftone dots, its motion stepped at 12 frames a second. Pick it with
+  the Cosmos · Comic switch in the page's top bar (remembered in this
+  browser; hidden on phone-width screens) or with `#skin=comic` in the
+  address; `#twos=0` keeps its motion smooth, and reduced motion turns the
+  stepping and the print shift off. In Comic the memory card is a comic panel
+  too, your own words in speech balloons. The Comic files load only while that
+  look is on.
+- **A fourth view, the Transit map.** Next to the Memory list, the Memory
+  universe and the Memory web, the Transit map draws the same memories as a
+  calm transit map: on the left, one person or thing you talked about as a
+  line over time, its memories as stops named by their sentences; on the
+  right, the system map at the time bar's moment, you at the hub and each
+  subject a line from it. A magnifier names a few consecutive stops in
+  full, the rest of the line folds into grey bars and "⋯N stops" capsules,
+  and the system map's corner shows how many memories were forgotten (the
+  number only). Open it from the switch above the memories, with
+  `#view=transit` or the `3` key; it keeps its own look in either Cosmos or
+  Comic and follows the console's light or dark theme (see [Transit
+  map](docs/service.md#transit-map)).
+- **Two console reads: `POST /memory/graph` and `POST /memory/graph/mark`.**
+  The first gives a user's memories (the newest 5,000) with their status,
+  quotes, status times and the entities they are anchored to, and how many
+  of the user's memories have been forgotten (the number only), read at one
+  moment with the same forget rules as `POST /memory/list`; the second gives
+  a short digest that every forget of the user changes. Like the list, they
+  need the service token. They serve the console: their schema 1 may change
+  (see [Memory graph](docs/service.md#memory-graph)).
+
 ## 0.4.0 - 2026-12-07
 
 ### Added

@@ -1,0 +1,341 @@
+/* The comic skin (comic.js): names in caption boxes, the hover label a speech balloon, bold
+   lettering; the card a comic panel, the legend and the controls over the stage ink caption
+   panels. Loaded only with the comic skin (body.skin-comic); system fonts only. */
+
+body.skin-comic {
+  --c-ink: #0a0616;
+  --c-paper: #fff4b8;
+  --c-paper-hi: #ffe14d;
+  --c-pink: #ff3d97;
+  --c-cyan: #19c7e6;
+  --c-letter: "Arial Black", "Helvetica Neue", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+
+/* Names: pale-yellow caption boxes, a thick ink border, a slight skew, a hard offset shadow */
+body.skin-comic .label { text-shadow: none; color: var(--c-ink); }
+/* (the box keeps the cosmos label's size, padding and font size, so the label layout places and
+   culls names exactly as it does there: the ink border and shadow are box-shadows, outside layout) */
+body.skin-comic .label-main {
+  background: var(--c-paper); color: var(--c-ink); border-radius: 1px;
+  transform: skewX(-7deg);
+  box-shadow: 0 0 0 1.5px var(--c-ink), 2.5px 2.5px 0 1.5px var(--c-ink);
+  font-weight: 700;
+}
+body.skin-comic .label-upartner .label-main { color: var(--c-ink); background: var(--c-paper); }
+body.skin-comic .label-upartner.u-minor .label-main { color: rgba(10, 6, 22, 0.78); background: #e9dfa6; font-size: 10.5px; }
+body.skin-comic .label.is-strong .label-main {
+  background: var(--c-paper-hi); color: var(--c-ink);
+  box-shadow: 0 0 0 1.5px var(--c-ink), 0 0 0 3.5px var(--c-paper-hi), 0 0 0 5px var(--c-ink), 3px 3px 0 5px var(--c-ink);
+}
+/* the identity hue: a flat chip with an ink edge (the name's colour cue, never the only one) */
+body.skin-comic .label-hue { width: 10px; height: 6px; border-radius: 0; box-shadow: none; border: 1.5px solid var(--c-ink); }
+body.skin-comic .label-mark { border: 1.5px solid var(--c-ink); }
+/* sub lines: a small ink box with pale lettering */
+body.skin-comic .label-sub {
+  background: var(--c-ink); color: var(--c-paper); border-radius: 1px;
+  transform: skewX(-7deg); font-weight: 650;
+}
+body.skin-comic .label-unow .label-sub { background: var(--c-ink); color: var(--c-paper-hi); }
+body.skin-comic .label-unow .label-sub::before { color: var(--c-pink); }
+/* time ticks and the web's time mark: small ink tags, cyan lettering */
+body.skin-comic .label-utick .label-main, body.skin-comic .label-uyear .label-main, body.skin-comic .label-time .label-main,
+body.skin-comic #view-web .label-time .label-main {
+  background: var(--c-ink); color: var(--c-cyan);
+  box-shadow: 0 0 0 1px var(--c-cyan), 2px 2px 0 1px rgba(255, 61, 151, 0.85); text-shadow: none;
+}
+body.skin-comic .label-uyear .label-main { color: var(--c-paper-hi); box-shadow: 0 0 0 1px var(--c-paper-hi), 2px 2px 0 1px rgba(255, 61, 151, 0.85); }
+/* memory snippets: white captions with a pink spine */
+body.skin-comic .label-snippet .label-main, body.skin-comic .label-memory .label-main {
+  background: #ffffff; color: var(--c-ink); border-left-color: var(--c-pink); text-shadow: none;
+  box-shadow: 0 0 0 1.5px var(--c-ink), 2.5px 2.5px 0 1.5px var(--c-ink);
+}
+/* a culled name leaves an inked dot */
+body.skin-comic .label-dot { width: 5px; height: 5px; background: var(--c-paper); box-shadow: 0 0 0 1.5px var(--c-ink); }
+
+/* The hover label: a speech balloon; the leader an inked tail */
+body.skin-comic .hud { --hud: var(--c-paper-hi); --hud-soft: var(--c-paper-hi); }
+body.skin-comic .hud-selection { --hud: var(--c-pink); --hud-soft: var(--c-pink); }
+body.skin-comic .hud-corner { filter: drop-shadow(1.5px 1.5px 0 var(--c-ink)); }
+body.skin-comic .hud-tl, body.skin-comic .hud-tr, body.skin-comic .hud-bl, body.skin-comic .hud-br { border-width: 3px; }
+body.skin-comic .hud-tl { border-right-width: 0; border-bottom-width: 0; }
+body.skin-comic .hud-tr { border-left-width: 0; border-bottom-width: 0; }
+body.skin-comic .hud-bl { border-right-width: 0; border-top-width: 0; }
+body.skin-comic .hud-br { border-left-width: 0; border-top-width: 0; }
+body.skin-comic .hud-leader { height: 3px; background: var(--c-ink); box-shadow: 0 0 0 1px #ffffff; }
+body.skin-comic .hud-label {
+  background: #ffffff; border: 2.5px solid var(--c-ink); border-radius: 16px;
+  padding: 7px 13px 8px; box-shadow: 3px 3px 0 var(--c-ink);
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+body.skin-comic .hud-meta { color: #c4166c; opacity: 1; font-weight: 800; font-style: italic; }
+body.skin-comic .hud-selection .hud-meta { color: #c4166c; }
+body.skin-comic .hud-title { color: var(--c-ink); font-family: var(--c-letter); font-weight: 800; }
+body.skin-comic .hud-sub { color: rgba(10, 6, 22, 0.72); font-weight: 600; }
+
+/* Telemetry: bold lettering in a caption panel */
+body.skin-comic .u-telemetry, body.skin-comic .web-tele {
+  background: var(--c-paper); color: var(--c-ink); border: 2.5px solid var(--c-ink); border-radius: 1px;
+  box-shadow: 4px 4px 0 var(--c-ink), 4px 4px 0 2px var(--c-pink);
+  transform: skewX(-4deg); font-family: var(--c-letter); font-weight: 700; letter-spacing: 0.04em;
+}
+body.skin-comic .u-tele-t, body.skin-comic .tele-t { color: var(--c-ink); font-family: var(--c-letter); font-weight: 900; font-style: italic; letter-spacing: 0.06em; }
+body.skin-comic .tele-v { color: #c4166c; font-weight: 900; }
+body.skin-comic .tele-k { opacity: 0.75; }
+body.skin-comic .tele-bar { border-color: var(--c-ink); border-width: 2px; }
+body.skin-comic .scan-beam, body.skin-comic .scan-cross-line { stroke: var(--c-paper-hi); }
+
+/* The caption over the stage */
+body.skin-comic .caption-title { font-family: var(--c-letter); font-weight: 800; font-style: italic; opacity: 1; color: var(--c-paper-hi); }
+
+/* The legend's swatches follow the comic look */
+body.skin-comic .key-star { background: radial-gradient(circle, #ffc928 0 4.5px, var(--c-paper) 5px 6.5px, transparent 7px); }
+
+
+/* A crowded web: only the first names by mass (web-kit MAJOR_NAMES, plus the selected one) are
+   full caption boxes; the rest are white lettering inked round, no fill, so the planets and
+   filaments under them still show. The box keeps its size, so names are placed and culled
+   exactly as before. */
+body.skin-comic #view-web .label-planet:not(.is-major) .label-main,
+body.skin-comic #view-web .label-focus:not(.is-major) .label-main {
+  background: transparent; color: #ffffff; box-shadow: none;
+  text-shadow:
+    -1.5px -1.5px 0 var(--c-ink), 1.5px -1.5px 0 var(--c-ink), -1.5px 1.5px 0 var(--c-ink), 1.5px 1.5px 0 var(--c-ink),
+    0 -2px 0 var(--c-ink), 0 2px 0 var(--c-ink), -2px 0 0 var(--c-ink), 2px 0 0 var(--c-ink), 2.5px 2.5px 0 var(--c-ink);
+}
+/* names print over the culled names' dots, caption boxes over plain names */
+body.skin-comic .label.is-dot { z-index: 0; }
+body.skin-comic .label:not(.is-dot) { z-index: 1; }
+body.skin-comic .label.is-major, body.skin-comic .label.is-strong { z-index: 2; }
+
+/* The caption over the stage: an ink caption panel (the hint was grey on the magenta pool). Shadows
+   only, no padding: the caption keeps its size, so the names keep clear of it as before. */
+body.skin-comic .caption-title, body.skin-comic .caption-hint {
+  width: fit-content; background: var(--c-ink);
+  box-shadow: 0 0 0 4px var(--c-ink), 3px 3px 0 4px var(--c-pink);
+}
+body.skin-comic .caption-hint { color: #ffffff; opacity: 1; }
+body.skin-comic .caption-note { color: #ffffff; background: var(--c-ink); width: fit-content; box-shadow: 0 0 0 4px var(--c-ink); }
+
+/* The time bar meets the stage: a pink rule, the playhead an amber disc in an ink ring. This rule
+   and the card's, the legend's, the picks' and the time bar's below skip the transit map view
+   (body[data-view="transit"]): it keeps its own flat card and time bar in either look. */
+body.skin-comic:where(:not([data-view="transit"])) .timebar { border-top-color: var(--c-pink); }
+body.skin-comic:where(:not([data-view="transit"])) .scrub input[type="range"]::-webkit-slider-thumb {
+  background: #ffc928; box-shadow: 0 0 0 2px var(--c-ink), 0 0 0 3.5px #ffc928, 2px 2px 0 3.5px var(--c-ink);
+}
+body.skin-comic:where(:not([data-view="transit"])) .scrub input[type="range"]::-moz-range-thumb {
+  background: #ffc928; box-shadow: 0 0 0 2px var(--c-ink), 0 0 0 3.5px #ffc928, 2px 2px 0 3.5px var(--c-ink);
+}
+@media (prefers-reduced-motion: reduce) {
+  body.skin-comic .label-main, body.skin-comic .label-sub { transition: none; }
+}
+
+/* The card (card.js) as a comic panel: cream paper, a thick ink border, square corners and a hard
+   offset shadow. Headings are small caption boxes; the user's own words (and anyone else's) are
+   speech balloons whose tail points at the speaker line, the assistant's words a square
+   narration box. Body text stays in the plain sans at full ink, on a flat fill. */
+body.skin-comic {
+  --c-sheet: #fff8e1;
+  --c-ink-soft: #4d4560;
+  --c-tag: #c4166c;
+  --c-balloon: #ffffff;
+  --c-narration: #fff0a6;
+}
+body.skin-comic:where(:not([data-view="transit"])) .card-panel {
+  background: var(--c-sheet); color: var(--c-ink);
+  border: 3px solid var(--c-ink); border-radius: 2px;
+  box-shadow: 6px 6px 0 var(--c-ink), 6px 6px 0 2px var(--c-pink);
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+  scrollbar-color: var(--c-ink) transparent; scrollbar-width: thin;
+}
+body.skin-comic:where(:not([data-view="transit"])) .card-panel :focus-visible { box-shadow: 0 0 0 2px var(--c-sheet), 0 0 0 4px var(--c-tag); }
+/* the kind ("Memory", "Shared memory"): a yellow caption box */
+body.skin-comic:where(:not([data-view="transit"])) .card-kind {
+  padding: 2px 8px; margin-right: 6px; background: var(--c-paper-hi); color: var(--c-ink);
+  box-shadow: 0 0 0 2px var(--c-ink), 2px 2px 0 2px var(--c-ink); transform: skewX(-7deg);
+  font-family: var(--c-letter); font-weight: 800; font-style: italic; letter-spacing: 0.06em;
+}
+/* kind and status: flat tags with an ink edge; the word is the cue, the fill only repeats it */
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .chip {
+  border: 2px solid var(--c-ink); border-radius: 2px; background: var(--c-balloon); color: var(--c-ink);
+  font-weight: 700; padding: 1px 7px;
+}
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .chip-status.status-current { background: #c6f08f; color: var(--c-ink); border-color: var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .chip-status.status-past { background: #e4dece; color: var(--c-ink); border-color: var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .chip-status.status-possibly_outdated { background: #ffc928; color: var(--c-ink); border-color: var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .chip-status.status-not_yet { background: transparent; color: var(--c-ink-soft); border-style: dashed; }
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .icon-btn {
+  width: 32px; height: 32px; border: 2px solid var(--c-ink); border-radius: 2px;
+  background: var(--c-balloon); color: var(--c-ink); box-shadow: 2px 2px 0 var(--c-ink);
+}
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .icon-btn:hover { background: var(--c-paper-hi); color: var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .close-x { font-weight: 800; }
+body.skin-comic:where(:not([data-view="transit"])) .card-title { color: var(--c-ink); font-weight: 700; letter-spacing: 0; }
+/* section headings: small ink caption boxes with yellow lettering */
+body.skin-comic:where(:not([data-view="transit"])) .card-h {
+  display: inline-block; margin: 0 0 10px 3px; padding: 2px 7px; background: var(--c-ink); color: var(--c-paper-hi);
+  transform: skewX(-7deg); font-family: var(--c-letter); font-weight: 800; font-style: italic; font-size: 10.5px; letter-spacing: 0.07em;
+}
+body.skin-comic:where(:not([data-view="transit"])) .card-section { margin-top: 20px; }
+body.skin-comic:where(:not([data-view="transit"])) .card-note { color: var(--c-ink-soft); font-weight: 500; }
+
+/* Words said: a speech balloon, its tail pointing down at who said it */
+body.skin-comic:where(:not([data-view="transit"])) .quote { border-left: 0; padding: 0; }
+body.skin-comic:where(:not([data-view="transit"])) .quote + .quote { margin-top: 16px; }
+body.skin-comic:where(:not([data-view="transit"])) .quote-text {
+  position: relative; padding: 9px 13px 10px; border: 2.5px solid var(--c-ink); border-radius: 18px;
+  background: var(--c-balloon); color: var(--c-ink); box-shadow: 3px 3px 0 var(--c-ink);
+  font-family: var(--font); font-size: 15px; line-height: 1.55; font-weight: 500;
+}
+body.skin-comic:where(:not([data-view="transit"])) .quote-text::before, body.skin-comic:where(:not([data-view="transit"])) .quote-text::after {
+  content: ""; position: absolute; margin: 0; width: 0; height: 0; border-style: solid;
+}
+body.skin-comic:where(:not([data-view="transit"])) .quote-text::before {
+  left: 22px; bottom: -15px; border-width: 15px 13px 0 0; border-color: var(--c-ink) transparent transparent transparent;
+}
+body.skin-comic:where(:not([data-view="transit"])) .quote-text::after {
+  left: 25px; bottom: -9px; border-width: 10px 8px 0 0; border-color: var(--c-balloon) transparent transparent transparent;
+}
+body.skin-comic:where(:not([data-view="transit"])) .quote-meta { margin-top: 13px; padding-left: 40px; color: var(--c-ink-soft); }
+body.skin-comic:where(:not([data-view="transit"])) .quote-who { color: var(--c-ink); opacity: 1; font-family: var(--c-letter); font-weight: 800; font-style: italic; letter-spacing: 0.03em; }
+/* the assistant's words: a square narration box, no tail; italic Latin, upright CJK */
+body.skin-comic:where(:not([data-view="transit"])) .quote[data-voice="assistant"] .quote-text {
+  border-radius: 1px; border-width: 2px; background: var(--c-narration); font-style: italic;
+  font-synthesis-style: none;
+}
+body.skin-comic:where(:not([data-view="transit"])) .quote[data-voice="assistant"] .quote-text::before,
+body.skin-comic:where(:not([data-view="transit"])) .quote[data-voice="assistant"] .quote-text::after { display: none; }
+body.skin-comic:where(:not([data-view="transit"])) .quote[data-voice="assistant"] .quote-meta { margin-top: 7px; padding-left: 4px; }
+/* words said after the scrubbed time: a dashed balloon in softer ink (full opacity keeps it legible) */
+body.skin-comic:where(:not([data-view="transit"])) .quote.is-future { opacity: 1; }
+body.skin-comic:where(:not([data-view="transit"])) .quote.is-future .quote-text { border-style: dashed; color: var(--c-ink-soft); box-shadow: none; }
+
+/* Strength: an inked bar, filled with a halftone screen */
+body.skin-comic:where(:not([data-view="transit"])) .meter { height: 12px; border: 2px solid var(--c-ink); border-radius: 0; background: var(--c-balloon); }
+body.skin-comic:where(:not([data-view="transit"])) .meter-fill, body.skin-comic:where(:not([data-view="transit"])) .mini-fill {
+  border-radius: 0; background-color: var(--c-pink);
+  background-image: radial-gradient(circle, rgba(10, 6, 22, 0.42) 0 1px, transparent 1.4px);
+  background-size: 4px 4px;
+}
+body.skin-comic:where(:not([data-view="transit"])) .strength-num { color: var(--c-ink); font-family: var(--c-letter); font-weight: 800; }
+
+/* Subjects: small tags with an ink border, no offset (the hue a flat square, never the only cue) */
+body.skin-comic:where(:not([data-view="transit"])) .entity-chip {
+  border: 2px solid var(--c-ink) !important; border-radius: 2px; background: var(--c-balloon); color: var(--c-ink);
+  font-weight: 600;
+}
+body.skin-comic:where(:not([data-view="transit"])) .entity-chip:hover { background: var(--c-paper-hi); color: var(--c-ink); text-decoration: none; }
+body.skin-comic:where(:not([data-view="transit"])) .entity-chip .dot { width: 9px; height: 9px; border-radius: 0; border: 1.5px solid var(--c-ink); box-shadow: none !important; }
+body.skin-comic:where(:not([data-view="transit"])) .chip-count { color: var(--c-ink-soft); }
+
+/* Links: ink lettering; the link to the memory it replaces (or that replaces it) carries a pink rule */
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .link-btn { color: var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .link-btn:hover { color: var(--c-tag); text-decoration-color: var(--c-pink); }
+body.skin-comic:where(:not([data-view="transit"])) .card-link .link-btn { text-decoration: underline; text-decoration-color: var(--c-pink); text-decoration-thickness: 2px; text-underline-offset: 3px; }
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .entity-chip:hover, body.skin-comic:where(:not([data-view="transit"])) .card-panel .btn:hover { text-decoration: none; }
+body.skin-comic:where(:not([data-view="transit"])) .card-link-label, body.skin-comic:where(:not([data-view="transit"])) .card-names-label { color: var(--c-ink-soft); font-weight: 500; }
+body.skin-comic:where(:not([data-view="transit"])) .card-names { color: var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .name-former { color: var(--c-ink-soft); }
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .btn {
+  border: 2px solid var(--c-ink); border-radius: 2px; background: var(--c-paper-hi); color: var(--c-ink);
+  box-shadow: 3px 3px 0 var(--c-ink); font-family: var(--c-letter); font-weight: 800; letter-spacing: 0.02em;
+}
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .btn.ghost { background: var(--c-balloon); }
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .btn:hover { background: var(--c-pink); color: var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .btn:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--c-ink); }
+
+/* Dates and history: ink lettering; history steps are short inked ticks on an ink rule */
+body.skin-comic:where(:not([data-view="transit"])) .card-dates dt { color: var(--c-ink-soft); font-weight: 500; }
+body.skin-comic:where(:not([data-view="transit"])) .card-dates dd { color: var(--c-ink); font-weight: 500; }
+body.skin-comic:where(:not([data-view="transit"])) .history { border-left: 2px solid var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .history li::before {
+  left: -13px; top: 10px; width: 8px; height: 3px; border-radius: 0; background: var(--c-ink); box-shadow: none;
+}
+body.skin-comic:where(:not([data-view="transit"])) .history li.is-future { opacity: 1; color: var(--c-ink-soft); }
+body.skin-comic:where(:not([data-view="transit"])) .history-date { color: var(--c-ink-soft); font-weight: 500; }
+body.skin-comic:where(:not([data-view="transit"])) .card-later { border-top: 2px dashed var(--c-ink-soft); }
+body.skin-comic:where(:not([data-view="transit"])) .card-later-sum { color: var(--c-ink-soft); font-weight: 600; }
+body.skin-comic:where(:not([data-view="transit"])) .card-later-sum::before { color: var(--c-ink); }
+
+/* The entity card's own parts */
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .swatch { width: 14px; height: 14px; border-radius: 0; border: 2px solid var(--c-ink); box-shadow: none; }
+body.skin-comic:where(:not([data-view="transit"])) .mem-link { color: var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .mini-meter { height: 8px; margin-top: 6px; border: 1.5px solid var(--c-ink); border-radius: 0; background: var(--c-balloon); }
+
+@media (max-width: 760px) {
+  body.skin-comic:where(:not([data-view="transit"])) .card-panel { box-shadow: 4px 4px 0 var(--c-ink), 4px 4px 0 2px var(--c-pink); }
+}
+
+/* The legend: an ink caption panel (its keys are drawn for a dark ground), its title a yellow box */
+body.skin-comic:where(:not([data-view="transit"])) .legend {
+  background: var(--c-ink); color: #ffffff; border: 2px solid var(--c-paper); border-radius: 2px;
+  box-shadow: 4px 4px 0 var(--c-pink); backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+body.skin-comic:where(:not([data-view="transit"])) .legend-title {
+  display: inline-block; padding: 2px 8px; background: var(--c-paper-hi); color: var(--c-ink); transform: skewX(-7deg);
+  font-family: var(--c-letter); font-weight: 800; font-style: italic; letter-spacing: 0.07em;
+}
+body.skin-comic:where(:not([data-view="transit"])) .legend-note { color: #ded8f0; }
+
+/* Over the stage: the picked planets as caption tags; 2D / 3D and Best view as ink buttons */
+body.skin-comic:where(:not([data-view="transit"])) .picks-label {
+  padding: 1px 6px; background: var(--c-ink); color: var(--c-paper-hi); transform: skewX(-7deg);
+  font-family: var(--c-letter); font-weight: 800; font-style: italic;
+}
+body.skin-comic:where(:not([data-view="transit"])) .pick-chip, body.skin-comic:where(:not([data-view="transit"])) .pick-chip.is-current {
+  background: var(--c-paper); border: 2px solid var(--c-ink); border-radius: 2px; box-shadow: 2px 2px 0 var(--c-ink);
+}
+body.skin-comic:where(:not([data-view="transit"])) .pick-chip.is-current { background: var(--c-paper-hi); }
+body.skin-comic:where(:not([data-view="transit"])) .pick-open, body.skin-comic:where(:not([data-view="transit"])) .pick-drop { color: var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .pick-dot { box-shadow: 0 0 0 1.5px var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .pick-drop:hover, body.skin-comic:where(:not([data-view="transit"])) .pick-open:hover .pick-name { color: var(--c-tag); }
+body.skin-comic:where(:not([data-view="transit"])) .pick-clear {
+  background: var(--c-balloon); color: var(--c-ink); border: 2px solid var(--c-ink); border-radius: 2px; box-shadow: 2px 2px 0 var(--c-ink);
+}
+body.skin-comic:where(:not([data-view="transit"])) .pick-clear:hover { color: var(--c-tag); }
+body.skin-comic:where(:not([data-view="transit"])) .u-mode, body.skin-comic:where(:not([data-view="transit"])) .u-best {
+  background: var(--c-ink); color: #ffffff; border: 2px solid var(--c-paper); border-radius: 3px;
+  box-shadow: 3px 3px 0 var(--c-pink); font-family: var(--c-letter); font-weight: 800;
+}
+body.skin-comic:where(:not([data-view="transit"])) .u-mode-opt { border-radius: 2px; color: rgba(255, 255, 255, 0.78); }
+body.skin-comic:where(:not([data-view="transit"])) .u-mode-opt.is-on { background: var(--c-paper-hi); color: var(--c-ink); box-shadow: none; }
+body.skin-comic:where(:not([data-view="transit"])) .u-mode:hover, body.skin-comic:where(:not([data-view="transit"])) .u-best:hover { background: #23104e; border-color: var(--c-paper-hi); color: #ffffff; }
+/* the first-load hint: an ink caption panel */
+body.skin-comic:where(:not([data-view="transit"])) .gesture-hint {
+  background: var(--c-ink); border: 2px solid var(--c-paper); border-radius: 3px; box-shadow: 3px 3px 0 var(--c-pink);
+  backdrop-filter: none; -webkit-backdrop-filter: none; color: #ffffff; font-weight: 650;
+}
+body.skin-comic:where(:not([data-view="transit"])) .gesture-item { color: #ffffff; }
+body.skin-comic:where(:not([data-view="transit"])) .gesture-item .icon { stroke: var(--c-paper-hi); }
+body.skin-comic:where(:not([data-view="transit"])) .gesture-close { border-radius: 2px; background: var(--c-paper-hi); color: var(--c-ink); font-weight: 800; }
+body.skin-comic:where(:not([data-view="transit"])) .gesture-close:hover { background: var(--c-pink); }
+
+/* The time bar's own controls: Play a yellow disc in an ink ring (like the playhead), the chosen
+   Year / Month / Day a yellow tag. The density bars stay teal, the stage's nebula colour. */
+body.skin-comic:where(:not([data-view="transit"])) .timebar .play {
+  background: var(--c-paper-hi); color: var(--c-ink);
+  box-shadow: 0 0 0 2px var(--c-ink), 2px 2px 0 2px var(--c-pink);
+}
+body.skin-comic:where(:not([data-view="transit"])) .timebar .play:hover { background: var(--c-paper); color: var(--c-ink); }
+body.skin-comic:where(:not([data-view="transit"])) .moment-switch .seg[aria-checked="true"] { background: var(--c-paper-hi); color: var(--c-ink); }
+
+/* Chinese lettering: CJK fonts have no italic, so it is set upright (no fake slant) and a little
+   larger; the caption box keeps its skew */
+html[lang|="zh"] body.skin-comic:where(:not([data-view="transit"])) .card-h { font-size: 12px; letter-spacing: 0.04em; }
+html[lang|="zh"] body.skin-comic:where(:not([data-view="transit"])) .card-h, html[lang|="zh"] body.skin-comic:where(:not([data-view="transit"])) .card-kind,
+html[lang|="zh"] body.skin-comic:where(:not([data-view="transit"])) .quote-who, html[lang|="zh"] body.skin-comic:where(:not([data-view="transit"])) .legend-title,
+html[lang|="zh"] body.skin-comic:where(:not([data-view="transit"])) .picks-label { font-style: normal; }
+
+/* Keyboard focus: an outline, so the controls' own offset shadows cannot hide it (pink on the
+   card's paper, yellow on the dark stage and time bar) */
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .icon-btn:focus-visible,
+body.skin-comic:where(:not([data-view="transit"])) .card-panel .btn:focus-visible { outline: 3px solid var(--c-tag); outline-offset: 2px; }
+body.skin-comic:where(:not([data-view="transit"])) .pick-clear:focus-visible,
+body.skin-comic:where(:not([data-view="transit"])) .timebar .play:focus-visible { outline: 3px solid var(--c-paper-hi); outline-offset: 3px; }
+
+/* Print drops backgrounds: keep the ink boxes behind the yellow lettering */
+@media print {
+  body.skin-comic:where(:not([data-view="transit"])) .card-h, body.skin-comic:where(:not([data-view="transit"])) .card-kind, body.skin-comic:where(:not([data-view="transit"])) .legend-title, body.skin-comic:where(:not([data-view="transit"])) .picks-label {
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+}

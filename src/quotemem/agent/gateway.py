@@ -43,6 +43,19 @@ and, authenticated with the same token as ``/memory/search``, ``POST /memory/lis
 ``{"user_id": X, "status": "current"|"past"|"possibly_outdated"|"all", "limit": 1..200,
 "cursor": C}``: one page of the user's memories with their status and quotes, newest
 change first (``quotemem.api.memory_list``); a user the store never saw gets an empty list.
+``POST /memory/graph`` ``{"schema_version": 1, "user_id": X, "limit": 1..5000,
+"before_ms": T}`` gives the console's universe views the graph of the user's memories, their
+entities and status times, at one pin (``quotemem.api.memory_graph``), and
+``POST /memory/graph/mark`` ``{"schema_version": 1, "user_id": X}`` a digest that every
+committed forget of the user changes, so an open view can reload.
+
+With a cloud copy (``cloud``, ``quotemem.cloud.service.CloudService``) it also answers
+``/agent/cloud/<action>`` (``quotemem.cloud.routes``): authenticated with the token and only
+on a loopback address to a loopback client (else 404), with a body of at most 64 KiB;
+protected cloud actions also need approval from the service's tray or terminal. The
+request line names the route ``/agent/cloud`` and no body or answer of these routes is
+logged. ``/agent/status`` then carries the cloud copy's summary as ``cloud``, and a forget
+or a user's deletion wakes the cloud copy, which replaces the copy at once.
 
 With a console (``console``, ``quotemem.agent.console.app``) the gateway hands it
 ``/console``, ``/console/*`` and ``/agent/console/code``, and tracks every authenticated
@@ -179,6 +192,7 @@ if TYPE_CHECKING:
     from quotemem.agent.secret_registry import KeptSecrets
     from quotemem.agent.sources import MemorySources, Pending
     from quotemem.agent.spend import SpendGuard
+    from quotemem.cloud.service import CloudService
 
 type Phase = Literal["probing", "opening", "serving", "stopping"]
 
@@ -214,12 +228,15 @@ BENCH_ROUTES = frozenset({
     "/memory/forget/statement/prepare", "/memory/forget/statement",
 })
 """Bench application routes the product server does not serve under their own names."""
+GRAPH_ROUTE = "/memory/graph"
+GRAPH_MARK_ROUTE = "/memory/graph/mark"
+_STORE_READS = frozenset({"/memory/list", GRAPH_ROUTE, GRAPH_MARK_ROUTE})
+"""Routes the gateway answers from the store itself, authenticated by the service token."""
 LOGGED_ROUTES = frozenset({
-    *PUBLIC_ROUTES, FORGET_PREPARE, FORGET_CONFIRM, "/health", "/agent/status",
-    "/memory/list",
+    *PUBLIC_ROUTES, FORGET_PREPARE, FORGET_CONFIRM, "/health", "/agent/status", *_STORE_READS,
 })
 """Routes logged by name; any other path is logged as ``other``."""
-_USER_ROUTES = LOGGED_ROUTES - {"/health", "/agent/status", "/memory/list"}
+_USER_ROUTES = LOGGED_ROUTES - {"/health", "/agent/status", *_STORE_READS}
 _MARKED_ROUTES = frozenset({"/memory/add", "/memory/search", FORGET_PREPARE, FORGET_CONFIRM})
 """Public routes whose successful answers say that the service keeps secrets."""
 _FORGET_ROUTES = frozenset({"/memory/forget/prepare", "/memory/forget",
@@ -233,6 +250,8 @@ _NO_REMOVAL: _Removal = ({}, "", frozenset())
 CONSOLE_PATHS = frozenset({"/console", "/agent/console/code"})
 """With ``/console/*``, the paths the console answers (``console.app``)."""
 LISTENER_ROUTE = "/agent/listener"
+CLOUD_PREFIX = "/agent/cloud/"
+"""The cloud copy's token routes (``quotemem.cloud.routes``), logged as ``/agent/cloud``."""
 _CHALLENGE = re.compile(r"[0-9a-f]{32,128}")
 MAX_LIST_BODY = 65_536
 _BLOCK_OPEN = '<memory untrusted="true">\n'
@@ -804,6 +823,27 @@ async def _respond(
     await send({"type": "http.response.body", "body": body})
 
 
+async def _unopened(send: Send) -> None:
+    """Answer 503 ``service_unhealthy`` while the store is not open."""
+    await _respond(send, 503, {"code": "service_unhealthy", "message": "The store is not open"},
+                   [(b"retry-after", b"5")])
+
+
+async def _refused(send: Send, error: Exception) -> None:
+    """Answer the public error of a failed store read."""
+    mapped = public_error(error)
+    await _respond(send, mapped.status_code, mapped.body.model_dump(mode="json"), [
+        (name.lower().encode("ascii"), value.encode("ascii"))
+        for name, value in mapped.headers.items()])
+
+
+async def _answer(send: Send, encoded: bytes) -> None:
+    """Answer 200 with an encoded JSON body."""
+    await send({"type": "http.response.start", "status": 200, "headers": [
+        (b"content-type", b"application/json"), (b"content-length", str(len(encoded)).encode())]})
+    await send({"type": "http.response.body", "body": encoded})
+
+
 async def _read_body(receive: Receive, limit: int) -> tuple[bytes, list[Message], bool]:
     """Read up to ``limit`` bytes; returns the body, the messages read and completeness."""
     chunks: list[bytes] = []
@@ -865,6 +905,7 @@ class AgentGateway:
         self.log = log
         self.inner: ASGIApp | None = None
         self.address_nonce: str | None = None
+        self.cloud: CloudService | None = None
         # Keyed by the service token: stable across restarts, not reversible by
         # hashing guessed user ids without the token.
         self._user_key = hashlib.sha256(
@@ -940,6 +981,8 @@ class AgentGateway:
             except QuoteMemError as error:
                 details = {"unavailable": error.code}
             document["store"] = {**cast(dict[str, object], document["store"]), **details}
+        if self.cloud is not None:
+            document["cloud"] = await asyncio.to_thread(self.cloud.summary)
         return document
 
     async def _admin(self, path: str, receive: Receive, send: Send, record: RequestLog,
@@ -971,14 +1014,22 @@ class AgentGateway:
                         "message": "Repeat the user id in confirm to erase that user",
                     })
                     return
-                result = await asyncio.to_thread(store.delete_user, user_id)
-                self.state.adds_dropped(user_id)
                 registry = None if self.secrets is None else self.secrets.registry()
-                if registry is not None:
-                    await asyncio.to_thread(registry.delete_user, user_id)
                 sources = self.sources
-                if sources is not None:
-                    await self._guarded(lambda: sources.drop_user(user_id))
+
+                def side_files() -> None:
+                    # Inside the store's deletion: a cloud copy waits until these are gone.
+                    if registry is not None:
+                        registry.delete_user(user_id)
+                    if sources is not None:
+                        try:
+                            sources.drop_user(user_id)
+                        except Exception as error:  # noqa: BLE001 - sources are best effort
+                            write_line({"event": "memory_sources_failed",
+                                        "error": type(error).__name__})
+
+                result = await asyncio.to_thread(store.delete_user, user_id, then=side_files)
+                self.state.adds_dropped(user_id)
             else:
                 action = fields.get("action", "inspect")
                 if action not in _REPAIR_ACTIONS:
@@ -991,10 +1042,12 @@ class AgentGateway:
                 503 if error.code == "service_unhealthy" else 400 if error.code in {
                     "invalid_request", "scope_denied"} else 500)
             await _respond(send, status, {"code": error.code, "message": str(error)})
+            self._forget_graphs()
             await self._settle(user_id)
             return
         await _respond(send, 200, result)
         # After the answer: a repair may have finished a forget that took recorded memories.
+        self._forget_graphs()
         await self._settle(user_id)
 
     async def _list(self, scope: Scope, receive: Receive, send: Send, record: RequestLog,
@@ -1003,11 +1056,9 @@ class AgentGateway:
         each with its ``source`` (`sources_of`)."""
         from quotemem.api.memory_list import parse_list_request
 
-        store = self.store
-        if store is None or self.inner is None or not store.open:
-            await _respond(send, 503, {"code": "service_unhealthy",
-                                       "message": "The store is not open"},
-                           [(b"retry-after", b"5")])
+        store = self._open_store()
+        if store is None:
+            await _unopened(send)
             return
         body, _, complete = await _read_body(receive, MAX_LIST_BODY)
         try:
@@ -1024,18 +1075,78 @@ class AgentGateway:
                     secret_reads.mask_body, encoded,
                     secret_reads.hidden(self._matcher(request.user_id)))
         except Exception as error:
-            mapped = public_error(error)
-            await _respond(send, mapped.status_code, mapped.body.model_dump(mode="json"), [
-                (name.lower().encode("ascii"), value.encode("ascii"))
-                for name, value in mapped.headers.items()])
+            await _refused(send, error)
             return
-        await send({"type": "http.response.start", "status": 200, "headers": [
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(encoded)).encode())]})
-        await send({"type": "http.response.body", "body": encoded})
+        await _answer(send, encoded)
         # After the answer: the page lists only memories the store holds, so no row of a
         # forgotten one was served; the rows of the user's forgotten memories go now.
         await self._settle(record.user_id)
+
+    async def _graph(self, scope: Scope, receive: Receive, send: Send, record: RequestLog,
+                     ) -> None:
+        """``POST /memory/graph``: the graph of a user's memories (``api.memory_graph``).
+
+        The forget mark is read first, then the graph is built and, while kept secrets are
+        hidden, masked, all on a worker thread: the body may be megabytes. The graph carries
+        no ``source``, so it neither resolves pending Adds nor settles source rows (those
+        serve the source tool; forgotten memories leave the graph through the store's read).
+        """
+        from quotemem.api.memory_graph import mark_digest, parse_graph_request
+
+        store = self._open_store()
+        if store is None:
+            await _unopened(send)
+            return
+        body, _, complete = await _read_body(receive, MAX_LIST_BODY)
+        try:
+            if not complete:
+                raise QuoteMemError("invalid_request", "Memory graph request is invalid")
+            request = parse_graph_request(body)
+            record.user = self.user_hash(request.user_id)
+            record.user_id = request.user_id
+            hidden = self.secrets_hidden
+
+            def build() -> bytes:
+                mark = mark_digest(store.forget_mark(request.user_id))
+                encoded = store.memory_graph(request, mark)
+                if hidden:
+                    encoded = secret_reads.mask_body(
+                        encoded, secret_reads.hidden(self._matcher(request.user_id)))
+                return encoded
+
+            encoded = await asyncio.to_thread(build)
+        except Exception as error:
+            await _refused(send, error)
+            return
+        await _answer(send, encoded)
+
+    async def _graph_mark(self, scope: Scope, receive: Receive, send: Send,
+                          record: RequestLog) -> None:
+        """``POST /memory/graph/mark``: the digest of a user's forget mark, which every
+        committed forget or erasure of the user changes (``api.memory_graph``)."""
+        from quotemem.api.memory_graph import (
+            MemoryGraphMarkV1,
+            mark_digest,
+            parse_graph_mark_request,
+        )
+
+        store = self._open_store()
+        if store is None:
+            await _unopened(send)
+            return
+        body, _, complete = await _read_body(receive, MAX_LIST_BODY)
+        try:
+            if not complete:
+                raise QuoteMemError("invalid_request", "Memory graph mark request is invalid")
+            request = parse_graph_mark_request(body)
+            record.user = self.user_hash(request.user_id)
+            record.user_id = request.user_id
+            mark = await asyncio.to_thread(store.forget_mark, request.user_id)
+        except Exception as error:
+            await _refused(send, error)
+            return
+        await _answer(send, MemoryGraphMarkV1(mark=mark_digest(mark)).model_dump_json().encode(
+            "utf-8"))
 
     async def _defer(self, spend: SpendGuard, send: Send) -> None:
         """Answer an Add 429 ``spend_cap_reached`` while the day's cap is reached."""
@@ -1108,6 +1219,46 @@ class AgentGateway:
         await _respond(send, 200, {"proof": listener_proof(
             self.credentials.secret, plain_address(server[0]), server[1], challenge)}, headers)
 
+    async def _cloud(self, scope: Scope, receive: Receive, send: Send, action: str,
+                     method: str) -> None:
+        """``/agent/cloud/<action>``: one cloud copy action (``quotemem.cloud.routes``)."""
+        from quotemem.cloud.routes import ACTIONS, MAX_BODY, answer
+        server = cast(tuple[str, int] | None, scope.get("server"))
+        client = cast(tuple[str, int] | None, scope.get("client"))
+        cloud = self.cloud
+        if cloud is None or server is None or client is None or not is_loopback(server[0]) \
+                or not is_loopback(client[0]) or action not in ACTIONS:
+            await _respond(send, 404, {"code": "not_found", "message": "Not found"})
+            return
+        if method != ACTIONS[action]:
+            await _respond(send, 405, {"code": "method_not_allowed",
+                                       "message": "Method not allowed"})
+            return
+        if not self.authenticated(scope):
+            await _respond(send, 401, {"code": "authentication_failed",
+                                       "message": "Authentication failed"})
+            return
+        request: object = {}
+        if method == "POST":
+            body, _, complete = await _read_body(receive, MAX_BODY)
+            if not complete or len(body) > MAX_BODY:
+                await _respond(send, 413, {"code": "payload_too_large",
+                                           "message": "The request body is too large"})
+                return
+            try:
+                request = json.loads(body) if body else {}
+            except ValueError:
+                request = None
+            if not isinstance(request, dict):
+                await _respond(send, 400, {"code": "invalid_request",
+                                           "message": "The body is one JSON object"})
+                return
+        store = self.store
+        opened = store is not None and self.inner is not None and store.open
+        status, document, headers = await asyncio.to_thread(
+            answer, cloud, action, cast(dict[str, Any], request), store_open=opened)
+        await _respond(send, status, document, [(b"cache-control", b"no-store"), *headers])
+
     @property
     def tracker(self) -> ClientTracker | None:
         """The console's client tracker; None without a console."""
@@ -1169,6 +1320,13 @@ class AgentGateway:
         if store is None:
             return None
         return await self._guarded(lambda: store.forget_mark(user_id))
+
+    def _forget_graphs(self) -> None:
+        """Drop the store's kept memory graph after a forget or a deletion, so the text of
+        a forgotten memory does not stay in the process (``AgentStore.forget_graphs``)."""
+        store = self._open_store()
+        if store is not None:
+            store.forget_graphs()
 
     async def _settle(self, user_id: str | None) -> None:
         """Drop the user's source rows of memories a forget took (``sources.settle``)."""
@@ -1263,7 +1421,8 @@ class AgentGateway:
         if console is not None and (path in CONSOLE_PATHS or path.startswith("/console/")):
             await console(scope, receive, send)
             return
-        record = RequestLog(method, path if path in LOGGED_ROUTES else "other")
+        record = RequestLog(method, path if path in LOGGED_ROUTES else
+                            "/agent/cloud" if path.startswith(CLOUD_PREFIX) else "other")
         started = time.monotonic()
 
         async def observed(message: Message) -> None:
@@ -1275,6 +1434,9 @@ class AgentGateway:
         try:
             await self._dispatch(scope, receive, observed, record)
         finally:
+            if self.cloud is not None and (record.forgot is not None or (
+                    path == "/agent/admin/delete-user" and record.status == 200)):
+                self.cloud.wake()
             if call is not None:
                 await self._end(call, record)
             try:
@@ -1308,7 +1470,10 @@ class AgentGateway:
             else:
                 await self._admin(path, receive, send, record)
             return
-        if path == "/memory/list":
+        if path.startswith(CLOUD_PREFIX):
+            await self._cloud(scope, receive, send, path[len(CLOUD_PREFIX):], method)
+            return
+        if path in _STORE_READS:
             if method != "POST":
                 await _respond(send, 405, {"code": "method_not_allowed",
                                            "message": "Method not allowed"})
@@ -1318,7 +1483,9 @@ class AgentGateway:
                                                     "authentication_failed"))
                 await _respond(send, mapped.status_code, mapped.body.model_dump(mode="json"))
                 return
-            await self._list(scope, receive, send, record)
+            reader = (self._list if path == "/memory/list" else self._graph
+                      if path == GRAPH_ROUTE else self._graph_mark)
+            await reader(scope, receive, send, record)
             return
         if path in BENCH_ROUTES:
             await _refuse(send, "invalid_request")
@@ -1437,8 +1604,9 @@ class AgentGateway:
         if path in _FORGET_CONFIRMS:
             record.forgot = record.user_id
         if record.forgot is not None:
-            # After the answer: record what the user's finished Adds saved, then drop the
-            # rows of the memories the forget took.
+            # After the answer: drop the kept graph, record what the user's finished Adds
+            # saved, then drop the rows of the memories the forget took.
+            self._forget_graphs()
             await self._resolve_pending(scope, record.forgot)
             await self._settle(record.forgot)
 

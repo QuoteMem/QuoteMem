@@ -19,7 +19,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -189,6 +189,7 @@ async def serve_bench(
     wrap_app: Callable[[ASGIApp], ASGIApp] | None = None,
     on_failure: Callable[[BaseException], None] | None = None,
     listener: UvicornListener | None = None,
+    before_drain: Callable[[], Awaitable[None]] | None = None,
 ) -> int:
     """Own signals and the event loop until the real runtime acknowledges closure.
 
@@ -202,6 +203,10 @@ async def serve_bench(
     bound and answering 503 while the store opens). The runtime then starts on a
     worker thread so that listener keeps answering, and the listener is attached
     instead of binding a new one. None binds after the start, as ``quotemem bench serve`` does.
+
+    ``before_drain`` is awaited once after the stop signal of a service that was serving and
+    before the first drain (the agent profile halts its cloud copy); never after a startup
+    failure. A failure of it is noted and the stop continues.
 
     A timed-out drain keeps the workspace owned and unavailable. A failed
     service gets a bounded final drain window; expiry terminates this process
@@ -260,6 +265,13 @@ async def serve_bench(
                            asyncio.create_task(_runtime_failed(runtime))]
                 await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
                 failed = failed or not stop.is_set()
+                if before_drain is not None and stop.is_set() and not failed:
+                    stage = "before_drain"
+                    try:
+                        await before_drain()
+                    except Exception as error:  # noqa: BLE001 - the stop always continues
+                        _notice({"status": "before_drain_failed",
+                                 "error": type(error).__name__})
     except BaseException as error:
         failed = True
         _service_failure(error, stage)

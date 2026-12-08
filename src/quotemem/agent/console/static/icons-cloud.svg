@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7.5 18.5H17a4 4 0 0 0 .6-7.95 5.6 5.6 0 0 0-10.75-1.2A4.6 4.6 0 0 0 7.5 18.5z"/></symbol>
+  <symbol id="i-cloud-check" viewBox="0 0 24 24"><path d="M7.5 18.5H17a4 4 0 0 0 .6-7.95 5.6 5.6 0 0 0-10.75-1.2A4.6 4.6 0 0 0 7.5 18.5z"/><path d="M9.5 13.8l1.9 1.9 3.6-3.7"/></symbol>
+  <symbol id="i-cloud-sync" viewBox="0 0 24 24"><path d="M7.5 18.5H17a4 4 0 0 0 .6-7.95 5.6 5.6 0 0 0-10.75-1.2A4.6 4.6 0 0 0 7.5 18.5z"/><path d="M9.6 13.6a2.5 2.5 0 0 1 4.4-1.3M14.4 14.4a2.5 2.5 0 0 1-4.4 1.3"/><path d="M14.2 10.9v1.6h-1.6M9.8 17.1v-1.6h1.6"/></symbol>
+  <symbol id="i-cloud-off" viewBox="0 0 24 24"><path d="M9 18.5h8a4 4 0 0 0 2.6-1M20.9 13.6a4 4 0 0 0-3.3-3.05 5.6 5.6 0 0 0-8.3-4.1M6.6 9.5A4.6 4.6 0 0 0 7.5 18.5"/><path d="M4 4l16 16"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15.5" r="3.5"/><path d="M10.6 13L19 4.6M15.6 8l2.2 2.2M13.4 10.2l1.6 1.6"/></symbol>
+  <symbol id="i-print" viewBox="0 0 24 24"><path d="M7 8.5V4h10v4.5"/><rect x="4" y="8.5" width="16" height="8" rx="2"/><path d="M7 14h10v6H7z"/></symbol>
+</svg>

@@ -1,0 +1,485 @@
+"""``quotemem cloud restore``: the exact store from a copy, on a new computer, offline.
+
+No service runs and no provider client is built, so a restore makes no model call. In
+order:
+
+1. the target data folder must be a full path, missing or empty
+   (``cloud_restore_target_not_empty``), and outside the copy's folder; it is used with
+   every link resolved, as the service opens it;
+2. the copy root's head is read and its signature checked (``cloud_copy_missing`` without
+   one), then the manifest up to its signature; a copy made by another release is refused
+   before any word is asked for (``cloud_release_mismatch``, naming the commands that run
+   that release);
+3. the 24 words are read and checked, the epoch key unwrapped and the body opened; the
+   device that wrote the copy must hold a certificate of the words' recovery signing key;
+4. every pack the copy names must be there with its member list (``cloud_copy_incomplete``:
+   a cloud drive still downloading looks like this), the lists must name every page group
+   of the files, and the target's disk must hold the files;
+5. each file is written to ``<path>.restoring``: the member lists determine which packs
+   can be streamed in file order. Interleaved packs from syncs are written first. A pack
+   may be revisited for a repeated piece. Each piece is checked against its id and written
+   where the files use it. Each file is flushed, checked for its size and SHA-256 and
+   renamed into place, under the store's exclusive lock;
+6. the store is moved to its new path (``relocate``) and each database passes SQLite's
+   integrity check;
+7. with continuation (the default) the new data folder gets cloud settings for the same
+   folder and recovery key, a device key certified by the words, and a takeover: its first
+   service start takes the copy over and the other computer stops copying.
+   ``--no-continue`` writes none of them.
+
+Any failure removes what the restore wrote and leaves the target as it found it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import os
+import shutil
+import sqlite3
+import time
+from bisect import bisect_left
+from collections.abc import Callable, Generator, Iterable
+from dataclasses import dataclass
+from functools import partial
+from itertools import islice, pairwise
+from pathlib import Path
+from typing import BinaryIO, Final
+
+from quotemem.cloud import words
+from quotemem.cloud.crypto import CHUNK_BYTES, DeviceKey, EpochKeys, RecoveryKey, recovery_key
+from quotemem.cloud.folder import FolderTarget
+from quotemem.cloud.formats import (
+    COPIED_FILES,
+    UNCERTIFIED,
+    CloudError,
+    Manifest,
+    certificate,
+    check_manifest,
+    damaged,
+    key_epoch,
+    open_manifest,
+    pack_key,
+    read_head,
+    recovery_epoch_key,
+)
+from quotemem.cloud.packs import PackIndex, copy_pieces, open_packs
+from quotemem.cloud.relocate import registry_route, relocate
+from quotemem.cloud.runner import EPOCH_SLACK
+from quotemem.cloud.state import CloudFiles, Keys, Settings, State
+from quotemem.cloud.target import BlobMissing, TargetUnavailable
+from quotemem.core.platform_files import (
+    ensure_private_directory,
+    exclusive_owner,
+    open_private_file,
+)
+
+SPACE_MARGIN: Final = 16 * 1_048_576
+PROMPT: Final = "Type your 24 recovery words, then press Enter:"
+
+
+def human_size(size: int) -> str:
+    """Bytes in decimal ``KB``/``MB``/``GB`` with one decimal place."""
+    for unit, scale in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if size >= scale:
+            return f"{size / scale:.1f} {unit}"
+    return f"{size} bytes"
+
+
+def local_time(epoch_ms: int) -> str:
+    """Epoch milliseconds as local ``YYYY-MM-DD HH:MM``."""
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch_ms / 1000))
+
+
+@dataclass(frozen=True)
+class RestoreOptions:
+    """The folder holding the copy, the new data folder and whether this computer takes
+    the copy over."""
+
+    folder: Path
+    data_dir: Path
+    continue_copy: bool = True
+
+
+def _release_commands(release: str, folder: Path) -> str:
+    return (f"This copy was made by QuoteMem {release}. Restore it with that release: "
+            f"uvx --from quotemem=={release} quotemem cloud restore --folder '{folder}' or "
+            f"npx quotemem@{release} cloud restore --folder '{folder}'")
+
+
+def _empty(path: Path) -> bool:
+    try:
+        return not any(path.iterdir())
+    except FileNotFoundError:
+        return True
+    except NotADirectoryError:
+        return False
+
+
+def _write(target: Path, pieces: Iterable[bytes], size: int,
+           sha256: str | None, written: list[Path]) -> None:
+    staged = target.with_name(target.name + ".restoring")
+    descriptor = open_private_file(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    written.append(staged)
+    digest = hashlib.sha256()
+    total = 0
+    with os.fdopen(descriptor, "wb") as stream:
+        for piece in pieces:
+            stream.write(piece)
+            digest.update(piece)
+            total += len(piece)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if total != size or (sha256 is not None and digest.hexdigest() != sha256):
+        raise damaged(f"{target.name} does not match the copy")
+    os.replace(staged, target)
+    written.append(target)
+
+
+def _integrity(path: Path) -> None:
+    connection = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
+    try:
+        result = connection.execute("PRAGMA integrity_check").fetchone()
+    finally:
+        connection.close()
+    if result is None or result[0] != "ok":
+        raise damaged(f"{path.name} fails its integrity check")
+
+
+def restore(options: RestoreOptions, *, release: str, read_words: Callable[[], str],
+            say: Callable[[str], None], prompt: Callable[[str], None],
+            clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000) -> Manifest:
+    """Restore the copy in ``options.folder`` into ``options.data_dir`` (the module's steps).
+
+    Args:
+        options: What to restore where.
+        release: This release; the copy must have been made by it.
+        read_words: Reads the typed words (after `PROMPT`).
+        say: Writes one line of the summary.
+        prompt: Writes the prompt for the words.
+        clock_ms: The wall clock.
+
+    Returns:
+        The opened manifest.
+
+    Raises:
+        CloudError: The refusals and failures of the module's steps.
+    """
+    new = options.data_dir.expanduser()
+    if not new.is_absolute():
+        raise CloudError("invalid_request", "The new data folder must be a full path")
+    existed = new.exists() or new.is_symlink()
+    if existed and not (new.is_dir() and _empty(new)):
+        raise CloudError("cloud_restore_target_not_empty", (
+            f"{new} is not empty. Pass --data-dir with a new folder, or stop the service that "
+            "uses it and move it away first."))
+    # The store is bound to the path the service opens it at: every link resolved.
+    new = new.resolve()
+    chosen = options.folder.expanduser()
+    if not chosen.is_absolute() or not chosen.is_dir():
+        raise CloudError("cloud_folder_invalid")
+    chosen = chosen.resolve()
+    if new == chosen or chosen in new.parents or new in chosen.parents:
+        raise CloudError("invalid_request", "The new data folder must be outside the folder "
+                                            "that holds the copy")
+    target = FolderTarget(chosen)
+    try:
+        raw = target.read_head() if target.available() else None
+        if raw is None:
+            raise CloudError("cloud_copy_missing")
+        head = read_head(raw)
+        signed = check_manifest(target.get(head.manifest), head)
+    except (TargetUnavailable, BlobMissing):
+        raise CloudError("cloud_copy_missing") from None
+    if signed.release != release:
+        raise CloudError("cloud_release_mismatch", _release_commands(signed.release, chosen),
+                         release=signed.release)
+    say(f"Copy found in {chosen}: made {local_time(head.written_at_ms)} by QuoteMem "
+        f"{signed.release}, key version {head.epoch}, copy {head.counter}.")
+    prompt(PROMPT)
+    try:
+        recovery = recovery_key(words.decode(read_words()))
+    except words.RecoveryWordsError as error:
+        raise CloudError("cloud_recovery_invalid", str(error),
+                         position=error.position) from None
+    epoch_key = recovery_epoch_key(signed, recovery)
+    if not signed.certifies(recovery.signing_public):
+        # Anyone who knows the public recovery key can seal a copy to it; only the words
+        # certify the computer that wrote it.
+        raise damaged(UNCERTIFIED)
+    keys = EpochKeys.derive(epoch_key, store_id=head.store_id, epoch=head.epoch)
+    try:
+        manifest = open_manifest(signed, epoch_key, target.get)
+        indexes = open_packs(keys, manifest, target.get)
+        if not all(target.exists(pack_key(head.epoch, index.pack_id)) for index in indexes):
+            raise CloudError("cloud_copy_incomplete")
+    except TargetUnavailable:
+        raise CloudError("cloud_copy_missing") from None
+    except BlobMissing:
+        raise CloudError("cloud_copy_incomplete") from None
+    total = sum(item.size for item in manifest.files) + sum(map(len, manifest.identity.values()))
+    parent = new if existed else next(path for path in new.parents if path.exists())
+    free = shutil.disk_usage(parent).free
+    if free < total + SPACE_MARGIN:
+        raise CloudError("storage_full", needed_bytes=total + SPACE_MARGIN, free_bytes=free)
+    count = len(manifest.files) + len(manifest.identity)
+    say(f"Restoring {count} files ({human_size(total)}) into {new} ...")
+    written: list[Path] = []
+    created_parents = [path for path in [new, *new.parents] if not path.exists()]
+    try:
+        from quotemem.agent.settings import prepare_data_dir
+
+        workspace = prepare_data_dir(new)
+        with exclusive_owner(workspace):
+            _write_files(new, workspace, manifest, (target, keys, indexes), written)
+            for name, data in manifest.identity.items():
+                _write(new / name, [data], len(data), None, written)
+            relocate(workspace, manifest.binding.get("workspace_id"))
+            if registry_route(workspace) != (new / "workspace" / "memory.db").as_uri():
+                raise damaged("the restored store does not name its new path")
+            for item in manifest.files:
+                _integrity(new / item.path)
+        if options.continue_copy:
+            _continuation(new, chosen, head.counter, raw, manifest, recovery, clock_ms(),
+                          target)
+    except BaseException:
+        for path in reversed(written):
+            with contextlib.suppress(OSError):
+                path.unlink()
+        if existed:
+            for child in list(new.iterdir()) if new.is_dir() else []:
+                with contextlib.suppress(OSError):
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+        else:
+            shutil.rmtree(new, ignore_errors=True)
+            for path in created_parents[1:]:
+                with contextlib.suppress(OSError):
+                    path.rmdir()
+        raise
+    say("Restored. Every file matches the copy.")
+    model = manifest.binding.get("embedding_model")
+    dimensions = manifest.binding.get("embedding_dimensions")
+    say(f"This store uses the embedding model {model} ({dimensions} dimensions); the service "
+        "on this computer must use the same one.")
+    say("This copy's age cannot be proved: if you expected a newer copy, check that this is "
+        "the right folder.")
+    if not manifest.quiet:
+        say("An Add was being saved when this copy was made; the service finishes it when it "
+            "starts, which may call your models.")
+    say(f"Next: start the service for {new} (quotemem serve --data-dir {new}, or quotemem "
+        "setup).")
+    if options.continue_copy:
+        say("The cloud copy continues from this computer when the service starts; the other "
+            "computer stops copying.")
+    else:
+        say(f"This computer does not take the copy over; the other computer keeps copying to "
+            f"{chosen}.")
+    return manifest
+
+
+class _Restoring:
+    """One database being restored and hashed in file order."""
+
+    def __init__(self, stream: BinaryIO, size: int) -> None:
+        self.stream = stream
+        self.size = size
+        self.digest = hashlib.sha256()
+        self.hashed = 0
+        self.early: set[int] = set()
+
+    def write(self, offset: int, piece: bytes) -> None:
+        self.stream.seek(offset)
+        self.stream.write(piece)
+        if offset != self.hashed:
+            self.early.add(offset)
+            return
+        self.digest.update(piece)
+        self.hashed += len(piece)
+
+    def catch_up(self, replay: Callable[[int], bytes | None] | None = None) -> None:
+        """Hash pieces that landed early, replaying repeated pieces from their source."""
+        while self.hashed in self.early:
+            self.early.discard(self.hashed)
+            back = replay(self.hashed) if replay is not None else None
+            if back is None:
+                self.stream.seek(self.hashed)
+                back = self.stream.read(CHUNK_BYTES)
+            self.digest.update(back)
+            self.hashed += len(back)
+
+
+class _PackReader:
+    """Keep one pack open, reopening at the requested member when a piece recurs."""
+
+    def __init__(self, target: FolderTarget, keys: EpochKeys) -> None:
+        self.target = target
+        self.keys = keys
+        self.index: PackIndex | None = None
+        self.stream: Generator[tuple[str, bytes], None, None] | None = None
+        self.position = 0
+
+    def close(self) -> None:
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+
+    def piece(self, index: PackIndex, position: int) -> bytes:
+        if self.stream is None or index is not self.index or position < self.position:
+            self.close()
+            self.stream = copy_pieces(self.keys, (index,), self.target.get)
+            self.index = index
+            self.position = 0
+        stream = islice(self.stream, position - self.position, None)
+        _, piece = next(stream)
+        self.position = position + 1
+        if self.position == len(index.members):
+            # Exhaust the decoder to check the stream end and padding.
+            if next(stream, None) is not None:
+                raise damaged("a pack holds more than its members")
+            self.close()
+        return piece
+
+
+@dataclass(frozen=True)
+class _PackSpan:
+    index: PackIndex
+    start: tuple[int, int]
+    end: tuple[int, int]
+    size: int
+
+
+def _pack_order(indexes: list[PackIndex],
+                places: dict[str, list[tuple[int, int]]]) -> list[PackIndex]:
+    """Fit as many bytes as possible into nonoverlapping runs in file order.
+
+    Write packs outside those runs first. A small pack from a sync can then fill gaps
+    in a larger run, with read-back confined to pieces written ahead of that run.
+    """
+    spans: list[_PackSpan] = []
+    for index in indexes:
+        needed = [(places[chunk][0], size) for chunk, size in index.members if chunk in places]
+        if needed and all(left[0] < right[0] for left, right in pairwise(needed)):
+            spans.append(_PackSpan(index, needed[0][0], needed[-1][0],
+                                   sum(size for _, size in needed)))
+    spans.sort(key=lambda span: span.end)
+    ends = [span.end for span in spans]
+    # For each prefix, record the best byte count and where it came from.
+    best = [0]
+    previous: dict[int, int] = {}
+    for count, span in enumerate(spans, 1):
+        before = bisect_left(ends, span.start, hi=count - 1)
+        size = best[before] + span.size
+        if size > best[-1]:
+            previous[count] = before
+        best.append(max(best[-1], size))
+    runs: list[PackIndex] = []
+    count = len(spans)
+    while count:
+        if count in previous:
+            runs.append(spans[count - 1].index)
+            count = previous[count]
+        else:
+            count -= 1
+    streamed = {index.pack_id for index in runs}
+    return [index for index in indexes if index.pack_id not in streamed] + runs[::-1]
+
+
+def _write_files(new: Path, workspace: Path, manifest: Manifest,
+                 source: tuple[FolderTarget, EpochKeys, list[PackIndex]],
+                 written: list[Path]) -> None:
+    """Write and hash the database files, visiting the packs in order of first use."""
+    target, keys, indexes = source
+    # The manifest sorts paths for signing. Upload finds page groups in snapshot order.
+    items = sorted(manifest.files, key=lambda item: COPIED_FILES.index(item.path))
+    places: dict[str, list[tuple[int, int]]] = {}
+    for number, item in enumerate(items):
+        for position, chunk in enumerate(item.chunks):
+            places.setdefault(chunk, []).append((number, position * CHUNK_BYTES))
+
+    ordered = _pack_order(indexes, places)
+    reader = _PackReader(target, keys)
+    repeats: dict[tuple[int, int], tuple[PackIndex, int]] = {}
+    zero_chunk = keys.chunk_id(bytes(CHUNK_BYTES))
+
+    def replay(number: int, offset: int) -> bytes | None:
+        source = repeats.pop((number, offset), None)
+        if source is None:
+            return None
+        index, position = source
+        # The original piece is verified with every other pack member. Free pages make
+        # this full group common enough to reconstruct it without reopening its pack.
+        if index.members[position][0] == zero_chunk:
+            return bytes(CHUNK_BYTES)
+        return reader.piece(index, position)
+
+    staged: list[Path] = []
+    with contextlib.ExitStack() as stack:
+        stack.callback(reader.close)
+        files: list[_Restoring] = []
+        for item in items:
+            path = new / item.path
+            if path.parent != new and path.parent != workspace:
+                ensure_private_directory(path.parent)
+            staged.append(path.with_name(path.name + ".restoring"))
+            descriptor = open_private_file(staged[-1], os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            written.append(staged[-1])
+            stream = stack.enter_context(os.fdopen(descriptor, "w+b"))
+            stream.truncate(item.size)
+            files.append(_Restoring(stream, item.size))
+        replay_for_file = [partial(replay, number) for number in range(len(items))]
+        try:
+            for index in ordered:
+                for position, (chunk, _) in enumerate(index.members):
+                    piece = reader.piece(index, position)
+                    locations = places.pop(chunk, None)
+                    if locations is not None:
+                        for use, (number, offset) in enumerate(locations):
+                            file = files[number]
+                            file.write(offset, piece)
+                            if use and offset in file.early:
+                                repeats[number, offset] = (index, position)
+                    del piece
+                    if locations is not None:
+                        for number in {number for number, _ in locations}:
+                            files[number].catch_up(replay_for_file[number])
+        except BlobMissing:
+            raise CloudError("cloud_copy_incomplete") from None
+        if places:
+            raise damaged("a page group is in no pack")
+        for item, file in zip(items, files, strict=True):
+            file.stream.flush()
+            if file.hashed != item.size or os.fstat(file.stream.fileno()).st_size != item.size \
+                    or file.digest.hexdigest() != item.sha256:
+                raise damaged(f"{Path(item.path).name} does not match the copy")
+            os.fsync(file.stream.fileno())
+    for item, path in zip(items, staged, strict=True):
+        final = new / item.path
+        os.replace(path, final)
+        written.append(final)
+
+
+def _continuation(new: Path, chosen: Path, counter: int, raw: bytes, manifest: Manifest,
+                  recovery: RecoveryKey, now: int, target: FolderTarget) -> None:
+    """The cloud files of a restore that takes the copy over at the first start; the words
+    certify the new device key, so the other computer accepts the takeover."""
+    files = CloudFiles(new)
+    files.prepare()
+    epochs = [epoch for key in target.list("e/") if (epoch := key_epoch(key)) is not None]
+    seed = os.urandom(32)
+    files.write_keys(Keys(
+        store_id=manifest.store_id, device_seed=seed, recovery_public=recovery.public,
+        recovery_key_id=recovery.key_id, recovery_set_at_ms=now, epochs={},
+        takeover={"head_sha256": hashlib.sha256(raw).hexdigest(), "counter": counter},
+        recovery_signing_public=recovery.signing_public,
+        certificates=[certificate(recovery, store_id=manifest.store_id,
+                                  device=DeviceKey(seed).public)]))
+    files.write_settings(Settings(folder=str(chosen), mode="hourly", paused=False,
+                                  enabled_at_ms=now, mount_point=os.path.ismount(chosen)))
+    files.write_state(State(
+        enabled=True, store_id=manifest.store_id, highest_counter=counter,
+        highest_epoch=max([manifest.epoch, *(epoch for epoch in epochs
+                                              if epoch <= manifest.epoch + EPOCH_SLACK)]),
+        marks={scope: list(mark) for scope, mark in manifest.marks.items()}))

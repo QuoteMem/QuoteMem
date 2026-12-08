@@ -1,0 +1,77 @@
+/* Universe view: label kinds of its own (loaded by universe.js through a <link>, so
+   index.html stays untouched). Labels sit above the canvas, outside bloom. */
+
+/* "Now": the trace head carries the entity's name and the date (amber: the time cursor). */
+.label-unow .label-main { font-size: 15px; font-weight: 650; color: var(--paper); letter-spacing: 0.01em; }
+.label-unow .label-sub {
+  margin-top: 2px;
+  font: 600 11px/1.4 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "PingFang SC", monospace;
+  letter-spacing: 0.08em; color: var(--amber-text);
+}
+
+/* The faint, distant planets this entity shares memories with. */
+.label-upartner .label-main { font-size: 12px; font-weight: 520; color: rgba(230, 236, 234, 0.82); }
+.label-upartner .label-sub { font-size: 10.5px; color: var(--faint); }
+
+/* Time ticks along the trace (quarters; the year is brighter). */
+.label-utick .label-main {
+  font: 500 10.5px/1.3 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "PingFang SC", monospace;
+  letter-spacing: 0.1em; color: var(--faint); background: rgba(4, 9, 11, 0.32);
+}
+.label-uyear .label-main {
+  font: 600 11.5px/1.3 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "PingFang SC", monospace;
+  letter-spacing: 0.14em; color: var(--muted); background: rgba(4, 9, 11, 0.38);
+}
+
+@media (max-width: 760px) {
+  .label-upartner .label-main { font-size: 11px; }
+  .label-unow .label-main { font-size: 14px; }
+}
+
+/* Telemetry (bottom left, above the time bar): the time coordinate, scale and counts. */
+.u-telemetry {
+  /* The same panel as the Memory web's telemetry (web.css .web-tele): one HUD for both views. */
+  position: absolute; left: 16px; bottom: 14px; z-index: 3; pointer-events: none; min-width: 210px;
+  padding: 8px 14px 9px 12px; border-left: 1px solid rgba(147, 160, 242, 0.6);
+  background: linear-gradient(90deg, rgba(5, 8, 18, 0.62), rgba(5, 8, 18, 0));
+  font: 500 10.5px/1.6 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "PingFang SC", monospace;
+  letter-spacing: 0.08em; color: rgba(166, 176, 230, 0.78);
+  transition: opacity 200ms var(--ease);
+}
+.u-tele-t { font-size: 18px; font-weight: 600; letter-spacing: 0.16em; line-height: 1.5; color: rgba(228, 231, 252, 0.96); margin-bottom: 2px; }
+.u-tele-line { white-space: nowrap; }
+.u-telemetry.is-covered { opacity: 0; }
+
+/* Ripple labels ahead of the present are dimmer. */
+.label-utick.u-ahead .label-main { opacity: 0.55; }
+
+@media (max-width: 760px) {
+  .u-telemetry { left: 10px; bottom: 8px; min-width: 0; padding: 6px 10px 7px 9px; font-size: 9.5px; }
+  .u-tele-t { font-size: 14px; }
+  .u-tele-scale, .u-tele-ties { display: none; }
+  .u-tele-line { white-space: normal; max-width: 300px; }
+}
+
+/* "Now" is time: its only warm mark is the date, led by a small amber caret. */
+.label-unow .label-sub::before { content: "▸ "; color: var(--amber); }
+/* A soft scrim behind the telemetry, so bodies drifting behind it never blur its text. */
+.u-telemetry { background: linear-gradient(90deg, rgba(5, 8, 18, 0.82) 0%, rgba(5, 8, 18, 0.55) 60%, rgba(5, 8, 18, 0) 100%); border-radius: 0 10px 10px 0; }
+
+/* the faint outer lanes' partners (their ticks show when pointed at) */
+.label-upartner.u-minor .label-main { font-size: 10.5px; color: rgba(214, 222, 220, 0.55); }
+.label-upartner.u-minor .label-hue { opacity: 0.6; }
+
+/* A crossing lane or stub never cuts a name. Partner names, the
+   subject's and the months carry a soft dark backing pill and a halo. */
+.label-upartner .label-main, .label-unow .label-main {
+  padding: 0 5px 1px; border-radius: 7px; background: rgba(4, 8, 16, 0.6);
+}
+.label-unow .label-sub { padding: 0 6px; border-radius: 6px; background: rgba(4, 8, 16, 0.5); }
+.label-utick .label-main, .label-uyear .label-main {
+  padding: 0 4px; border-radius: 5px; background: rgba(4, 8, 16, 0.55);
+  text-shadow: 0 0 4px rgba(2, 4, 10, 1), 0 0 8px rgba(2, 4, 10, 0.9);
+}
+
+@media (max-width: 520px) {
+  .u-tele-line { max-width: calc(100vw - 168px); } /* the counts wrap short of the view controls beside them */
+}

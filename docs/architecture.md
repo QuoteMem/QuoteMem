@@ -673,6 +673,18 @@ that ends. `QUOTEMEM_EARLY_SEARCH=0` turns it off.
 **List** (`POST /memory/list`) gives one page of a user's memories with the
 same status and their quotes, newest change first.
 
+**Graph** (`POST /memory/graph`, body `{"schema_version": 1, "user_id"}`) gives
+the console's Memory universe and Memory web all of a user's memories at once,
+read at one pin with the same forget rules as the list: each memory's status,
+when it was told (the earliest said time of its delivered quotes), when its
+status began, its anchors and links, and the entities it is anchored to with
+their types and the names its memories give them, and how many of the user's
+memories forgets removed (the number only). It keeps the newest 5,000 memories
+within 8 MiB. `POST /memory/graph/mark` gives a short digest that every
+committed forget of the user changes, so an open view knows to reload.
+The last graph built answers again for up to a minute while the store is
+unchanged; every forget and user deletion drops it.
+
 **History** (`POST /memory/history`, body
 `{"schema_version": 3, "user_id", "memory_id"}`) gives the versions of a
 memory and of the memories it replaced, newest first. Each version has its

@@ -32,3 +32,17 @@ class RecoveryInProgress(QuoteMemError):
     def __init__(self, message: str) -> None:
         """Create the recovery refusal with an English, payload-free explanation."""
         super().__init__("delivery_busy", message)
+
+
+class FinalizeCovered(QuoteMemError):
+    """``finalize_pending`` when an Add's completion finds nothing left to finalize.
+
+    A released owner whose finalized prefix is the scope's whole sequence already
+    covers every ordered Add, so an Add-completion admission opens no empty cycle
+    after it. The code stays ``finalize_pending`` for every other check. Only the
+    Add's completion loop reads the class: it rereads its result at once.
+    """
+
+    def __init__(self, message: str) -> None:
+        """Create the refusal with an English, payload-free explanation."""
+        super().__init__("finalize_pending", message)

@@ -72,6 +72,14 @@
     return String(error.message || error);
   }
 
+  /* After an Add, a forget or a user's deletion, an open memory universe page (in another tab
+     of this browser) reloads: it listens for a change of this key. Only a time is stored. */
+  var CHANGED_STORE = "quotemem.console.changed";
+  function changed(data) {
+    try { window.localStorage.setItem(CHANGED_STORE, String(Date.now())); } catch (e) { /* storage may be unavailable */ }
+    return data;
+  }
+
   QM.ApiError = ApiError;
   QM.describeError = describeError;
   QM.api = {
@@ -91,12 +99,15 @@
     history: function (userId, memoryId) { return request("POST", "history", { user_id: userId, memory_id: memoryId }); },
     provenance: function (userId, memoryId) { return request("POST", "provenance", { user_id: userId, memory_id: memoryId }); },
     search: function (userId, query, topK) { return request("POST", "search", { user_id: userId, query: query, top_k: topK || 10 }); },
-    add: function (userId, text) { return request("POST", "add", { user_id: userId, text: text }); },
+    add: function (userId, text) { return request("POST", "add", { user_id: userId, text: text }).then(changed); },
     forgetPrepare: function (body) { return request("POST", "forget/prepare", body); },
     forgetConfirm: function (userId, confirmation) {
-      return request("POST", "forget/confirm", { user_id: userId, confirmation: confirmation });
+      return request("POST", "forget/confirm", { user_id: userId, confirmation: confirmation }).then(changed);
     },
-    deleteUser: function (userId, confirm) { return request("POST", "delete-user", { user_id: userId, confirm: confirm }); },
+    deleteUser: function (userId, confirm) {
+      return request("POST", "delete-user", { user_id: userId, confirm: confirm }).then(changed);
+    },
     tray: function (visible) { return request("POST", "tray", { visible: visible }); },
+    cloud: function (method, route, body) { return request(method, "cloud/" + route, body); },
   };
 })();

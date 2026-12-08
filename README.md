@@ -277,7 +277,10 @@ from [bailian.console.aliyun.com](https://bailian.console.aliyun.com) (China reg
 on your computer, in its own window. It shows:
 
 - which agents are connected, and which are using the memory right now;
-- every memory with its quotes, its history of versions and why it was kept;
+- every memory with its quotes, its history of versions and why it was kept,
+  in three views: the Memory list (a table or cards), the Memory universe
+  (the timeline of one person or thing you talked about, and how its ties
+  unfolded) and the Memory web (who is connected to whom at one moment);
 - what each agent did recently: adds, searches and forgets.
 
 <p align="center"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/console.png" width="900" alt="QuoteMem console overview"></p>

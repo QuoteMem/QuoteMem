@@ -43,4 +43,8 @@
   <symbol id="i-sort-up" viewBox="0 0 24 24"><path d="M12 19V5M6.5 10.5L12 5l5.5 5.5"/></symbol>
   <symbol id="i-sort-down" viewBox="0 0 24 24"><path d="M12 5v14M6.5 13.5L12 19l5.5-5.5"/></symbol>
   <symbol id="i-sort" viewBox="0 0 24 24"><path d="M8 9.5l4-4 4 4M8 14.5l4 4 4-4"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6.5h11M9 12h11M9 17.5h11"/><circle cx="4.75" cy="6.5" r="1.1"/><circle cx="4.75" cy="12" r="1.1"/><circle cx="4.75" cy="17.5" r="1.1"/></symbol>
+  <symbol id="i-universe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><ellipse cx="12" cy="12" rx="10" ry="3.6" transform="rotate(-18 12 12)"/></symbol>
+  <symbol id="i-web" viewBox="0 0 24 24"><circle cx="5" cy="7" r="2.4"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2.8"/><path d="M7 8l3.6 7.6M17.4 7.2L13.6 15.6M7.3 6.8l9.7-.7"/></symbol>
+  <symbol id="i-transit" viewBox="0 0 24 24"><path d="M3 8h7l4 4h7M3 16h18"/><rect x="12" y="10" width="3" height="8" rx="1.5"/></symbol>
 </svg>
