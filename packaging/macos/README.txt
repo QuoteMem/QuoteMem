@@ -22,10 +22,15 @@ QuoteMem 给 WorkBuddy、Claude Desktop、Cursor 等应用加上长期记忆。�
 - 运行记录在 ~/.quotemem/launch.log。
 
 卸载
-1. 打开“终端”，粘贴下面这一行并回车（会把 QuoteMem 从已连接的应用和登录项中移除，
-   并停止记忆服务）：
-   /Applications/QuoteMem.app/Contents/MacOS/QuoteMem --remove
-2. 把 QuoteMem 和 QuoteMem Settings 拖到废纸篓。记忆和设置保留在 ~/.quotemem 和数据文件夹中。
+1. 打开 QuoteMem Settings，在页面底部点“卸载 QuoteMem…”，再点“卸载”确认。QuoteMem 会关闭
+   登录时启动、从已连接的应用中移除、停止记忆服务，并把 QuoteMem 和 QuoteMem Settings
+   移到废纸篓。记忆和设置保留在 ~/.quotemem 和数据文件夹中。
+   如果没能移到废纸篓，Finder 会显示 QuoteMem：把它拖到废纸篓即可。
+2. 打不开 QuoteMem Settings 时：打开“终端”，粘贴下面这一行并回车，效果相同：
+   open -n -b io.github.quotemem --args --remove
+   如果它提示先把 QuoteMem 拖到“应用程序”文件夹：先推出 QuoteMem 磁盘映像再运行一次，
+   或者运行下面这一行（<文件夹> 换成 QuoteMem 所在的文件夹）：
+   "<文件夹>/QuoteMem.app/Contents/MacOS/QuoteMem" --remove
 
 
 QuoteMem for Mac (Apple silicon: M1 or later)
@@ -55,8 +60,15 @@ Use
 - Each run is logged in ~/.quotemem/launch.log.
 
 Uninstall
-1. Open Terminal, paste this line and press Return (it takes QuoteMem out of the connected
-   apps and of sign-in, and stops the memory service):
-   /Applications/QuoteMem.app/Contents/MacOS/QuoteMem --remove
-2. Drag QuoteMem and QuoteMem Settings to the Trash. Your memories and settings stay in ~/.quotemem and the data
-   folder.
+1. Open QuoteMem Settings, click "Uninstall QuoteMem…" at the bottom of the page, then click
+   Uninstall. QuoteMem turns off the start at sign-in, takes itself out of the connected apps,
+   stops the memory service, and moves QuoteMem and QuoteMem Settings to the Trash. Your
+   memories and settings stay in ~/.quotemem and the data folder.
+   If an app could not be moved to the Trash, Finder shows it: drag it to the Trash.
+2. If QuoteMem Settings does not open: open Terminal, paste this line and press Return. It
+   does the same:
+   open -n -b io.github.quotemem --args --remove
+   If it asks you to move QuoteMem to the Applications folder first, eject the QuoteMem disk
+   image and run the line again, or run
+   "<folder>/QuoteMem.app/Contents/MacOS/QuoteMem" --remove
+   with <folder> the folder QuoteMem is in.

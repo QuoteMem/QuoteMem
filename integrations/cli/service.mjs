@@ -1005,12 +1005,21 @@ async function otherUserNote(settings, env) {
   return `the memory service at ${settings.url} ${owner && !owner.mine ? `runs as another user (${owner.owner})` : 'refused this user\'s token'}: it may be another user's QuoteMem on this computer (two people signed in at once). Give this user a port of its own: QUOTEMEM_URL=http://127.0.0.1:${proc.userPort(env)} in ~/.quotemem/env and in the environment Claude Code, Codex and DSH start in (its plugins then start its own service there)`;
 }
 
+/**
+ * Whether a stopService result leaves no recorded service running: it
+ * stopped, or none was running (none recorded, or the recorded one is gone).
+ * @param {{stopped: boolean, message: string}} result
+ */
+export function stopSucceeded(result) {
+  return result.stopped || /not running|no started/.test(result.message);
+}
+
 /** `quotemem stop`: stop the instance a plugin started (only that one). */
 export async function cmdStop(env = process.env) {
   const { stopService } = await core('autostart.mjs');
   const result = await stopService(env);
   process.stdout.write(`${result.message}${result.stopped ? '; it starts again when an agent needs it, unless QUOTEMEM_AUTOSTART=0' : ''}\n`);
-  return result.stopped || /not running|no started/.test(result.message) ? 0 : 1;
+  return stopSucceeded(result) ? 0 : 1;
 }
 
 /** The review of service.env, for `status` and `doctor`. */

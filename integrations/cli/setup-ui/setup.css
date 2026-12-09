@@ -44,3 +44,8 @@ a { color: var(--accent); }
 .good { color: var(--good); }
 .bad { color: var(--bad); }
 #result p { margin: 4px 0; }
+#uninstallBox { margin-top: 28px; }
+button.danger { border-color: var(--bad); color: var(--bad); }
+.confirm { border: 1px solid var(--bad); border-radius: 6px; padding: 10px 14px; margin-top: 12px; }
+.confirm p { margin: 0; }
+#uninstallResult p { margin: 4px 0; }

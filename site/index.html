@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>QuoteMem — Memory that can quote its source</title>
+  <title>QuoteMem — Long-term memory for AI agents</title>
   <meta name="description" content="Open-source local memory for AI agents. Keep the exact words behind every memory, see what changed, and choose what to forget.">
   <link rel="canonical" href="https://quotemem.github.io/QuoteMem/">
   <link rel="alternate" hreflang="en" href="https://quotemem.github.io/QuoteMem/">
@@ -14,7 +14,7 @@
   <meta property="og:site_name" content="QuoteMem">
   <meta property="og:locale" content="en_US">
   <meta property="og:locale:alternate" content="zh_CN">
-  <meta property="og:title" content="QuoteMem — Memory that can quote its source">
+  <meta property="og:title" content="QuoteMem — Long-term memory for AI agents">
   <meta property="og:description" content="Open-source local memory for AI agents, grounded in your exact words.">
   <meta property="og:url" content="https://quotemem.github.io/QuoteMem/">
   <meta property="og:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
@@ -22,13 +22,35 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="The QuoteMem logo and the tagline Memory that can quote its source">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="QuoteMem — Memory that can quote its source">
+  <meta name="twitter:title" content="QuoteMem — Long-term memory for AI agents">
   <meta name="twitter:description" content="Open-source local memory for AI agents, grounded in your exact words.">
   <meta name="twitter:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
   <meta name="twitter:image:alt" content="The QuoteMem logo and the tagline Memory that can quote its source">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
   <script src="assets/site.js" defer></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "QuoteMem",
+    "description": "Open-source local memory for AI agents. Keep the exact words behind every memory, see what changed, and choose what to forget.",
+    "url": "https://quotemem.github.io/QuoteMem/",
+    "inLanguage": "en",
+    "image": "https://quotemem.github.io/QuoteMem/assets/og-image.png",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Windows, macOS, Linux",
+    "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+    "license": "https://opensource.org/license/mit",
+    "author": {"@type": "Person", "name": "Quei"},
+    "downloadUrl": "https://github.com/QuoteMem/QuoteMem/releases/latest",
+    "sameAs": [
+      "https://github.com/QuoteMem/QuoteMem",
+      "https://pypi.org/project/quotemem/",
+      "https://www.npmjs.com/package/quotemem"
+    ]
+  }
+  </script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -64,6 +86,7 @@
           <a class="button button-primary" href="#quick-start">Quick start</a>
           <a class="button button-secondary" href="https://github.com/QuoteMem/QuoteMem">GitHub</a>
         </div>
+        <p class="desktop-note">No terminal? <a href="https://github.com/QuoteMem/QuoteMem/releases/latest">Download the desktop app</a>: Windows (zip) and Mac with Apple silicon (dmg); no Node.js or uv needed.</p>
       </div>
       <figure class="hero-art">
         <div class="hero-mark">
@@ -74,6 +97,55 @@
           <blockquote>I moved from Beijing to <mark>Shanghai</mark> last month.</blockquote>
         </figcaption>
       </figure>
+    </section>
+
+    <section class="section shell showcase" aria-labelledby="showcase-title">
+      <div class="section-intro split">
+        <h2 id="showcase-title">Watch your memory grow</h2>
+        <p>The console draws your memories as a universe and as a web. Play time and each new person joins from the memory that brought them in. Click a clip to download its full-length GIF (about 6–7 MB).</p>
+      </div>
+      <div class="clip-grid">
+        <figure class="clip">
+          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-cosmos-play.gif">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-cosmos-play-still.webp">
+              <img src="assets/memory-universe-cosmos-play.webp" alt="The Memory universe in the Cosmos look, in 3D: lanes of light around your planet, with new people joining as time plays." width="900" height="565" loading="lazy" decoding="async">
+            </picture>
+            <span class="sr-only">(GIF download)</span>
+          </a>
+          <figcaption><strong>Memory universe</strong>, Cosmos look: lanes of light around your planet.</figcaption>
+        </figure>
+        <figure class="clip">
+          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-play.gif">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-play-still.webp">
+              <img src="assets/memory-universe-play.webp" alt="The Memory universe in the Comic look, playing time: your trace runs through the middle, each person is a lane beside it, each memory a notch, and new people rise from the memories that brought them in." width="800" height="502" loading="lazy" decoding="async">
+            </picture>
+            <span class="sr-only">(GIF download)</span>
+          </a>
+          <figcaption><strong>Memory universe</strong>, Comic look: each person a lane, each memory a notch.</figcaption>
+        </figure>
+        <figure class="clip">
+          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-play.gif">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-web-play-still.webp">
+              <img src="assets/memory-web-play.webp" alt="The Memory web in the Cosmos look, playing time: you are the star at the centre, people and projects join as planets, and the links of shared memories grow between them." width="900" height="565" loading="lazy" decoding="async">
+            </picture>
+            <span class="sr-only">(GIF download)</span>
+          </a>
+          <figcaption><strong>Memory web</strong>, Cosmos look: who is connected to whom.</figcaption>
+        </figure>
+        <figure class="clip">
+          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-comic-play.gif">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-web-comic-play-still.webp">
+              <img src="assets/memory-web-comic-play.webp" alt="The Memory web in the Comic look: your sun at the centre, planets with name plates, and ink links growing as time plays." width="800" height="502" loading="lazy" decoding="async">
+            </picture>
+            <span class="sr-only">(GIF download)</span>
+          </a>
+          <figcaption><strong>Memory web</strong>, Comic look: ink links grow as time plays.</figcaption>
+        </figure>
+      </div>
     </section>
 
     <section class="section features" aria-labelledby="features-title">
@@ -180,7 +252,8 @@
       <div class="shell quick-grid">
         <div class="quick-intro">
           <h2 id="start-title">Quick start</h2>
-          <p>You’ll need Node.js 20.3 or later and <a href="https://docs.astral.sh/uv/">uv</a> on your PATH. The default preset uses a <a href="https://bailian.console.aliyun.com/">DashScope API key</a>.</p>
+          <p>The npm route below needs Node.js 20.3 or later and <a href="https://docs.astral.sh/uv/">uv</a> on your PATH. The default preset uses a <a href="https://bailian.console.aliyun.com/">DashScope API key</a>.</p>
+          <p>The desktop app needs neither Node.js nor uv. <a href="https://github.com/QuoteMem/QuoteMem/releases/latest">Download it</a> for Windows 10 or 11 (x64, zip) or a Mac with Apple silicon on macOS 13.5 or later (dmg), then read the <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md">desktop app guide</a>.</p>
           <a href="https://github.com/QuoteMem/QuoteMem#quick-start">Read the full quick start</a>
         </div>
         <ol class="steps">

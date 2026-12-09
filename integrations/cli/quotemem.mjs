@@ -6,6 +6,7 @@
 //   quotemem open                       the memory console (memories, agents) in a window
 //   quotemem start                      start the memory service and wait until it serves
 //   quotemem status | stop              the memory service on this computer
+//   quotemem autostart | uninstall      the desktop app's sign-in item; uninstall the Mac app
 //   quotemem install <tool> [--write]   set up one agent (dry run by default)
 //   quotemem mcp                        the QuoteMem MCP server (stdio)
 //   quotemem hook <agent> <event>       the hook program for one agent
@@ -84,6 +85,8 @@ starts by itself whenever an agent needs it, and keeps running for all of them.
   quotemem stop                       stop the service a plugin started (it starts
                                       again when needed unless QUOTEMEM_AUTOSTART=0)
   quotemem autostart on|off|status    start the desktop app when you sign in
+  quotemem uninstall                  uninstall the Mac desktop app: sign-in, the apps,
+                                      the service, then both apps to the Trash
 
 plugin commands:
   quotemem install <tool> [--write]   set up one agent; a dry run unless --write
@@ -596,6 +599,7 @@ async function main() {
       if (argv.includes('--ui')) return (await import('./setup-ui.mjs')).cmdSetupUi(argv, { release: VERSION });
       return cmdSetup(parseArgs(argv).flags, { release: VERSION });
     case 'autostart': return (await import('./desktop.mjs')).cmdAutostart(argv);
+    case 'uninstall': return (await import('./desktop.mjs')).cmdUninstall(argv);
     case 'status': return cmdStatus(process.env, { release: VERSION, probe });
     case 'stop': return cmdStop(process.env);
     case '--version': case '-v': case 'version':

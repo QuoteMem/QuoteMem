@@ -220,6 +220,10 @@ h3 {
 .button:hover { text-decoration: underline; }
 .button-primary { background: var(--qm-ink); color: var(--qm-on-ink); }
 
+.desktop-note { max-inline-size: 46ch; margin-block-start: 1rem; color: var(--qm-muted); font-size: .95rem; }
+:lang(zh-Hans) .desktop-note { max-inline-size: 30em; }
+.desktop-note a { font-weight: 650; }
+
 .hero-art {
   overflow: hidden;
   border: 1px solid #417081;
@@ -274,6 +278,24 @@ h3 {
   color: #182629;
   box-decoration-break: clone;
 }
+
+.showcase { padding-block-start: 0; }
+.clip-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; }
+
+.clip a {
+  display: block;
+  overflow: hidden;
+  border: 1px solid var(--qm-line);
+  border-radius: 1rem;
+  background: var(--qm-card);
+  box-shadow: var(--qm-shadow);
+}
+
+.clip a:hover { border-color: var(--qm-ink); }
+.clip picture { display: block; }
+.clip img { inline-size: 100%; }
+.clip figcaption { margin-block-start: .75rem; color: var(--qm-muted); }
+.clip strong { color: var(--qm-text); }
 
 .features, .tools, .quick-start {
   border-block: 1px solid var(--qm-line);
@@ -436,7 +458,7 @@ h3 {
 }
 
 @media (max-width: 48rem) {
-  .hero, .split, .story-grid, .quick-grid, .faq { grid-template-columns: minmax(0, 1fr); }
+  .hero, .split, .story-grid, .quick-grid, .faq, .clip-grid { grid-template-columns: minmax(0, 1fr); }
   .hero { gap: 2rem; }
   .hero-mark { min-block-size: 13rem; }
   .header-inner { display: grid; grid-template-columns: 1fr auto; gap: 0 1rem; padding-block: .75rem .25rem; }

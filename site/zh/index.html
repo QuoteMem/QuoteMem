@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>QuoteMem — 记得住，也说得出出处</title>
+  <title>QuoteMem — 给 AI 智能体的长期记忆</title>
   <meta name="description" content="为 AI 智能体打造的开源本地记忆服务。每条记忆都有原话可查，改动有记录，也能忘掉你不想保留的内容。">
   <link rel="canonical" href="https://quotemem.github.io/QuoteMem/zh/">
   <link rel="alternate" hreflang="en" href="https://quotemem.github.io/QuoteMem/">
@@ -14,7 +14,7 @@
   <meta property="og:site_name" content="QuoteMem">
   <meta property="og:locale" content="zh_CN">
   <meta property="og:locale:alternate" content="en_US">
-  <meta property="og:title" content="QuoteMem — 记得住，也说得出出处">
+  <meta property="og:title" content="QuoteMem — 给 AI 智能体的长期记忆">
   <meta property="og:description" content="为 AI 智能体打造的开源本地记忆服务，每条记忆都有原话可查。">
   <meta property="og:url" content="https://quotemem.github.io/QuoteMem/zh/">
   <meta property="og:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
@@ -22,13 +22,35 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="QuoteMem 标志与英文标语：每条记忆都有出处">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="QuoteMem — 记得住，也说得出出处">
+  <meta name="twitter:title" content="QuoteMem — 给 AI 智能体的长期记忆">
   <meta name="twitter:description" content="为 AI 智能体打造的开源本地记忆服务，每条记忆都有原话可查。">
   <meta name="twitter:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
   <meta name="twitter:image:alt" content="QuoteMem 标志与英文标语：每条记忆都有出处">
   <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
   <script src="../assets/site.js" defer></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "QuoteMem",
+    "description": "为 AI 智能体打造的开源本地记忆服务。每条记忆都有原话可查，改动有记录，也能忘掉你不想保留的内容。",
+    "url": "https://quotemem.github.io/QuoteMem/zh/",
+    "inLanguage": "zh-Hans",
+    "image": "https://quotemem.github.io/QuoteMem/assets/og-image.png",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Windows, macOS, Linux",
+    "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+    "license": "https://opensource.org/license/mit",
+    "author": {"@type": "Person", "name": "Quei"},
+    "downloadUrl": "https://github.com/QuoteMem/QuoteMem/releases/latest",
+    "sameAs": [
+      "https://github.com/QuoteMem/QuoteMem",
+      "https://pypi.org/project/quotemem/",
+      "https://www.npmjs.com/package/quotemem"
+    ]
+  }
+  </script>
 </head>
 <body>
   <a class="skip-link" href="#main">跳到正文</a>
@@ -64,6 +86,7 @@
           <a class="button button-primary" href="#quick-start">快速开始</a>
           <a class="button button-secondary" href="https://github.com/QuoteMem/QuoteMem">GitHub</a>
         </div>
+        <p class="desktop-note">不用命令行？<a href="https://github.com/QuoteMem/QuoteMem/releases/latest">下载桌面版</a>：Windows（zip）和 Apple 芯片的 Mac（dmg），不需要 Node.js 或 uv。</p>
       </div>
       <figure class="hero-art">
         <div class="hero-mark">
@@ -74,6 +97,55 @@
           <blockquote>我上个月从北京搬到了<mark>上海</mark>。</blockquote>
         </figcaption>
       </figure>
+    </section>
+
+    <section class="section shell showcase" aria-labelledby="showcase-title">
+      <div class="section-intro split">
+        <h2 id="showcase-title">看着记忆慢慢长出来</h2>
+        <p>记忆控制台把你的记忆画成记忆宇宙和记忆网。播放时间，每个新人物都从引出他的那条记忆中升起。点开任一动图可下载完整录屏 GIF（约 6–7 MB）。</p>
+      </div>
+      <div class="clip-grid">
+        <figure class="clip">
+          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-cosmos-play.gif">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="../assets/memory-universe-cosmos-play-still.webp">
+              <img src="../assets/memory-universe-cosmos-play.webp" alt="星空外观的 3D 记忆宇宙：你的星球周围是一条条光带，随着时间播放，新的人陆续加入。" width="900" height="565" loading="lazy" decoding="async">
+            </picture>
+            <span class="sr-only">（下载 GIF）</span>
+          </a>
+          <figcaption><strong>记忆宇宙</strong>，星空外观：你的星球周围的一条条光带。</figcaption>
+        </figure>
+        <figure class="clip">
+          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-play.gif">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="../assets/memory-universe-play-still.webp">
+              <img src="../assets/memory-universe-play.webp" alt="漫画外观的记忆宇宙，正在播放时间：你的轨迹贯穿中间，每个人是旁边的一条线，每条记忆是一个刻度，新的人从引出他们的记忆中升起。" width="800" height="502" loading="lazy" decoding="async">
+            </picture>
+            <span class="sr-only">（下载 GIF）</span>
+          </a>
+          <figcaption><strong>记忆宇宙</strong>，漫画外观：每个人一条线，每条记忆一个刻度。</figcaption>
+        </figure>
+        <figure class="clip">
+          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-play.gif">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="../assets/memory-web-play-still.webp">
+              <img src="../assets/memory-web-play.webp" alt="星空外观的记忆网，正在播放时间：你是中心的恒星，人和项目作为行星加入，共同记忆的连线在它们之间生长。" width="900" height="565" loading="lazy" decoding="async">
+            </picture>
+            <span class="sr-only">（下载 GIF）</span>
+          </a>
+          <figcaption><strong>记忆网</strong>，星空外观：谁和谁相连。</figcaption>
+        </figure>
+        <figure class="clip">
+          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-comic-play.gif">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="../assets/memory-web-comic-play-still.webp">
+              <img src="../assets/memory-web-comic-play.webp" alt="漫画外观的记忆网：中心是你的太阳，行星带着名牌，墨线连接随时间播放而生长。" width="800" height="502" loading="lazy" decoding="async">
+            </picture>
+            <span class="sr-only">（下载 GIF）</span>
+          </a>
+          <figcaption><strong>记忆网</strong>，漫画外观：墨线随时间生长。</figcaption>
+        </figure>
+      </div>
     </section>
 
     <section class="section features" aria-labelledby="features-title">
@@ -180,7 +252,8 @@
       <div class="shell quick-grid">
         <div class="quick-intro">
           <h2 id="start-title">快速开始</h2>
-          <p>请确保 PATH 中有 Node.js 20.3 或以上版本和 <a href="https://docs.astral.sh/uv/">uv</a>。默认预设需要一个<a href="https://bailian.console.aliyun.com/">阿里云百炼 API 密钥</a>。</p>
+          <p>下面的 npm 安装方式需要 PATH 中有 Node.js 20.3 或以上版本和 <a href="https://docs.astral.sh/uv/">uv</a>。默认预设需要一个<a href="https://bailian.console.aliyun.com/">阿里云百炼 API 密钥</a>。</p>
+          <p>桌面版不需要 Node.js 和 uv。<a href="https://github.com/QuoteMem/QuoteMem/releases/latest">下载桌面版</a>：Windows 10 或 11（x64，zip），或 macOS 13.5 及以上、Apple 芯片的 Mac（dmg）。步骤见<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md#中文说明">桌面版说明</a>。</p>
           <a href="https://github.com/QuoteMem/QuoteMem#quick-start">查看完整步骤</a>
         </div>
         <ol class="steps">

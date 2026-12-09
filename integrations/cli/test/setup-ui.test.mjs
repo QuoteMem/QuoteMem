@@ -13,6 +13,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 import { WINDOWS_ENV, tempDir } from '../../core/test/helpers.mjs';
 
@@ -31,7 +32,7 @@ delete process.env.CODEBUDDY_CONFIG_DIR;
 for (const name of Object.keys(process.env)) if (/^(QUOTEMEM_(CHAT|EMBED)_|DASHSCOPE_API_KEY$|QUOTEMEM_REVIEW$)/.test(name)) delete process.env[name];
 
 const { WORKBUDDY_RULE, workbuddyRuleFile } = await import('../install.mjs');
-const { NO_WINDOW, checkOutcome, cmdSetupUi, formValues, pageState, startSetupServer } = await import('../setup-ui.mjs');
+const { NO_WINDOW, checkOutcome, cmdSetupUi, formValues, pageState, setupUiExit, startSetupServer } = await import('../setup-ui.mjs');
 const desktop = await import('../desktop.mjs');
 
 // Not secret-shaped (no sk- prefix): the public-tree leak check would flag it.
@@ -196,7 +197,7 @@ test('the page: guarded by Host, the one-time code and Origin; save writes the s
 
   const opened = (await call(page, '/api/open', { body: {} })).json();
   assert.equal(opened.code, 0);
-  assert.deepEqual(await page.done, { saved: true }, 'the page stops once the console opens');
+  assert.deepEqual(await page.done, { saved: true, uninstalled: false }, 'the page stops once the console opens');
   assert.equal(opens.length, 1);
   await assert.rejects(fetch(`http://127.0.0.1:${page.port}/`), 'nothing listens any more');
 });
@@ -205,9 +206,9 @@ test('the page stops on Close and after the idle time; nothing saved means exit 
   const closing = await startSetupServer({ release: 'test', autostart: { launcher: null } });
   closing.session = (await call(closing, '/api/state')).json().session;
   assert.equal((await call(closing, '/api/close', { body: {} })).status, 200);
-  assert.deepEqual(await closing.done, { saved: false });
+  assert.deepEqual(await closing.done, { saved: false, uninstalled: false });
   const idle = await startSetupServer({ release: 'test', autostart: { launcher: null }, idleMs: 50 });
-  assert.deepEqual(await idle.done, { saved: false });
+  assert.deepEqual(await idle.done, { saved: false, uninstalled: false });
 
   // The CLI prints the link with --no-open; the link holds the code only in its fragment.
   const home = path.join(root, '\u65b0 cli');
@@ -380,4 +381,168 @@ test('setup --ui with no window and no terminal exits NO_WINDOW at once and writ
   assert.equal(NO_WINDOW, 4);
   assert.doesNotMatch(written.out + written.err, /#k=/);
   assert.match(written.err, /No browser window could be opened/);
+});
+
+// ------------------------------------------------------------- uninstall
+
+const MACOS = path.join(INTEGRATIONS, '..', 'packaging', 'macos');
+
+/** QuoteMem.app (with its own Node) and QuoteMem Settings.app in a temp folder (the real Info.plist templates). */
+function macApp(name) {
+  const folder = path.join(root, name);
+  for (const [bundle, plist, program] of [['QuoteMem.app', 'Info.plist', 'QuoteMem'], ['QuoteMem Settings.app', 'Settings.plist', 'QuoteMem Settings']]) {
+    fs.mkdirSync(path.join(folder, bundle, 'Contents', 'MacOS'), { recursive: true });
+    fs.copyFileSync(path.join(MACOS, plist), path.join(folder, bundle, 'Contents', 'Info.plist'));
+    fs.writeFileSync(path.join(folder, bundle, 'Contents', 'MacOS', program), '#!/bin/sh\n', { mode: 0o755 });
+  }
+  const app = path.join(folder, 'QuoteMem.app');
+  const node = path.join(app, 'Contents', 'Resources', 'node', 'bin', 'node');
+  fs.mkdirSync(path.dirname(node), { recursive: true });
+  fs.writeFileSync(node, '#!/bin/sh\n', { mode: 0o755 });
+  return { folder, app, node, settings: path.join(folder, 'QuoteMem Settings.app'), launcher: path.join(app, 'Contents', 'MacOS', 'QuoteMem') };
+}
+
+/** A QuoteMem folder of the Windows zip, with Uninstall QuoteMem.exe. */
+function windowsFolder(name) {
+  const folder = path.join(root, name);
+  fs.mkdirSync(folder, { recursive: true });
+  for (const exe of ['QuoteMem.exe', 'Uninstall QuoteMem.exe']) fs.writeFileSync(path.join(folder, exe), '');
+  return { folder, launcher: path.join(folder, 'QuoteMem.exe'), uninstaller: path.join(folder, 'Uninstall QuoteMem.exe') };
+}
+
+const noRegistry = { read: () => null, write() {}, remove() {} };
+// The test folders are in the temp folder, where a Windows copy counts as one that goes away
+// (inside a zip): this environment names no temp folder.
+const notInTemp = { ...process.env, TEMP: '', TMP: '' };
+
+test('the page offers Uninstall only for the desktop app: the apps to trash on a Mac, the uninstaller on Windows', () => {
+  const folders = desktop.keptFolders(process.env);
+  assert.equal(folders.settingsDir, path.join(HOME, '.quotemem'));
+  assert.equal(pageState(process.env, { release: 'test', autostart: { launcher: null } }).uninstall, null, 'npm or uvx: no section');
+  const mac = macApp('page mac');
+  assert.deepEqual(pageState(process.env, { release: 'test', node: mac.node, autostart: { platform: 'darwin', launcher: mac.launcher } }).uninstall, {
+    kind: 'trash', apps: [mac.app, mac.settings], ...folders,
+  });
+  assert.equal(pageState(process.env, { release: 'test', autostart: { platform: 'darwin', launcher: mac.launcher } }).uninstall, null,
+    'a page run by another Node (QUOTEMEM_LAUNCHER naming the app) offers no uninstall');
+  const win = windowsFolder('page win');
+  assert.deepEqual(pageState(notInTemp, { release: 'test', autostart: { platform: 'win32', launcher: win.launcher, registry: noRegistry } }).uninstall, {
+    kind: 'exe', folder: win.folder, ...folders,
+  });
+  assert.equal(pageState(process.env, { release: 'test', autostart: { platform: 'linux', launcher: mac.launcher } }).uninstall, null);
+});
+
+/** A POST without the JSON content type (the shared guard refuses it). */
+function postText(page, route) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port: page.port, path: route, method: 'POST',
+      headers: { 'x-quotemem-setup': page.session, origin: `http://127.0.0.1:${page.port}`, 'content-type': 'text/plain' },
+    }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    req.on('error', reject);
+    req.end('{"confirm":true}');
+  });
+}
+
+test('POST /api/uninstall on a Mac: guarded, confirmed, worked out on the server; the page stops after a removal', async () => {
+  const none = await startSetupServer({ release: 'test', autostart: { launcher: null }, uninstall: async () => assert.fail('no app, no uninstall') });
+  none.session = (await call(none, '/api/state')).json().session;
+  assert.equal((await call(none, '/api/uninstall', { body: { confirm: true } })).status, 409, 'no desktop app');
+  none.close();
+
+  const mac = macApp('api mac');
+  const other = await startSetupServer({ release: 'test', node: '/n/node', autostart: { platform: 'darwin', launcher: mac.launcher }, uninstall: async () => assert.fail('another Node, no uninstall') });
+  other.session = (await call(other, '/api/state')).json().session;
+  assert.equal((await call(other, '/api/uninstall', { body: { confirm: true } })).status, 409, 'not the app\'s own Node');
+  other.close();
+
+  const runs = [];
+  let code = 1;
+  const uninstall = async (target) => {
+    runs.push(target);
+    return { code, steps: [{ step: 'service', ok: code !== 1, kept: null, lines: ['x'] }], trashed: [], left: [], notes: [], settingsDir: 's', dataDir: 'd' };
+  };
+  const page = await startSetupServer({ release: 'test', node: mac.node, autostart: { platform: 'darwin', launcher: mac.launcher }, uninstall });
+  assert.equal((await call(page, '/api/uninstall', { body: { confirm: true } })).status, 403, 'no session code');
+  page.session = (await call(page, '/api/state')).json().session;
+  assert.equal((await call(page, '/api/uninstall', { body: { confirm: true }, origin: 'http://evil.example' })).status, 403, 'another Origin');
+  assert.equal(await postText(page, '/api/uninstall'), 415, 'not JSON');
+  assert.equal((await call(page, '/api/uninstall', { body: {} })).status, 400, 'not confirmed');
+  assert.equal((await call(page, '/api/uninstall', { body: { confirm: 'yes' } })).status, 400, 'not confirmed');
+  assert.deepEqual(runs, []);
+
+  // A failed removal keeps the page open, to try again.
+  const failed = await call(page, '/api/uninstall', { body: { confirm: true, app: '/elsewhere/Other.app' } });
+  assert.equal(failed.json().code, 1);
+  assert.deepEqual(runs, [{ platform: 'darwin', app: mac.app, settings: mac.settings, launcher: mac.launcher, node: mac.node }], 'the target comes from the server');
+  assert.equal((await call(page, '/api/state')).status, 200, 'still open');
+
+  code = 5;
+  const left = await call(page, '/api/uninstall', { body: { confirm: true } });
+  assert.equal(left.json().code, 5, 'the whole report goes in the answer');
+  assert.deepEqual(await page.done, { saved: false, uninstalled: true });
+  await assert.rejects(fetch(`http://127.0.0.1:${page.port}/`), 'nothing listens any more');
+
+  code = 0;
+  const done = await startSetupServer({ release: 'test', node: mac.node, autostart: { platform: 'darwin', launcher: mac.launcher }, uninstall });
+  done.session = (await call(done, '/api/state')).json().session;
+  assert.equal((await call(done, '/api/uninstall', { body: { confirm: true } })).json().code, 0);
+  assert.deepEqual(await done.done, { saved: false, uninstalled: true });
+  assert.equal(setupUiExit(await done.done), 0, 'the launchers show no failure');
+  assert.equal(setupUiExit({ saved: true, uninstalled: false }), 0);
+  assert.equal(setupUiExit({ saved: false, uninstalled: false }), 1);
+});
+
+test('POST /api/uninstall on Windows starts Uninstall QuoteMem.exe and stops the page; one that does not start keeps it', async () => {
+  const win = windowsFolder('api win');
+  let started = false;
+  const launched = [];
+  const launch = async (argv) => { launched.push(argv); return started; };
+  const autostart = { platform: 'win32', launcher: win.launcher, registry: noRegistry };
+  const page = await startSetupServer({ env: notInTemp, release: 'test', autostart, launch, uninstall: async () => assert.fail('Windows hands off') });
+  page.session = (await call(page, '/api/state')).json().session;
+  assert.deepEqual((await call(page, '/api/uninstall', { body: { confirm: true } })).json(), { handedOff: false, folder: win.folder });
+  assert.equal((await call(page, '/api/state')).status, 200, 'still open');
+  started = true;
+  assert.deepEqual((await call(page, '/api/uninstall', { body: { confirm: true } })).json(), { handedOff: true, folder: win.folder });
+  assert.deepEqual(launched, [[win.uninstaller], [win.uninstaller]]);
+  assert.deepEqual(await page.done, { saved: false, uninstalled: true });
+});
+
+test('the page files: the Uninstall section starts hidden; both languages have the same texts', () => {
+  const html = fs.readFileSync(path.join(INTEGRATIONS, 'cli', 'setup-ui', 'index.html'), 'utf8');
+  assert.match(html, /<section id="uninstallBox" hidden>/);
+  for (const id of ['uninstall', 'uninstallConfirm', 'uninstallGo', 'uninstallCancel', 'uninstallResult']) assert.match(html, new RegExp(`id="${id}"`));
+  const script = fs.readFileSync(path.join(INTEGRATIONS, 'cli', 'setup-ui', 'setup.js'), 'utf8');
+  const browser = {
+    location: { hash: '' }, history: { replaceState() {} }, navigator: { language: 'en' },
+    document: { addEventListener() {} }, URLSearchParams,
+  };
+  const TEXT = vm.runInNewContext(`${script}\nTEXT`, browser);
+  assert.deepEqual(Object.keys(TEXT.zh).sort(), Object.keys(TEXT.en).sort());
+  for (const name of ['uninstallConfirm', 'uninstalled']) {
+    for (const lang of ['en', 'zh']) assert.match(TEXT[lang][name], /\{settings\}.*\{data\}/, `${lang}.${name}`);
+  }
+});
+
+test('the page\'s confirmation names the apps the server will move to the Trash', () => {
+  const script = fs.readFileSync(path.join(INTEGRATIONS, 'cli', 'setup-ui', 'setup.js'), 'utf8');
+  /** The confirmation renderUninstall writes for `box` (state.uninstall) in `lang`. */
+  const confirmation = (box, lang) => {
+    const nodes = {};
+    const browser = {
+      location: { hash: '' }, history: { replaceState() {} }, navigator: { language: 'en' }, URLSearchParams,
+      document: { addEventListener() {}, getElementById: (id) => (nodes[id] ??= { hidden: false, textContent: '' }) },
+    };
+    vm.runInNewContext(`${script}\nlang = ${JSON.stringify(lang)}; state = { uninstall: ${JSON.stringify(box)} }; renderUninstall();`, browser);
+    return nodes.uninstallConfirmText.textContent;
+  };
+  const folders = { settingsDir: '/home/a/.quotemem', dataDir: '/home/a/.local/share/quotemem' };
+  const both = { kind: 'trash', apps: ['/Applications/QuoteMem.app', '/Applications/QuoteMem Settings.app'], ...folders };
+  assert.match(confirmation(both, 'en'), /moves QuoteMem and QuoteMem Settings to the Trash\. Your memories and settings stay in \/home\/a\/\.quotemem and /);
+  assert.doesNotMatch(confirmation(both, 'en'), /not beside/);
+  assert.match(confirmation(both, 'zh'), /并把 QuoteMem 和 QuoteMem Settings 移到废纸篓。/);
+  const alone = { ...both, apps: ['/Applications/QuoteMem.app'] };
+  assert.match(confirmation(alone, 'en'), /moves QuoteMem to the Trash\..* QuoteMem Settings was not beside QuoteMem/);
+  assert.match(confirmation(alone, 'zh'), /并把 QuoteMem 移到废纸篓。.*QuoteMem Settings 不在 QuoteMem 旁边/);
 });

@@ -6,6 +6,8 @@
 // sign-in. Save writes ~/.quotemem/service.env as `quotemem setup` does,
 // connects the ticked apps (`quotemem install <app> --write`), sets the
 // start at sign-in, starts the memory service, and then opens the console.
+// The desktop app's page also uninstalls it (desktop.mjs uninstallDesktop on
+// a Mac; on Windows it starts Uninstall QuoteMem.exe, which asks first).
 //
 // Guarding the page: it listens on 127.0.0.1 only, on a free port. Each
 // request must name 127.0.0.1:<port> as its Host. The window gets a one-time
@@ -15,8 +17,8 @@
 // the browser's command line is then worth nothing. A POST must also come
 // from the page's own origin. Keys are taken only from a POST body: never
 // from the command line, never printed, never sent back to the page. The
-// server stops after the console opens, when the page is closed with
-// "Close", or after 15 minutes without a request.
+// server stops after the console opens, after an uninstall, when the page
+// is closed with "Close", or after 15 minutes without a request.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -24,7 +26,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { autostartState, setAutostart, transientPath } from './desktop.mjs';
+import { autostartState, keptFolders, setAutostart, transientPath, uninstallDesktop, uninstallTarget } from './desktop.mjs';
 import { desktopEntry, detectApps, install } from './install.mjs';
 import { appWindowCommand, canShowWindow, cmdOpen, cmdStart, launchDetached, openerCommand } from './open.mjs';
 import {
@@ -62,8 +64,10 @@ Opens the QuoteMem setup page in a window: the models and the key, a key
 check, the apps to connect (WorkBuddy, Claude Desktop, Cursor; Cherry Studio
 gets an entry to paste), and whether QuoteMem starts when you sign in (desktop
 app only). Save writes ~/.quotemem/service.env, connects the ticked apps,
-starts the memory service and opens the console. The page listens on
-127.0.0.1 only and stops after 15 minutes without use.
+starts the memory service and opens the console. In the desktop app the
+page also has an Uninstall button (\`quotemem uninstall\` on a Mac; Uninstall
+QuoteMem.exe on Windows). The page listens on 127.0.0.1 only and stops after
+15 minutes without use. It exits 0 once it saved or uninstalled, else 1.
 --no-open prints the page's link instead of opening a window (use it on this
 computer; it works once). When no window opens and the output is not a
 terminal, it exits 4 at once and prints no link.
@@ -208,9 +212,26 @@ export function pageState(env, { release, node = process.execPath, autostart = {
     dashscopeUrl: DASHSCOPE_URL,
     apps,
     autostart: autostartState({ env, ...autostart }),
+    uninstall: uninstallState(env, node, autostart),
     // Run from inside the zip or the disk image: nothing may be saved that names these paths.
     transient: transientPath(node, { env }),
   };
+}
+
+/**
+ * The page's Uninstall section, or null (no desktop app, a copy that goes
+ * away, Linux): `trash` on a Mac (the apps to move to the Trash), `exe` on
+ * Windows (the folder of Uninstall QuoteMem.exe); with the folders that stay.
+ * @param {string} node - the Node running the page (a Mac app must run its own).
+ * @param {{launcher?: string|null, platform?: string}} desktop - the desktop
+ *   app to look at (the page's `autostart` option; default: this one).
+ */
+function uninstallState(env, node, { launcher, platform } = {}) {
+  const target = uninstallTarget({ env, platform, launcher, node });
+  if (!target) return null;
+  return target.platform === 'darwin'
+    ? { kind: 'trash', apps: [target.app, target.settings].filter(Boolean), ...keptFolders(env) }
+    : { kind: 'exe', folder: target.folder, ...keptFolders(env) };
 }
 
 /**
@@ -355,14 +376,21 @@ const SECURITY_HEADERS = {
 
 /**
  * Start the setup page's server.
- * @returns {Promise<{url: string, port: number, code: string, done: Promise<{saved: boolean}>, close: Function}>}
+ * @returns {Promise<{url: string, port: number, code: string,
+ *   done: Promise<{saved: boolean, uninstalled: boolean}>, close: Function}>} - done:
+ *   whether the settings were saved, and whether the page uninstalled the app
+ *   (on Windows: started Uninstall QuoteMem.exe).
  */
-export async function startSetupServer({ env = process.env, release, node = process.execPath, idleMs = IDLE_MS, port: wantedPort = 0, autostart = {}, open = cmdOpen, start = cmdStart, check = runCheck } = {}) {
+export async function startSetupServer({
+  env = process.env, release, node = process.execPath, idleMs = IDLE_MS, port: wantedPort = 0, autostart = {},
+  open = cmdOpen, start = cmdStart, check = runCheck, uninstall = uninstallDesktop, launch = launchDetached,
+} = {}) {
   const code = crypto.randomBytes(32).toString('hex');
   const session = crypto.randomBytes(32).toString('hex');
   let codeUsed = false;
   let port = 0;
   let saved = false;
+  let uninstalled = false;
   let busy = false;
   let finish;
   const done = new Promise((resolve) => { finish = resolve; });
@@ -372,7 +400,7 @@ export async function startSetupServer({ env = process.env, release, node = proc
     clearTimeout(idle);
     server.close();
     server.closeAllConnections?.();
-    finish({ saved });
+    finish({ saved, uninstalled });
   };
   const touch = () => {
     clearTimeout(idle);
@@ -454,6 +482,27 @@ export async function startSetupServer({ env = process.env, release, node = proc
           if (exit === 0) setImmediate(close);
           return undefined;
         }
+        if (url.pathname === '/api/uninstall') {
+          if (body?.confirm !== true) return send(res, 400, { error: 'confirm' });
+          // What to uninstall is worked out here, never taken from the page.
+          const target = uninstallTarget({ env, platform: autostart.platform, launcher: autostart.launcher, node });
+          if (!target) return send(res, 409, { error: 'not-desktop' });
+          if (target.platform === 'win32') {
+            // Uninstall QuoteMem.exe asks, removes and shows its result; this page's node exits so
+            // the folder can be deleted afterwards.
+            const handedOff = await launch([target.uninstaller]);
+            uninstalled = handedOff;
+            send(res, 200, { handedOff, folder: target.folder });
+          } else {
+            // The apps may be in the Trash now: the page's files cannot be read any more, so the
+            // whole result goes in this answer and the server stops after it.
+            const result = await uninstall(target, { env });
+            uninstalled = result.code !== 1;
+            send(res, 200, result);
+          }
+          if (uninstalled) setImmediate(close);
+          return undefined;
+        }
         if (url.pathname === '/api/close') {
           send(res, 200, { ok: true });
           setImmediate(close);
@@ -478,9 +527,18 @@ export async function startSetupServer({ env = process.env, release, node = proc
 }
 
 /**
+ * The exit of `quotemem setup --ui` once the page stopped: 0 when it saved the
+ * settings or uninstalled the app (the launchers then show no failure), else 1.
+ * @param {{saved: boolean, uninstalled: boolean}} outcome - the page's `done`.
+ */
+export function setupUiExit({ saved, uninstalled }) {
+  return saved || uninstalled ? 0 : 1;
+}
+
+/**
  * `quotemem setup --ui`.
- * @returns {Promise<number>} 0 once the settings were saved, NO_WINDOW when no
- *   window opened and nobody reads the output, else 1.
+ * @returns {Promise<number>} setupUiExit once the page stopped, or NO_WINDOW when
+ *   no window opened and nobody reads the output.
  */
 export async function cmdSetupUi(argv, { env = process.env, release, out = process.stdout, err = process.stderr, launch = launchDetached, platform = process.platform } = {}) {
   if (argv.includes('--help') || argv.includes('-h')) {
@@ -512,6 +570,5 @@ export async function cmdSetupUi(argv, { env = process.env, release, out = proce
     err.write('No browser window could be opened for the setup page; run `quotemem setup --ui --no-open` in a terminal for its link.\n');
     return NO_WINDOW;
   } else out.write(`Open this link in a browser on this computer (it works once):\n${page.url}\n`);
-  const { saved } = await page.done;
-  return saved ? 0 : 1;
+  return setupUiExit(await page.done);
 }

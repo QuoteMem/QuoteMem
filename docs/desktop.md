@@ -40,8 +40,9 @@ time; the steps below show what to click.
    旁点“信任”，然后重启 WorkBuddy。Claude Desktop：完全退出后重新打开。
 5. 以后再打开 QuoteMem 会显示记忆控制台。更换 Key、连接新应用、开关开机启动：
    Windows 双击 `QuoteMem Settings.exe`，Mac 打开 `QuoteMem Settings`。
-6. 移除：Windows 双击 `Uninstall QuoteMem.exe`，再删除文件夹；Mac 见下文“Remove”。
-   记忆和设置会保留。
+6. 卸载：Windows 双击 `Uninstall QuoteMem.exe`（或在 QuoteMem Settings 页面底部点
+   “卸载 QuoteMem…”），再删除文件夹；Mac 打开 QuoteMem Settings，点页面底部的
+   “卸载 QuoteMem…”并确认，QuoteMem 和 QuoteMem Settings 会移到废纸篓。记忆和设置会保留。
 
 ## Windows
 
@@ -92,6 +93,8 @@ takes QuoteMem's entries out of the connected apps (`QuoteMem.exe --remove`
 does the same without asking). The sign-in entry and the service of a newer
 QuoteMem folder are left alone. Then delete the folder. Your memories and settings
 stay (see [Where things are](#where-things-are)).
+The **Uninstall QuoteMem…** button at the bottom of QuoteMem Settings opens
+the same program.
 
 **Smart App Control.** On a Windows 11 computer where Smart App Control is on
 (Settings > Privacy & security > Windows Security > App & browser control),
@@ -144,15 +147,38 @@ and choose **Stop memory service** (停止记忆服务); a plain click opens the
 console. Open the new disk image, drag QuoteMem onto Applications and replace
 the old one, then open it.
 
-**Remove.** Run this in Terminal, then drag QuoteMem and QuoteMem Settings to
-the Trash:
+**Remove.** Open **QuoteMem Settings**, click **Uninstall QuoteMem…**
+(卸载 QuoteMem…) at the bottom of the page, and confirm with **Uninstall**. It
+turns off the start at sign-in, takes QuoteMem's entries out of the connected
+apps (and WorkBuddy's rule file), stops the memory service and its menu bar
+icon, and moves QuoteMem and QuoteMem Settings to the Trash (to restore
+them, drag them out of the Trash). The sign-in item and the service of
+another QuoteMem copy that still exists are left alone. Your memories and
+settings stay (see [Where things are](#where-things-are)).
+
+If your user cannot change the folder the apps are in (a standard account
+and `/Applications`), or macOS refuses the move, a Finder window shows the
+app: drag it to the Trash; Finder may ask for an administrator's password.
+
+If QuoteMem Settings does not open, run this in Terminal. It does the same,
+without asking:
 
 ```bash
-/Applications/QuoteMem.app/Contents/MacOS/QuoteMem --remove
+open -n -b io.github.quotemem --args --remove
 ```
 
-It stops the service, removes the sign-in item, and takes QuoteMem's entries
-out of the connected apps. Your memories and settings stay.
+If it asks you to move QuoteMem to the Applications folder first, macOS
+picked the copy on the disk image: eject the QuoteMem disk image and run the
+line again, or run the app's own launcher, with `<folder>` the folder
+QuoteMem is in:
+
+```bash
+"<folder>/QuoteMem.app/Contents/MacOS/QuoteMem" --remove
+```
+
+For a while after that, macOS may still list QuoteMem under **System
+Settings** > **General** > **Login Items** > **App Background Activity**.
+That is macOS's own record; it goes away by itself.
 
 ## Setup page
 
@@ -187,6 +213,10 @@ switches.
   `~/.quotemem/service.env` (readable by you only), connects or disconnects
   the apps, starts the memory service, and opens the memory console. It then
   shows what to do in each connected app.
+- **Uninstall** (卸载), in the desktop app only. **Uninstall QuoteMem…** at the
+  bottom of the page removes QuoteMem from this computer: on a Mac after you
+  confirm on the page (see **Remove** under [Mac](#mac)), on Windows through
+  `Uninstall QuoteMem.exe`, which asks first.
 
 The key never appears in a web address, a command line or a log.
 
@@ -270,7 +300,7 @@ app that was closed no longer blocks the model calls.
 | Connected apps | `~/.quotemem/connected.json` |
 | Memories | `~/.local/share/quotemem` (on Windows `C:\Users\<you>\.local\share\quotemem`) |
 
-These stay when you remove or upgrade the app. To delete the memories too, see
+These stay when you uninstall or upgrade the app. To delete the memories too, see
 [Run the memory service](service.md). The npm plugins of the terminal agents
 on the same computer use the same service: when the desktop app is set up,
 they start it with the desktop app's Python, so `uv` is not needed for them
@@ -287,12 +317,14 @@ For support, `QuoteMem.exe` on Windows takes these arguments:
 | `--open` | Open the memory console |
 | `--start`, `--stop` | Start or stop the memory service |
 | `signin` | Start the service and open nothing (the sign-in entry runs this) |
-| `--remove` | Stop the service, remove the sign-in entry and the app entries |
+| `--remove` | Stop the service, remove the sign-in entry and the app entries; the folder stays |
 | `--uninstall` | The same, after asking (what `Uninstall QuoteMem.exe` does) |
 
-On a Mac, `/Applications/QuoteMem.app/Contents/MacOS/QuoteMem` takes none,
-`--setup` (what QuoteMem Settings runs), `--autostart` (what `signin` is on
-Windows) and `--remove`.
+On a Mac, `QuoteMem.app/Contents/MacOS/QuoteMem` (in the folder you keep
+QuoteMem.app in) takes none, `--setup` (what QuoteMem Settings runs),
+`--autostart` (what `signin` is on Windows) and `--remove` (what the
+Uninstall button does, without asking; `open -n -b io.github.quotemem --args
+--remove` runs it wherever the app is).
 
 The same `quotemem` command as the npm package is inside, run by the bundled
 Node. For example, on Windows, in the `QuoteMem` folder (on a Mac, the
@@ -304,6 +336,7 @@ node\node.exe app\integrations\cli\quotemem.mjs status
 node\node.exe app\integrations\cli\quotemem.mjs doctor
 ```
 
-`quotemem setup --ui`, `quotemem start`, `quotemem autostart on|off|status`
-and `quotemem install workbuddy|claude-desktop|cherry-studio` are described in
+`quotemem setup --ui`, `quotemem start`, `quotemem autostart on|off|status`,
+`quotemem uninstall` and `quotemem install workbuddy|claude-desktop|cherry-studio`
+are described in
 [Use with your agents](agents.md#desktop-apps).

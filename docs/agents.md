@@ -347,7 +347,7 @@ recorded in `~/.quotemem/connected.json`.
 - `quotemem install --detect [--json]` lists the apps found, with the file,
   the entry and whether it is connected.
 
-The desktop app adds three commands to the same `quotemem` command:
+The desktop app adds four commands to the same `quotemem` command:
 
 - `quotemem setup --ui` opens the setup page: the models, the key and its
   check, the review, the apps to connect and sign-in start, in Chinese or
@@ -358,6 +358,16 @@ The desktop app adds three commands to the same `quotemem` command:
   sign-in entry: the `QuoteMem` value of the Windows `Run` key, or the
   LaunchAgent `io.github.quotemem.start.plist` on macOS. `off` removes only an
   entry that starts QuoteMem.
+- `quotemem uninstall [--json | --summary]` (the Mac app only, run with its
+  own Node) does what the setup page's Uninstall button does, without
+  asking: it turns the sign-in item off, takes out the app entries this app
+  wrote, stops the service, deletes `~/.quotemem/runtime.json`, and moves
+  QuoteMem and QuoteMem Settings to the Trash. The sign-in item and the service of another QuoteMem copy that still
+  exists are kept; memories and settings stay. It exits 0 when done, 1 when a
+  step failed (then nothing is moved), and 5 when an app could not be moved
+  (Finder then shows it). `--summary` prints a short Chinese and English
+  summary for a dialog (`QuoteMem --remove` shows it). On Windows,
+  `Uninstall QuoteMem.exe` does this.
 
 **One service for both.** When the desktop app has started once, it records
 its Python in `~/.quotemem/runtime.json`. The npm plugins of the same release

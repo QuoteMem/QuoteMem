@@ -11,14 +11,25 @@
 // The launcher is the program the user opens: QUOTEMEM_LAUNCHER (the
 // launcher sets it), else the one beside the app's bundled runtime.
 // Turning it off removes only an entry that runs a QuoteMem launcher.
+//
+// It also uninstalls the Mac app (`quotemem uninstall`, the setup page's
+// Uninstall button, `QuoteMem --remove`): the sign-in item, the app entries
+// this app wrote, the service and its runtime record, then both apps to the
+// Trash. Memories and settings stay. On Windows, Uninstall QuoteMem.exe does
+// it (packaging/windows/launch.pyw); the setup page only starts that program.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { removeConnected } from './install.mjs';
+import { stopSucceeded } from './service.mjs';
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name)).href);
-const { bundledRuntime } = await core('autostart.mjs');
+// Every module the uninstall needs is loaded here, at load time: once the app is in the Trash,
+// the setup page's server keeps running from it but could load nothing more.
+const { RUNTIME_FILE, bundledRuntime, dataDirOf, readServiceEnv, serviceEnvironment, servicePaths, stopService } = await core('autostart.mjs');
 const { homeDir, powershellEnv, powershellPath } = await core('proc.mjs');
 
 /** The argument the sign-in entry passes to the launcher: Windows (QuoteMem.exe), macOS. */
@@ -29,6 +40,17 @@ export const RUN_KEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 export const RUN_VALUE = 'QuoteMem';
 /** macOS: the LaunchAgent's label (its file is <label>.plist). */
 export const AGENT_LABEL = 'io.github.quotemem.start';
+/** macOS: the bundle ids of QuoteMem.app and QuoteMem Settings.app (packaging/macos/*.plist). */
+export const APP_ID = 'io.github.quotemem';
+export const SETTINGS_ID = 'io.github.quotemem.settings';
+/** macOS: QuoteMem Settings.app, kept beside QuoteMem.app. */
+export const SETTINGS_APP = 'QuoteMem Settings.app';
+/** Windows: the uninstaller beside QuoteMem.exe. */
+export const UNINSTALLER = 'Uninstall QuoteMem.exe';
+/** `quotemem uninstall` exits: removed and both apps in the Trash; removed, but an app is
+ *  still where it was (Finder shows it). A failed removal step exits 1 and moves nothing. */
+export const UNINSTALLED = 0;
+export const APPS_LEFT = 5;
 
 export const AUTOSTART_USAGE = `usage: quotemem autostart on|off|status
 
@@ -146,7 +168,7 @@ export function agentPlist(launcher) {
   <key>AbandonProcessGroup</key>
   <true/>
   <key>AssociatedBundleIdentifiers</key>
-  <string>io.github.quotemem</string>
+  <string>${APP_ID}</string>
 </dict>
 </plist>
 `;
@@ -254,4 +276,302 @@ export function cmdAutostart(argv, { env = process.env, out = process.stdout, er
   const result = setAutostart(what === 'on', { env, platform, registry });
   (result.ok ? out : err).write(`${result.message}\n`);
   return result.ok ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- uninstall
+
+export const UNINSTALL_USAGE = `usage: quotemem uninstall [--json | --summary]
+
+Uninstalls the QuoteMem desktop app on a Mac (the app this runs from), as
+the Uninstall button of QuoteMem Settings does, without asking: it turns
+the start at sign-in off, takes QuoteMem out of the apps it connected
+(WorkBuddy, Claude Desktop, Cursor, and WorkBuddy's rule file), stops the
+memory service, deletes ~/.quotemem/runtime.json, and moves QuoteMem and
+QuoteMem Settings to the Trash. The start at sign-in and the service of
+another QuoteMem copy are kept. Memories and settings stay. --json prints
+the report as JSON; --summary prints a short Chinese and English summary
+for a dialog (the details go to stderr).
+Exits 0 when done, 1 when a step failed (nothing is moved to the Trash), and
+${APPS_LEFT} when an app could not be moved (Finder then shows it to drag).
+`;
+
+const realPath = (file) => {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    return path.resolve(file);
+  }
+};
+const samePath = (a, b) => a === b || realPath(a) === realPath(b);
+const exists = (file) => {
+  try {
+    fs.lstatSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** The CFBundleIdentifier of the app bundle `app` (its XML Info.plist), else null. */
+function bundleId(app) {
+  try {
+    const text = fs.readFileSync(path.join(app, 'Contents', 'Info.plist'), 'utf8');
+    return /<key>CFBundleIdentifier<\/key>\s*<string>([^<]*)<\/string>/.exec(text)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The desktop app `quotemem uninstall` and the setup page would uninstall,
+ * or null: no desktop app (npm, uvx), a copy that goes away
+ * (transientPath), another system, an app whose bundle id is not
+ * QuoteMem's (a folder that cannot be identified is never trashed), or, on
+ * a Mac, an app whose own Node is not `node` (the Node running this): only
+ * the app this runs from is uninstalled.
+ * @returns {{platform: 'darwin', app: string, settings: string|null, launcher: string, node: string}
+ *   | {platform: 'win32', folder: string, uninstaller: string} | null} - `settings`:
+ *   QuoteMem Settings.app beside QuoteMem.app, else null; `node`: the app's Node.
+ */
+export function uninstallTarget({ env = process.env, platform = process.platform, launcher, node = process.execPath } = {}) {
+  const own = launcher === undefined ? desktopLauncher({ env, platform }) : launcher;
+  if (!own || transientPath(own, { env, platform })) return null;
+  if (platform === 'win32') {
+    const folder = path.dirname(own);
+    const uninstaller = path.join(folder, UNINSTALLER);
+    return isFile(uninstaller) ? { platform, folder, uninstaller } : null;
+  }
+  if (platform !== 'darwin') return null;
+  const app = path.dirname(path.dirname(path.dirname(own)));
+  if (path.extname(app) !== '.app' || path.basename(path.dirname(own)) !== 'MacOS' || bundleId(app) !== APP_ID) return null;
+  const ownNode = path.join(app, 'Contents', 'Resources', 'node', 'bin', 'node');
+  if (!samePath(node, ownNode)) return null;
+  const settings = path.join(path.dirname(app), SETTINGS_APP);
+  return { platform, app, settings: bundleId(settings) === SETTINGS_ID ? settings : null, launcher: own, node: ownNode };
+}
+
+/** The folders an uninstall keeps: ~/.quotemem (settings) and the service's data folder. */
+export function keptFolders(env = process.env) {
+  const settingsDir = servicePaths(env).dir;
+  return { settingsDir, dataDir: dataDirOf(serviceEnvironment(env, readServiceEnv(env) ?? {}), settingsDir) };
+}
+
+/** The Python ~/.quotemem/runtime.json names ('' when none). */
+function recordedPython(file) {
+  try {
+    const python = JSON.parse(fs.readFileSync(file, 'utf8'))?.python;
+    return typeof python === 'string' ? python : '';
+  } catch {
+    return '';
+  }
+}
+
+// Moves each file to the Trash with NSFileManager (no Apple Event to Finder, so macOS asks for
+// no Automation permission) and prints [{file, ok, why?}] as JSON.
+export const TRASH_SCRIPT = `ObjC.import('Foundation');
+function run(argv) {
+  const files = $.NSFileManager.defaultManager;
+  return JSON.stringify(argv.map((file) => {
+    const error = Ref();
+    const ok = files.trashItemAtURLResultingItemURLError($.NSURL.fileURLWithPath(file), null, error);
+    return ok ? { file, ok: true }
+      : { file, ok: false, why: error[0] ? ObjC.unwrap(error[0].localizedDescription) : 'failed' };
+  }));
+}`;
+
+/**
+ * Move `files` to the Trash (macOS). Each file's outcome; when osascript
+ * fails, every file failed.
+ * @returns {{file: string, ok: boolean, why?: string}[]}
+ */
+export function trashBundles(files, { run = execFileSync } = {}) {
+  try {
+    const out = run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', TRASH_SCRIPT, ...files], {
+      encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const results = JSON.parse(out);
+    return files.map((file) => results.find((result) => result?.file === file) ?? { file, ok: false, why: 'no answer' });
+  } catch (error) {
+    const why = String(error?.stderr || error?.message || 'osascript failed').trim().split('\n').at(-1);
+    return files.map((file) => ({ file, ok: false, why }));
+  }
+}
+
+/** Show `files` selected in a Finder window, to drag to the Trash (macOS). */
+export function revealBundles(files, { run = execFileSync } = {}) {
+  try {
+    run('/usr/bin/open', ['-R', ...files], { timeout: 15_000, stdio: 'ignore' });
+  } catch {
+    // The page and the command say where the app is.
+  }
+}
+
+/**
+ * Uninstall the Mac desktop app `target` (uninstallTarget). Every removal
+ * step is tried: the sign-in item (kept when it starts another QuoteMem copy
+ * that still exists), the app entries the app's Node (target.node) wrote,
+ * the service (kept when runtime.json names another copy's Python that
+ * still exists), and runtime.json when it names this app's Python. Only
+ * when all of them succeeded are QuoteMem Settings.app and QuoteMem.app
+ * moved to the Trash; an app whose folder this user cannot change, or whose
+ * move fails, stays and Finder shows it. An app no longer where it was
+ * counts as moved, whatever the move answered. ~/.quotemem and the data
+ * folder are never touched.
+ * @returns {Promise<{code: number, steps: {step: string, ok: boolean, kept: string|null,
+ *   lines: string[]}[], trashed: string[], left: {path: string, why: string}[],
+ *   notes: string[], settingsDir: string, dataDir: string}>} - step:
+ *   autostart, apps, service, runtime; code: 0, 1 (a step failed) or APPS_LEFT;
+ *   notes: `settings-elsewhere` when QuoteMem Settings.app was not beside the app.
+ */
+export async function uninstallDesktop(target, { env = process.env, stop = stopService, trash = trashBundles, reveal = revealBundles } = {}) {
+  const platform = 'darwin';
+  const steps = [];
+  const step = (name, ok, lines, kept = null) => steps.push({ step: name, ok, kept, lines });
+
+  const signin = autostartState({ env, platform, launcher: target.launcher });
+  if (signin.on && !signin.current && isFile(signin.target)) step('autostart', true, [`The start at sign-in runs another QuoteMem (${signin.target}); it is kept.`], signin.target);
+  else {
+    const result = setAutostart(false, { env, platform, launcher: target.launcher });
+    step('autostart', result.ok, [result.message]);
+  }
+
+  const apps = removeConnected({ write: true, node: target.node });
+  step('apps', apps.ok, apps.lines);
+
+  const record = path.join(servicePaths(env).dir, RUNTIME_FILE);
+  const python = recordedPython(record);
+  const ownPython = path.join(target.app, 'Contents', 'Resources', 'python', 'bin', 'python3');
+  const ours = Boolean(python) && samePath(python, ownPython);
+  if (python && !ours && isFile(python)) step('service', true, [`The memory service runs from another QuoteMem (${python}); it is kept.`], python);
+  else {
+    const result = await stop(env);
+    step('service', stopSucceeded(result), [result.message]);
+  }
+
+  if (ours) {
+    try {
+      fs.rmSync(record, { force: true });
+      step('runtime', true, [`Deleted ${record}.`]);
+    } catch (error) {
+      step('runtime', false, [`Could not delete ${record} (${error?.code ?? error?.message ?? 'error'}).`]);
+    }
+  }
+
+  const trashed = [];
+  const left = [];
+  const notes = target.settings ? [] : ['settings-elsewhere'];
+  const failed = steps.some((item) => !item.ok);
+  if (!failed) {
+    const movable = [];
+    for (const bundle of [target.settings, target.app].filter(Boolean)) {
+      try {
+        fs.accessSync(path.dirname(bundle), fs.constants.W_OK);
+        movable.push(bundle);
+      } catch {
+        left.push({ path: bundle, why: 'not-writable' });
+      }
+    }
+    // A bundle that is gone was moved, whatever the script answered (it may have failed after
+    // moving one); Finder is shown only what is still there.
+    const answers = movable.length > 0 ? trash(movable) : [];
+    for (const bundle of movable) {
+      const answer = answers.find((item) => item.file === bundle);
+      if (answer?.ok || !exists(bundle)) trashed.push(bundle);
+      else left.push({ path: bundle, why: answer?.why ?? 'failed' });
+    }
+    const shown = left.map((item) => item.path).filter(exists);
+    if (shown.length > 0) reveal(shown);
+  }
+  const code = failed ? 1 : left.length > 0 ? APPS_LEFT : UNINSTALLED;
+  return { code, steps, trashed, left, notes, ...keptFolders(env) };
+}
+
+const STEP_NAMES = { autostart: 'sign-in', apps: 'apps', service: 'service', runtime: 'runtime record' };
+
+/** The report of uninstallDesktop as lines for a terminal or a log. */
+export function uninstallLines(report) {
+  const lines = [];
+  for (const item of report.steps) lines.push(...item.lines.map((line, i) => (i === 0 ? `${STEP_NAMES[item.step] ?? item.step}: ${line}` : `  ${line}`)));
+  if (report.code === 1) lines.push(`Not finished: ${report.steps.filter((item) => !item.ok).map((item) => STEP_NAMES[item.step] ?? item.step).join(', ')} failed, so nothing was moved to the Trash.`);
+  for (const file of report.trashed) lines.push(`Moved to the Trash: ${file}`);
+  for (const item of report.left) lines.push(`Not moved to the Trash (${item.why === 'not-writable' ? 'you cannot change its folder' : item.why}): ${item.path}. Finder shows it: drag it to the Trash.`);
+  if (report.notes.includes('settings-elsewhere')) lines.push('QuoteMem Settings was not beside QuoteMem; if you keep it elsewhere, drag it to the Trash.');
+  lines.push(`Your memories and settings stay in ${report.settingsDir} and ${report.dataDir}.`);
+  return lines;
+}
+
+const STEP_NAMES_ZH = { autostart: '登录项', apps: '已连接的应用', service: '记忆服务', runtime: '运行记录' };
+
+/**
+ * The report of uninstallDesktop for the dialog of `QuoteMem --remove`: in
+ * Chinese, a blank line, then in English. It names what was kept for another
+ * QuoteMem copy, which apps went to the Trash and which stayed.
+ */
+export function uninstallSummary(report) {
+  const zh = [];
+  const en = [];
+  const names = (paths) => paths.map((file) => path.basename(file, '.app'));
+  if (report.code === 1) {
+    const failed = report.steps.filter((item) => !item.ok).map((item) => item.step);
+    zh.push(`QuoteMem 没能完成卸载（未能修改：${failed.map((name) => STEP_NAMES_ZH[name] ?? name).join('、')}），因此没有移到废纸篓。详情见 ~/.quotemem/launch.log。可以再试一次。`);
+    en.push(`QuoteMem could not finish uninstalling (it could not change: ${failed.map((name) => STEP_NAMES[name] ?? name).join(', ')}), so nothing was moved to the Trash. See ~/.quotemem/launch.log. You can try again.`);
+  } else {
+    const kept = (name) => report.steps.find((item) => item.step === name)?.kept ?? null;
+    const signin = kept('autostart');
+    const service = kept('service');
+    const done = report.code === UNINSTALLED;
+    zh.push(`QuoteMem ${done ? '已卸载：' : ''}已从${signin ? '' : '登录项和'}已连接的应用中移除${service ? '' : '，记忆服务已停止'}。`);
+    en.push(`QuoteMem ${done ? 'is uninstalled: it ' : ''}is out of ${signin ? '' : 'sign-in and '}the connected apps${service ? '' : ', and the memory service is stopped'}.`);
+    if (signin) {
+      zh.push(`登录时启动的是另一个 QuoteMem（${signin}），保持不变。`);
+      en.push(`The start at sign-in runs another QuoteMem (${signin}); it is kept.`);
+    }
+    if (service) {
+      zh.push(`记忆服务由另一个 QuoteMem（${service}）运行，仍在运行。`);
+      en.push(`The memory service runs from another QuoteMem (${service}) and keeps running.`);
+    }
+    if (report.trashed.length > 0) {
+      zh.push(`已移到废纸篓：${names(report.trashed).join('、')}。`);
+      en.push(`Moved to the Trash: ${names(report.trashed).join(', ')}.`);
+    }
+    if (report.left.length > 0) {
+      zh.push(`没能移到废纸篓：${names(report.left.map((item) => item.path)).join('、')}。Finder 窗口里显示了它：请把它拖到废纸篓（Finder 可能要求输入管理员密码）。`);
+      en.push(`Not moved to the Trash: ${names(report.left.map((item) => item.path)).join(', ')}. A Finder window shows it: drag it to the Trash (Finder may ask for an administrator's password).`);
+    }
+    if (report.notes.includes('settings-elsewhere')) {
+      zh.push('QuoteMem Settings 不在 QuoteMem 旁边；如果放在别处，请自己把它拖到废纸篓。');
+      en.push('QuoteMem Settings was not beside QuoteMem; if you keep it elsewhere, drag it to the Trash.');
+    }
+  }
+  zh.push(`记忆和设置保留在 ${report.settingsDir} 和 ${report.dataDir}。`);
+  en.push(`Your memories and settings stay in ${report.settingsDir} and ${report.dataDir}.`);
+  return `${zh.join('')}\n\n${en.join(' ')}`;
+}
+
+/** `quotemem uninstall [--json | --summary]`. */
+export async function cmdUninstall(argv, { env = process.env, out = process.stdout, err = process.stderr, platform = process.platform, node = process.execPath, uninstall = uninstallDesktop } = {}) {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    out.write(UNINSTALL_USAGE);
+    return 0;
+  }
+  if (argv.length > 1 || argv.some((arg) => arg !== '--json' && arg !== '--summary')) {
+    err.write(UNINSTALL_USAGE);
+    return 2;
+  }
+  if (platform === 'win32') {
+    err.write(`On Windows, double-click ${UNINSTALLER} in the QuoteMem folder.\n`);
+    return 2;
+  }
+  const target = uninstallTarget({ env, platform, node });
+  if (!target) {
+    err.write('Only the QuoteMem desktop app on a Mac uninstalls itself this way (QuoteMem.app running its own Node, not from the disk image). For the npm package, run `npm uninstall -g quotemem`.\n');
+    return 2;
+  }
+  const report = await uninstall(target, { env });
+  if (argv[0] === '--json') out.write(`${JSON.stringify(report, null, 2)}\n`);
+  else if (argv[0] === '--summary') {
+    err.write(`${uninstallLines(report).join('\n')}\n`);
+    out.write(`${uninstallSummary(report)}\n`);
+  } else (report.code === 1 ? err : out).write(`${uninstallLines(report).join('\n')}\n`);
+  return report.code;
 }

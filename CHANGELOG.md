@@ -4,6 +4,36 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.5.4 - 2026-12-09
+
+### Added
+
+- **Uninstall from QuoteMem Settings.** The setup page of the desktop app has
+  an **Uninstall QuoteMem…** button at the bottom. On a Mac it asks on the
+  page, then turns off the start at sign-in, takes QuoteMem out of the
+  connected apps, stops the memory service and moves QuoteMem and QuoteMem
+  Settings to the Trash; when an app cannot be moved, Finder shows it to
+  drag. On Windows it opens `Uninstall QuoteMem.exe`. Memories and settings
+  stay. `quotemem uninstall` does the same on a Mac without asking, and
+  `QuoteMem --remove` now runs it, so it also moves both apps to the Trash
+  (`open -n -b io.github.quotemem --args --remove` in Terminal, wherever the
+  app is). See [The desktop app](docs/desktop.md).
+
+### Fixed
+
+- Removing the Mac app deletes `~/.quotemem/runtime.json`, so the npm plugins
+  no longer start the memory service from an app in the Trash. As on Windows,
+  it also keeps the sign-in item and the service of another QuoteMem copy
+  that still exists.
+
+### Changed
+
+- **A website.** QuoteMem has a homepage at
+  [quotemem.github.io/QuoteMem](https://quotemem.github.io/QuoteMem/), in
+  English and Chinese, with the console's memory universe and memory web and
+  the desktop downloads. The PyPI and npm pages and the MCP registry entry
+  link it.
+
 ## 0.5.3 - 2026-12-09
 
 ### Added

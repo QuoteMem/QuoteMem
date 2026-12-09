@@ -85,6 +85,20 @@
     <button type="button" id="close" class="link" data-t="close"></button>
   </div>
   <div id="result" role="status"></div>
+
+  <section id="uninstallBox" hidden>
+    <h2 data-t="uninstall"></h2>
+    <p id="uninstallHint" class="hint"></p>
+    <button type="button" id="uninstall" class="danger" data-t="uninstallButton"></button>
+    <div id="uninstallConfirm" class="confirm" hidden>
+      <p id="uninstallConfirmText"></p>
+      <div class="row">
+        <button type="button" id="uninstallGo" class="danger" data-t="uninstallGo"></button>
+        <button type="button" id="uninstallCancel" class="link" data-t="uninstallCancel"></button>
+      </div>
+    </div>
+    <div id="uninstallResult" role="status"></div>
+  </section>
 </main>
 </body>
 </html>

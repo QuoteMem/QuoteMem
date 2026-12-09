@@ -63,6 +63,23 @@ const TEXT = {
     done: 'Done. QuoteMem is running; you can close this window.',
     error: 'Something went wrong: {detail}',
     transient: 'QuoteMem is running from a temporary copy (inside the zip file, or from the disk image). Unzip the whole folder first (on a Mac: drag QuoteMem to Applications), then open QuoteMem from there.',
+    uninstall: 'Uninstall',
+    uninstallHint: 'Remove QuoteMem from this computer. Your memories and settings are kept.',
+    uninstallHintWindows: 'This opens Uninstall QuoteMem, which asks first.',
+    uninstallButton: 'Uninstall QuoteMem…',
+    uninstallConfirm: 'This turns off the start at sign-in, takes QuoteMem out of the apps it connected (WorkBuddy, Claude Desktop, Cursor, and WorkBuddy\'s rule file), stops the memory service and moves {apps} to the Trash. Your memories and settings stay in {settings} and {data}; to delete them too, delete those folders yourself.',
+    uninstallGo: 'Uninstall', uninstallCancel: 'Cancel',
+    and: ' and ',
+    uninstalling: 'Uninstalling...',
+    uninstalled: 'QuoteMem is uninstalled and is in the Trash. Your memories and settings stay in {settings} and {data}. You can close this window.',
+    uninstallLeft: 'QuoteMem is out of sign-in and your apps, and the memory service is stopped, but {apps} could not be moved to the Trash ({why}). A Finder window shows it: drag it to the Trash (Finder may ask for an administrator\'s password). Your memories and settings stay in {settings} and {data}.',
+    uninstallKept: 'Kept, because another QuoteMem uses it: {items}',
+    uninstallFailed: 'QuoteMem could not finish uninstalling, so nothing was moved to the Trash. It could not change: {steps}. You can try again.',
+    uninstallSettingsElsewhere: 'QuoteMem Settings was not beside QuoteMem; if you keep it elsewhere, drag it to the Trash.',
+    uninstallHandedOff: 'Uninstall QuoteMem is open: click Yes to remove QuoteMem. Then delete the folder {folder}. Your memories and settings stay in {settings} and {data}.',
+    uninstallNotStarted: 'Uninstall QuoteMem could not be opened. Double-click Uninstall QuoteMem.exe in the folder {folder}.',
+    stepAutostart: 'the start at sign-in', stepApps: 'the connected apps', stepService: 'the memory service', stepRuntime: 'the runtime record',
+    whyNotWritable: 'you cannot change the folder it is in',
   },
   zh: {
     title: '设置',
@@ -121,6 +138,23 @@ const TEXT = {
     done: '完成。QuoteMem 正在运行，可以关闭这个窗口了。',
     error: '出错了：{detail}',
     transient: 'QuoteMem 正在临时位置运行（在 zip 压缩包里，或在磁盘映像里）。请先把整个文件夹解压出来（Mac 上把 QuoteMem 拖到“应用程序”），再从那里打开 QuoteMem。',
+    uninstall: '卸载',
+    uninstallHint: '从这台电脑移除 QuoteMem。记忆和设置会保留。',
+    uninstallHintWindows: '会打开 Uninstall QuoteMem，它会先询问。',
+    uninstallButton: '卸载 QuoteMem…',
+    uninstallConfirm: '会关闭开机启动，把 QuoteMem 从已连接的应用中移除（WorkBuddy、Claude Desktop、Cursor，以及 WorkBuddy 的规则文件），停止记忆服务，并把 {apps} 移到废纸篓。记忆和设置保留在 {settings} 和 {data}；如果也要删除，请自己删除这两个文件夹。',
+    uninstallGo: '卸载', uninstallCancel: '取消',
+    and: ' 和 ',
+    uninstalling: '正在卸载……',
+    uninstalled: 'QuoteMem 已卸载，已移到废纸篓。记忆和设置保留在 {settings} 和 {data}。可以关闭这个窗口了。',
+    uninstallLeft: 'QuoteMem 已从登录项和应用中移除，记忆服务已停止，但 {apps} 没能移到废纸篓（{why}）。Finder 窗口里显示了它：请把它拖到废纸篓（Finder 可能要求输入管理员密码）。记忆和设置保留在 {settings} 和 {data}。',
+    uninstallKept: '另一个 QuoteMem 正在使用，保持不变：{items}',
+    uninstallFailed: 'QuoteMem 没能完成卸载，因此没有移到废纸篓。未能修改：{steps}。可以再试一次。',
+    uninstallSettingsElsewhere: 'QuoteMem Settings 不在 QuoteMem 旁边；如果放在别处，请自己把它拖到废纸篓。',
+    uninstallHandedOff: '“Uninstall QuoteMem” 已打开：点“是”移除 QuoteMem，然后删除文件夹 {folder}。记忆和设置保留在 {settings} 和 {data}。',
+    uninstallNotStarted: '没能打开 Uninstall QuoteMem。请双击文件夹 {folder} 里的 Uninstall QuoteMem.exe。',
+    stepAutostart: '开机启动', stepApps: '已连接的应用', stepService: '记忆服务', stepRuntime: '运行时记录',
+    whyNotWritable: '没有修改它所在文件夹的权限',
   },
 };
 
@@ -157,6 +191,7 @@ function translate() {
     $('embedKey').placeholder = state.saved.hasEmbedKey ? t('keySaved') : '';
     renderApps();
     renderAutostart();
+    renderUninstall();
   }
 }
 
@@ -339,6 +374,81 @@ async function save() {
   }
 }
 
+// --- uninstall: the desktop app only (state.uninstall: trash on a Mac, exe on Windows) ---
+
+/** Disable every enabled control; returns what enables them again. */
+function lockPage() {
+  const enabled = [...document.querySelectorAll('input, select, button')].filter((node) => !node.disabled);
+  for (const node of enabled) node.disabled = true;
+  return () => { for (const node of enabled) node.disabled = false; };
+}
+
+function renderUninstall() {
+  const box = state.uninstall;
+  $('uninstallBox').hidden = !box;
+  if (!box) return;
+  $('uninstallHint').textContent = box.kind === 'exe' ? `${t('uninstallHint')} ${t('uninstallHintWindows')}` : t('uninstallHint');
+  if (box.kind !== 'trash') return;
+  // The apps that go to the Trash, as the server found them: QuoteMem, and QuoteMem Settings
+  // when it is beside QuoteMem.
+  const apps = box.apps.map((file) => file.split('/').pop().replace(/\.app$/, ''));
+  const confirm = t('uninstallConfirm', { apps: apps.join(t('and')), settings: box.settingsDir, data: box.dataDir });
+  $('uninstallConfirmText').textContent = apps.includes('QuoteMem Settings') ? confirm : `${confirm} ${t('uninstallSettingsElsewhere')}`;
+}
+
+function showUninstall(lines, detail = null) {
+  const out = lines.filter(Boolean).map(([text, cls]) => el('p', { class: cls ?? '', text }));
+  if (detail) out.push(el('pre', { text: detail }));
+  $('uninstallResult').replaceChildren(...out);
+}
+
+const STEP_TEXT = { autostart: 'stepAutostart', apps: 'stepApps', service: 'stepService', runtime: 'stepRuntime' };
+
+/** The lines of a Mac uninstall's report (desktop.mjs uninstallDesktop). */
+function reportLines(report) {
+  const folders = { settings: report.settingsDir, data: report.dataDir };
+  const name = (item) => t(STEP_TEXT[item.step] ?? item.step);
+  const failed = report.steps.filter((item) => !item.ok);
+  const kept = report.steps.filter((item) => item.kept);
+  const lines = [];
+  if (report.code === 1) lines.push([t('uninstallFailed', { steps: failed.map(name).join(', ') }), 'bad']);
+  else if (report.left.length > 0) {
+    lines.push([t('uninstallLeft', {
+      ...folders,
+      apps: report.left.map((item) => item.path.split('/').pop()).join(', '),
+      why: report.left.map((item) => (item.why === 'not-writable' ? t('whyNotWritable') : item.why)).join('; '),
+    }), 'bad']);
+  } else lines.push([t('uninstalled', folders), 'good']);
+  if (kept.length > 0) lines.push([t('uninstallKept', { items: kept.map((item) => `${name(item)} (${item.kept})`).join('; ') })]);
+  if (report.notes.includes('settings-elsewhere')) lines.push([t('uninstallSettingsElsewhere')]);
+  return lines;
+}
+
+async function uninstall() {
+  const box = state.uninstall;
+  $('uninstallConfirm').hidden = true;
+  const unlock = lockPage();
+  showUninstall([[t('uninstalling')]]);
+  try {
+    const result = await api('/api/uninstall', { confirm: true });
+    if (box.kind === 'exe') {
+      if (result.handedOff) showUninstall([[t('uninstallHandedOff', { folder: result.folder, settings: box.settingsDir, data: box.dataDir })]]);
+      else {
+        showUninstall([[t('uninstallNotStarted', { folder: result.folder }), 'bad']]);
+        unlock();
+      }
+      return;
+    }
+    // Uninstalled: the page's server has stopped, so the page stays as it is (every control off).
+    const failedLines = result.steps.filter((item) => !item.ok).flatMap((item) => item.lines);
+    showUninstall(reportLines(result), result.code === 1 ? failedLines.join('\n') : null);
+    if (result.code === 1) unlock();
+  } catch (error) {
+    showUninstall([[t('error', { detail: error.message }), 'bad']]);
+    unlock();
+  }
+}
+
 async function load() {
   translate();
   if (!token) {
@@ -390,6 +500,13 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   $('check').addEventListener('click', check);
   $('save').addEventListener('click', save);
+  // On a Mac the page asks first; on Windows Uninstall QuoteMem.exe asks.
+  $('uninstall').addEventListener('click', () => {
+    if (state?.uninstall?.kind === 'trash') $('uninstallConfirm').hidden = false;
+    else if (state?.uninstall) uninstall();
+  });
+  $('uninstallGo').addEventListener('click', uninstall);
+  $('uninstallCancel').addEventListener('click', () => { $('uninstallConfirm').hidden = true; });
   $('close').addEventListener('click', async () => {
     try { await api('/api/close', {}); } catch { /* already stopped */ }
     for (const node of document.querySelectorAll('input, select, button')) node.disabled = true;

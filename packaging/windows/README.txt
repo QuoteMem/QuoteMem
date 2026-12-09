@@ -19,7 +19,8 @@ QuoteMem 让 WorkBuddy、Claude Desktop、Cursor 等 AI 应用记住你说过的
 升级：解压新版本后双击新的 QuoteMem.exe。它会停止旧版本的记忆服务，开机启动和已连接
       的应用会自动改用新版本，然后可以删除旧文件夹。
 移除：双击 Uninstall QuoteMem.exe 并点“是”（停止服务、删除开机启动和应用里的
-      QuoteMem 条目），然后删除文件夹。
+      QuoteMem 条目），然后删除文件夹。也可以在 QuoteMem Settings 页面底部点
+      “卸载 QuoteMem…”，它会打开同一个程序。
 你的记忆和设置保存在 %USERPROFILE%\.quotemem 和数据文件夹里，移除 QuoteMem 不会删除它们。
 出现问题时，请查看 %USERPROFILE%\.quotemem\launch.log 和 service.log。
 
@@ -50,6 +51,8 @@ version's memory service, and sign-in start and the connected apps move to the n
 then you can delete the old one.
 To remove: double-click Uninstall QuoteMem.exe and click Yes (it stops the service and
 removes the sign-in entry and the QuoteMem entries in your apps). Then delete the folder.
+Or click "Uninstall QuoteMem…" at the bottom of QuoteMem Settings, which opens the same
+program.
 Your memories and settings stay in %USERPROFILE%\.quotemem and the data folder; removing
 QuoteMem does not delete them.
 If something goes wrong, see %USERPROFILE%\.quotemem\launch.log and service.log.

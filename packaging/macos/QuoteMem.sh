@@ -15,16 +15,22 @@
 #                          start at sign-in on or off
 #   QuoteMem --autostart   (at sign-in, from the LaunchAgent `quotemem autostart on` writes)
 #                          start the service; before setup, open the setup page
-#   QuoteMem --remove      take QuoteMem out of sign-in and of the connected apps, and stop the
-#                          service; memories and settings stay in ~/.quotemem and the data folder
+#   QuoteMem --remove      uninstall (`quotemem uninstall`, as the Uninstall button of QuoteMem
+#                          Settings): take QuoteMem out of sign-in and the connected apps, stop
+#                          the service and move QuoteMem and QuoteMem Settings to the Trash;
+#                          memories and settings stay in ~/.quotemem and the data folder; a
+#                          dialog shows the summary `quotemem uninstall --summary` prints
 #
-# The output of each run goes to ~/.quotemem/launch.log. A dialog appears only when something
-# the user asked for fails.
+# The output of each run goes to ~/.quotemem/launch.log. Otherwise a dialog appears only when
+# something the user asked for fails.
 set -u
 
 NOT_SET_UP=3
 # `quotemem setup --ui` exits 4 when it could open no browser window (integrations/cli/setup-ui.mjs).
 NO_WINDOW=4
+# `quotemem uninstall` exits 5 when QuoteMem was removed but an app could not be moved to the
+# Trash (integrations/cli/desktop.mjs APPS_LEFT); Finder then shows it.
+APPS_LEFT=5
 
 here=$(cd "$(dirname "$0")" && pwd -P) || exit 1
 contents=$(dirname "$here")
@@ -125,15 +131,19 @@ case "$command" in
   --setup)
     setup_page ;;
   --remove)
-    status=0
-    quotemem autostart off || status=1
-    quotemem install --remove --all --write || status=1
-    quotemem stop || status=1
-    if [ "$status" -ne 0 ]; then
-      failed "完全移除" "remove everything"
-    fi
-    dialog "QuoteMem 已从登录项和已连接的应用中移除，记忆服务已停止。现在可以把 QuoteMem 拖到废纸篓。记忆和设置仍保存在 ~/.quotemem 和数据文件夹中。
-
-QuoteMem was taken out of sign-in and of the connected apps, and the memory service was stopped. You can now drag QuoteMem to the Trash. Your memories and settings stay in ~/.quotemem and the data folder." ;;
+    # The dialog shows the summary the uninstall prints (what was removed, what was kept for
+    # another QuoteMem copy, which apps are in the Trash); the details go to the log.
+    note "quotemem uninstall --summary"
+    summary=$("$node" "$cli" uninstall --summary 2>> "$log")
+    code=$?
+    note "exit $code"
+    if [ -z "$summary" ]; then
+      failed "完全卸载" "uninstall completely"
+    elif [ "$code" -eq 0 ] || [ "$code" -eq "$APPS_LEFT" ]; then
+      dialog "$summary"
+    else
+      dialog "$summary"
+      exit 1
+    fi ;;
 esac
 exit 0
