@@ -58,7 +58,7 @@ import { lockOwned, readJson, tryLock, writeFileAtomic } from './lock.mjs';
 import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, powershellEnv, powershellPath, recordOutlived, spawnDetached } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
-export const SERVICE_RELEASE = '0.5.2';
+export const SERVICE_RELEASE = '0.5.3';
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 export const DEFAULT_PORT = 28765;
 /** The service URL when nothing else names one. */
@@ -229,6 +229,20 @@ export function serviceEnvironment(env = process.env, serviceEnv = readServiceEn
   Object.assign(out, serviceEnv ?? {});
   // An empty token is unset.
   for (const name of ['QUOTEMEM_TOKEN', 'QUOTEMEM_HTTP_AUTH_SECRET']) if (out[name] === '') delete out[name];
+  return out;
+}
+
+/**
+ * The environment a plugin starts the service with: serviceEnvironment, and
+ * the user the plugin stores under (`userId`, resolveSettings) as
+ * QUOTEMEM_USER_ID unless service.env sets one. The service's default user,
+ * which the memory console opens on, is then the agents' user even when the
+ * plugin took it from its own environment or ~/.quotemem/env, which the
+ * service does not read.
+ */
+export function startEnvironment(env = process.env, serviceEnv = readServiceEnv(env), userId = null) {
+  const out = serviceEnvironment(env, serviceEnv);
+  if (typeof userId === 'string' && userId !== '' && !out.QUOTEMEM_USER_ID) out.QUOTEMEM_USER_ID = userId;
   return out;
 }
 
@@ -810,8 +824,9 @@ export function dropReusedLock(lock, nonce, pid) {
 // hook must not wait for. A detached node (this file, run as a script) does
 // it instead, at most every WINDOWS_CHECK_EVERY_MS. Like every detached
 // process here, it is started by spawnDetached: it holds none of the hook's
-// handles (a pipe of the agent tool's caller among them).
-function checkInBackground(paths, record, spawnFn) {
+// handles (a pipe of the agent tool's caller among them). It is given the
+// plugin's user, so a service it starts again has the same default user.
+function checkInBackground(paths, record, spawnFn, userId = null) {
   if (!/^(node|bun)(\.exe)?$/i.test(path.basename(process.execPath))) return;
   const mark = `${paths.lock}.checked`;
   try {
@@ -822,7 +837,10 @@ function checkInBackground(paths, record, spawnFn) {
   try {
     fs.writeFileSync(mark, '', { mode: 0o600 });
     fs.utimesSync(mark, new Date(), new Date());
-    const child = spawnFn(process.execPath, [fileURLToPath(import.meta.url), '--check-lock', paths.lock, String(record.nonce), String(record.pid)], { cwd: paths.dir, label: 'quotemem check-lock', mark: path.join(paths.dir, DIRECT_START_FILE) });
+    const child = spawnFn(process.execPath, [fileURLToPath(import.meta.url), '--check-lock', paths.lock, String(record.nonce), String(record.pid)], {
+      cwd: paths.dir, label: 'quotemem check-lock', mark: path.join(paths.dir, DIRECT_START_FILE),
+      ...(typeof userId === 'string' && userId ? { env: { ...process.env, QUOTEMEM_USER_ID: userId } } : {}),
+    });
     child.on?.('error', () => {});
   } catch {
     // the next call tries again
@@ -878,7 +896,7 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
   const paths = pathsIn(local.dir);
   const serviceEnv = readEnvFile(paths.envFile);
   if (serviceEnv === null) return { state: 'no-setup', note: NOTES['no-setup'] };
-  const runEnv = serviceEnvironment(env, serviceEnv);
+  const runEnv = startEnvironment(env, serviceEnv, settings?.userId);
   const launcher = serviceLauncher(runEnv, { dir: paths.dir, platform, from: bundleFrom, extra: wantsTrayExtra(runEnv, platform) ? 'tray' : null });
   if (!launcher) return { state: 'no-uvx', note: NOTES['no-uvx'] };
 
@@ -895,7 +913,7 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
         // service died. POSIX reads its command line at once (cheap); Windows
         // leaves that to a background check.
         if (platform === 'win32') {
-          if (age > RESTART_BACKOFF_MS && Number.isInteger(current.record.pid)) checkInBackground(paths, current.record, spawnFn);
+          if (age > RESTART_BACKOFF_MS && Number.isInteger(current.record.pid)) checkInBackground(paths, current.record, spawnFn, settings?.userId);
         } else if (Number.isInteger(current.record.pid)) {
           const line = commandLineOf(current.record.pid);
           if (line !== null && !isServiceCommand(line)) {
@@ -1123,7 +1141,7 @@ async function replaceRecorded(lock, nonce, pid, url) {
   removeLock(lock, nonce);
   const env = process.env;
   const local = localService(env, url);
-  if (local && path.resolve(local.dir) === path.resolve(path.dirname(lock))) ensureService({ url, localService: local }, { env });
+  if (local && path.resolve(local.dir) === path.resolve(path.dirname(lock))) ensureService({ url, localService: local, userId: env.QUOTEMEM_USER_ID || null }, { env });
 }
 
 // `node autostart.mjs --check-lock <lock> <nonce> <pid>`: the background check (Windows).

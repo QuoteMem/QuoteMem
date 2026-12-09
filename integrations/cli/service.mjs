@@ -80,6 +80,10 @@ export const REVIEWS = Object.freeze({
 });
 export const DEFAULT_REVIEW = 'standard';
 const REVIEW = 'QUOTEMEM_REVIEW';
+// The memory name: the user every agent on this computer stores under, and the
+// service's default user. Saved in service.env and in the plugins' settings file.
+const USER = 'QUOTEMEM_USER_ID';
+const MAX_USER_CHARS = 1024;
 const REVIEW_NAMES = Object.keys(REVIEWS);
 const normalReview = (value) => String(value ?? '').trim().toLowerCase();
 
@@ -99,7 +103,7 @@ export const MANAGED = [
   'QUOTEMEM_CHAT_BASE_URL', 'QUOTEMEM_CHAT_MODEL', 'QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_CHAT_STRUCTURED_OUTPUT',
   'QUOTEMEM_CHAT_REASONING', 'QUOTEMEM_CHAT_MODEL_PATTERN',
   'QUOTEMEM_EMBED_BASE_URL', 'QUOTEMEM_EMBED_MODEL', 'QUOTEMEM_EMBED_API_KEY',
-  REVIEW,
+  REVIEW, USER,
 ];
 const KEYS = new Set(['QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_EMBED_API_KEY']);
 const STRUCTURED = new Set(['json_schema', 'json_object']);
@@ -151,6 +155,10 @@ options (each skips its question):
   --preset default|fast|custom   (the fast preset turns thinking off; it is not
                the fast review)
   --review fast|standard|full         written as QUOTEMEM_REVIEW
+  --user NAME  the memory name every agent saves under (asked last; Enter keeps
+               the saved one, else your OS user name). Written as QUOTEMEM_USER_ID
+               to service.env and to ~/.quotemem/env. Use the same name on every
+               device that shares one memory.
   --chat-url URL --chat-model NAME --chat-structured-output json_schema|json_object
   --chat-reasoning high|off|default   thinking at high effort, off, or the
                provider's default (QUOTEMEM_CHAT_REASONING=none: no
@@ -382,7 +390,7 @@ async function askKey(ask, label, saved, fallbackLabel, out, where = null) {
 /** The preset whose model values `values` holds, keys and the review aside, else null. */
 export function presetOf(values) {
   for (const [name, preset] of Object.entries(PRESETS)) {
-    const names = new Set([...Object.keys(preset.values), ...MANAGED.filter((n) => !KEYS.has(n) && n !== REVIEW)]);
+    const names = new Set([...Object.keys(preset.values), ...MANAGED.filter((n) => !KEYS.has(n) && n !== REVIEW && n !== USER)]);
     if ([...names].every((n) => (values[n] ?? '') === (preset.values[n] ?? ''))) return name;
   }
   return null;
@@ -425,7 +433,7 @@ export function writeServiceEnv(paths, text) {
 
 // The service commands that call the running service; the others work on a
 // store or check the model settings on this computer.
-export const CLIENT_COMMANDS = new Set(['memories', 'repair', 'delete-user', 'cloud']);
+export const CLIENT_COMMANDS = new Set(['memories', 'import', 'repair', 'delete-user', 'cloud']);
 // The settings the plugins take from the environment (and ~/.quotemem/env)
 // only, never from service.env.
 const PLUGIN_NAMES = ['QUOTEMEM_URL', 'QUOTEMEM_USER_ID', 'QUOTEMEM_TOKEN_FILE'];
@@ -640,6 +648,58 @@ async function askCustom(ask, out, flags, previous) {
   return values;
 }
 
+/**
+ * The memory name: one user for every agent on this computer, and for every
+ * device that should share one memory (the cloud copy). Enter keeps `fallback`.
+ */
+async function askUser(ask, out, fallback) {
+  out.write(`\nMemory name: every agent on this computer saves under it. Use the same name on your\nother devices to share one memory.\n`);
+  // The last question, with a default: input that ends here (answers piped for
+  // the earlier questions) keeps the default, as Enter does.
+  let answer = '';
+  try {
+    answer = (await ask(`name [${fallback}]: `)).trim();
+  } catch (error) {
+    if (error?.code !== 'EOF') throw error;
+  }
+  return answer || fallback;
+}
+
+/** A memory name: one line without control characters, at most MAX_USER_CHARS. */
+export function validUser(value) {
+  return typeof value === 'string' && value !== '' && value.trim() === value && value.length <= MAX_USER_CHARS
+    && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+/**
+ * Save the memory name in the plugins' settings file (core/config.mjs
+ * pluginEnvFile), so every agent, the Codex hook and the MCP servers included,
+ * stores under it. Every other line of the file is kept.
+ */
+export function writePluginUser(file, user) {
+  let lines = [];
+  try {
+    lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+  } catch {
+    // no file yet
+  }
+  const ours = /^\s*(?:export\s+)?QUOTEMEM_USER_ID\s*=/;
+  const kept = lines.filter((line) => !ours.test(line));
+  while (kept.length > 0 && kept.at(-1) === '') kept.pop();
+  kept.push(`QUOTEMEM_USER_ID=${user}`);
+  // A folder that exists keeps its mode: the file may live anywhere (QUOTEMEM_ENV_FILE).
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${kept.join('\n')}\n`, { mode: 0o600 });
+    if (process.platform !== 'win32') fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch { /* none */ }
+    throw error;
+  }
+}
+
 /** Ask the review; Enter keeps the saved one, else standard. */
 async function askReview(ask, out, previous) {
   const saved = reviewOf(previous).value ?? DEFAULT_REVIEW;
@@ -668,10 +728,18 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     process.stderr.write('quotemem setup: --review is fast, standard or full\n');
     return 2;
   }
+  if (flags.user !== undefined && (typeof flags.user !== 'string' || !validUser(flags.user))) {
+    process.stderr.write(`quotemem setup: --user is one line of at most ${MAX_USER_CHARS} characters\n`);
+    return 2;
+  }
   const review = flags.review === undefined ? undefined : normalReview(flags.review);
   const { dataDirOf, readServiceEnv, serviceEnvironment, servicePaths } = await core('autostart.mjs');
   const paths = servicePaths(env);
   const previous = readServiceEnv(env) ?? {};
+  const { pluginEnvFile, resolveUser } = await core('config.mjs');
+  // The memory name: the saved one, else the one the agents use now (QUOTEMEM_USER_ID, the
+  // plugins' settings file, else the OS user name).
+  const savedUser = previous[USER] || resolveUser(env).userId;
   const modelOption = MODEL_OPTIONS.some((flag) => flags[flag] !== undefined);
   let values;
 
@@ -684,6 +752,7 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     const envReview = normalReview(env[REVIEW]);
     if (review === undefined && envReview) result.fromEnv.push(REVIEW);
     put(values, REVIEW, review ?? (envReview || normalReview(previous[REVIEW]) || DEFAULT_REVIEW));
+    put(values, USER, flags.user ?? savedUser);
     output.write(`preset: ${presetName}${result.fromEnv.length > 0 ? `; from the environment: ${result.fromEnv.join(', ')}` : ''}\n`);
     const missing = ['QUOTEMEM_CHAT_BASE_URL', 'QUOTEMEM_CHAT_MODEL', 'QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_EMBED_MODEL', 'QUOTEMEM_EMBED_API_KEY'].filter((name) => !values[name]);
     if (missing.length > 0) {
@@ -722,6 +791,8 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
       // The review after the models, then the keys.
       put(values, REVIEW, review ?? await askReview(ask.ask, output, previous));
       await askKeys(ask.ask, output, values, previous, keyPreset);
+      // The memory name last: it has a default, Enter keeps it.
+      put(values, USER, flags.user ?? await askUser(ask.ask, output, savedUser));
     } catch (error) {
       if (error?.code === 'EOF') {
         process.stderr.write('\nquotemem setup: input ended before every question was answered; nothing was saved\n');
@@ -751,16 +822,22 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     process.stderr.write(`quotemem setup: ${REVIEW} is fast, standard or full\n`);
     return 2;
   }
+  if (!validUser(values[USER] ?? '')) {
+    process.stderr.write(`quotemem setup: the memory name is one line of at most ${MAX_USER_CHARS} characters\n`);
+    return 2;
+  }
   for (const [name, value] of Object.entries(values)) {
-    if (!printable(String(value))) {
+    if (name !== USER && !printable(String(value))) {
       process.stderr.write(`quotemem setup: ${name} must be one line of printable text\n`);
       return 2;
     }
   }
 
   writeServiceEnv(paths, serialize(values, previous));
+  writePluginUser(pluginEnvFile(env), values[USER]);
   const preset = presetOf(values);
   output.write(`\nSaved to ${paths.envFile}${preset ? `: preset ${preset}` : ''}, review ${values[REVIEW]}.\n`);
+  output.write(`Memory name: ${values[USER]} (saved for the agents in ${pluginEnvFile(env)}).\n`);
   // A store keeps the review it was created with; the service refuses another one.
   const savedReview = reviewOf(previous).value;
   const dataDir = dataDirOf(serviceEnvironment(env, { ...previous, ...values }), paths.dir);

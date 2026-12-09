@@ -4,6 +4,39 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.5.3 - 2026-12-09
+
+### Added
+
+- **Import past conversations.** `quotemem import <tool>` brings the conversations a
+  tool kept on this computer before QuoteMem into memory: Claude Code, Codex and
+  Cursor. It shows a preview first (sessions, turns, estimated model calls, cost
+  and time) and sends nothing until you confirm. The default range is the last
+  month; `--range 90d|all|new` or `--since`/`--until` dates choose another. The
+  service runs the import in the background through the normal write path, with
+  the original dates, and your live chats go first. It survives a restart, can be
+  paused, and never stores a turn twice. A forgotten fact is not learned again
+  from old conversations. See
+  [Import past conversations](docs/service.md#import-past-conversations).
+- **How much history, when a tool is connected.** `quotemem install <tool> --write`
+  asks once how much past history to import: the last month (the default), 3
+  months, a date range, everything or none. `--yes` imports only with
+  `--import-history[=1m|3m|all|FROM..TO]`.
+- **Import in the console.** The Overview and Settings show each tool found on
+  this computer with its own range, the preview, the import's progress, pause,
+  resume and cancel, and its report.
+
+### Changed
+
+- **One user per person.** `quotemem serve` keeps one main user, and every request uses
+  it, whatever `user_id` it names (`default`, an OS account name, a name an app made up);
+  each answer names it in `x-quotemem-user`. `quotemem setup` asks for the name (Enter
+  keeps your OS user name) and saves it for the service and every agent. Multi-user mode
+  (`QUOTEMEM_MULTI_USER=1`, `--multi-user`) keeps every `user_id` its own user, as before;
+  OpenClaw's per-sender mode needs it, and a one-user service refuses those requests with
+  403 `multi_user_required`. The console shows the main user and lists users that hold
+  memories under other names apart. See [Which user](docs/service.md#which-user).
+
 ## 0.5.2 - 2026-12-09
 
 ### Added

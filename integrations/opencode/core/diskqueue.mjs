@@ -1090,6 +1090,9 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
       } else if (busy) {
         waitBusy(queue, entry, job, result.delay);
       } else if (result.kind === 'held') {
+        if (result.why === 'multi_user_required') {
+          log.warnOnce('multi-user', `memory batches are kept on this computer and not sent: ${result.message ?? 'the memory service keeps one user; set QUOTEMEM_MULTI_USER=1 for it and restart it'}`);
+        }
         holdForListener(queue, entry, job, result.why);
       } else if (result.kind === 'retry') {
         retryOrDrop(queue, entry, job, result.why, result.delay ?? backoffMs(settings, job));

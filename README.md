@@ -316,8 +316,8 @@ app asks whether to start QuoteMem when you sign in.
 
 Every tool's plugin talks to one local service, so what you tell one tool is
 recalled in the others, and a forget you ask for in one tool acts on the
-memory they all share. They all use one memory by default: `QUOTEMEM_USER_ID`, which
-defaults to your OS user name.
+memory they all share. They all use one memory: `QUOTEMEM_USER_ID`, the memory name
+`npx quotemem setup` saves (your OS user name unless you give another).
 
 | Tool | Set it up |
 |---|---|

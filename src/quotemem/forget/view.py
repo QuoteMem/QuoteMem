@@ -25,6 +25,7 @@ from typing import Any, Final, Protocol, cast
 from quotemem.core.controls import ForgetRewordPlanV1
 from quotemem.core.entities import MemorySnapshotV2, NamingAnnotationV1, QuoteSpanV1
 from quotemem.core.statement import folded, name_norm
+from quotemem.decide.book import ACTIVE, KeptBook
 from quotemem.decide.records import DecisionRecordV1, VoteV1
 from quotemem.decide.typed_call import Send
 from quotemem.forget.ask import MAX_MENU, MAX_NAMES, MAX_SAID, Card
@@ -53,7 +54,6 @@ from quotemem.forget.plan import (
     make,
 )
 from quotemem.forget.substitute import Replace, hybrid, substituted
-from quotemem.forget_kernel.adjudicate import ACTIVE, KeptBook
 from quotemem.identity.index import IdentityIndex
 from quotemem.service.forget_hooks import PlanInput
 from quotemem.structure.read import Structured, resolve_hits, structure_of

@@ -350,7 +350,7 @@ class ForgetService:
               else nullcontext()):
             try:
                 with self._owner.refusing(), forget_hooks.applying():
-                    with run_of(None, ()):
+                    with run_of(None):
                         outcome = self._statement_forget().chat_forget(
                             scope, lambda: self._scope(user_id)[1], user_id=user_id,
                             session_id=session_id, statements=statements,

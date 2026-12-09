@@ -43,10 +43,10 @@ import { createInterface } from 'node:readline';
 async function loadCore() {
   for (const dir of ['./core/', '../core/']) {
     try {
-      const names = ['autostart.mjs', 'token.mjs', 'forget.mjs', 'hooks.mjs', 'http.mjs', 'recent.mjs', 'secrets.mjs'];
-      const [autostart, token, forget, hooks, http, recent, secrets] = await Promise.all(
+      const names = ['autostart.mjs', 'token.mjs', 'forget.mjs', 'hooks.mjs', 'http.mjs', 'recent.mjs', 'secrets.mjs', 'config.mjs'];
+      const [autostart, token, forget, hooks, http, recent, secrets, config] = await Promise.all(
         names.map((name) => import(new URL(dir + name, import.meta.url).href)));
-      return { autostart, token, forget, hooks, http, recent, secrets };
+      return { autostart, token, forget, hooks, http, recent, secrets, config };
     } catch {
       // not here
     }
@@ -56,7 +56,7 @@ async function loadCore() {
 const core = await loadCore();
 
 const SERVER_NAME = 'quotemem';
-const SERVER_VERSION = '0.5.2';
+const SERVER_VERSION = '0.5.3';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const MAX_ID_CHARS = 1024;
@@ -192,7 +192,8 @@ function readSettings() {
     tokenProblem,
     localService,
     authMode,
-    userId: env.QUOTEMEM_USER_ID || osUser() || 'default',
+    // The name `quotemem setup` saved is found even when this host passes no settings file.
+    userId: core?.config ? core.config.resolveUser(env).userId : (env.QUOTEMEM_USER_ID || osUser() || 'default').slice(0, MAX_ID_CHARS),
     sessionId: env.QUOTEMEM_SESSION_ID || `mcp-${Date.now()}-${randomBytes(4).toString('hex')}`,
     timeoutMs: Number.isFinite(timeout) && timeout >= 1000 ? timeout : 1_800_000,
     autoCapture: env.QUOTEMEM_AUTO === '1' && !captureOff,

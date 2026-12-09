@@ -16,13 +16,19 @@ export { checkListener, listenerConnection, listenerProof, onThisComputer, pinne
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 export const MAX_RETRY_AFTER_MS = 600_000;
 
+/** The request header of a tool that keeps its users apart (the service's USER_SCOPE_HEADER). */
+export const USER_SCOPE_HEADER = 'x-quotemem-user-scope';
+
 /**
  * The header that names the tool a request comes from (`settings.client`,
  * resolveSettings), or none. Sent with every request that carries the token,
  * never with the listener check or /health.
  */
 export function clientHeaders(settings) {
-  return typeof settings?.client === 'string' && settings.client ? { [CLIENT_HEADER]: settings.client } : {};
+  const client = typeof settings?.client === 'string' && settings.client ? { [CLIENT_HEADER]: settings.client } : {};
+  // A tool that keeps its users apart (OpenClaw's per-sender mode): a one-user
+  // service refuses its requests (403 multi_user_required) instead of merging them.
+  return settings?.userScope === 'separate' ? { ...client, [USER_SCOPE_HEADER]: 'separate' } : client;
 }
 
 /** The auth header for the configured mode; the token is never logged. */

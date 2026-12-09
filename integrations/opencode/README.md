@@ -127,7 +127,7 @@ same memory. The behaviour settings may also come from the plugin options:
 | `QUOTEMEM_URL` | (env only) | the service on this computer, `http://127.0.0.1:28765` | The service |
 | `QUOTEMEM_TOKEN_FILE` | (env only) | for a service on this computer, its own token | A file holding only the service's token; without a token, and without `npx quotemem setup`, the plugin stays off. `QUOTEMEM_TOKEN` still wins when set, but never export it where OpenCode starts |
 | `QUOTEMEM_AUTOSTART` | (env only) | on | `0` keeps the plugin from starting the service on this computer |
-| `QUOTEMEM_USER_ID` | (env only) | OS user name | Whose memory |
+| `QUOTEMEM_USER_ID` | (env only) | the name `quotemem setup` saved, else the OS user name | Whose memory |
 | `QUOTEMEM_CAPTURE_EVERY` | `captureEvery` | `3` | User turns per batch; `off` disables capture |
 | `QUOTEMEM_IDLE_FLUSH_MS` | `idleFlushMs` | `300000` | Idle time before a partial batch is queued |
 | `QUOTEMEM_RECALL` | `recall` | `gated` | `gated`, `always` or `off` |

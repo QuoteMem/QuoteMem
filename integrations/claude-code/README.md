@@ -64,7 +64,7 @@ When the plugin is enabled, Claude Code asks for three optional values:
 |---|---|---|
 | QuoteMem URL | Root URL of the service | `QUOTEMEM_URL`, else the service on this computer (`http://127.0.0.1:28765`) |
 | QuoteMem token | The service's token; kept in the system credential store and given only to the plugin's hooks and MCP server | The file `QUOTEMEM_TOKEN_FILE` names, else, for the service on this computer, its own token |
-| Memory owner | Whose memory to use | `QUOTEMEM_USER_ID`, else your OS user name |
+| Memory owner | Whose memory to use | `QUOTEMEM_USER_ID`, else the name `quotemem setup` saved, else your OS user name |
 
 For the service on your computer, leave them all empty: the plugin reads the
 service's own token. For a service elsewhere, enter the token in the plugin

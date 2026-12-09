@@ -19,11 +19,15 @@ and its token as the plugins do (``quotemem.agent.client``): ``--url``, else
 ``QUOTEMEM_URL``, else the address the running service recorded in
 ``<data-dir>/service.json``, else ``http://127.0.0.1:28765``; ``QUOTEMEM_TOKEN``, then
 ``QUOTEMEM_TOKEN_FILE``, then, for a service on this computer, ``<data-dir>/token``.
-For ``memories`` the user is ``--user``, else ``QUOTEMEM_USER_ID``, else the OS user name
-(at most 128 characters), as the plugins store it, else ``default``. ``--json`` prints the
-list, ``--html FILE`` writes one self-contained page. Keys and tokens come only from the
-environment, the file ``QUOTEMEM_TOKEN_FILE`` names or the data directory, and are never
-printed.
+For ``memories`` the user is ``--user``, else the user the plugins store under
+(``quotemem.agent.users``: ``QUOTEMEM_USER_ID``, else the name ``quotemem setup`` saved, else the
+OS account name, else ``default``), which is also the default user of ``quotemem serve``.
+``--json`` prints the list, ``--html FILE`` writes one self-contained page. Keys and tokens
+come only from the environment, the file ``QUOTEMEM_TOKEN_FILE`` names or the data directory,
+and are never printed.
+
+``quotemem import <host>`` previews a tool's past conversations and, once confirmed, has the
+running service import them as a background job (``quotemem.agent.import_cli``).
 
 ``quotemem cloud ...`` keeps an end-to-end encrypted copy of the store in a folder the user
 picks, through the running service, and restores it on another computer
@@ -33,7 +37,6 @@ picks, through the running service, and restores it on another computer
 from __future__ import annotations
 
 import argparse
-import getpass
 import os
 import sys
 from collections.abc import Mapping
@@ -73,8 +76,17 @@ def add_agent_commands(
                              help="0 selects a free port, reported on stdout")
         command.add_argument("--allow-remote", action="store_true",
                              help="Permit a non-loopback --host")
-        command.add_argument("--user-id", default="default",
-                             help="The user of requests that name none")
+        command.add_argument(
+            "--user-id", default=None,
+            help="The main user: every request uses it, whatever user it names, unless "
+                 "--multi-user (default: $QUOTEMEM_USER_ID, else the one the first start "
+                 "chose: the OS user name, else default)",
+        )
+        command.add_argument(
+            "--multi-user", action="store_true",
+            help="Keep every user_id a separate user (default: $QUOTEMEM_MULTI_USER, else "
+                 "off: one main user)",
+        )
         command.add_argument("--default-top-k", type=int, default=10)
         command.add_argument("--request-timeout-seconds", type=float,
                              default=DEFAULT_REQUEST_TIMEOUT)
@@ -205,9 +217,11 @@ def add_agent_commands(
                              "(a forget that needs repair is run again, never skipped)")
     repair.add_argument("--inspect", action="store_true", help="Only report the owner's state")
     delete.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
+    from quotemem.agent.import_cli import add_import_command
     from quotemem.cloud.cli import add_cloud_commands
 
     cloud = add_cloud_commands(operations, url_help)
+    add_import_command(operations, url_help).set_defaults(agent_command="import")
     for name, command in (("serve", serve), ("check", check), ("export", export),
                           ("compact", compact), ("rebuild", rebuild), ("repair", repair),
                           ("delete-user", delete),
@@ -219,11 +233,16 @@ def add_agent_commands(
 def _options(options: argparse.Namespace) -> object:
     from quotemem.agent.serve import AgentServeOptions
     from quotemem.agent.settings import default_data_dir
+    from quotemem.agent.users import default_user_id, multi_user
 
     data_dir = cast(Path | None, options.data_dir) or default_data_dir(os.environ)
     resolved = AgentServeOptions(
         data_dir=data_dir.expanduser(), host=cast(str, options.host),
-        port=cast(int, options.port), default_user_id=cast(str, options.user_id),
+        port=cast(int, options.port),
+        default_user_id=cast(str | None, options.user_id) or default_user_id(os.environ),
+        multi_user=cast(bool, options.multi_user) or multi_user(os.environ),
+        user_configured=bool(cast(str | None, options.user_id)
+                             or os.environ.get("QUOTEMEM_USER_ID")),
         default_top_k=cast(int, options.default_top_k),
         request_timeout_seconds=cast(float, options.request_timeout_seconds),
         dimensions=options.embedding_dimensions, add_mode=options.add_mode,
@@ -307,22 +326,12 @@ def _operator(options: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
-MAX_USER_ID_CHARS = 128
-"""The longest user id the plugins derive from the OS user name."""
-
-
-def _os_user() -> str | None:
-    """The OS user name as the plugins use it (at most ``MAX_USER_ID_CHARS``), else None."""
-    try:
-        return getpass.getuser()[:MAX_USER_ID_CHARS] or None
-    except (OSError, KeyError):
-        return None
-
-
 def memories_user(user: str | None, environment: Mapping[str, str]) -> str:
-    """The user ``quotemem memories`` lists: ``--user``, else ``QUOTEMEM_USER_ID``, else the
-    OS user name, the ids the plugins store under, else ``default``."""
-    return user or environment.get("QUOTEMEM_USER_ID") or _os_user() or "default"
+    """The user ``quotemem memories`` lists: ``--user``, else the user the plugins store under
+    (``quotemem.agent.users.plugin_user_id``)."""
+    from quotemem.agent.users import plugin_user_id
+
+    return user or plugin_user_id(environment)
 
 
 def _memories(options: argparse.Namespace) -> int:
@@ -428,6 +437,10 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
             return _memories(options)
         if options.agent_command == "open":
             return _open(options)
+        if options.agent_command == "import":
+            from quotemem.agent.import_cli import run_import
+
+            return run_import(options)
         if options.agent_command == "cloud":
             from quotemem.cloud.cli import run_cloud
 

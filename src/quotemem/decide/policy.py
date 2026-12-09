@@ -39,17 +39,12 @@ class Rule:
 
 
 RULES: Final[Mapping[DecisionKind, Rule]] = {
-    "masked_judge": Rule(first=2, escalate=2, unanimous=True),
-    "semantic": Rule(first=2, escalate=0, unanimous=True),
     "forget_ask": Rule(first=2, escalate=2, unanimous=False),
     "forget_parse": Rule(first=2, escalate=2, unanimous=False),
     "relearn_tells": Rule(first=2, escalate=2, unanimous=True),
 }
 
 SAFE_SIDE: Final[Mapping[DecisionKind, str]] = {
-    # A hit or a neighbour the votes do not clear stays a remain: the answer is incomplete.
-    "masked_judge": "remain",
-    "semantic": "remain",
     # A referent the votes do not settle is contested: nothing is taken, the user is asked
     # which one is meant.
     "forget_ask": "which_one",

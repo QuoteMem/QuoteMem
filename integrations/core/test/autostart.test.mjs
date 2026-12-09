@@ -16,7 +16,8 @@ import { pathToFileURL } from 'node:url';
 import { CORE, HIT, ended, memoryLog, ownProcesses, sleep, stopChild, stopOwn, tempDir, waitFor } from './helpers.mjs';
 
 const auto = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
-const { resolveSettings } = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
+const configModule = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
+const { resolveSettings } = configModule;
 const { resolveToken, serviceToken } = await import(pathToFileURL(path.join(CORE, 'token.mjs')).href);
 const { postJson } = await import(pathToFileURL(path.join(CORE, 'http.mjs')).href);
 const { HookMemory } = await import(pathToFileURL(path.join(CORE, 'hooks.mjs')).href);
@@ -185,6 +186,13 @@ function assertMode(file, mode, message) {
 }
 
 let seq = 0;
+// The memory name setup saves when none is given or saved: the OS user name.
+function withoutName(values) {
+  const { QUOTEMEM_USER_ID: user, ...rest } = values;
+  assert.equal(user, configModule.osUser() || 'default', 'the memory name setup saved');
+  return rest;
+}
+
 /** A temp HOME with a stub uvx; `setup` writes ~/.quotemem/service.env. */
 function sandbox({ setup = true, serviceEnv = {} } = {}) {
   seq += 1;
@@ -479,6 +487,40 @@ test('setup writes service.env 600 in a 700 folder and never prints a key', asyn
   assert.match(missing.stderr, /QUOTEMEM_CHAT_API_KEY/);
 });
 
+test('setup saves one memory name for the service and every agent: the OS user name unless one is given', () => {
+  const box = sandbox({ setup: false });
+  const env = { HOME: box.home, USERPROFILE: box.home, PATH: process.env.PATH, QUOTEMEM_CHAT_API_KEY: 'sk-chat-secret-AAAA' };
+  const pluginFile = path.join(box.home, '.quotemem', 'env');
+  fs.mkdirSync(path.dirname(pluginFile), { recursive: true });
+  fs.writeFileSync(pluginFile, 'QUOTEMEM_URL=http://127.0.0.1:28765\nQUOTEMEM_USER_ID=old\n');
+  const named = spawnSync(process.execPath, [CLI, 'setup', '--yes', '--no-check', '--user', 'Ana Li'], { env, encoding: 'utf8' });
+  assert.equal(named.status, 0, named.stderr);
+  assert.match(named.stdout, /Memory name: Ana Li/);
+  const serviceFile = path.join(box.home, '.quotemem', 'service.env');
+  assert.equal(auto.parseServiceEnv(fs.readFileSync(serviceFile, 'utf8')).QUOTEMEM_USER_ID, 'Ana Li', 'the service\'s user');
+  assert.deepEqual(auto.parseServiceEnv(fs.readFileSync(pluginFile, 'utf8')), { QUOTEMEM_URL: 'http://127.0.0.1:28765', QUOTEMEM_USER_ID: 'Ana Li' }, 'the agents\' user; other lines kept');
+  assertMode(pluginFile, 0o600);
+  assert.equal(resolveSettings({}, { HOME: box.home, USERPROFILE: box.home, USER: 'someone-else' }, {}).userId, 'Ana Li', 'every agent stores under it');
+  // Asked again: Enter keeps the saved name; a typed one replaces it.
+  const kept = spawnSync(process.execPath, [CLI, 'setup', '--no-check', '--preset', 'fast', '--review', 'fast'], { env, input: '\n\n', encoding: 'utf8' });
+  assert.equal(kept.status, 0, kept.stdout + kept.stderr);
+  assert.match(kept.stdout, /name \[Ana Li\]: /);
+  assert.equal(auto.parseServiceEnv(fs.readFileSync(pluginFile, 'utf8')).QUOTEMEM_USER_ID, 'Ana Li');
+  const typed = spawnSync(process.execPath, [CLI, 'setup', '--no-check', '--preset', 'fast', '--review', 'fast'], { env, input: '\nquei\n', encoding: 'utf8' });
+  assert.equal(typed.status, 0, typed.stdout + typed.stderr);
+  assert.equal(auto.parseServiceEnv(fs.readFileSync(serviceFile, 'utf8')).QUOTEMEM_USER_ID, 'quei');
+  assert.equal(auto.parseServiceEnv(fs.readFileSync(pluginFile, 'utf8')).QUOTEMEM_USER_ID, 'quei');
+  // A first setup with nothing saved offers the OS user name.
+  const fresh = sandbox({ setup: false });
+  const first = spawnSync(process.execPath, [CLI, 'setup', '--yes', '--no-check', '--preset', 'fast'], { env: { ...env, HOME: fresh.home, USERPROFILE: fresh.home }, encoding: 'utf8' });
+  assert.equal(first.status, 0, first.stderr);
+  const { osUser } = configModule;
+  assert.equal(auto.parseServiceEnv(fs.readFileSync(path.join(fresh.home, '.quotemem', 'env'), 'utf8')).QUOTEMEM_USER_ID, osUser() || 'default');
+  const bad = spawnSync(process.execPath, [CLI, 'setup', '--yes', '--no-check', '--user', ' padded'], { env, encoding: 'utf8' });
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /--user is one line/);
+});
+
 test('setup checks the settings through uvx with the saved file and sums the check up in a line or two, without printing keys', () => {
   const box = sandbox({ setup: false });
   // A stub uvx for `quotemem check`: it records its arguments and whether it saw the key,
@@ -680,6 +722,7 @@ test('a recorded pid that another program reuses is replaced at once on POSIX, b
   assert.equal(calls[0].command, process.execPath);
   assert.deepEqual(calls[0].args.slice(1), ['--check-lock', lockFile, 'nR', String(other.pid)]);
   assert.equal(calls[0].options.cwd, path.dirname(lockFile));
+  assert.equal(calls[0].options.env.QUOTEMEM_USER_ID, 'quei', 'a service the check starts again gets the plugin\'s user');
   // That check, run for real: the lock of the reused pid goes, the program stays.
   const check = spawnSync(process.execPath, calls[0].args, { encoding: 'utf8' });
   assert.equal(check.status, 0, check.stderr);
@@ -972,8 +1015,9 @@ test('setup: Enter for the embedding key writes the chat key; a key shows as * o
   input.setRawMode = (on) => { if (on) raw = true; return input; };
   const output = collect(false); // `setup | tee`
   const echo = collect(true);
-  // Custom: chat URL, model, Enter, Enter; embedding: Enter (the chat URL), model; review: Enter; chat key, Enter (the chat key).
-  const answers = ['3', 'https://api.openai.com/v1', 'gpt-4o-mini', '', '', '', 'text-embedding-3-small', '', 'sk-typed-chat-EEEE', ''];
+  // Custom: chat URL, model, Enter, Enter; embedding: Enter (the chat URL), model; review: Enter; chat key, Enter (the chat key);
+  // the memory name: Enter.
+  const answers = ['3', 'https://api.openai.com/v1', 'gpt-4o-mini', '', '', '', 'text-embedding-3-small', '', 'sk-typed-chat-EEEE', '', ''];
   const env = { HOME: box.home, USERPROFILE: box.home, PATH: process.env.PATH };
   const done = cmdSetup({ 'no-check': true }, { env, input, output, echo, release: auto.SERVICE_RELEASE });
   for (const answer of answers) {
@@ -1022,7 +1066,7 @@ test('setup presets: default is the competition configuration with one key, fast
   for (const id of ['deepseek-v4-1-flash', 'deepseek-v4.1-flash-1018', 'deepseek-chat', 'xdeepseek-v4.1-flash']) assert.doesNotMatch(id, reported);
 
   const setup = (box, args, env = {}, input) => spawnSync(process.execPath, [CLI, 'setup', ...args], { env: { HOME: box.home, USERPROFILE: box.home, PATH: process.env.PATH, ...env }, encoding: 'utf8', input });
-  const saved = (box) => auto.parseServiceEnv(fs.readFileSync(path.join(box.home, '.quotemem', 'service.env'), 'utf8'));
+  const saved = (box) => withoutName(auto.parseServiceEnv(fs.readFileSync(path.join(box.home, '.quotemem', 'service.env'), 'utf8')));
   const text = (box) => fs.readFileSync(path.join(box.home, '.quotemem', 'service.env'), 'utf8');
 
   // --yes with nothing saved and no option: the default preset; one key for both models.
@@ -1088,7 +1132,7 @@ test('setup presets: default is the competition configuration with one key, fast
   const one = setup(asked, ['--no-check'], {}, '\n\nsk-typed-dash-LLLL\n');
   assert.equal(one.status, 0, one.stdout + one.stderr);
   assert.equal((one.stdout.match(/API key/g) ?? []).length, 1, 'one key question');
-  assert.match(one.stdout, /\nModel Studio API key \(bailian\.console\.aliyun\.com, China region\): \nSaved to /);
+  assert.match(one.stdout, /\nModel Studio API key \(bailian\.console\.aliyun\.com, China region\): \nMemory name: [^]*?\nname \[[^\]]*\]: \nSaved to /, 'the key, then the memory name');
   assert.doesNotMatch(one.stdout + one.stderr, /sk-typed-dash/);
   assert.deepEqual(saved(asked), { ...PRESETS.default.values, QUOTEMEM_CHAT_API_KEY: 'sk-typed-dash-LLLL', QUOTEMEM_EMBED_API_KEY: 'sk-typed-dash-LLLL', QUOTEMEM_REVIEW: 'standard' });
   const toFast = setup(asked, ['--no-check'], {}, '2\n\n\n');
@@ -1109,7 +1153,7 @@ test('setup asks the review: standard by default, fixed per store; --review and 
   assert.deepEqual(reviewOf({ QUOTEMEM_REVIEW: 'max' }), { value: null, source: 'service.env' });
   const setup = (box, args, env = {}, input) => spawnSync(process.execPath, [CLI, 'setup', ...args], { env: { HOME: box.home, USERPROFILE: box.home, PATH: process.env.PATH, ...env }, encoding: 'utf8', input });
   const file = (box) => path.join(box.home, '.quotemem', 'service.env');
-  const saved = (box) => auto.parseServiceEnv(fs.readFileSync(file(box), 'utf8'));
+  const saved = (box) => withoutName(auto.parseServiceEnv(fs.readFileSync(file(box), 'utf8')));
   const key = { QUOTEMEM_CHAT_API_KEY: 'sk-review-MMMM' };
 
   // --yes: standard unless asked; the preset stays the preset (the review is not a model setting).
@@ -1198,7 +1242,7 @@ test('setup asks the review: standard by default, fixed per store; --review and 
 test('setup: each numbered question takes the option name, in any case, as well as the number', async () => {
   const { PRESETS } = await import(pathToFileURL(path.resolve(CORE, '..', 'cli', 'service.mjs')).href);
   const setup = (box, input) => spawnSync(process.execPath, [CLI, 'setup', '--no-check'], { env: { HOME: box.home, USERPROFILE: box.home, PATH: process.env.PATH }, encoding: 'utf8', input });
-  const saved = (box) => auto.parseServiceEnv(fs.readFileSync(path.join(box.home, '.quotemem', 'service.env'), 'utf8'));
+  const saved = (box) => withoutName(auto.parseServiceEnv(fs.readFileSync(path.join(box.home, '.quotemem', 'service.env'), 'utf8')));
   const keys = (key) => ({ QUOTEMEM_CHAT_API_KEY: key, QUOTEMEM_EMBED_API_KEY: key });
 
   // Models and review by name.
@@ -1291,6 +1335,32 @@ test('setup refuses a model URL whose host is not plain, before writing anything
   assert.match(run.stderr, /QUOTEMEM_CHAT_BASE_URL must be an https URL \(or http on this computer\) without credentials/);
   assert.ok(!fs.existsSync(path.join(box.home, '.quotemem', 'service.env')));
   assert.doesNotMatch(run.stdout + run.stderr, /sk-plain/);
+});
+
+test('a start hands the plugin\'s user to the service as its default user, unless service.env names one', async () => {
+  const { osUser } = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
+  const cases = [
+    // QUOTEMEM_USER_ID of the plugin's environment (or ~/.quotemem/env), which the service does not read.
+    [{}, { QUOTEMEM_USER_ID: 'quei' }, 'quei'],
+    // None set: the OS user name, as the plugin stores under it.
+    [{}, { QUOTEMEM_USER_ID: '' }, osUser() || 'default'],
+    // service.env's own setting is the service's.
+    [{ QUOTEMEM_USER_ID: 'from-service-env' }, { QUOTEMEM_USER_ID: 'quei' }, 'from-service-env'],
+  ];
+  for (const [serviceEnv, extra, user] of cases) {
+    const box = sandbox({ serviceEnv });
+    const env = envOf(box, await freePort(), extra);
+    const settings = resolveSettings({}, env, {});
+    const seen = [];
+    const spawnFn = (_command, _args, options) => { seen.push(options.env); return { pid: undefined, started: true, on() {}, unref() {} }; };
+    auto.resetAutostartMemo();
+    assert.equal(auto.ensureService(settings, { env, spawnFn }).state, 'started', JSON.stringify(extra));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].QUOTEMEM_USER_ID, user, `${JSON.stringify(serviceEnv)} ${JSON.stringify(extra)}`);
+    assert.equal(seen[0].QUOTEMEM_URL, undefined, 'nothing else of the plugin\'s identity is passed on');
+  }
+  assert.equal(auto.startEnvironment({ PATH: '/usr/bin' }, {}, null).QUOTEMEM_USER_ID, undefined, 'no user: the service finds its own');
+  auto.resetAutostartMemo();
 });
 
 test('a start asks for the tray extra from the environment the service runs with', async () => {

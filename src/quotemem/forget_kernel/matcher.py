@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from quotemem.forget_kernel.api import Hit, Needle, NeedleClass, NeedleKind, Surface, ValueType
+from quotemem.forget_kernel.api import Hit, Needle, NeedleClass, NeedleKind, ValueType
 from quotemem.forget_kernel.automaton import Automaton, build
 from quotemem.forget_kernel.surfaces import Row
 from quotemem.forget_kernel.views import (
@@ -191,61 +191,3 @@ def _aligned(text: str, start: int, end: int) -> bool:
 Scanner = Callable[[Row], list[Hit]]
 """What a surface reader hands each row to."""
 
-
-class Masker:
-    """Replace every written form of chosen needles in a text. The needles' bytes stay
-    inside; a caller names needles by id only."""
-
-    def __init__(self, needles: Sequence[Needle]) -> None:
-        self._matcher = Matcher(needles)
-
-    def _spans(self, text: str, needle_ids: Iterable[str]) -> list[tuple[int, int]]:
-        wanted = set(needle_ids)
-        found = sorted((hit.start, hit.end) for hit in self._matcher.scan(
-            Row(Surface.LOCAL, _MASK_REF, 0, text)) if hit.needle_id in wanted)
-        merged: list[tuple[int, int]] = []
-        for start, end in found:
-            if merged and start <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-            else:
-                merged.append((start, end))
-        return merged
-
-    def shows(self, text: str, needle_ids: Iterable[str]) -> bool:
-        """Whether any view of ``text`` still holds one of the needles."""
-        return bool(self._spans(text, needle_ids))
-
-    def mask_labeled(self, text: str, asked: Iterable[str], asked_placeholder: str,
-                     others: Iterable[str], other_placeholder: str) -> str:
-        """``text`` with the ``asked`` needles as one placeholder and the ``others`` as
-        another; a stretch holding both is written as the asked one."""
-        asked_spans = self._spans(text, asked)
-        spans = [(start, end, True) for start, end in asked_spans] + [
-            (start, end, False) for start, end in self._spans(text, others)]
-        merged: list[tuple[int, int, bool]] = []
-        for start, end, is_asked in sorted(spans):
-            if merged and start <= merged[-1][1]:
-                low, high, was = merged[-1]
-                merged[-1] = (low, max(high, end), was or is_asked)
-            else:
-                merged.append((start, end, is_asked))
-        pieces: list[str] = []
-        last = 0
-        for start, end, is_asked in merged:
-            pieces.extend((text[last:start], asked_placeholder if is_asked else other_placeholder))
-            last = end
-        pieces.append(text[last:])
-        return "".join(pieces)
-
-    def mask(self, text: str, needle_ids: Iterable[str], placeholder: str) -> str:
-        """``text`` with each raw stretch holding one of the needles replaced."""
-        pieces: list[str] = []
-        last = 0
-        for start, end in self._spans(text, needle_ids):
-            pieces.extend((text[last:start], placeholder))
-            last = end
-        pieces.append(text[last:])
-        return "".join(pieces)
-
-
-_MASK_REF: Final = "masked-text"

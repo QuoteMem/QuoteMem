@@ -111,5 +111,9 @@
     providers: function () { return request("GET", "providers"); },
     changeProviders: function (body) { return request("POST", "providers/change", body); },
     cloud: function (method, route, body) { return request(method, "cloud/" + route, body); },
+    imports: function () { return request("GET", "imports"); },
+    importPreview: function (body) { return request("POST", "import/preview", body); },
+    importStart: function (previewId) { return request("POST", "import/start", { preview_id: previewId }); },
+    importControl: function (jobId, action) { return request("POST", "import/control", { job_id: jobId, action: action }); },
   };
 })();

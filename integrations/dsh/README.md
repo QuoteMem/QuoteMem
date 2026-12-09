@@ -60,7 +60,7 @@ Or install it from a packed tarball of a clone (`npm pack` in the clone's root
 writes `quotemem-<version>.tgz`):
 
 ```console
-dsh plugin --profile quotemem add file:/path/to/quotemem-0.5.2.tgz
+dsh plugin --profile quotemem add file:/path/to/quotemem-0.5.3.tgz
 ```
 
 ### 1. Set up the memory service, once
@@ -97,7 +97,7 @@ and point `QUOTEMEM_DATA_DIR` in `~/.quotemem/service.env` at the new
 directory (with `npx quotemem setup --review full`).
 
 From then on the plugin starts the service by itself
-(`uvx --from quotemem==0.5.2 quotemem serve`, on 127.0.0.1:28765) when DSH
+(`uvx --from quotemem==0.5.3 quotemem serve`, on 127.0.0.1:28765) when DSH
 first needs memory, so [uv](https://docs.astral.sh/uv/) must be installed.
 The service keeps its data in `~/.local/share/quotemem` (a
 `QUOTEMEM_DATA_DIR` line in `~/.quotemem/service.env` moves it), and creates
@@ -108,7 +108,7 @@ instead, start `uvx quotemem serve`; the plugin then starts nothing.
 ### 2. Start DSH with memory
 
 ```bash
-export QUOTEMEM_USER_ID=alice                   # optional; default: your OS user name
+export QUOTEMEM_USER_ID=alice                   # optional; default: the setup name, else your OS user
 dsh --profile quotemem
 ```
 
@@ -305,8 +305,9 @@ and the MCP tools always act on the same memory; the row config ignores them.
   service has stored them, and `quotemem.log` holds the sender's warnings. A
   batch left by a profile that is never started again stays on disk until
   you delete the folder.
-- By default the memory owner (`user_id`) is your OS account name, and it is
-  sent to the service with every request. Set `QUOTEMEM_USER_ID` to use
+- By default the memory owner (`user_id`) is the memory name `quotemem setup`
+  saved, else your OS account name, and it is sent to the service with every
+  request. Set `QUOTEMEM_USER_ID` to use
   another id. The MCP tools take no user argument and refuse a call that
   names one, so the model cannot read or change another user's memory.
 - Logs and warnings carry only counts, HTTP status, error codes and request
@@ -323,7 +324,7 @@ and the MCP tools always act on the same memory; the row config ignores them.
 | `QUOTEMEM_TOKEN_FILE` | for a service on this computer, its own token | A file holding only the service's token. `QUOTEMEM_TOKEN` (then `QUOTEMEM_HTTP_AUTH_SECRET`) still wins when set; do not export it where DSH starts |
 | `QUOTEMEM_AUTOSTART` | on | `0` keeps the plugins from starting the service on this computer (`npx quotemem setup` turns starting on) |
 | `QUOTEMEM_HTTP_AUTH_MODE` | `bearer` | `bearer`, `token` or `x-api-key`; must match the service |
-| `QUOTEMEM_USER_ID` | your OS user name | Whose memory is read and written |
+| `QUOTEMEM_USER_ID` | the name `quotemem setup` saved, else your OS user name | Whose memory is read and written |
 | `QUOTEMEM_CAPTURE_EVERY` | `3` | User turns per saved batch; `off` or `0` turns saving off |
 | `QUOTEMEM_IDLE_FLUSH_MS` | `300000` | Idle time before a partial batch is saved; `0` waits for the session end (or a week without activity) |
 | `QUOTEMEM_RECALL` | `gated` | `gated` (memory questions), `always` or `off` |
@@ -413,7 +414,7 @@ To keep DSH's state out of your home directory, set `DSH_HOME` and
 `DSH_AGENTS_HOME` to private folders and disable telemetry with
 `DSH_TELEMETRY_DISABLED=1` before these commands. On the day a version is
 published, DSH's pnpm may refuse it as too new; pin it, for example
-`dsh plugin --profile quotemem add quotemem@0.5.2`.
+`dsh plugin --profile quotemem add quotemem@0.5.3`.
 
 ## Other MCP clients
 

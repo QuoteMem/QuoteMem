@@ -5868,7 +5868,7 @@ def _effects(scope: ScopeV1, fence: ErasureFenceV1, phase: ErasurePhase,
     """What one transaction of a forget is about to commit, by id (``on_apply_txn``)."""
     written = [(kind, row) for (kind, _), row in txn.written.items()]
     deleted = list(txn.deleted)
-    facts, judgments = running()
+    facts = running()
     return ApplyEffects(
         facts=facts or facts_of(fence.intent_key), scope_id=scope.scope_id,
         intent_key=fence.intent_key,
@@ -5884,5 +5884,4 @@ def _effects(scope: ScopeV1, fence: ErasureFenceV1, phase: ErasurePhase,
         entity_changes=tuple(sorted({*(str(row["object_id"]) for kind, row in written
                                        if kind == "entity"),
                                      *(identity for kind, identity in deleted
-                                       if kind == "entity")})),
-        judgments=judgments)
+                                       if kind == "entity")})))

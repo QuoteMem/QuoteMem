@@ -727,9 +727,10 @@ export function shellOnlySettings(env = process.env) {
 }
 
 // The service's model settings and keys: `quotemem setup` writes them to
-// ~/.quotemem/service.env, and the service takes them from there alone.
+// ~/.quotemem/service.env, and the service takes them from there alone. The
+// memory name (QUOTEMEM_USER_ID) is the plugins' setting too.
 function serviceSetting(name) {
-  return MANAGED.includes(name) || /^QUOTEMEM_(?:CHAT|EMBED)_/.test(name);
+  return (MANAGED.includes(name) && name !== 'QUOTEMEM_USER_ID') || /^QUOTEMEM_(?:CHAT|EMBED)_/.test(name);
 }
 
 // The QUOTEMEM_* names set in this shell that ~/.quotemem/env does not hold

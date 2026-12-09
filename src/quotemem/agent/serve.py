@@ -42,6 +42,10 @@ attached and is joined after the drain; the stop signal halts it at once
 the drain and what changed is copied after the next start. ``/agent/status``, the console
 overview and the tray read its summary.
 
+So is the past-history import (``quotemem.agent.history_import``): its job file is opened
+here, and its runner, a task of the serving loop, sends a confirmed import's Adds once the
+store serves, resumes a running job after a restart and stops before the drain.
+
 ``check`` resolves the same configuration read-only: it creates, binds and writes
 nothing, and probes the providers once.
 """
@@ -81,6 +85,8 @@ from quotemem.agent.console.app import STATIC_DIR, ConsoleApp, console_link
 from quotemem.agent.console.auth import ConsoleAuth
 from quotemem.agent.console.clients import CLIENTS_FILE, ClientTracker
 from quotemem.agent.gateway import AgentGateway, AgentState, is_loopback, plain_address
+from quotemem.agent.history_import import HistoryImports
+from quotemem.agent.import_routes import GatewayPort
 from quotemem.agent.pii import has_pii, scrub_enabled
 from quotemem.agent.probe import ProbeResult, probe_providers
 from quotemem.agent.provider_settings import Applied, ProviderSettings
@@ -110,6 +116,7 @@ from quotemem.agent.settings import (
 from quotemem.agent.sources import SOURCES_FILE, MemorySources
 from quotemem.agent.spend import SPEND_FILE, CheckSpend, SpendGuard, SpendLimits
 from quotemem.agent.tray.controller import TrayController
+from quotemem.agent.users import kept_main_user
 from quotemem.agent.value_port import MarkedValues
 from quotemem.agent.value_sweeps import ValueSweeper, ValueSweeps
 from quotemem.api.bench import DEFAULT_REQUEST_TIMEOUT_SECONDS
@@ -163,6 +170,13 @@ class AgentServeOptions:
         keep_secrets: ``--keep-secrets`` (True on, False off); None reads
             ``QUOTEMEM_KEEP_SECRETS``, then the data folder's saved setting
             (``quotemem.agent.secrets``).
+        multi_user: Keep every ``user_id`` a separate user (``--multi-user``,
+            ``QUOTEMEM_MULTI_USER``). Off, the service has one main user and every request
+            uses it, whatever ``user_id`` it names (``gateway.AgentGateway.main_user``).
+            ``quotemem serve`` turns it off unless asked; a composition in code keeps it on.
+        user_configured: Whether ``default_user_id`` was given (``--user-id``,
+            ``QUOTEMEM_USER_ID``). Without one, a one-user service keeps the main user its
+            first start chose (``users.kept_main_user``).
     """
 
     data_dir: Path
@@ -179,6 +193,8 @@ class AgentServeOptions:
     search_deadline_seconds: float = 2.5
     concurrency: Concurrency = "interactive"
     keep_secrets: bool | None = None
+    multi_user: bool = True
+    user_configured: bool = True
 
 
 @dataclass(frozen=True)
@@ -290,12 +306,15 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
                   "spend_capped": limits.capped, "keep_secrets": setting.keep,
                   "secrets_hidden": setting.hidden},
     )
+    main_user = (options.default_user_id if options.multi_user or options.user_configured
+                 else kept_main_user(options.data_dir.expanduser(), options.default_user_id))
     store = AgentStore()
     gateway = AgentGateway(
-        credentials, state, default_user_id=options.default_user_id,
+        credentials, state, default_user_id=main_user,
         default_top_k=options.default_top_k, store=store, spend=spend,
         self_identity=config.self_identity, secrets=kept,
     )
+    gateway.main_user = None if options.multi_user else main_user
     if kept is not None:
         # The store's commits check the marks of forgotten kept values; a store that kept
         # secrets refuses to store an Add without them (``core.forgotten_values``).
@@ -308,7 +327,7 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
     gateway.sources = MemorySources(data_dir / SOURCES_FILE)
     facts: dict[str, object] = {
         "url": None, "data_dir": str(data_dir), "pid": os.getpid(),
-        "default_user_id": options.default_user_id,
+        "default_user_id": main_user, "multi_user": options.multi_user,
         "add_mode": config.add_mode or DEFAULT_ADD_MODE, "review": config.review_mode,
         "chat_model": chat.model, "embedding_model": embedding.model,
         "judge_model": None if judge is None else judge.model,
@@ -339,6 +358,11 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
 
     cloud = CloudService(data_dir, store, release=__version__)
     gateway.cloud = cloud
+    gateway.imports = HistoryImports(
+        data_dir, GatewayPort(gateway, routes.health, limits,
+                              address=lambda: ("127.0.0.1", options.port)),
+        environment=environment, release=__version__)
+    gateway.imports.log = gateway.log
     return AgentService(options, workspace, config, routes, credentials, state, gateway,
                         store, policy, early_search_enabled(environment), kept, check,
                         cloud)
@@ -816,6 +840,9 @@ async def serve_agent(
         sources = service.gateway.sources
         if sources is not None:
             await asyncio.to_thread(sources.close)
+        imports = service.gateway.imports
+        if imports is not None:
+            await asyncio.to_thread(imports.store.close)
 
 
 async def _serve_agent(
@@ -867,18 +894,27 @@ async def _serve_bound(
         return wrapped
 
     cloud = service.cloud
+    imports = service.gateway.imports
+    stop_imports = asyncio.Event()
+    # The past-history import sends its Adds once the store serves; it stops before the drain.
+    importing = None if imports is None else asyncio.create_task(imports.run(stop_imports))
 
-    async def halt_cloud() -> None:
+    async def halt() -> None:
+        stop_imports.set()
         if cloud is not None:
             cloud.halt()
 
     try:
         return await serve_bench(
             runtime, host=service.options.host, port=port, wrap_app=opened,
-            listener=listener, on_failure=explain_failure,
-            before_drain=None if cloud is None else halt_cloud,
+            listener=listener, on_failure=explain_failure, before_drain=halt,
         )
     finally:
+        stop_imports.set()
+        if importing is not None:
+            importing.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await importing
         if repair is not None:
             repair.stopped.set()
         if cloud is not None:

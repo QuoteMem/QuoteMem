@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 
 import { CORE, tempDir } from './helpers.mjs';
 
-const { CAPTURE_BUSY_MAX_WAIT_MS, PLAIN_URL_PROBLEM, publicSettings, resolveSettings } = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
+const { CAPTURE_BUSY_MAX_WAIT_MS, MAX_ID_CHARS, PLAIN_URL_PROBLEM, osUser, publicSettings, resolveSettings, resolveUser } = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
 const autostart = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
 const { isLoopbackUrl, plainHttpUrl } = autostart;
 const { resolveToken } = await import(pathToFileURL(path.join(CORE, 'token.mjs')).href);
@@ -222,4 +222,32 @@ test('a URL that names this computer by a host name gets a warning to use 127.0.
     assert.doesNotMatch(warn(url), /names this computer|unencrypted/, url);
   }
   assert.match(warn('http://memory.example:8765'), /unencrypted/);
+});
+
+test('user: QUOTEMEM_USER_ID, else the OS account name (not USER, LOGNAME or USERNAME), else default', () => {
+  const account = os.userInfo().username;
+  assert.equal(osUser(), account || null);
+  assert.equal(resolveSettings({}, { QUOTEMEM_USER_ID: 'quei' }, {}).userId, 'quei');
+  // The service (quotemem.agent.users) derives the same name: from the OS, never from these variables.
+  const other = { USER: 'someone-else', LOGNAME: 'someone-else', USERNAME: 'someone-else' };
+  const home = tempDir('qm-user-');
+  assert.equal(resolveSettings({}, { ...other, HOME: home, USERPROFILE: home }, {}).userId, account || 'default');
+  assert.equal(resolveSettings({}, { HOME: home, USERPROFILE: home }, {}).userId, account || 'default', 'no USERNAME in the environment');
+  assert.equal(resolveSettings({}, { QUOTEMEM_USER_ID: 'q'.repeat(MAX_ID_CHARS + 5) }, {}).userId.length, MAX_ID_CHARS);
+});
+
+test('user: the name setup saved in the plugins\' settings file wins over the OS name', () => {
+  const home = tempDir('qm-saved-user-');
+  fs.mkdirSync(path.join(home, '.quotemem'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.quotemem', 'env'), '# saved by setup\nexport QUOTEMEM_USER_ID="ana"\n');
+  // A hook whose environment names another OS user still stores under the saved name.
+  const env = { HOME: home, USERPROFILE: home, USER: 'someone-else', USERNAME: 'someone-else' };
+  assert.deepEqual(resolveUser(env), { userId: 'ana', source: 'setup' });
+  assert.equal(resolveSettings({}, env, {}).userId, 'ana');
+  assert.equal(resolveSettings({}, { ...env, QUOTEMEM_USER_ID: 'bo' }, {}).userSource, 'env', 'the environment still overrides');
+  const moved = path.join(home, 'elsewhere.env');
+  fs.writeFileSync(moved, 'QUOTEMEM_USER_ID=cy\n');
+  assert.equal(resolveUser({ ...env, QUOTEMEM_ENV_FILE: moved }).userId, 'cy');
+  const empty = tempDir('qm-no-user-');
+  assert.equal(resolveUser({ HOME: empty, USERPROFILE: empty }).source, osUser() ? 'os' : 'default');
 });

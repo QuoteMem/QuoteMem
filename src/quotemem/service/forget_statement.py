@@ -7594,7 +7594,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             memory_id=None, withheld_spans=len(spans), outcome="verified",
             controller_run_id=done.controller_run_id, receipt_ref=ArtifactId(done.receipt_ref),
             receipt=done.receipt)
-        facts, _ = forget_hooks.running()
+        facts = forget_hooks.running()
         if forget_hooks.verdict_wanted("statement_spans") and not verdict(VerdictInput(
                 "statement_spans", None if facts is None else facts.route, scope.scope_id,
                 None if facts is None else facts.plan_ref, (), facts,

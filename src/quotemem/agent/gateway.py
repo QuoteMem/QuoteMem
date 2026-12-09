@@ -29,7 +29,8 @@ turn as having no memory and carries on. It always answers:
 - ``GET /agent/status``: authenticated with the service token; the phase, the
   store binding and details (users, quarantined users, active Add owners, Adds in
   flight and deferred, the embedding canary state, the log checkpoint), the day's
-  spend, provider call records and request counters, never content or keys.
+  spend, provider call records and request counters, and the default user
+  (``default_user_id``), never content or keys.
 
 Once serving it also answers two operator routes, authenticated with the token:
 
@@ -56,6 +57,11 @@ protected cloud actions also need approval from the service's tray or terminal. 
 request line names the route ``/agent/cloud`` and no body or answer of these routes is
 logged. ``/agent/status`` then carries the cloud copy's summary as ``cloud``, and a forget
 or a user's deletion wakes the cloud copy, which replaces the copy at once.
+
+With a past-history import (``imports``, ``quotemem.agent.history_import``) it answers
+``/agent/import/<action>`` (``quotemem.agent.import_routes``): authenticated with the token and
+only on a loopback address to a loopback client (else 404), with a body of at most 1 MiB; the
+request line names the route ``/agent/import`` and no body or answer is logged.
 
 With a console (``console``, ``quotemem.agent.console.app``) the gateway hands it
 ``/console``, ``/console/*`` and ``/agent/console/code``, and tracks every authenticated
@@ -169,6 +175,7 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from importlib.metadata import PackageNotFoundError, version
@@ -205,6 +212,7 @@ from quotemem.service.forget_hooks import HOOKS, VerdictInput, verdict
 if TYPE_CHECKING:
     from quotemem.agent.admin import AgentStore
     from quotemem.agent.console.app import ConsoleApp
+    from quotemem.agent.history_import import HistoryImports
     from quotemem.agent.secret_registry import KeptSecrets
     from quotemem.agent.sources import MemorySources, Pending
     from quotemem.agent.spend import SpendGuard
@@ -256,6 +264,8 @@ LOGGED_ROUTES = frozenset({
 _USER_ROUTES = LOGGED_ROUTES - {"/health", "/agent/status", *_STORE_READS}
 _MARKED_ROUTES = frozenset({"/memory/add", "/memory/search", FORGET_PREPARE, FORGET_CONFIRM})
 """Public routes whose successful answers say that the service keeps secrets."""
+_ADMIN_ROUTES = frozenset({"/agent/admin/delete-user", "/agent/admin/repair"})
+"""The operator routes: they name the user they act on, in every mode."""
 _FORGET_ROUTES = frozenset({"/memory/forget/prepare", "/memory/forget",
                             "/memory/forget/statement/prepare", "/memory/forget/statement"})
 _FORGET_PREPARES = frozenset({"/memory/forget/prepare", "/memory/forget/statement/prepare"})
@@ -269,9 +279,26 @@ type _Planned = tuple[str | None, Mapping[str, str]]
 _NOT_PLANNED: _Planned = (None, {})
 CONSOLE_PATHS = frozenset({"/console", "/agent/console/code"})
 """With ``/console/*``, the paths the console answers (``console.app``)."""
+USER_HEADER = b"x-quotemem-user"
+"""The answer's header naming, percent-encoded, the user a one-user service used."""
+USER_SCOPE_HEADER = b"x-quotemem-user-scope"
+"""A request header: ``separate`` from a client that keeps its users apart (OpenClaw's
+per-sender mode), which a one-user service refuses instead of merging them."""
+USER_FIELD = "user_id"
+"""Where a request names its user: the body's top-level field, or a query parameter."""
+SEPARATE_USERS = b"separate"
+"""The ``USER_SCOPE_HEADER`` value of a client that keeps its users apart."""
+MULTI_USER_MESSAGE = (
+    "This memory service keeps one user, so it does not keep each sender of a chat apart. "
+    "To keep them apart, set QUOTEMEM_MULTI_USER=1 in ~/.quotemem/service.env (or start "
+    "quotemem serve --multi-user) and restart the service. Until then their messages are kept "
+    "on the computer that sent them.")
 LISTENER_ROUTE = "/agent/listener"
 CLOUD_PREFIX = "/agent/cloud/"
 """The cloud copy's token routes (``quotemem.cloud.routes``), logged as ``/agent/cloud``."""
+IMPORT_PREFIX = "/agent/import/"
+"""The past-history import's token routes (``quotemem.agent.import_routes``), logged as
+``/agent/import``."""
 _CHALLENGE = re.compile(r"[0-9a-f]{32,128}")
 MAX_LIST_BODY = 65_536
 _BLOCK_OPEN = '<memory untrusted="true">\n'
@@ -942,6 +969,9 @@ class AgentGateway:
         self.credentials = credentials
         self.state = state
         self.default_user_id = default_user_id
+        self.main_user: str | None = None
+        """The one user every request uses, whatever ``user_id`` it names (one-user mode,
+        ``_one_user``); None keeps each ``user_id`` its own user (``--multi-user``)."""
         self.default_top_k = default_top_k
         self.self_identity: SelfIdentityRule | None = self_identity
         self.store = store
@@ -950,6 +980,8 @@ class AgentGateway:
         self.inner: ASGIApp | None = None
         self.address_nonce: str | None = None
         self.cloud: CloudService | None = None
+        self.imports: HistoryImports | None = None
+        """The past-history import (``agent.history_import``); set by the service."""
         # Keyed by the service token: stable across restarts, not reversible by
         # hashing guessed user ids without the token.
         self._user_key = hashlib.sha256(
@@ -1021,6 +1053,9 @@ class AgentGateway:
         self.state.adds_settled(await self._completed(self.state.background_adds()))
         self.state.adds_settled(self.state.followups_refused())
         document = self.state.snapshot()
+        # The main user (one-user mode), else the user of requests that name none.
+        document["default_user_id"] = self.default_user_id
+        document["multi_user"] = self.main_user is None
         # Background completions running, on their own and never within in_flight.
         cast(dict[str, object], document["adds"])["completing"] = self.state.followups_running()
         cast(dict[str, object], document["adds"])["overtaken"] = self.state.followups_overtaken()
@@ -1320,6 +1355,45 @@ class AgentGateway:
             answer, cloud, action, cast(dict[str, Any], request), store_open=opened)
         await _respond(send, status, document, [(b"cache-control", b"no-store"), *headers])
 
+    async def _imports(self, scope: Scope, receive: Receive, send: Send, action: str,
+                       method: str) -> None:
+        """``/agent/import/<action>``: one past-history import action
+        (``quotemem.agent.import_routes``)."""
+        from quotemem.agent.import_routes import ACTIONS, MAX_BODY, answer
+        server = cast(tuple[str, int] | None, scope.get("server"))
+        client = cast(tuple[str, int] | None, scope.get("client"))
+        imports = self.imports
+        if imports is None or server is None or client is None or not is_loopback(server[0]) \
+                or not is_loopback(client[0]) or action not in ACTIONS:
+            await _respond(send, 404, {"code": "not_found", "message": "Not found"})
+            return
+        if method != ACTIONS[action]:
+            await _respond(send, 405, {"code": "method_not_allowed",
+                                       "message": "Method not allowed"})
+            return
+        if not self.authenticated(scope):
+            await _respond(send, 401, {"code": "authentication_failed",
+                                       "message": "Authentication failed"})
+            return
+        request: object = {}
+        if method == "POST":
+            body, _, complete = await _read_body(receive, MAX_BODY)
+            if not complete or len(body) > MAX_BODY:
+                await _respond(send, 413, {"code": "payload_too_large",
+                                           "message": "The request body is too large"})
+                return
+            try:
+                request = json.loads(body) if body else {}
+            except ValueError:
+                request = None
+            if not isinstance(request, dict):
+                await _respond(send, 400, {"code": "invalid_request",
+                                           "message": "The body is one JSON object"})
+                return
+        status, document = await asyncio.to_thread(
+            answer, imports, action, cast(dict[str, Any], request))
+        await _respond(send, status, document, [(b"cache-control", b"no-store")])
+
     @property
     def tracker(self) -> ClientTracker | None:
         """The console's client tracker; None without a console."""
@@ -1482,8 +1556,15 @@ class AgentGateway:
         if console is not None and (path in CONSOLE_PATHS or path.startswith("/console/")):
             await console(scope, receive, send)
             return
+        if (self.main_user is not None and not scope.get(CONSOLE_SCOPE)
+                and path not in _ADMIN_ROUTES):
+            routed = await self._one_user(scope, receive, send)
+            if routed is None:
+                return
+            scope, receive, send = routed
         record = RequestLog(method, path if path in LOGGED_ROUTES else
-                            "/agent/cloud" if path.startswith(CLOUD_PREFIX) else "other")
+                            "/agent/cloud" if path.startswith(CLOUD_PREFIX) else
+                            "/agent/import" if path.startswith(IMPORT_PREFIX) else "other")
         started = time.monotonic()
 
         async def observed(message: Message) -> None:
@@ -1510,6 +1591,65 @@ class AgentGateway:
             except Exception:
                 pass
 
+    async def _one_user(self, scope: Scope, receive: Receive, send: Send,
+                        ) -> tuple[Scope, Receive, Send] | None:
+        """One-user mode: the user a request names (its body's top-level ``user_id``, or a
+        ``user_id`` query parameter; any method) becomes the main user, and the answer names
+        that user in ``x-quotemem-user``; None once the request is answered here.
+
+        Apps give one person different names (``default``, an OS account name, a test
+        name); each is this service's one user. A client that keeps its users apart
+        (``x-quotemem-user-scope: separate``, OpenClaw's per-sender mode) is refused with 403
+        ``multi_user_required`` instead, so other people's chats never merge into it. A body
+        too large to read is forwarded as it came (the strict contract refuses it).
+        """
+        main = cast(str, self.main_user)
+        if (secret_reads.header(scope, USER_SCOPE_HEADER) == SEPARATE_USERS
+                and self.authenticated(scope)):
+            await _respond(send, 403, {"code": "multi_user_required",
+                                       "message": MULTI_USER_MESSAGE})
+            return None
+        query = cast(bytes, scope.get("query_string", b""))
+        if query:
+            # A user named in the query (no route reads one today) is the main user too.
+            pairs = urllib.parse.parse_qsl(query.decode("latin-1"), keep_blank_values=True)
+            routed = [(name, main if name == USER_FIELD else value) for name, value in pairs]
+            if routed != pairs:
+                scope = {**scope, "query_string": urllib.parse.urlencode(routed).encode("ascii")}
+        body, messages, complete = await _read_body(receive, MAX_NORMALIZED_BODY)
+        if complete:
+            try:
+                fields = _object(json.loads(body))
+            except (ValueError, RecursionError):
+                fields = None
+            named = None if fields is None else fields.get(USER_FIELD)
+            if fields is not None and isinstance(named, str) and named != main:
+                fields[USER_FIELD] = main
+                body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
+                scope = {**scope, "headers": [
+                    (name, value)
+                    for name, value in cast(list[tuple[bytes, bytes]], scope["headers"])
+                    if name.lower() != b"content-length"
+                ] + [(b"content-length", str(len(body)).encode())]}
+            messages = [{"type": "http.request", "body": body, "more_body": False}]
+        replay = list(messages)
+
+        async def replayed() -> Message:
+            if replay:
+                return replay.pop(0)
+            return await receive()
+
+        used = urllib.parse.quote(main, safe="").encode("ascii")
+
+        async def named_answer(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": [
+                    *cast(list[tuple[bytes, bytes]], message.get("headers", [])),
+                    (USER_HEADER, used)]}
+            await send(message)
+
+        return scope, replayed, named_answer
+
     async def _dispatch(
         self, scope: Scope, receive: Receive, send: Send, record: RequestLog,
     ) -> None:
@@ -1533,6 +1673,9 @@ class AgentGateway:
             return
         if path.startswith(CLOUD_PREFIX):
             await self._cloud(scope, receive, send, path[len(CLOUD_PREFIX):], method)
+            return
+        if path.startswith(IMPORT_PREFIX):
+            await self._imports(scope, receive, send, path[len(IMPORT_PREFIX):], method)
             return
         if path in _STORE_READS:
             if method != "POST":

@@ -1228,7 +1228,7 @@ def install_forget_modules() -> None:
     process (``service/forget_hooks.py``)."""
     if _FORGET_MODULES_INSTALLED.is_set():
         return
-    from quotemem import decide, identity, structure
+    from quotemem import identity, structure
     from quotemem.forget import parse, plan
     from quotemem.forget_kernel import api as kernel
     from quotemem.forget_kernel import protect
@@ -1236,7 +1236,7 @@ def install_forget_modules() -> None:
     from quotemem.store import forget_ledger, forgotten_needles
 
     CONTROL_FAMILIES.update(f"{family}:" for family in HOOK_CONTROL_FAMILIES)
-    for module in (kernel, protect, forget_ledger, forgotten_needles, identity, decide,
-                   structure, plan, parse, request_key):
+    for module in (kernel, protect, forget_ledger, forgotten_needles, identity, structure, plan,
+                   parse, request_key):
         module.install(HOOKS)
     _FORGET_MODULES_INSTALLED.set()

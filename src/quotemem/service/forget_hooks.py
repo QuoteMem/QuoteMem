@@ -103,8 +103,6 @@ class Take:
     revision_id: str | None
     whole: bool
     withheld: tuple[SpanRef, ...] = ()
-    statement_revision_id: str | None = None
-    """The revision of the taken statement the plan read, when it differs."""
     anchor_entity_id: str | None = None
     """The entity the memory is anchored to."""
     about_entity_ids: tuple[str, ...] = ()
@@ -206,78 +204,11 @@ class RowRef:
 
 
 @dataclass(frozen=True, slots=True)
-class GHit:
-    """A row of the delta that holds a forgotten form of the general class (``needle_id``)."""
-
-    needle_id: str
-    row_ref: str
-    row_seq: int
-
-
-@dataclass(frozen=True, slots=True)
-class ReferenceFact:
-    """A fact of the plan's reference set, by id, with its vector when there is one."""
-
-    fact_id: str
-    statement_digest: str
-    embedding: tuple[float, ...] | None = None
-    embedding_space: str | None = None
-
-
-class Masker(Protocol):
-    """Masks the forgotten forms in a row's text (the kernel's views), for a masked judge."""
-
-    def __call__(self, row_ref: str, text: str) -> str: ...
-
-    def shows(self, text: str) -> bool:
-        """Whether ``text`` still shows a forgotten form: such a text is never sent."""
-        ...
-
-
-@dataclass(frozen=True, slots=True)
 class ArmResult:
-    """What an ``on_arm`` hook found at the arm point, passed on to ``prejudge``."""
+    """What an ``on_arm`` hook found at the arm point."""
 
-    g_hits: tuple[GHit, ...] = ()
-    reference_facts: tuple[ReferenceFact, ...] = ()
-    delta_rows: tuple[RowRef, ...] = ()
-    masker: Masker | None = None
     needles: tuple[str, ...] = ()
     """The forgotten forms this hook opened (text), passed to the hooks after it."""
-    applied: bool = False
-    """Whether the plan's apply already ran (a confirmation sent again)."""
-
-
-@dataclass(frozen=True, slots=True)
-class PrejudgeInput:
-    """Everything a judgment between the arm point and the apply reads."""
-
-    facts: PrepareFacts | None
-    """The prepare's facts, when this process kept them (`facts_of`)."""
-    arm_seq: int
-    store_version: int
-    entity_closure: tuple[str, ...]
-    """The referent entities with the ones merged into them or held apart from them."""
-    pick_rows: tuple[str, ...]
-    g_hits: tuple[GHit, ...]
-    masker: Masker | None
-    reference_facts: tuple[ReferenceFact, ...]
-    delta_rows: tuple[RowRef, ...]
-    """The rows written after the read point, up to the arm point."""
-    applied: bool
-    """Whether the apply already ran (a resent confirmation)."""
-    store: HookStore | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class Judgment:
-    """One prejudge answer about one delta row."""
-
-    row_ref: str
-    row_seq: int
-    needle_id: str
-    outcome: Literal["clear", "remain"]
-    remain_kind: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,7 +235,6 @@ class ApplyEffects:
     revisions_written: tuple[str, ...]
     name_rows_removed: tuple[str, ...]
     entity_changes: tuple[str, ...]
-    judgments: tuple[Judgment, ...] = ()
     store: HookStore | None = None
 
 
@@ -508,7 +438,6 @@ type AddParse = Callable[[AddParseInput], Mapping[str, tuple[SentenceParse, ...]
 type PlanOverride = Callable[[PlanInput], object | None]
 type PlanExecutor = Callable[[object], ApplyRequest]
 type OnArm = Callable[[ArmEvent], ArmResult | None]
-type Prejudge = Callable[[PrejudgeInput], Sequence[Judgment]]
 type OnApplyTxn = Callable[[ApplyEffects], Sequence[RemainRef]]
 type VerdictVeto = Callable[[VerdictInput], Veto]
 type VerdictAuthority = Callable[[VerdictInput, bool], Veto]
@@ -540,7 +469,6 @@ class ForgetHooks:
     plan_override: list[PlanOverride] = field(default_factory=list[PlanOverride])
     plan_executor: list[PlanExecutor] = field(default_factory=list[PlanExecutor])
     on_arm: list[OnArm] = field(default_factory=list[OnArm])
-    prejudge: list[Prejudge] = field(default_factory=list[Prejudge])
     on_apply_txn: list[OnApplyTxn] = field(default_factory=list[OnApplyTxn])
     verdict_veto: list[VerdictVeto] = field(default_factory=list[VerdictVeto])
     verdict_authority: list[VerdictAuthority] = field(default_factory=list[VerdictAuthority])
@@ -584,8 +512,7 @@ def component_candidates() -> tuple[CandidateSlots, ...]:
     return _COMPONENT.get()
 
 
-_RUNNING: ContextVar[tuple[PrepareFacts | None, tuple[Judgment, ...]]] = ContextVar(
-    "forget_running", default=(None, ()))
+_RUNNING: ContextVar[PrepareFacts | None] = ContextVar("forget_running", default=None)
 
 
 def prepared(facts: PrepareFacts) -> None:
@@ -602,8 +529,8 @@ def prepared(facts: PrepareFacts) -> None:
 
 def wants_facts() -> bool:
     """Whether a registered hook reads a prepare's facts (sites build them only then)."""
-    return bool(HOOKS.on_prepare or HOOKS.on_arm or HOOKS.prejudge or HOOKS.on_apply_txn
-                or HOOKS.verdict_veto or HOOKS.verdict_authority)
+    return bool(HOOKS.on_prepare or HOOKS.on_arm or HOOKS.on_apply_txn or HOOKS.verdict_veto
+                or HOOKS.verdict_authority)
 
 
 def facts_of(plan_ref: str | None) -> PrepareFacts | None:
@@ -614,16 +541,15 @@ def facts_of(plan_ref: str | None) -> PrepareFacts | None:
         return _FACTS.get(plan_ref)
 
 
-def running() -> tuple[PrepareFacts | None, tuple[Judgment, ...]]:
-    """The facts and the prejudge judgments of the forget this context runs
-    (`forget_sequence`)."""
+def running() -> PrepareFacts | None:
+    """The facts of the forget this context runs (`forget_sequence`)."""
     return _RUNNING.get()
 
 
 @contextmanager
-def run_of(facts: PrepareFacts | None, judgments: tuple[Judgment, ...]) -> Iterator[None]:
-    """Make ``facts`` and ``judgments`` this context's (`running`) while the forget runs."""
-    token = _RUNNING.set((facts, judgments))
+def run_of(facts: PrepareFacts | None) -> Iterator[None]:
+    """Make ``facts`` this context's (`running`) while the forget runs."""
+    token = _RUNNING.set(facts)
     try:
         yield
     finally:
@@ -677,22 +603,13 @@ def plan_for(scope_id: str, request_ref: str) -> ApplyRequest | None:
         return _PLANS.get(f"{scope_id}:{request_ref}")
 
 
-def armed(event: ArmEvent) -> tuple[ArmResult, ...]:
-    """Tell every ``on_arm`` hook, in registration order, that a confirmation started; what
-    they found at the arm point. Each hook sees the forms the hooks before it opened."""
-    found: list[ArmResult] = []
+def armed(event: ArmEvent) -> None:
+    """Tell every ``on_arm`` hook, in registration order, that a confirmation started. Each
+    hook sees the forms the hooks before it opened."""
     for hook in HOOKS.on_arm:
         result = hook(event)
-        if result is not None:
-            found.append(result)
-            if result.needles:
-                event = replace(event, needles=(*event.needles, *result.needles))
-    return tuple(found)
-
-
-def prejudged(request: PrejudgeInput) -> tuple[Judgment, ...]:
-    """Every ``prejudge`` hook's judgments, in registration order."""
-    return tuple(judgment for hook in HOOKS.prejudge for judgment in hook(request))
+        if result is not None and result.needles:
+            event = replace(event, needles=(*event.needles, *result.needles))
 
 
 def in_apply(effects: ApplyEffects) -> tuple[RemainRef, ...]:

@@ -38,7 +38,7 @@ read, and set these in the shell that starts `codex` (for example in
 ```console
 export QUOTEMEM_URL=https://memory.example.org  # the service
 export QUOTEMEM_TOKEN_FILE=~/.quotemem/token    # the file's path, not the token
-export QUOTEMEM_USER_ID=quei                    # optional; default: the OS user name
+export QUOTEMEM_USER_ID=quei                    # optional; default: the setup name, else the OS user
 ```
 
 Do not export the token itself (`QUOTEMEM_TOKEN`): Codex's shell tool

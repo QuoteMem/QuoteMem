@@ -48,7 +48,6 @@ from quotemem.service.forget_hooks import (
     RemainRef,
     facts_of,
 )
-from quotemem.service.forget_switches import switches
 from quotemem.store.metadata import StrictModel
 
 KEPT_PLANS: Final = 4096
@@ -340,8 +339,7 @@ class Protector:
 
     def on_prepare(self, facts: forget_hooks.PrepareFacts) -> None:
         """Record the protected set at the prepare."""
-        if switches().protect:
-            self._keep(self._sets, facts.plan_ref, build(facts))
+        self._keep(self._sets, facts.plan_ref, build(facts))
 
     def on_arm(self, event: ArmEvent) -> None:
         """Refuse, before anything is admitted, a plan that removes the user's primary name.
@@ -349,7 +347,7 @@ class Protector:
         Raises:
             Refusal: kind ``protected``, terminal.
         """
-        if not switches().protect or event.route == "by_id":
+        if event.route == "by_id":
             return None
         protect = self.protect_set(event.plan_ref)
         found = None if protect is None else refusal(protect)
@@ -360,7 +358,7 @@ class Protector:
     def on_apply_txn(self, effects: forget_hooks.ApplyEffects) -> Sequence[RemainRef]:
         """What the forget's apply transactions so far lose of the plan's protected set."""
         facts = effects.facts
-        if not switches().protect or facts is None:
+        if facts is None:
             return ()
         protect = self.protect_set(facts.plan_ref)
         if protect is None:

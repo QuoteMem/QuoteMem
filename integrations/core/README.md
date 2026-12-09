@@ -888,7 +888,7 @@ that environment, so the model could print it.
 | `QUOTEMEM_TOKEN_FILE` | for a service on this computer, its own token (`service.env`, else its `<data-dir>/token`) | A file holding only the service's token; without a token, and without `npx quotemem setup`, automatic memory stays off |
 | `QUOTEMEM_AUTOSTART` | on | `0` keeps the adapters from starting the service on this computer |
 | `QUOTEMEM_HTTP_AUTH_MODE` | `bearer` | `bearer`, `token` or `x-api-key` |
-| `QUOTEMEM_USER_ID` | OS user name | Whose memory |
+| `QUOTEMEM_USER_ID` | the name `quotemem setup` saved, else the OS user name | Whose memory |
 | `QUOTEMEM_CAPTURE_EVERY` | `3` | User turns per batch; `off` disables capture |
 | `QUOTEMEM_IDLE_FLUSH_MS` | `300000` | Idle time before a partial batch is queued |
 | `QUOTEMEM_RECALL` | `gated` | `gated`, `always` or `off` |

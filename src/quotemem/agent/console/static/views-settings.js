@@ -192,6 +192,7 @@
     ])));
 
     grid.appendChild(modelsCard());
+    if (QM.importCard) { grid.appendChild(QM.importCard()); }
 
     var spend = doc.spend;
     var spendBody;

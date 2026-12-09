@@ -2,10 +2,10 @@
 
 ``on_prepare`` reads the plan's needles from the store at its read point and keeps them sealed
 in the plan's ``forget_needles`` Control (and in this process). ``on_arm`` hands the plan's
-strict forms to the hooks after it and a masker for a masked judge. The verdict authority
-answers, at every site that would say ``verified`` or ``swept``: clear only when the old answer
-is clear and no strict or span needle remains readable on an enforced surface. So the kernel
-can turn an old ``verified`` into ``incomplete``, never the reverse.
+strict forms to the hooks after it. The verdict authority answers, at every site that would
+say ``verified`` or ``swept``: clear only when the old answer is clear and no strict or span
+needle remains readable on an enforced surface. So the kernel can turn an old ``verified``
+into ``incomplete``, never the reverse.
 """
 
 from __future__ import annotations
@@ -26,22 +26,18 @@ from quotemem.forget_kernel.api import (
     NeedleSetV1,
     RemainKind,
     Route,
-    Surface,
     Verdict,
     public_remain_kind,
 )
-from quotemem.forget_kernel.matcher import Masker, Matcher
 from quotemem.forget_kernel.needles import NeedleBuilder, collect, open_needles
-from quotemem.forget_kernel.surfaces import RowKind, StoreSurfaces
+from quotemem.forget_kernel.surfaces import StoreSurfaces
 from quotemem.forget_kernel.verdict import GPolicy, check_plan
-from quotemem.forget_kernel.views import fold
 
 if TYPE_CHECKING:
     from quotemem.service.forget_hooks import (
         ArmEvent,
         ArmResult,
         ForgetHooks,
-        GHit,
         HookStore,
         PrepareFacts,
         RemainRef,
@@ -54,7 +50,6 @@ FAMILY: Final = "forget_needles:"
 """The Control family holding each plan's sealed needle set."""
 KEPT_PLANS: Final = 1024
 """Opened needle sets kept in this process; older ones are read again from their Control."""
-PLACEHOLDER: Final = "[...]"
 _UTF8: Final = "utf-8"
 FINAL_SITES: Final = frozenset({"statement_confirm", "by_id", "in_chat", "service_statement"})
 _ARMED: Final = frozenset({NeedleKind.VALUE})
@@ -66,9 +61,6 @@ user's own later statement and, when short, from another fact saying the same di
 _FOUND_KINDS: Final = frozenset({NeedleKind.SECRET, NeedleKind.VALUE})
 """The sites that answer for a whole plan; a site for one target of it keeps its own answer,
 since the plan's other targets are not applied yet."""
-ASKED: Final = "[X]"
-_TABLE: Final = {Surface.MEMORY_HEAD: RowKind.ITEM, Surface.REVISION: RowKind.REVISION}
-OTHER: Final = "[S]"
 SCOPE_FAMILY: Final = "scope:"
 _INCOMPLETE: Final = "remains"
 _ROUTES: Final = {member.value: member for member in Route}
@@ -78,36 +70,6 @@ def needle_key(scope_id: str, plan_ref: str) -> str:
     """The Control key of a plan's needle set: the plan by digest, since a plan reference may
     hold the key's separator."""
     return f"{FAMILY}{scope_id}:{hashlib.sha256(plan_ref.encode(_UTF8)).hexdigest()}"
-
-
-class PlanMasker:
-    """A plan's masker for a masked judge: every view of every plan needle replaced. Needle
-    bytes stay inside; callers name needles by id."""
-
-    def __init__(self, needles: list[Needle]) -> None:
-        self._masker = Masker(needles)
-        self._ids = [needle.id for needle in needles]
-        self._folded = {needle.id: fold(needle.text).strip(" ") for needle in needles}
-
-    def matches(self, needle_id: str, text: str) -> bool:
-        """Whether ``text`` is the needle's bytes under the fold view."""
-        folded = self._folded.get(needle_id)
-        return folded is not None and folded == fold(text).strip(" ")
-
-    def __call__(self, row_ref: str, text: str) -> str:
-        """``text`` with every plan needle written as the neutral placeholder."""
-        del row_ref
-        return self._masker.mask(text, self._ids, PLACEHOLDER)
-
-    def mask_for(self, row_ref: str, text: str, needle_id: str) -> str:
-        """``text`` with ``needle_id`` written as the asked placeholder and every other plan
-        needle as the other placeholder."""
-        del row_ref
-        return self._masker.mask_labeled(text, [needle_id], ASKED, self._ids, OTHER)
-
-    def shows(self, text: str) -> bool:
-        """Whether any view of any plan needle is still in ``text``."""
-        return self._masker.shows(text, self._ids)
 
 
 @dataclass
@@ -182,7 +144,7 @@ class Kernel:
         return plan
 
     def on_arm(self, event: ArmEvent) -> ArmResult | None:
-        """The plan's armed forms for the hooks after this one, and a masker.
+        """The plan's armed forms for the hooks after this one.
 
         Armed are the strict needles of the kinds a later message must not repeat: secrets,
         values and withheld spans; names, statements and sub-needles are not armed."""
@@ -195,27 +157,8 @@ class Kernel:
         if plan is None:
             return None
         return ArmResult(
-            g_hits=self._g_hits(event, plan, store),
-            masker=PlanMasker(plan.needles),
             needles=tuple(needle.text for needle in plan.needles
                           if needle.needle_class is NeedleClass.S and needle.kind in _ARMED))
-
-    def _g_hits(self, event: ArmEvent, plan: _Plan, store: HookStore) -> tuple[GHit, ...]:
-        """The general hits on the memories the plan keeps, at the arm point, for a masked
-        judge; only when a ``prejudge`` hook is registered."""
-        from quotemem.service.forget_hooks import HOOKS, GHit, facts_of
-
-        if not HOOKS.prejudge:
-            return ()
-        facts = facts_of(event.plan_ref)
-        taken: set[str] = set() if facts is None else {take.memory_id for take in facts.take}
-        matcher = Matcher(plan.needles, map_g=False)
-        rows = StoreSurfaces(store).memories(plan.scope_kind, plan.scope_id)
-        found = {(hit.needle_id, f"{_TABLE[row.surface]}:{hit.row_ref}", hit.row_seq)
-                 for row in rows if row.row_ref not in taken for hit in matcher.scan(row)
-                 if hit.needle_class is NeedleClass.G}
-        return tuple(GHit(needle_id, row_ref, row_seq)
-                     for needle_id, row_ref, row_seq in sorted(found))
 
     def check(self, request: VerdictInput) -> Verdict | None:
         """The kernel's verdict for a site's plan; None when the site names no known plan."""

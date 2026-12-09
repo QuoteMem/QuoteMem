@@ -16,10 +16,15 @@
 import path from 'node:path';
 
 import { FORGET_WAIT_MS, HookMemory, SERVICE_RELEASE, fileSink, homeDir, makeLog, resolveSettings, sha16 } from './core/index.mjs';
+import { checkedGet } from './core/http.mjs';
 import { hostEnv } from './env.mjs';
 
 const HOST = 'openclaw';
 const MAX_USER_ID_CHARS = 256;
+/** The warning of per-sender mode on a one-user memory service. */
+export const MULTI_USER_NEEDED = 'userScope is sender, but the memory service keeps one user, so no sender\'s chat is sent to it: '
+  + 'each would be merged into that user. Set QUOTEMEM_MULTI_USER=1 in ~/.quotemem/service.env (or start quotemem serve --multi-user) and restart the service; '
+  + 'the chats kept on this computer are sent then.';
 
 let define = (entry) => entry;
 try {
@@ -113,7 +118,9 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
       // OpenClaw keeps no timer for idle chats: the background flusher does
       // (idleWait), so a chat's last turns are saved after the idle time even
       // when no later turn comes, or the gateway stops.
-      memory = new HookMemory({ settings: { ...settings, userId }, log, host, label: 'QuoteMem OpenClaw plugin', env: full, idleWait: true, listFolder: true });
+      // Each sender is its own user: a one-user service refuses these requests
+      // (403 multi_user_required) instead of merging them into its user.
+      memory = new HookMemory({ settings: { ...settings, userId, ...(perSender ? { userScope: 'separate' } : {}) }, log, host, label: 'QuoteMem OpenClaw plugin', env: full, idleWait: true, listFolder: true });
       memories.set(userId, memory);
     }
     return memory;
@@ -194,7 +201,15 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
     }
   }, { timeoutMs: 2000 });
 
-  return { settings, memories };
+  // Per-sender mode needs a service that keeps several users: a one-user
+  // service refuses each sender's requests rather than merge them, and their
+  // batches wait on this computer. Say so at once, with the fix.
+  const checked = perSender
+    ? checkedGet(settings, '/agent/status').then((answer) => {
+      if (answer?.data?.multi_user === false) warn(MULTI_USER_NEEDED);
+    }, () => {})
+    : Promise.resolve();
+  return { settings, memories, checked };
 }
 
 export default define({

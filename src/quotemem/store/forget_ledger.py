@@ -24,7 +24,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, Self, cast, get_args
+from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self
 
 from pydantic import Field, ValidationError, model_validator
 
@@ -38,17 +38,13 @@ from quotemem.forget_kernel.fence import (
     EvidenceState,
     MemoryState,
     TombstoneState,
-    Window,
     WithheldRange,
-    WrittenRow,
-    delta,
 )
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
 if TYPE_CHECKING:
     from quotemem.service.forget_hooks import (
         ApplyEffects,
-        ArmResult,
         ForgetHooks,
         PrepareFacts,
         RemainRef,
@@ -669,11 +665,7 @@ _ROUTES: Final[dict[str, PlanRoute]] = {"statement": "statement", "by_id": "memo
                                         "in_chat": "chat"}
 _PLAN_PURPOSES: Final[dict[str, str]] = {"by_id": "forget-memory-plan",
                                          "in_chat": "forget-chat-plan"}
-_FORGET_RUN: Final = "forget"
 _ACTIVE: Final = "active"
-_TABLES: Final[dict[str, str]] = dict(memory="item", part="evidence")
-"""The table of a delta row's kind (``forget_kernel.fence.RowKind``)."""
-"""The surface a late delta row's remain names."""
 
 
 def plan_id_of(route: str, plan_ref: str,
@@ -725,52 +717,6 @@ class WriterControls:
                        if (key := str(row["key"])).startswith(prefix)
                        and (after is None or key > after))
         return found[:limit]
-
-
-class WriterDeltaReader:
-    """`forget_kernel.fence.DeltaReader` over the Writer's commit index."""
-
-    def __init__(self, writer: Writer, scope_kind: ScopeKind) -> None:
-        self._writer = writer
-        self._scope_kind: ScopeKind = scope_kind
-
-    def written_after(self, scope_id: str, after_seq: int) -> list[WrittenRow]:
-        """The current memories changed after ``after_seq`` and the active parts received
-        after it, with the Run that wrote each."""
-        from quotemem.store.entity_ops import TxnRows
-        from quotemem.store.indexed import EvidenceRows, MemoryTableRows
-
-        writer = self._writer
-        runs: dict[str, dict[str, Any] | None] = {}
-
-        def row_of(run_id: object) -> tuple[str | None, int | None, bool]:
-            if not isinstance(run_id, str):
-                return None, None, False
-            if run_id not in runs:
-                runs[run_id] = writer.get_row("run", run_id)
-            run = runs[run_id]
-            if run is None:
-                return run_id, None, False
-            epoch = run.get("admitted_erase_epoch")
-            forget = run["run_kind"] == _FORGET_RUN
-            return run_id, epoch if isinstance(epoch, int) else None, forget
-
-        found: list[WrittenRow] = []
-        with writer.write_scope():
-            txn = TxnRows(writer, self._scope_kind, scope_id, 0, _now(), "")
-            for item in txn.pages(MemoryTableRows(scope_kind=self._scope_kind, scope_id=scope_id,
-                                                  after_commit_seq=after_seq)):
-                head = writer.get_row("revision", item["current_revision_id"])
-                run_id, epoch, forget = row_of(None if head is None else head["origin_run_id"])
-                found.append(WrittenRow("memory", item["object_id"], int(item["commit_seq"]),
-                                        run_id, epoch, forget))
-            for part in txn.pages(EvidenceRows(scope_kind=self._scope_kind, scope_id=scope_id)):
-                if part["state"] != _ACTIVE or int(part["ingested_commit_seq"]) <= after_seq:
-                    continue
-                run_id, epoch, forget = row_of(part.get("origin_run_id"))
-                found.append(WrittenRow("part", part["object_id"],
-                                        int(part["ingested_commit_seq"]), run_id, epoch, forget))
-        return found
 
 
 class WriterChanges:
@@ -869,13 +815,6 @@ def open_statement_plan(writer: Writer, scope_id: str, plan_id: str, read_seq: i
         expires_at=now + PLAN_TTL_MS))
 
 
-def _kind(value: str) -> ScopeKind:
-    """A hook payload's scope kind, typed."""
-    if value not in get_args(ScopeKind):
-        raise LedgerError("A forget names an unknown scope kind")
-    return cast(ScopeKind, value)
-
-
 def _now() -> int:
     return int(time.time() * 1000)
 
@@ -913,12 +852,9 @@ def _prepared(facts: PrepareFacts) -> None:
         created_at=now, expires_at=now + PLAN_TTL_MS), items)
 
 
-def _armed(event: ArmEventHook) -> ArmResult | None:
-    """``on_arm``: arm the plan at the arm point with the scope's erase epoch; the delta since the
-    read point for the hooks after this one. A plan the ledger does not hold is left to the old
-    checks."""
-    from quotemem.service.forget_hooks import ArmResult, RowRef
-
+def _armed(event: ArmEventHook) -> None:
+    """``on_arm``: arm the plan at the arm point with the scope's erase epoch. A plan the ledger
+    does not hold is left to the old checks."""
     writer = _writer_of(event.store)
     if writer is None:
         return None
@@ -931,15 +867,7 @@ def _armed(event: ArmEventHook) -> ArmResult | None:
         with writer.write_scope():
             epoch = counter(writer, f"erase_epoch:{event.scope_id}")
         ledger.arm(event.scope_id, plan_id, seq=max(event.arm_seq, plan.read_seq), epoch=epoch)
-        plan = ledger.plan(event.scope_id, plan_id)
-        if plan is None:
-            return None
-    assert plan.arm_seq is not None and plan.arm_epoch is not None
-    rows = delta(WriterDeltaReader(writer, _kind(event.scope_kind)), event.scope_id,
-                 Window(plan.read_seq, plan.arm_seq, plan.arm_epoch), through=plan.arm_seq)
-    return ArmResult(delta_rows=tuple(RowRef(_TABLES[row.kind], row.object_id, row.seq)
-                                      for row in rows),
-                     applied=plan.fence_seq is not None)
+    return None
 
 
 def _applying(effects: ApplyEffects) -> Sequence[RemainRef]:
@@ -948,7 +876,7 @@ def _applying(effects: ApplyEffects) -> Sequence[RemainRef]:
     from quotemem.service.forget_hooks import running
 
     writer = _writer_of(effects.store)
-    facts = effects.facts or running()[0]
+    facts = effects.facts or running()
     if writer is None or facts is None:
         return ()
     plan_id = plan_id_of(facts.route, facts.plan_ref, writer.bind_content)
@@ -963,11 +891,10 @@ def _applying(effects: ApplyEffects) -> Sequence[RemainRef]:
 
 
 def install(hooks: ForgetHooks) -> None:
-    """Register the ledger's hooks: the plan at its prepare, the arm point at its arm (with
-    the delta since the read point for the hooks after it), and the apply point at its first
-    apply transaction. The ledger adds no verdict veto: a confirmation's answer is judged on
-    the delta since the read point by the confirmation's own check of what was stored after
-    it, and a replayed confirmation answers as it did."""
+    """Register the ledger's hooks: the plan at its prepare, the arm point at its arm, and the
+    apply point at its first apply transaction. The ledger adds no verdict veto: a
+    confirmation's answer is judged on the delta since the read point by the confirmation's
+    own check of what was stored after it, and a replayed confirmation answers as it did."""
     hooks.on_prepare.append(_prepared)
     hooks.on_arm.append(_armed)
     hooks.on_apply_txn.append(_applying)

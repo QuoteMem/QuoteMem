@@ -175,6 +175,7 @@
       if (!root.hidden) { reload(); } else { s.loadedFor = null; }
       clearAsk();
     });
+    QM.on("users", renderOthers);
     QM.on("lang", function () { build(); renderList(); });
     QM.on("serving", function () { if (s.error && !root.hidden) { reload(); } });
     QM.on("memories-changed", function () {
@@ -239,6 +240,22 @@
     }).observe(bar);
   }
 
+  /* The line shown when other users hold memories the apps did not write (the default user
+     is the apps' one; QM.state.otherCounts, app.js), else "". */
+  function othersLine() {
+    var def = QM.state.defaultUser;
+    var counts = QM.state.otherCounts || {};
+    var n = Object.keys(counts).filter(function (id) { return id !== def && counts[id] > 0; }).length;
+    return def && n ? tn("memories.others_hint", n) : "";
+  }
+  QM.othersLine = othersLine;
+  function renderOthers() {
+    if (!dom.others) { return; }
+    var text = othersLine();
+    dom.others.textContent = text;
+    dom.others.hidden = !text;
+  }
+
   function build() {
     var root = QM.clear(dom.root);
     /* The four ways to look at memories: this list (whose Table/Cards switch is below), and the
@@ -258,6 +275,11 @@
       el("form.ask-form", { on: { submit: function (e) { e.preventDefault(); ask(); } } },
         el("div.input-icon", icon("ask"), dom.askInput), dom.askBtn),
       dom.askResults));
+
+    /* Other users the store holds: one line on keeping or removing them. */
+    dom.others = el("p.small.muted", { role: "note" });
+    root.appendChild(dom.others);
+    renderOthers();
 
     /* Toolbar */
     dom.seg = el("div.seg", { role: "group", "aria-label": t("memories.filter") });
@@ -1083,6 +1105,11 @@
     options = options || {};
     var user = QM.state.user;
     if (!user) { QM.toast("info", t("memories.no_user")); return; }
+    /* A one-user service: the apps save under its user, and an Add for another user is sent only
+       after the viewer presses Remember a second time, below a line that names both users. */
+    var defaultUser = QM.state.defaultUser;
+    var other = !QM.state.multiUser && !!defaultUser && user !== defaultUser;
+    var confirmed = false;
     var d = QM.dialog({ title: t(options.correction ? "add.title_correct" : "add.title"), icon: options.correction ? "pencil" : "plus" });
     var area = el("textarea.textarea", { maxlength: "20000", autofocus: true, placeholder: t("add.placeholder"), "aria-label": t("add.title") });
     area.value = prefill || "";
@@ -1092,6 +1119,8 @@
     function form() {
       QM.clear(d.body); QM.clear(d.footer);
       d.body.appendChild(el("p.lead", { text: t("add.lead", { user: user }) }));
+      d.body.appendChild(el("p.small", el("strong", { text: t("add.target") + " " }), el("span", { text: user }),
+        other ? null : el("span.muted", { text: " · " + t("user.default") })));
       if (options.correction) {
         d.body.appendChild(el("div.note.note-hl", icon("quote"), el("div",
           el("div", { text: t("add.correct_explain") }),
@@ -1112,6 +1141,13 @@
     function send() {
       var text = area.value.trim();
       if (!text || (options.correction && text === t("add.correction_prefix").trim())) { area.focus(); return; }
+      if (other && !confirmed) {
+        confirmed = true;
+        QM.clear(errorBox).appendChild(el("div.note.note-hl", icon("alert"),
+          el("span", { text: t("add.other_user", { user: user, "default": defaultUser }) })));
+        return;
+      }
+      QM.clear(errorBox);
       d.setBusy(true);
       QM.clear(d.body); QM.clear(d.footer);
       var startedAt = Date.now();

@@ -47,7 +47,9 @@ normalization, the request log, the client tracking and every check apply unchan
 the answer comes back with its status. A History or Provenance answer also carries the
 ``source`` of each memory it names (`_with_sources`, ``AgentGateway.sources_of``), as
 the memory list does. ``overview``, ``clients``, ``activity``, ``users``
-and ``tray`` are the console's own reads. ``cloud/<action>`` runs the cloud copy's actions
+and ``tray`` are the console's own reads. ``imports`` and ``import/preview``, ``import/start`` and
+``import/control`` are the past-history import's actions (``quotemem.agent.import_routes``), as
+``/agent/import/<action>`` serves them. ``cloud/<action>`` runs the cloud copy's actions
 (``quotemem.cloud.routes``), as ``/agent/cloud/<action>`` does. Nothing here logs a code, a
 session, a token or a cloud copy's request.
 """
@@ -129,7 +131,8 @@ API_ROUTES: Final[Mapping[str, str]] = {
     "provenance": "POST", "search": "POST", "add": "POST", "forget/prepare": "POST",
     "forget/confirm": "POST", "delete-user": "POST", "tray": "POST", "providers": "GET",
     "providers/change": "POST", "graph": "POST",
-    "graph_mark": "POST",
+    "graph_mark": "POST", "imports": "GET", "import/preview": "POST", "import/start": "POST",
+    "import/control": "POST",
     **{f"cloud/{action}": method for action, method in CLOUD_ACTIONS.items()},
 }
 """Each console API route and its method."""
@@ -480,6 +483,8 @@ class ConsoleApp:
                 await self._error(send, 404, "not_found", "Not found")
                 return
             await self._answer(send, 200, await asyncio.to_thread(self.providers.view))
+        elif route == "imports":
+            await self._import(send, "status", {})
         elif route == "activity":
             query = parse_qs(cast(bytes, scope.get("query_string", b"")).decode("latin-1"))
             after, limit = _integer(query, "after", 0), _integer(query, "limit", 100)
@@ -506,7 +511,8 @@ class ConsoleApp:
         # Only the store's users: the page adds the default user when the store has none of it,
         # so it can open on a user who has memories instead.
         first = [default] if default in known else []
-        await self._answer(send, 200, {"default_user_id": default, "users": [
+        await self._answer(send, 200, {"default_user_id": default,
+                                       "multi_user": self.gateway.main_user is None, "users": [
             {"user_id": user, "default": user == default}
             for user in [*first, *(user for user in known if user != default)]]})
 
@@ -527,6 +533,17 @@ class ConsoleApp:
             session_key=session_key)
         await self._answer(send, status, document,
                            headers=[(b"content-type", b"application/json"), *headers])
+
+    async def _import(self, send: Send, action: str, request: dict[str, object]) -> None:
+        """``imports`` and ``import/<action>``: the past-history import
+        (``quotemem.agent.import_routes``); 404 without one."""
+        from quotemem.agent.import_routes import answer
+        imports = self.gateway.imports
+        if imports is None:
+            await self._error(send, 404, "not_found", "Not found")
+            return
+        status, document = await asyncio.to_thread(answer, imports, action, request)
+        await self._answer(send, status, document)
 
     async def _tray_call(self, action: str | None) -> dict[str, object]:
         """Show or hide the tray icon (None: neither); its state afterwards."""
@@ -551,6 +568,9 @@ class ConsoleApp:
         if route.startswith("cloud/"):
             assert key is not None
             await self._cloud(send, route, request, session_key=key)
+            return
+        if route.startswith("import/"):
+            await self._import(send, route[len("import/"):], request)
             return
         if route == "tray":
             visible = request.get("visible")

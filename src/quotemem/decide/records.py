@@ -24,8 +24,7 @@ MAX_VOTES: Final = 8
 MAX_KEY_CHARS: Final = 256
 MAX_READING_CHARS: Final = 4096
 
-type DecisionName = Literal["masked_judge", "semantic", "forget_ask", "forget_parse",
-                           "relearn_tells"]
+type DecisionName = Literal["forget_ask", "forget_parse", "relearn_tells"]
 type ReasonName = Literal["agreed", "split", "unsure", "unavailable"]
 
 _Key = Annotated[str, Field(min_length=1, max_length=MAX_KEY_CHARS)]

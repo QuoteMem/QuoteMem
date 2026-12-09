@@ -2344,3 +2344,28 @@ test('bundled copies match their sources', () => {
 });
 
 await sleep(0);
+
+test('OpenClaw userScope sender on a one-user service: a loud warning, its batches kept on this computer, none merged', async () => {
+  const separate = (entry) => entry.headers['x-quotemem-user-scope'] === 'separate';
+  const server = await memoryServer({
+    '/agent/status': () => ({ body: { phase: 'serving', multi_user: false, default_user_id: 'quei' } }),
+    '/memory/add': (_body, entry) => (separate(entry)
+      ? { status: 403, body: { code: 'multi_user_required', message: 'This memory service keeps one user.' } }
+      : { body: { success: true, outcome: { added: 1 } } }),
+  });
+  const mod = await import(pathToFileURL(path.join(INTEGRATIONS, 'openclaw', 'index.mjs')).href);
+  const group = fakeApi({ userScope: 'sender', captureEvery: 1 });
+  const registered = mod.registerQuoteMem(group, { env: env(server, newHome()) });
+  await registered.checked;
+  assert.ok(group.warnings.includes(`quotemem: ${mod.MULTI_USER_NEEDED}`), group.warnings.join('\n'));
+  const gctx = { sessionKey: 'agent:main:discord:group:9', runId: 'g1', channel: 'discord', senderId: '111', inputProvenance: { kind: 'external_user' } };
+  await group.handlers.before_prompt_build.handler({ currentUserMessage: 'My lucky number is 111.' }, gctx);
+  await group.handlers.agent_end.handler({ runId: 'g1', success: true, messages: [{ role: 'assistant', content: 'Noted.' }] }, gctx);
+  await waitFor(() => server.of('/memory/add').length >= 1, 8000, 'the refused send');
+  assert.ok(server.of('/memory/add').every(separate), 'every sender request says it keeps its users apart');
+  const { stateDir } = registered.settings;
+  const queued = () => fs.readdirSync(path.join(stateDir, 'queue')).filter((name) => name.endsWith('.json'));
+  await waitFor(() => fs.existsSync(path.join(stateDir, 'quotemem.log')) && /kept on this computer and not sent/.test(fs.readFileSync(path.join(stateDir, 'quotemem.log'), 'utf8')), 8000, 'the warning in the log');
+  assert.equal(queued().length, 1, 'the batch is kept, not dropped');
+  group.handlers.gateway_stop.handler({}, {});
+});

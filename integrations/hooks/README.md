@@ -12,7 +12,8 @@ These adapters give more agents the same automatic memory as the DSH plugin:
 
 The QuoteMem MCP tools stay available for explicit requests. All behaviour
 comes from the shared [adapter core](../core/README.md). Every agent uses the
-same memory, the one named by `QUOTEMEM_USER_ID` (default: the OS user name),
+same memory, the one named by `QUOTEMEM_USER_ID` (default: the name
+`npx quotemem setup` saved, else the OS user name),
 so something learned in one agent is recalled in the others.
 
 | Agent | Mechanism | Capture | Recall | Forget |

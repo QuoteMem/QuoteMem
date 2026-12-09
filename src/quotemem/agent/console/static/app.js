@@ -116,7 +116,7 @@
       if (!view.mounted) { view.mount(document.getElementById("view-" + name)); view.mounted = true; }
       if (view.show) { view.show(); }
     }
-    document.getElementById("user-pick").hidden = name === "agents" || name === "activity" || name === "cloud" || name === "settings";
+    updatePicker();
     if (previous) { document.getElementById("main").focus({ preventScroll: true }); window.scrollTo(0, 0); }
     tick(true);
   }
@@ -128,15 +128,43 @@
     document.title = t("nav." + name) + " · QuoteMem";
   }
 
+  /* The picker. A one-user service (the default): its user, the one every app saves under,
+     then, in a group of their own, the other users the store holds that have memories ("not
+     written by your apps"), with their counts; with no such user (and none shown) the picker
+     is hidden. A multi-user service, or one that names no default user: every stored user. */
+  function pickerUsers() {
+    var def = state.multiUser ? null : state.defaultUser;
+    var counts = state.otherCounts || {};
+    var others = (state.users || []).filter(function (u) {
+      return u.user_id !== def && (!def || counts[u.user_id] > 0 || u.user_id === state.user);
+    });
+    return { def: def, others: others, counts: counts };
+  }
+  function updatePicker() {
+    var name = state.section || "overview";
+    var noUser = name === "agents" || name === "activity" || name === "cloud" || name === "settings";
+    var listed = pickerUsers();
+    document.getElementById("user-pick").hidden = noUser || (listed.def ? !listed.others.length : listed.others.length < 2);
+  }
+  QM.updatePicker = updatePicker;
+
   function renderUsers() {
     var select = document.getElementById("user-select");
     QM.clear(select);
-    var users = state.users || [];
-    users.forEach(function (u) {
-      var label = u.user_id + (u["default"] && u.user_id !== "default" ? " · " + t("user.default") : "");
-      select.appendChild(el("option", { value: u.user_id, text: label }));
-    });
+    var listed = pickerUsers();
+    if (listed.def) {
+      select.appendChild(el("option", { value: listed.def, text: listed.def + " · " + t("user.default") }));
+      if (listed.others.length) {
+        select.appendChild(el("optgroup", { label: t("user.others") }, listed.others.map(function (u) {
+          var n = listed.counts[u.user_id];
+          return el("option", { value: u.user_id, text: u.user_id + (n > 0 ? " · " + QM.tn("user.n_memories", n) : "") });
+        })));
+      }
+    } else {
+      listed.others.forEach(function (u) { select.appendChild(el("option", { value: u.user_id, text: u.user_id })); });
+    }
     if (state.user) { select.value = state.user; }
+    updatePicker();
   }
 
   /* The user this tab shows, kept per tab (sessionStorage, never the URL) whenever it changes,
@@ -164,6 +192,35 @@
   }
   QM.setUser = setUser;
 
+  /* How many memories each other user holds (one listing each, read again when the users change
+     or after five minutes; at most OTHER_COUNTED users). */
+  var OTHER_COUNTED = 50;
+  var COUNTS_EVERY_MS = 300000;
+  var countedFor = null;
+  var countedAt = 0;
+  function countOthers() {
+    var def = state.multiUser ? null : state.defaultUser;
+    var others = (state.users || []).map(function (u) { return u.user_id; }).filter(function (id) {
+      return id !== def;
+    }).slice(0, OTHER_COUNTED);
+    var key = others.join("\n");
+    if (!def || (key === countedFor && Date.now() - countedAt < COUNTS_EVERY_MS)) { return Promise.resolve(); }
+    countedFor = key;
+    countedAt = Date.now();
+    return Promise.all(others.map(function (id) {
+      return QM.api.memories({ user_id: id, status: "all", limit: 1 }).then(function (data) {
+        var c = (data && data.counts) || {};
+        return [id, (c.current || 0) + (c.past || 0) + (c.possibly_outdated || 0)];
+      }, function () { return [id, null]; });
+    })).then(function (pairs) {
+      var counts = {};
+      pairs.forEach(function (p) { if (p[1] !== null) { counts[p[0]] = p[1]; } });
+      state.otherCounts = counts;
+      renderUsers();
+      QM.emit("users");
+    });
+  }
+
   var lastUsers = 0;
   function loadUsers() {
     lastUsers = Date.now();
@@ -179,22 +236,19 @@
       }
       state.users = users;
       state.defaultUser = def;
+      state.multiUser = data.multi_user === true;
       function has(list, id) { return !!id && list.some(function (u) { return u.user_id === id; }); }
-      /* Without a choice of the viewer's, open on a user who has memories: the default user when
-         it has some, else the first user that does. */
+      /* Without a choice of the viewer's, open on the default user, the one the apps save
+         under; another user only when the viewer picked it (in this tab, or saved). */
       var saved = has(users, pref("user")) ? pref("user") : null;
-      var first = has(stored, def) ? def : (stored[0] && stored[0].user_id) || def;
-      /* A page opened again in this tab (a reload, or back from the memory universe) keeps the
-         user the tab showed. */
       var pick = state.user || (has(users, shownBefore()) ? shownBefore() : null);
-      if (!has(users, pick) || (!saved && !has(stored, pick) && stored.length)) {
-        pick = saved || first || null;
-      }
+      if (!has(users, pick)) { pick = saved || def || (stored[0] && stored[0].user_id) || null; }
       var changed = pick !== state.user;
       showUser(pick);
       renderUsers();
       QM.emit("users");
       if (changed && pick) { QM.emit("user", pick); }
+      countOthers().then(null, function () { return null; });
       return users;
     });
   }

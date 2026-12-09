@@ -9,7 +9,7 @@
 import os from 'node:os';
 import path from 'node:path';
 
-import { SERVICE_RELEASE, localService, plainHttpUrl, serviceUrl, setAddress } from './autostart.mjs';
+import { SERVICE_RELEASE, localService, plainHttpUrl, readEnvFile, serviceUrl, setAddress } from './autostart.mjs';
 import { homeDir } from './proc.mjs';
 import { resolveToken } from './token.mjs';
 
@@ -74,6 +74,32 @@ export function osUser() {
   } catch {
     return null;
   }
+}
+
+/** The plugins' settings file: QUOTEMEM_ENV_FILE, else ~/.quotemem/env (hooks/env.mjs). */
+export function pluginEnvFile(env = process.env) {
+  return env?.QUOTEMEM_ENV_FILE || path.join(homeDir(env), '.quotemem', 'env');
+}
+
+/**
+ * The user every tool stores under, and where it comes from (`source`):
+ * QUOTEMEM_USER_ID of the environment (`env`), else the name `quotemem setup`
+ * saved in the plugins' settings file (`setup`), else the OS user name
+ * (`os`), else `default`; cut to MAX_ID_CHARS. A host that does not read the
+ * settings file into its environment (the Codex hook, the MCP servers) still
+ * finds the saved name here. The service takes its default user by the same
+ * rule (quotemem.agent.users).
+ */
+export function resolveUser(env = process.env) {
+  let userId = present(env?.QUOTEMEM_USER_ID) ? String(env.QUOTEMEM_USER_ID) : null;
+  let source = 'env';
+  if (!userId) {
+    const saved = readEnvFile(pluginEnvFile(env))?.QUOTEMEM_USER_ID;
+    if (present(saved)) { userId = String(saved); source = 'setup'; }
+  }
+  if (!userId) { userId = osUser(); source = 'os'; }
+  if (!userId) { userId = 'default'; source = 'default'; }
+  return { userId: userId.slice(0, MAX_ID_CHARS), source };
 }
 
 /**
@@ -168,8 +194,9 @@ export function resolveSettings(config = {}, env = process.env, host = {}) {
   out.authMode = String(env.QUOTEMEM_HTTP_AUTH_MODE || 'bearer').trim().toLowerCase();
   if (!out.problem && !AUTH_MODES.has(out.authMode)) out.problem = 'QUOTEMEM_HTTP_AUTH_MODE must be bearer, token or x-api-key';
 
-  const userId = String(env.QUOTEMEM_USER_ID || osUser() || 'default');
-  out.userId = userId.length <= MAX_ID_CHARS ? userId : userId.slice(0, MAX_ID_CHARS);
+  const user = resolveUser(env);
+  out.userId = user.userId;
+  out.userSource = user.source;
 
   const recall = String(pick('recall', 'QUOTEMEM_RECALL') ?? 'gated').trim().toLowerCase();
   out.recall = recall === 'always' ? 'always' : OFF.has(recall) ? 'off' : 'gated';

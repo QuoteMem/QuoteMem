@@ -82,7 +82,7 @@ class StatementApply(StatementForgetBase):
             memory_id=target.memory_id, outcome="verified",
             controller_run_id=done.controller_run_id, receipt_ref=ArtifactId(done.receipt_ref),
             receipt=done.receipt)
-        facts, _ = running()
+        facts = running()
         if verdict_wanted("statement_apply") and not verdict(VerdictInput(
                 "statement_apply", None if facts is None else facts.route, scope.scope_id,
                 None if facts is None else facts.plan_ref, (target.memory_id,), facts,

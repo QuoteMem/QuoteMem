@@ -13,7 +13,7 @@
 //   quotemem doctor --compact           rewrite the stopped store without its free pages
 //   quotemem --version | --help
 //
-//   quotemem serve | check | memories | export | rebuild | delete-user | repair | bench | cloud ...
+//   quotemem serve | check | memories | import | export | rebuild | delete-user | repair | bench | cloud ...
 //                                       the service's own commands: run as
 //                                       `uvx quotemem <command> <args>` (the
 //                                       Python package `quotemem`; the desktop
@@ -55,7 +55,7 @@ const HOOKS = {
 const HOOK_ALIASES = { claude: 'claude-code', 'gemini-cli': 'gemini', windsurf: 'devin' };
 
 /** Commands of the Python service, handed to `uvx quotemem` unchanged. */
-const SERVICE_COMMANDS = ['serve', 'check', 'memories', 'export', 'rebuild', 'delete-user', 'repair', 'bench', 'cloud'];
+const SERVICE_COMMANDS = ['serve', 'check', 'memories', 'import', 'export', 'rebuild', 'delete-user', 'repair', 'bench', 'cloud'];
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 const SERVICE_PORT = String(DEFAULT_PORT);
 /** How long a SIGINT may take to reach the service on its own before it is passed on. */
@@ -105,6 +105,11 @@ service commands (run as \`uvx quotemem <command> ...\` with the settings of
                                       writes a local read-only page. The user is
                                       the plugins' (QUOTEMEM_USER_ID, else your OS
                                       user name) unless --user is given
+  quotemem import <tool> [--range 30d|90d|all|new] [--since DAY] [--until DAY]
+                                      bring a tool's past conversations into memory
+                                      (claude-code, codex, cursor): a preview of the
+                                      last 30 days first; nothing is sent until you
+                                      confirm. \`quotemem import status\` shows imports
   quotemem export | rebuild | delete-user | repair
                                       store maintenance; \`quotemem <command> --help\`
   quotemem bench ...                  the benchmark tools
@@ -115,20 +120,20 @@ QUOTEMEM_URL says otherwise.
 The token is read from a file, never needed in the environment: a service on
 this computer is reached with its own token, another one with the file
 QUOTEMEM_TOKEN_FILE names. QUOTEMEM_USER_ID defaults to your OS user name
-everywhere, so every agent shares one memory. memories, delete-user, repair and
+everywhere, so every agent shares one memory. memories, import, delete-user, repair and
 cloud reach the service the same way, also with the settings of ~/.quotemem/env.
 Run \`quotemem install --help\` for the tools.
 `;
 
 /** `quotemem setup` options that take a value (never a key). */
-const SETUP_OPTIONS = ['--preset', '--chat-url', '--chat-model', '--chat-structured-output', '--chat-reasoning', '--chat-model-pattern', '--embed-url', '--embed-model', '--review'];
+const SETUP_OPTIONS = ['--preset', '--chat-url', '--chat-model', '--chat-structured-output', '--chat-reasoning', '--chat-model-pattern', '--embed-url', '--embed-model', '--review', '--user'];
 
 function parseArgs(argv) {
   const flags = {};
   const rest = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (['--write', '--help', '-h', '--yes', '--no-check', '--remove', '--detect', '--json', '--all'].includes(arg)) flags[arg.replace(/^-+/, '')] = true;
+    if (['--write', '--help', '-h', '--yes', '--no-check', '--remove', '--detect', '--json', '--all', '--import-history'].includes(arg)) flags[arg.replace(/^-+/, '')] = true;
     else if (arg.startsWith('--') && arg.includes('=')) flags[arg.slice(2, arg.indexOf('='))] = arg.slice(arg.indexOf('=') + 1);
     else if (['--codex-home', '--dir', '--project', '--node', ...SETUP_OPTIONS].includes(arg) && i + 1 < argv.length) flags[arg.slice(2)] = argv[++i];
     else rest.push(arg);
@@ -180,7 +185,33 @@ async function cmdInstall(argv) {
     args: flags,
   });
   (result.ok ? process.stdout : process.stderr).write(`${result.lines.join('\n')}\n`);
-  return result.ok ? 0 : 1;
+  if (!result.ok) return 1;
+  if (flags.write) {
+    // Once per newly connected tool: how much past history to import (default 1 month).
+    const { offerImport } = await import('./import-offer.mjs');
+    const { imported, code } = await offerImport(toolOf(rest[0]), flags, {
+      dir: path.join(homeDir(), '.quotemem'),
+      interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+      ask: askLine,
+      run: (args) => cmdService('import', args),
+      write: (line) => process.stdout.write(`${line}\n`),
+    });
+    // The tool is set up either way; a failed import says so and can run again later.
+    if (imported && code !== 0) process.stderr.write(`quotemem: the import did not finish (exit ${code}); \`quotemem import ${toolOf(rest[0])}\` runs it again\n`);
+    return 0;
+  }
+  return 0;
+}
+
+/** One answer typed on the terminal. */
+async function askLine(question) {
+  const readline = await import('node:readline');
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return await new Promise((resolve) => rl.question(question, resolve));
+  } finally {
+    rl.close();
+  }
 }
 
 async function cmdMcp(argv) {
@@ -243,7 +274,7 @@ function uvxPath(env = process.env) {
 /**
  * The user the plugins store under (QUOTEMEM_USER_ID, also from
  * ~/.quotemem/env, else the OS user name), so `quotemem memories` lists the
- * memories the agents saved; the service's own default user is `default`.
+ * memories the agents saved; the service's default user is the same one.
  */
 async function pluginUser() {
   const { hostEnv } = await import(pathToFileURL(integration('hooks', 'env.mjs')).href);
@@ -256,7 +287,9 @@ async function cmdService(command, argv) {
   // reused; the settings of ~/.quotemem/service.env (from `quotemem setup`)
   // are added to the environment, and a command that calls the service gets
   // the plugins' URL and token (clientEnvironment in service.mjs).
-  if (command === 'memories' && !argv.some((arg) => arg === '--user' || arg.startsWith('--user='))) {
+  // A preview of `quotemem import <tool>` reads for the plugins' user too.
+  const imports = command === 'import' && ['claude-code', 'codex', 'cursor'].includes(argv[0]);
+  if ((command === 'memories' || imports) && !argv.some((arg) => arg === '--user' || arg.startsWith('--user='))) {
     argv = [...argv, '--user', await pluginUser()];
   }
   const { child, launcher } = await runServiceCommand(command, argv, { release: VERSION });
@@ -331,7 +364,8 @@ async function cmdDoctor() {
     line(null, 'the token is exported in this shell: an agent started from it hands it to its own shell tool, where the model can print it; unset it, and leave the token in its file');
   }
   for (const [good, text] of await doctorLines(env, settings)) line(good, text);
-  line(true, `memory owner (QUOTEMEM_USER_ID): ${settings.userId}${env.QUOTEMEM_USER_ID ? '' : ' (the OS user name, the default in every agent)'}`);
+  const ownerNote = { os: ' (the OS user name, the default in every agent; `npx quotemem setup` saves a name)', default: ' (no OS user name was found; `npx quotemem setup` saves a name)', setup: ' (saved by `npx quotemem setup`)' };
+  line(true, `memory owner (QUOTEMEM_USER_ID): ${settings.userId}${ownerNote[settings.userSource] ?? ''}`);
   for (const note of notes) line(null, note);
   for (const warning of settings.warnings) line(null, warning);
   const app = appRuntimeLine(env);

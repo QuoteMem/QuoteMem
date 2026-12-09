@@ -21,6 +21,7 @@
     root.appendChild(el("div.grid.grid-main",
       el("div.stack-lg", dom.spark, dom.newest),
       el("div.stack-lg", dom.providers, dom.health)));
+    if (QM.importCard) { root.appendChild(QM.importCard("overview")); }  /* views-import.js */
     QM.on("overview", function () { if (!root.hidden) { render(); } });
     QM.on("activity", function () { if (!root.hidden) { renderSpark(); } });
     QM.on("user", function () { mem.user = null; if (!root.hidden) { loadMemories(); } });
@@ -29,6 +30,7 @@
     QM.on("lang", function () { render(); renderSpark(); renderNewest(); });
   };
   view.show = function () {
+    if (QM.importCard) { QM.importCard("overview"); }
     render();
     renderSpark();
     if (mem.user !== QM.state.user) { loadMemories(); } else { renderNewest(); }

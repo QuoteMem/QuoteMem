@@ -7,11 +7,12 @@ memories with the `quotemem_memories` tool. In a terminal,
 `quotemem memories` (or `npx quotemem memories`) prints each memory's status,
 statement, dates and quotes; `--json` prints the same list as JSON, and
 `--status current|past|possibly_outdated|all` and `--user` choose what to list.
-`--user` selects an explicit user in either command. Without it, the Python
-CLI uses `QUOTEMEM_USER_ID` from its environment, then your OS user name.
-The npm wrapper can also read `QUOTEMEM_USER_ID` from the plugins' settings
-file (`~/.quotemem/env` by default). If that file sets a different user than
-your shell would select, pass the same `--user` to either command.
+`--user` selects an explicit user in either command. Without it, both use
+`QUOTEMEM_USER_ID` from the environment, then the memory name `quotemem setup`
+saved in the plugins' settings file (`~/.quotemem/env` by default), then your
+OS user name: the user the agents save under. A one-user service (the default)
+answers every name with its main user; the console reaches memories saved
+under other names ([Which user](service.md#which-user)).
 `quotemem memories --html memories.html` writes one local, read-only page
 with a search box: it holds no token, loads nothing from the network and only
 you can read it. These only read the memory, from the running service or,
@@ -91,9 +92,9 @@ quotemem memories --user u1 --html memories.html  # one read-only HTML page
   it as that tool named itself (for example `saved by claude-code <version>`, or
   `saved by an unknown tool` for an Add that named none) and up to three
   quotes, then the counts.
-- `--user` (default: `QUOTEMEM_USER_ID`, else your OS user name, else `default`;
-  pass `--user default` to see what `quotemem serve` stored for requests that
-  name no user), `--status` (`all`, `current`, `past` or
+- `--user` (default: `QUOTEMEM_USER_ID`, else your OS account name, else
+  `default`, the user the agents and `quotemem serve` use;
+  see [Which user](service.md#which-user)), `--status` (`all`, `current`, `past` or
   `possibly_outdated`) and `--limit` choose what to list. `--limit` defaults
   to 50; with `--html` every memory is listed.
 - It asks the running service, or reads the stopped store read-only

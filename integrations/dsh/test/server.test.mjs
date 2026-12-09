@@ -1033,3 +1033,19 @@ test('the add tool\'s description follows the service\'s secrets switch from the
   assert.match(await addDescription(), /including keys, passwords or tokens the user wants remembered/);
   assert.equal(server.of('/agent/status').length, asked);
 });
+
+test('user: the server stores under the name setup saved, though no host passes it the settings file', async () => {
+  const home = tempDir('qm-server-user-');
+  fs.mkdirSync(path.join(home, '.quotemem'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.quotemem', 'env'), 'QUOTEMEM_USER_ID=ana\n');
+  const server = await stubServer({ '/memory/search': () => ({ body: { data: [] } }) });
+  server.setToken(TOKEN);
+  const mcp = startServerIn(home, { QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, USER: 'someone-else', USERNAME: 'someone-else' });
+  mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  await mcp.reply(1);
+  mcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'quotemem_search', arguments: { query: 'where do I live' } } });
+  await mcp.reply(2);
+  await mcp.stop();
+  assert.equal(server.of('/memory/search').at(-1)?.body.user_id, 'ana', mcp.err());
+  await server.close();
+});

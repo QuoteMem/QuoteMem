@@ -91,8 +91,10 @@ quotemem serve   # http://127.0.0.1:28765; the bearer token goes to <data-dir>/t
   such) and how to choose another port.
 - The service listens on loopback only, unless `--allow-remote` is given.
 - Data lives in `QUOTEMEM_DATA_DIR` or `--data-dir` (default
-  `$XDG_DATA_HOME/quotemem` or `~/.local/share/quotemem`). One store serves
-  every `user_id`, each in its own scope.
+  `$XDG_DATA_HOME/quotemem` or `~/.local/share/quotemem`). By default every
+  request uses the service's one main user, whatever `user_id` it names; in
+  multi-user mode one store serves every `user_id`, each in its own scope
+  ([Which user](#which-user)).
 - To delete a whole data folder, stop the service first. The store keeps
   some of its folders read-only, so a plain `rm -rf` stops with "Permission
   denied"; make them writable first:
@@ -364,6 +366,45 @@ Other commands, all with `--help`:
   ``that is a plugin command: run `npx quotemem <command>` `` on stderr and
   exits 2.
 
+## Which user
+
+One person is one user. `quotemem serve` keeps one main user, and every
+request uses it, whatever `user_id` it names: `default`, `admin`, an OS account
+name or a name an app made up all reach the same memories. This holds for
+saving, Search, the memory list, forgetting and every other memory route. Each
+answer names the user it used in the `x-quotemem-user` header (percent-encoded),
+and `GET /agent/status` names it as `default_user_id`.
+
+The main user is the memory name `npx quotemem setup` asks for last. Enter
+keeps the saved name, or on a first setup your OS user name. Use the same name
+on every device that shares one memory, for example through the cloud copy.
+`--user NAME` gives it without the question. Setup saves it as
+`QUOTEMEM_USER_ID` in `~/.quotemem/service.env`, for the service, and in
+`~/.quotemem/env`, for the agents; a plugin passes it on to the service it
+starts. A service started with no name (`--user-id`, else `QUOTEMEM_USER_ID`)
+keeps the one its first start chose, your OS account name, in
+`<data-dir>/main-user`.
+
+### Several users
+
+To keep every `user_id` a user of its own, start the service in multi-user
+mode: set `QUOTEMEM_MULTI_USER=1` (in `~/.quotemem/service.env` for the service
+the plugins start), or run `quotemem serve --multi-user`. Then each request
+uses the user it names, and a request that names none uses `--user-id`.
+
+OpenClaw's `userScope: sender` gives each sender of a chat a memory of its own,
+so it needs multi-user mode. A one-user service refuses those requests with
+403 `multi_user_required`. The plugin then warns, says how to turn multi-user
+mode on, and keeps the chats on its computer until the service takes them.
+
+### Memories under other names
+
+Memories that an earlier release saved under another name stay under that
+name; nothing moves them. The console lists such users apart from yours and
+shows a one-line note while any holds memories. To keep a user's memories, pick
+the user and use **Export JSON** in Memories. To remove a user, use
+**Erase all memories** in Settings or `quotemem delete-user`.
+
 ## Console
 
 `quotemem serve` also serves the memory console, a page for the person whose
@@ -380,9 +421,12 @@ memories these are. It shows:
   sort (or cards), with the tool that saved each
   ([Which tool saved a memory](#which-tool-saved-a-memory)), their quotes,
   history and provenance, a search, and buttons to add, correct or forget
-  a memory, or erase a user. Until you pick a user, it opens on
-  the default user, or on the first user with memories when the default
-  user has none. The Memory universe and the Memory web draw the same
+  a memory, or erase a user. It shows the main user
+  ([Which user](#which-user)). Users that hold memories under other names
+  are listed apart, as **Other users, not written by your apps**, with their
+  counts, and the console never opens on one by itself; with none, there is
+  no user list. Add names the user it saves for, and for another user it asks
+  you to press Remember again. In multi-user mode the list shows every user. The Memory universe and the Memory web draw the same
   memories in 3D ([Memory universe and Memory web](#memory-universe-and-memory-web)).
 
 `quotemem open` ([Open the memory console](cli.md#open-the-memory-console))
@@ -646,6 +690,76 @@ shape serves the console: it is schema 1 and may change.
 - A body either route does not accept answers 422 `invalid_request`. The
   service keeps the last graph it built for up to a minute while the store
   is unchanged; every forget and user deletion drops it.
+
+## Import past conversations
+
+The plugins save the turns that happen after QuoteMem is installed. To bring in the
+conversations a tool kept before, import them:
+
+```bash
+quotemem import claude-code            # the last month: a preview, then a question
+quotemem import codex --range 90d      # the last 3 months
+quotemem import cursor --since 2026-09-01 --until 2026-10-31
+quotemem import claude-code --range all --dry-run    # the preview only
+quotemem import claude-code --range new              # what came after the last import
+quotemem import status                 # every tool's imports and jobs
+quotemem import pause|resume|cancel <job id>
+```
+
+The tools read are Claude Code (`~/.claude/projects`, or `$CLAUDE_CONFIG_DIR/projects`), Codex
+(`~/.codex/sessions`, or `$CODEX_HOME/sessions`) and Cursor
+(`~/.cursor/projects/*/agent-transcripts`). The service reads only these folders of the user it
+runs as. Compressed Codex sessions (`.jsonl.zst`) are read when the `zstandard` package is
+installed, or on Python 3.14; otherwise the preview counts them as not read.
+
+- **Preview first.** The preview lists the sessions and turns the import would send, the turns
+  it skips and why (commands, acknowledgements, turns the plugin already saved, turns imported
+  before, a turn still in progress), the projects, how many messages had secrets redacted, and an
+  estimate of the model calls, tokens, cost and time. The estimate counts about three chat calls
+  for each Add of up to three turns. The cost uses the prices in
+  `QUOTEMEM_CHAT_PRICE_INPUT_PER_MTOK`, `QUOTEMEM_CHAT_PRICE_OUTPUT_PER_MTOK` and
+  `QUOTEMEM_EMBED_PRICE_PER_MTOK`; without them no cost is shown. Nothing is sent until you
+  answer `y`, or give `--yes`. A preview waits 30 minutes for its confirmation.
+- **Choose what goes in.** `--project PATH` imports only that project folder (for Cursor, the
+  folder name under `~/.cursor/projects`), and
+  `--exclude-project PATH` and `--exclude-session ID` leave some out. Imported turns go to the
+  memory your live turns use (`QUOTEMEM_USER_ID`, else your OS user name); `--user` names
+  another. The project is kept only to choose what to import.
+- **The same write path.** Each turn is sent as the plugins send a live one: the same skipped
+  commands and acknowledgements, secrets redacted unless the service keeps them, long messages
+  cut at 12,000 characters, the original dates and your UTC offset. Turns go in Adds of up to
+  three, through extraction and review like any other Add, named `import:<tool>` among the tools
+  that saved a memory.
+- **In the background.** The service runs the import; closing the terminal or the console does
+  not stop it, and `--follow` prints its progress. One import runs per tool at a time, and a
+  new preview of that tool waits until it ends. It sends
+  one Add at a time, only while no live Add is being read and none arrived in the last 5
+  seconds, with a pause of at least one second between Adds. With a daily cap set, it stops for
+  the day once half of the day's chat calls or budget is used. It resumes after a restart, and
+  pause and resume take effect after the Add in flight. A cancelled import still reads back the
+  Add it had sent, so its turns are known stored.
+- **Never twice.** Each Add's request id comes from the tool's own session and turn ids, and the
+  service keeps which turns were imported: importing the same range again sends nothing, and a
+  wider range sends only the turns not imported yet; a turn found in two files (a resumed or
+  forked session) goes once. Turns a plugin saved are left to it: in a session the store already
+  holds, the turns from its first saved message on, and anywhere, the turns from the time the
+  service first saw that tool's plugin. `--range new` starts a day before the last import
+  ended, so a turn then still in progress is not missed. The import follows the plugins'
+  `QUOTEMEM_CAPTURE_ASSISTANT` and `QUOTEMEM_MAX_MESSAGE_CHARS`. A change of the secrets setting
+  after a preview needs a new preview.
+- **Forgotten facts stay forgotten.** Imported messages keep their original dates, so they count
+  as said before any later forget: a forgotten fact or value in old conversations is not learned
+  again.
+- **When a tool is connected.** `quotemem install <tool> --write` asks once how much of that
+  tool's past history to import: the last month (the default), the last 3 months, a date range,
+  everything, or none. Any choice shows the same preview and asks again; declining it imports
+  nothing. Without a terminal, or with `--yes`, nothing is imported unless
+  `--import-history` is given: `--import-history` imports the last month,
+  `--import-history=3m`, `=all` or `=2026-09-01..2026-10-31` another range.
+- **In the console.** The Overview and Settings show each tool found on this computer with its
+  own range (for a tool imported before, "only what is new since then" first), the preview, an
+  import button, the progress with pause, resume and cancel, and the report at the end: turns
+  stored and skipped, memories created, and the model calls made.
 
 ## Cloud copy
 

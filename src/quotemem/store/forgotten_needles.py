@@ -412,18 +412,12 @@ def _armed_plan(scope_id: str, record: ArmedValuesV1, needles: Iterable[tuple[st
                            for needle_id, text in needles))
 
 
-def _armed_on() -> bool:
-    from quotemem.service.forget_switches import switches
-
-    return switches().armed
-
-
 def on_arm(event: ArmEvent) -> None:
     """Arm the specific forms the kernel opened at the arm point, seal them in the store, keep
     them."""
     from quotemem.forget_kernel import views
 
-    if not _armed_on() or event.store is None:
+    if event.store is None:
         return None
     texts = armable(event.needles, event.user_folded_names, views.fold_mapped)
     if not texts:
@@ -456,8 +450,6 @@ def rearm(writer: Writer) -> int:
     for scope in port().scope_ids():
         for plan in port().armed(scope):
             port().disarm(scope, plan.plan_ref)
-    if not _armed_on():
-        return 0
     armed = 0
     for row in writer.iter_rows("control"):
         family, _, rest = str(row["key"]).partition(":")
@@ -511,8 +503,6 @@ def _message_ranges(scope_id: str, message: FilterMessage,
 def withheld_ranges(request: CommitFilterInput) -> dict[str, list[tuple[int, int]]]:
     """By Evidence row, the message-coordinate byte ranges of armed values to withhold in a
     commit of user text (``commit_filters``): each message whole, its parts joined."""
-    if not _armed_on():
-        return {}
     mode = _mode(request.add_mode)
     found: dict[str, list[tuple[int, int]]] = {}
     for message in request.messages:
@@ -523,8 +513,6 @@ def withheld_ranges(request: CommitFilterInput) -> dict[str, list[tuple[int, int
 def _egress(path: str, body: dict[str, object]) -> dict[str, object]:
     """Mask every armed value in a provider request body (``egress_filters``)."""
     del path
-    if not _armed_on():
-        return body
     from quotemem.providers.egress_guard import mask_payload
 
     masked, _ = mask_payload(body, port())

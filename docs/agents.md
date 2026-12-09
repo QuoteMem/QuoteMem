@@ -4,7 +4,8 @@ One npm package, `quotemem`, carries every agent adapter, the MCP server and
 a small command, `quotemem`. Everything runs on your own computer: the agents'
 plugins share one memory service (`quotemem serve`, on `127.0.0.1:28765`), so a
 fact learned in one agent is recalled in the others. Every adapter uses the
-same memory by default: `QUOTEMEM_USER_ID`, which defaults to your OS user name.
+same memory: `QUOTEMEM_USER_ID`, the memory name `npx quotemem setup` saves (your OS
+user name unless you give another).
 
 Quick start (to run a clone instead, follow "From a clone" below):
 

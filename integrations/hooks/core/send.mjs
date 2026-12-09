@@ -74,6 +74,9 @@ export async function sendAdd(settings, job, signal) {
   // The agent service's daily spend cap: the batch is kept until the reset.
   if (status === 429 && code === 'spend_cap_reached') return { kind: 'deferred', delay: deferMs(response) };
   if (retryable(response)) return { kind: 'retry', why: code, delay: retryAfterMs(response) };
+  // A one-user service does not keep a per-sender tool's users apart: the
+  // batches are kept, never merged into its one user, until it keeps several.
+  if (status === 403 && code === 'multi_user_required') return { kind: 'held', why: code, message: typeof data?.message === 'string' ? data.message : null };
   // A refused token is fixed by the user; keep the batches and pause.
   if (status === 401 || status === 403) return { kind: 'auth', status, why: code };
   // A batch the service acknowledged is never sent under a new id: that

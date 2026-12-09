@@ -86,6 +86,8 @@ while the service runs.
 | `QUOTEMEM_EMBED_SEND_DIMENSIONS` | Set `false` for embedding models without a `dimensions` parameter | `true` |
 | `QUOTEMEM_TOKEN` | HTTP bearer token (`QUOTEMEM_HTTP_AUTH_SECRET` also works) | generated into `<data-dir>/token` |
 | `QUOTEMEM_DATA_DIR` | Data directory | `$XDG_DATA_HOME/quotemem` or `~/.local/share/quotemem` |
+| `QUOTEMEM_USER_ID` | The main user: every request uses it, whatever user it names, and the console shows it ([Which user](service.md#which-user)); in multi-user mode, the user of requests that name none. `--user-id` overrides it | the memory name `quotemem setup` saved, else your OS account name, else `default` |
+| `QUOTEMEM_MULTI_USER` | `1` keeps every `user_id` a user of its own (multi-user mode, needed by OpenClaw's `userScope: sender`); `--multi-user` turns it on too | off: one main user |
 | `QUOTEMEM_DAILY_BUDGET_USD` | Most one UTC day may spend on provider calls; needs `QUOTEMEM_CHAT_PRICE_INPUT_PER_MTOK`, `QUOTEMEM_CHAT_PRICE_OUTPUT_PER_MTOK` and `QUOTEMEM_EMBED_PRICE_PER_MTOK` (US dollars per million tokens) | uncapped |
 | `QUOTEMEM_DAILY_CHAT_CALLS`, `QUOTEMEM_DAILY_EMBED_CALLS` | Most calls one role may make in one UTC day | uncapped |
 | `QUOTEMEM_SCRUB_PII` | `1` replaces email addresses and phone numbers in every text sent to a provider | off |
@@ -118,9 +120,11 @@ Thinking (`QUOTEMEM_CHAT_REASONING`):
   for that goes without thinking.
 
 Flags: `--data-dir`, `--host`, `--port` (28765; 0 picks a free port and prints it),
-`--allow-remote`, `--user-id` (the user of requests that name none,
-`default`), `--default-top-k` (10), `--request-timeout-seconds` (the budget
-of one Add or Search, 600), `--search-deadline-seconds` (2.5),
+`--allow-remote`, `--user-id` (the main user, which every request uses;
+`QUOTEMEM_USER_ID`, else the one the first start chose, your OS account name),
+`--multi-user` (keep every `user_id` its own user; `QUOTEMEM_MULTI_USER`),
+`--default-top-k` (10), `--request-timeout-seconds` (the budget of one Add or
+Search, 600), `--search-deadline-seconds` (2.5),
 `--search-profile {interactive,bench}` (`interactive`), `--concurrency
 {interactive,bench}` (`interactive`: Search never waits for an Add) and, for a
 new store only, `--embedding-dimensions {1024,2048}`,
@@ -193,6 +197,17 @@ The Add stores the marker in their place.
 The risk: anyone who can read the data directory, the plugins' state folder (their
 queue and session files), an export or the agent's transcripts can read the secrets
 kept there.
+
+## Past-history import
+
+`quotemem import` and the console read the tools' own folders: `$CLAUDE_CONFIG_DIR/projects`
+(default `~/.claude/projects`), `$CODEX_HOME/sessions` (default `~/.codex/sessions`) and
+`~/.cursor/projects`. The import keeps its jobs in `<data-dir>/console/imports.sqlite3` (mode
+600): the files, turn ids, request ids and times of each import, never a word of the
+conversations. The preview's cost uses `QUOTEMEM_CHAT_PRICE_INPUT_PER_MTOK`,
+`QUOTEMEM_CHAT_PRICE_OUTPUT_PER_MTOK` and `QUOTEMEM_EMBED_PRICE_PER_MTOK` (US dollars per million
+tokens); with a daily cap (`QUOTEMEM_DAILY_BUDGET_USD`, `QUOTEMEM_DAILY_CHAT_CALLS`) an import
+uses at most half of a day. See [Import past conversations](service.md#import-past-conversations).
 
 ## Tray icon
 

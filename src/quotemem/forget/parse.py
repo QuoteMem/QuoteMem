@@ -51,7 +51,6 @@ from quotemem.service.forget_hooks import (
     OwnNameReading,
     SentenceParse,
 )
-from quotemem.service.forget_switches import switches
 from quotemem.store.metadata import StrictModel
 
 if TYPE_CHECKING:
@@ -465,9 +464,9 @@ def _statement_parses(text: str, store: ParseStore | None, previous: str | None,
                       ask: bool) -> tuple[ParseContext, tuple[Parse, ...]] | None:
     """The parses of the sentences the request readers pick in a request text, as a forget by
     statement's prepare made them (kept per request); with ``ask`` they are made when none are
-    kept. None when the parse switch is off, the store has no judge sender, no reader picks a
+    kept. None when there is no store, the store has no judge sender, no reader picks a
     sentence, or (without ``ask``) none are kept."""
-    if not switches().parse or store is None:
+    if store is None:
         return None
     key = store.bind_content("forget-parse-request", [text, previous or ""])
     context = ParseContext.of(text, previous or "")
@@ -493,8 +492,8 @@ def _statement_parses(text: str, store: ParseStore | None, previous: str | None,
 def store_override(text: str, store: ParseStore | None,
                    previous: str | None = None) -> tuple[str, ...] | None:
     """The parse's reading of a request text through a hook store, as the old reader's result;
-    None (the old reading) when the parse switch is off, the store has no judge sender, no
-    reader picks a sentence, or a picked sentence's parse is unsettled."""
+    None (the old reading) when there is no store, the store has no judge sender, no reader
+    picks a sentence, or a picked sentence's parse is unsettled."""
     made = _statement_parses(text, store, previous, ask=True)
     return None if made is None else _statements(made[1], made[0])
 
@@ -516,8 +515,8 @@ def own_name_reading(text: str, store: ParseStore | None,
 
 
 def _recall_filter(scope_id: str, memory_ids: tuple[str, ...]) -> frozenset[str]:
-    """The recall filter: what a hidden request keeps out of a read, while the parse is on."""
-    return recall_hide.filter(scope_id, memory_ids) if switches().parse else frozenset()
+    """The recall filter: what a hidden request keeps out of a read."""
+    return recall_hide.filter(scope_id, memory_ids)
 
 
 def _or_old[**P, R](hook: Callable[P, R | None]) -> Callable[P, R | None]:
@@ -594,7 +593,7 @@ def _add_parse(request: AddParseInput) -> dict[str, tuple[SentenceParse, ...]] |
     """The ``add_parse`` hook: the parse of every sentence a request reader picks in a fresh
     user source. An unsettled sentence's stored message spans wait for the commit
     (`_published`), which hides the memories quoting them."""
-    if not switches().parse_add or request.send is None or request.bind is None:
+    if request.send is None or request.bind is None:
         return None
     bind = request.bind
     jobs: list[tuple[str, ParseContext, int, Callable[[int, int], Sequence[object] | None]]] = []
@@ -638,8 +637,6 @@ def _overlaps(span: Mapping[str, object], stored: tuple[str, int, int]) -> bool:
 def _published(rows: CommittedRows) -> None:
     """The ``published_listeners`` hook: the new memories that quote an unsettled request's
     sentence are hidden from recall, except a memory naming the user."""
-    if not switches().parse_add:
-        return
     oldest = _now_ms() - HIDDEN_TTL_MS
     with _pending_lock:
         _pending[:] = [entry for entry in _pending if entry.created_ms >= oldest]
@@ -677,7 +674,7 @@ def _published(rows: CommittedRows) -> None:
 def install(hooks: object) -> None:
     """Register the parse on the forget hooks: the request reading of a forget by statement,
     the Add side (parse, then hide what an unsettled request's sentence stored) and the recall
-    filter of hidden requests. Each reads its switch when it runs."""
+    filter of hidden requests."""
     if isinstance(hooks, ForgetHooks):
         hooks.parse_override.append(_or_old(_statement_override))
         hooks.recall_filters.append(_recall_filter)

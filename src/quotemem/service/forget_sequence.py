@@ -1,10 +1,10 @@
 """The fixed order every forget runs its hooks in (``service/forget_hooks.py``).
 
 A forget by statement, by id and inside a chat runs: ``on_prepare`` (at its prepare) -> the
-prepare -> ``on_arm`` at the arm point -> ``prejudge`` (before the apply) -> the apply, with
-``on_apply_txn`` inside each of its transactions -> the verdict (``verdict_veto``,
-``verdict_authority``) -> the answer (``local_state``). With no hook registered each step does
-nothing and takes no lock: the forget runs exactly as it did before.
+prepare -> ``on_arm`` at the arm point -> the apply, with ``on_apply_txn`` inside each of its
+transactions -> the verdict (``verdict_veto``, ``verdict_authority``) -> the answer
+(``local_state``). With no hook registered each step does nothing and takes no lock: the
+forget runs exactly as it did before.
 """
 
 # pyright: reportPrivateUsage=false
@@ -36,7 +36,6 @@ from quotemem.service.forget_hooks import (
     HookStore,
     Kept,
     OwnNameReading,
-    PrejudgeInput,
     PrepareFacts,
     Refusal,
     RemainRef,
@@ -47,7 +46,6 @@ from quotemem.service.forget_hooks import (
     armed,
     facts_of,
     parsed,
-    prejudged,
     run_of,
 )
 from quotemem.store.forget_run import ForgetOwner
@@ -228,31 +226,19 @@ def _names(writer: Writer, scope: ScopeV1, entity_id: str) -> list[dict[str, obj
 def arm_in_turn(
     writer: Writer, scope: ScopeV1, *, route: Route, plan_ref: str, clock: Callable[[], int],
 ) -> Iterator[None]:
-    """``on_arm`` at the arm point and ``prejudge`` before the apply that the ``with`` body runs.
-    The caller holds the scope's erasure turn; the arm point is the commit read now. The judgments
+    """``on_arm`` at the arm point, before the apply that the ``with`` body runs. The caller
+    holds the scope's erasure turn; the arm point is the commit read now. The prepare's facts
     reach the apply's ``on_apply_txn`` hooks (`forget_hooks.running`)."""
-    if not HOOKS.on_arm and not HOOKS.prejudge:
+    if not HOOKS.on_arm:
         yield
         return
-    arm_seq = commit_seq(writer)
-    found = armed(ArmEvent(
+    armed(ArmEvent(
         scope_kind=scope.scope_kind, scope_id=scope.scope_id, route=route,
-        plan_ref=plan_ref, arm_seq=arm_seq, clock_ms=clock(),
+        plan_ref=plan_ref, arm_seq=commit_seq(writer), clock_ms=clock(),
         user_folded_names=tuple(sorted({str(row["name_norm"])
                                         for row in _names(writer, scope, USER)})),
         store=WriterStore(writer, clock)))
-    facts = facts_of(plan_ref)
-    judgments = prejudged(PrejudgeInput(
-        facts=facts, arm_seq=arm_seq, store_version=commit_seq(writer),
-        entity_closure=() if facts is None else facts.referent_entity_ids,
-        pick_rows=() if facts is None else tuple(vote.memory_id for vote in facts.pick_votes),
-        g_hits=tuple(hit for result in found for hit in result.g_hits),
-        masker=next((result.masker for result in found if result.masker is not None), None),
-        reference_facts=tuple(fact for result in found for fact in result.reference_facts),
-        delta_rows=tuple(row for result in found for row in result.delta_rows),
-        applied=any(result.applied for result in found), store=WriterStore(writer, clock),
-    )) if HOOKS.prejudge else ()
-    with run_of(facts, judgments):
+    with run_of(facts_of(plan_ref)):
         yield
 
 
@@ -262,10 +248,9 @@ def armed_run(
     clock: Callable[[], int],
 ) -> Iterator[None]:
     """`arm_in_turn` for a route whose apply takes the erasure turn itself (a forget by id):
-    with an ``on_arm`` or ``prejudge`` hook the whole operation holds the turn
-    (``ForgetOwner.erasure_turn``), so nothing else erases the scope between the arm point and the
-    apply."""
-    if not HOOKS.on_arm and not HOOKS.prejudge:
+    with an ``on_arm`` hook the whole operation holds the turn (``ForgetOwner.erasure_turn``),
+    so nothing else erases the scope between the arm point and the apply."""
+    if not HOOKS.on_arm:
         yield
         return
     with owner.erasure_turn(scope), arm_in_turn(writer, scope, route=route, plan_ref=plan_ref,

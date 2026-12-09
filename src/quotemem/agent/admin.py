@@ -1155,6 +1155,27 @@ class AgentStore:
                         found += 1
         return found, scrubbing
 
+    def session_start(self, user_id: str, session_id: str,
+                      skip: Callable[[str], bool]) -> int | None:
+        """When the first stored message of one session of a user was said (its own time,
+        else when it was received), among the Adds whose request id ``skip`` does not mark;
+        None when there is none. The past-history import leaves a session's turns from then
+        on to the plugin that saved them (``agent.history_import``)."""
+        def read(captured: _Captured) -> int | None:
+            scope = self._scope(captured, user_id)
+            first: int | None = None
+            for row in self._pages(captured, EvidenceRows(
+                    scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                    session_id=session_id)):
+                if skip(str(row.get("request_id") or "")):
+                    continue
+                observed = row.get("source_observed_at")
+                at = int(observed if observed is not None else row["ingested_at"])
+                first = at if first is None else min(first, at)
+            return first
+
+        return self._admitted(read)
+
     def records_pending(self, user_id: str) -> bool:
         """Whether the records scrub of the user's scope is still queued. Read only."""
         def read(captured: _Captured) -> bool:

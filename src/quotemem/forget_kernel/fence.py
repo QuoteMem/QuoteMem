@@ -37,29 +37,6 @@ type VetoKind = Literal["unchecked", "restated"]
 
 
 @dataclass(frozen=True, slots=True)
-class WrittenRow:
-    """One row a reader found written after a commit.
-
-    Attributes:
-        kind: A memory or an Evidence part.
-        object_id: The memory's or the part's id.
-        seq: The ``commit_seq`` of the transaction that wrote it (a memory's item or head row;
-            a part's ``ingested_commit_seq``).
-        run_id: The Run that wrote it, when the row names one.
-        admitted_erase_epoch: That Run's ``admitted_erase_epoch``, when it has one.
-        by_forget: That Run is a forget's: after the arm point, only the plan's own forget writes
-            (the caller holds the scope's erasure turn).
-    """
-
-    kind: RowKind
-    object_id: str
-    seq: int
-    run_id: str | None = None
-    admitted_erase_epoch: int | None = None
-    by_forget: bool = False
-
-
-@dataclass(frozen=True, slots=True)
 class DeltaRow:
     """One row of a plan's delta, named by its kind, id and commit (``ref``).
 
@@ -80,62 +57,6 @@ class DeltaRow:
     def ref(self) -> str:
         """The row at its commit: ``kind:object_id@seq``. A later change is another row."""
         return f"{self.kind}:{self.object_id}@{self.seq}"
-
-
-class DeltaReader(Protocol):
-    """Reads what was written in a scope after a commit, by sequence number only."""
-
-    def written_after(self, scope_id: str, after_seq: int) -> Iterable[WrittenRow]:
-        """Every current memory of ``scope_id`` whose item or head row a transaction after
-        ``after_seq`` wrote, and every active Evidence part it received after it."""
-        ...
-
-
-@dataclass(frozen=True, slots=True)
-class Window:
-    """The commits a plan's fence is read at.
-
-    Attributes:
-        read_seq: The read point, the commit the prepare read before it read the scope.
-        arm_seq: The arm point, the commit the forget was admitted at.
-        arm_epoch: The scope's ``erase_epoch`` at the arm point.
-        own_runs: The Runs of the plan's own forgets: their rows are the forget's work.
-    """
-
-    read_seq: int
-    arm_seq: int
-    arm_epoch: int
-    own_runs: frozenset[str] = frozenset()
-
-    def __post_init__(self) -> None:
-        """Require 0 <= read point <= arm point and a nonnegative epoch."""
-        if not 0 <= self.read_seq <= self.arm_seq or self.arm_epoch < 0:
-            raise ValueError("A fence window reads 0 <= R <= G at a nonnegative epoch")
-
-
-def delta(
-    reader: DeltaReader, scope_id: str, window: Window, *, through: int | None = None,
-) -> tuple[DeltaRow, ...]:
-    """The rows a plan's confirmation judges (module docstring): those after the read point up
-    to the arm point and the late rows after it, up to ``through`` (the apply, or now) when given,
-    in commit order, each once at its latest commit."""
-    found: dict[tuple[str, str], DeltaRow] = {}
-    for row in reader.written_after(scope_id, window.read_seq):
-        if row.seq <= window.read_seq or (through is not None and row.seq > through):
-            continue
-        if row.run_id is not None and row.run_id in window.own_runs:
-            continue
-        late = row.seq > window.arm_seq
-        if late and row.by_forget:
-            continue
-        if late and row.run_id is not None and row.admitted_erase_epoch is not None and (
-                row.admitted_erase_epoch > window.arm_epoch):
-            continue
-        key = (row.kind, row.object_id)
-        held = found.get(key)
-        if held is None or held.seq < row.seq:
-            found[key] = DeltaRow(row.kind, row.object_id, row.seq, late)
-    return tuple(sorted(found.values(), key=lambda row: (row.seq, row.kind, row.object_id)))
 
 
 @dataclass(frozen=True, slots=True)

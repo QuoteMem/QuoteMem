@@ -48,7 +48,7 @@ def held_veto(request: VerdictInput) -> Veto:
     """
     from quotemem.service.forget_hooks import VETO_CLEAR, RemainRef, Veto, facts_of, running
 
-    facts = request.facts or facts_of(request.plan_ref) or running()[0]
+    facts = request.facts or facts_of(request.plan_ref) or running()
     if facts is None or not facts.referent_entity_ids:
         return VETO_CLEAR
     rows = _readable(request.store, facts) if request.store is not None else None
