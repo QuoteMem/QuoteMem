@@ -1,10 +1,13 @@
 // Cross-process file locks and atomic file writes.
 //
-// A lock is a file created with O_EXCL that records its owner (host, boot,
-// pid and what tells that pid's process from a later one with the same pid)
-// and a random nonce. A lock whose owner is gone, or that was not
-// refreshed within `staleMs`, is broken by renaming it aside; a release
-// removes the file only while it still carries the owner's nonce.
+// A lock is a file that records its owner (host, boot, pid and what tells
+// that pid's process from a later one with the same pid) and a random
+// nonce. It is created whole (createWhole): written beside its place, then
+// linked into it, which fails when the file is there, so on a file system
+// with hard links it never exists without its record. A lock whose owner is
+// gone, or that was not refreshed within `staleMs`, is broken by renaming it
+// aside; a release removes the file only while it still carries the owner's
+// nonce.
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,7 +15,8 @@ import path from 'node:path';
 import { ownerGone, ownerRecord, processIdentity } from './proc.mjs';
 
 // A lock file still empty or half written this long after its creation was
-// left by a process that died between create and write.
+// left by a process that died between create and write (on a file system
+// without hard links, see createWhole) or cut short by a crash.
 const PARTIAL_STALE_MS = 5000;
 // On Windows the owner's start time is read (a PowerShell start, see
 // ownerGone) only for a lock its live pid has not written for this part of
@@ -64,6 +68,83 @@ export function openExclusive(file, mode, { platform = process.platform, open = 
   return whileBusy(() => open(file, 'wx', mode), { platform, wait });
 }
 
+/**
+ * Create `file` exclusively, holding `data` whole from the moment it exists:
+ * the data is written to a temporary file beside it, which is then linked
+ * into place (a link fails with EEXIST when the file is there). On a file
+ * system with hard links no process ever sees the file empty or half
+ * written, not even when this one is killed in between: a lock file with no
+ * record yet would be taken as held for PARTIAL_STALE_MS. A link refused for
+ * another reason (a file system without hard links) gets the file created
+ * and written in place. The temporary file is removed on every path.
+ * @param {{link?: Function, open?: Function, write?: Function}} options - for tests.
+ * @throws {Error} code `EEXIST` when the file is there.
+ */
+export function createWhole(file, data, { link = fs.linkSync, open = fs.openSync, write = fs.writeSync } = {}) {
+  const { tmp, fd } = createTemp(file, open);
+  try {
+    try {
+      writeAll(fd, data, write);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      whileBusy(() => link(tmp, file));
+      return;
+    } catch (error) {
+      if (error?.code === 'EEXIST') {
+        // On NFS a link whose reply was lost is sent again, and the second
+        // one finds the file the first one made: that file is ours.
+        if (sameFile(tmp, file)) return;
+        throw error;
+      }
+    }
+    const made = openExclusive(file, 0o600);
+    try {
+      writeAll(made, data, write);
+    } finally {
+      fs.closeSync(made);
+    }
+  } finally {
+    try { whileBusy(() => fs.unlinkSync(tmp)); } catch { /* gone */ }
+  }
+}
+
+// A temporary file name taken already (one another process uses, or one
+// left by a process killed before it removed it) is replaced by a new one.
+const TEMP_TRIES = 10;
+
+/** Create a temporary file beside `file` exclusively: its name and descriptor. */
+function createTemp(file, open) {
+  for (let attempt = 1; ; attempt += 1) {
+    const tmp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+    try {
+      return { tmp, fd: openExclusive(tmp, 0o600, { open }) };
+    } catch (error) {
+      if (error?.code !== 'EEXIST' || attempt >= TEMP_TRIES) throw error;
+    }
+  }
+}
+
+function writeAll(fd, data, write) {
+  const bytes = Buffer.isBuffer(data) ? data : Buffer.from(String(data));
+  for (let done = 0; done < bytes.length;) done += write(fd, bytes, done, bytes.length - done);
+}
+
+/**
+ * Whether two paths name one file: the same device and inode (a file system
+ * that reports no inode numbers, all 0, never matches).
+ */
+function sameFile(a, b) {
+  try {
+    const one = fs.statSync(a, { bigint: true });
+    const two = fs.statSync(b, { bigint: true });
+    return one.ino !== 0n && one.dev === two.dev && one.ino === two.ino;
+  } catch {
+    return false;
+  }
+}
+
 function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -90,9 +171,9 @@ const STATE_KEY_STALE_MS = 5000;
  * whichever process needs it first: hashes of a secret kept in the folder
  * (a token) are HMACs under it, so a copy of the folder gives no value to
  * test guesses against, and none that matches another folder's. The key is
- * written to a temporary file and linked into place whole, so no reader
- * sees a part of it; a key file of the wrong length older than a few
- * seconds (a write cut short, a full disk) is replaced.
+ * created whole (createWhole), so no reader sees a part of it; a key file
+ * of the wrong length older than a few seconds (a write cut short, a full
+ * disk) is replaced.
  */
 export function stateKey(stateDir) {
   const known = stateKeys.get(stateDir);
@@ -128,22 +209,12 @@ export function stateKey(stateDir) {
     } else if (key === null) {
       fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
       const fresh = randomBytes(32);
-      const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
       try {
-        fs.writeFileSync(tmp, fresh, { flag: 'wx', mode: 0o600 });
-        try {
-          fs.linkSync(tmp, file);
-        } catch (error) {
-          // A file system without hard links: created in place, as before.
-          if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(error.code)) throw error;
-          fs.writeFileSync(file, fresh, { flag: 'wx', mode: 0o600 });
-        }
+        createWhole(file, fresh);
         stateKeys.set(stateDir, fresh);
         return fresh;
       } catch (made) {
         if (made.code !== 'EEXIST') throw made;
-      } finally {
-        try { fs.unlinkSync(tmp); } catch { /* linked, or never made */ }
       }
     }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
@@ -237,19 +308,13 @@ export function lockHeld(file, { staleMs = 0 } = {}) {
 function breakStale(file, seen, staleMs, ignoreHost) {
   const guard = `${file}.break`;
   const nonce = randomBytes(8).toString('hex');
-  let fd;
   try {
-    fd = openExclusive(guard, 0o600);
+    createWhole(guard, JSON.stringify(ownerRecord({ nonce, at: Date.now() })));
   } catch (error) {
     if (error?.code === 'EEXIST') dropGuard(guard, ignoreHost);
     return; // another process is breaking it, or its guard was just removed
   }
   try {
-    try {
-      fs.writeSync(fd, JSON.stringify(ownerRecord({ nonce, at: Date.now() })));
-    } finally {
-      fs.closeSync(fd);
-    }
     const state = lockState(file, staleMs, ignoreHost);
     if (!state.exists || !state.stale || state.data?.nonce !== seen?.nonce) return;
     const aside = `${file}.stale-${randomBytes(4).toString('hex')}`;
@@ -280,9 +345,8 @@ function breakStale(file, seen, staleMs, ignoreHost) {
 function dropGuard(guard, ignoreHost) {
   const clear = `${guard}.clear`;
   const nonce = randomBytes(8).toString('hex');
-  let fd;
   try {
-    fd = openExclusive(clear, 0o600);
+    createWhole(clear, JSON.stringify(ownerRecord({ nonce, at: Date.now() })));
   } catch (error) {
     if (error?.code === 'EEXIST' && ownerless(clear, ignoreHost)) {
       try { fs.unlinkSync(clear); } catch { /* gone */ }
@@ -290,11 +354,6 @@ function dropGuard(guard, ignoreHost) {
     return;
   }
   try {
-    try {
-      fs.writeSync(fd, JSON.stringify(ownerRecord({ nonce, at: Date.now() })));
-    } finally {
-      fs.closeSync(fd);
-    }
     if (ownerless(guard, ignoreHost)) {
       try { fs.unlinkSync(guard); } catch { /* gone */ }
     }
@@ -305,11 +364,10 @@ function dropGuard(guard, ignoreHost) {
 
 /**
  * Whether the process that made a guard file is gone: the one its owner
- * record names no longer runs, or, with no record yet (it died between the
- * create and the write), the file is still empty or unreadable
- * PARTIAL_STALE_MS after it was made. A live process's guard is never
- * ownerless, however old (a later process that got its pid is not it: see
- * ownerGone).
+ * record names no longer runs, or, with no record (see PARTIAL_STALE_MS),
+ * the file is still empty or unreadable PARTIAL_STALE_MS after it was
+ * made. A live process's guard is never ownerless, however old (a later
+ * process that got its pid is not it: see ownerGone).
  */
 function ownerless(file, ignoreHost) {
   let stat;
@@ -340,9 +398,8 @@ export function tryLock(file, { staleMs = 0, ignoreHost = false } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   for (let round = 0; round < 2; round += 1) {
     const nonce = randomBytes(8).toString('hex');
-    let fd;
     try {
-      fd = openExclusive(file, 0o600);
+      createWhole(file, JSON.stringify(ownerRecord({ nonce, at: Date.now() })));
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
       const state = lockState(file, staleMs, ignoreHost);
@@ -350,11 +407,6 @@ export function tryLock(file, { staleMs = 0, ignoreHost = false } = {}) {
       if (!state.stale) return null;
       breakStale(file, state.data, staleMs, ignoreHost);
       continue;
-    }
-    try {
-      fs.writeSync(fd, JSON.stringify(ownerRecord({ nonce, at: Date.now() })));
-    } finally {
-      fs.closeSync(fd);
     }
     return { file, nonce };
   }

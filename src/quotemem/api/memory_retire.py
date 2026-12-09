@@ -18,6 +18,9 @@ the memories of the new store that quote them through this module:
 - `memories_quoting` finds the active memories of one scope most of whose quoted
   bytes lie in the named ranges: words of the ended memory, not a memory that
   merely shares a few of them;
+- `memories_held` finds the active memories of one scope that quote only named ranges,
+  each named with the digest of the memory's statement: the memories an old store held
+  when it was exported, which a rebuild's safety pass keeps;
 - `MemoryRetire.retire` ends one of them, as the relation the old successor named,
   while its head is still the observed one. It is one ``entity_update`` run
   admitted with its ``entity_update:retire`` input: idempotent per (principal,
@@ -30,7 +33,7 @@ the memories of the new store that quote them through this module:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence, Set
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -85,6 +88,20 @@ def _pages(writer: Writer, query: IndexedQuery) -> Iterable[dict[str, Any]]:
         after = page[-1]["object_id"]
 
 
+def _active_heads(
+    writer: Writer, scope: ScopeV1,
+) -> Iterable[tuple[dict[str, Any], dict[str, Any]]]:
+    """Each active memory of ``scope`` and its head revision, page by page."""
+    for item in _pages(
+        writer, MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
+    ):
+        if item["lifecycle_state"] != "active":
+            continue
+        head = writer.get_row("revision", item["current_revision_id"])
+        if head is not None:
+            yield item, head
+
+
 def memories_quoting(
     writer: Writer, scope: ScopeV1, ranges: Sequence[QuotedRange],
 ) -> list[QuotingMemory]:
@@ -111,14 +128,7 @@ def memories_quoting(
     if not parts:
         return []
     found: list[QuotingMemory] = []
-    for item in _pages(
-        writer, MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
-    ):
-        if item["lifecycle_state"] != "active":
-            continue
-        head = writer.get_row("revision", item["current_revision_id"])
-        if head is None:
-            continue
+    for item, head in _active_heads(writer, scope):
         quoted = inside = 0
         for span in head["snapshot"]["quote_spans"]:
             start, end = span["byte_start"], span["byte_end"]
@@ -131,6 +141,45 @@ def memories_quoting(
         if inside * 2 > quoted:
             found.append(QuotingMemory(item["object_id"], item["current_revision_id"]))
     return sorted(found, key=lambda memory: memory.memory_id)
+
+
+def memories_held(
+    writer: Writer, scope: ScopeV1, held: Set[tuple[QuotedRange, str]],
+    digest: Callable[[str], str],
+) -> frozenset[str]:
+    """The ids of the active memories of ``scope`` every quote of which is a range of
+    ``held`` named with ``digest`` of the memory's statement.
+
+    ``held`` pairs each quoted range of a memory an old store held with its statement's
+    digest (``journal.JournalHeldV1``). A memory the new store drew with the same statement
+    from the same words is that memory; one with another statement, or quoting other words
+    too, is not. The caller holds the Writer mutex or reads a settled store.
+    """
+    named: dict[tuple[str, str], set[tuple[int, int, int, str]]] = {}
+    for item, statement in held:
+        named.setdefault((item.session_id, item.request_id), set()).add(
+            (item.ordinal, item.byte_start, item.byte_end, statement))
+    parts: dict[str, tuple[int, set[tuple[int, int, int, str]]]] = {}
+    for (session_id, request_id), ranges in named.items():
+        for row in _pages(writer, EvidenceRows(
+            scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+            session_id=session_id, request_id=request_id,
+        )):
+            if (row["session_id"], row["request_id"]) == (session_id, request_id):
+                parts[row["object_id"]] = (row["ordinal"], ranges)
+    if not parts:
+        return frozenset()
+    found: set[str] = set()
+    for item, head in _active_heads(writer, scope):
+        spans = head["snapshot"]["quote_spans"]
+        statement = digest(head["snapshot"]["statement"])
+        if spans and all(
+            (located := parts.get(span["evidence_id"])) is not None
+            and (located[0], span["byte_start"], span["byte_end"], statement) in located[1]
+            for span in spans
+        ):
+            found.add(item["object_id"])
+    return frozenset(found)
 
 
 def _covered(start: int, end: int, ranges: Iterable[tuple[int, int]]) -> int:

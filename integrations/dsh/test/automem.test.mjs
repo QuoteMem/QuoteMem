@@ -240,11 +240,13 @@ const sessionFiles = (stateDir) => {
 /** What the background senders logged (they write to the state folder, never to stderr). */
 function senderLogs() {
   const lines = [];
-  for (const name of fs.readdirSync(root)) {
-    const file = path.join(root, name, 'quotemem.log');
-    if (fs.existsSync(file)) lines.push(fs.readFileSync(file, 'utf8'));
-  }
+  for (const name of fs.readdirSync(root)) lines.push(senderLog(path.join(root, name)));
   return lines.join('');
+}
+/** What the background senders of one state folder logged so far. */
+function senderLog(stateDir) {
+  const file = path.join(stateDir, 'quotemem.log');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
 }
 
 const HIT = (id, text, extra = {}) => ({
@@ -845,9 +847,10 @@ test('queue: retry with backoff, Retry-After, conflict resend, drop after the ca
   await turn(ctx3, session('S-500'), 1, 'My gym is downtown.', 'Downtown gym.');
   await waitFor(() => failing.adds().length === 4, 8000, '1 + 3 attempts');
   await waitFor(() => queueFiles(stateDir).length === 0, 3000, 'queue emptied');
-  const sent = senderLogs();
-  assert.match(sent, /dropped: 422 invalid_request/);
-  assert.match(sent, /after 3 attempts/);
+  // The sender removes a dropped batch's file before it logs the drop, so an
+  // empty queue does not yet mean a written line: wait for both lines.
+  const dropped = [/batch dsh:S-invalid:\S+ dropped: 422 invalid_request\n/, /batch dsh:S-500:\S+ dropped: internal after 3 attempts\n/];
+  await waitFor(() => dropped.every((line) => line.test(senderLog(stateDir))), 3000, () => `both drops logged in:\n${senderLog(stateDir)}`);
   ctx3.dispose();
   await failing.close();
 });

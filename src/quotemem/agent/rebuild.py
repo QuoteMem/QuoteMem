@@ -55,6 +55,10 @@ records, indexes) is made again by this release:
    after the rebuild, however the rebuild's chat model re-decided an extraction, a
    pick or a relearn check; only what the user said after it can survive, as the
    relearn check admitted it, and a memory drawing on a later Add is never reached.
+   What the old store held when it was exported is no candidate (``held_ranges``,
+   ``AgentStore.held_memories``): a memory the replay drew with the statement and the
+   quoted words of one the journal names as ``held`` stays, as the old store kept it
+   through every forget, so the rebuilt store lists the old store's memories.
 4. After each record ``<new>/rebuild/state.json`` records the next one. An
    interrupted rebuild resumes there when run again with the same ``--to``; the
    record in flight is sent again, which an Add's request id makes idempotent, and
@@ -132,6 +136,10 @@ RETRY_ATTEMPTS: Final = 8
 """Sends of one record before the rebuild stops and leaves it for a resume."""
 _RETRYABLE_STATUS: Final = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 _MAX_RETRY_SECONDS: Final = 60.0
+DRAIN_SECONDS: Final = 900.0
+"""How long the new store may take to finish its background work (the forgets' upkeep after
+the safety pass) and close. A 5k-memory store with forgets took more than a minute; a
+rebuild that already wrote every record waits rather than end with an error."""
 
 
 class RebuildStateV1(StrictModel):
@@ -290,6 +298,22 @@ def late_markers(entries: tuple[ReplayEntry, ...]) -> dict[int, Forget]:
                 span.reason in LATE_REASONS for span in entry.withheld)):
             found[index] = latest[entry.user_id]
     return found
+
+
+def held_ranges(
+    entries: tuple[ReplayEntry, ...],
+) -> dict[str, frozenset[tuple[QuotedRange, str]]]:
+    """Per user, each ``held`` range of the journal's Adds as a quoted range of the new store
+    (a replayed message's position in its Add is its ordinal there) with its statement
+    digest: the memories the old store held when it was exported."""
+    found: dict[str, set[tuple[QuotedRange, str]]] = {}
+    for entry in entries:
+        if isinstance(entry, JournalAddV1):
+            for span in entry.held:
+                found.setdefault(entry.user_id, set()).add((QuotedRange(
+                    entry.session_id, entry.request_id, span.message, span.byte_start,
+                    span.byte_end), span.statement))
+    return {user: frozenset(ranges) for user, ranges in found.items()}
 
 
 type Safety = tuple[Forget, frozenset[tuple[str, str]]]
@@ -550,8 +574,9 @@ async def _forget(
     """Forget each statement of one journal forget; what that did.
 
     A plan whose target changed before its confirmation is prepared again, up to
-    ``RETRY_ATTEMPTS`` times. Each statement is then tombstoned over the user's
-    withheld markers by ``withheld`` (``AgentStore.forget_withheld``) when given: the
+    ``RETRY_ATTEMPTS`` times. Each statement is tombstoned over the user's withheld
+    markers by ``withheld`` (``AgentStore.forget_withheld``) when given, before its
+    prepare (whose Search then records no words of it) and again after: the
     old store's forget withheld its words, so the replay holds the marker where they
     were, and a marker not withheld again would be read back as a literal
     ``[withheld]`` hit. That holds whether or not the prepare found a memory in the new
@@ -566,6 +591,11 @@ async def _forget(
     """
     done_by = _Forgotten()
     for number, statement in enumerate(entry.statements):
+        if withheld is not None:
+            # Tombstoned first as well, so the scope holds a tombstone when the prepare
+            # searches: its delivery record then keeps no words of the forgotten statement
+            # (``bench_search.kept_bundle``), as the old store's held none once it forgot.
+            await asyncio.to_thread(withheld, entry.user_id, statement)
         for attempt in range(RETRY_ATTEMPTS):
             prepared = await _post(http, "/memory/forget/prepare", {
                 "schema_version": 1, "user_id": entry.user_id,
@@ -728,12 +758,19 @@ async def replay(
             if not state.complete and withheld is not None:
                 # The safety pass, run again whole by a resumed rebuild (it is idempotent).
                 # A repeat adds to what the replay forgot: the forget shadow keeps the stamps
-                # the replay gave it, and what it adds takes the forget's own time.
+                # the replay gave it, and what it adds takes the forget's own time. What the
+                # old store held is read once per user, before the pass forgets anything.
+                held = held_ranges(entries)
+                keep: dict[str, frozenset[str]] = {}
                 for forget, sources in safety_pass(entries):
+                    if forget.user_id not in keep:
+                        keep[forget.user_id] = await asyncio.to_thread(
+                            service.store.held_memories, forget.user_id,
+                            held.get(forget.user_id, frozenset()))
                     for statement in forget.statements:
                         forgotten += await asyncio.to_thread(partial(
                             service.store.forget_earlier, forget.user_id, statement, sources,
-                            enforces=forget.at_ms))
+                            enforces=forget.at_ms, keep=keep[forget.user_id]))
                         if await asyncio.to_thread(partial(
                                 service.store.forget_withheld, forget.user_id, statement,
                                 enforces=forget.at_ms)):
@@ -744,7 +781,7 @@ async def replay(
                 state = state.model_copy(update={"complete": True, "updated_at_ms": _now_ms()})
                 _write_state(target, state)
     finally:
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + DRAIN_SECONDS
         while not (await runtime.drain(min(deadline, time.monotonic() + 2))).complete:
             if time.monotonic() >= deadline:
                 raise QuoteMemError("service_unhealthy", "The new store did not drain")

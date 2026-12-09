@@ -594,6 +594,21 @@ class ForgetLedger:
             after = keys[-1]
         return deleted
 
+    def drop_scope(self, scope_id: str, *, limit: int = 128) -> int:
+        """Delete every plan of ``scope_id``, waiting or ended, with its items, check,
+        references and kept record, in pages: the user is being deleted, so a plan's
+        confirmation that comes later finds no plan, and none of the words a plan keeps
+        sealed stays. How many plans were deleted."""
+        deleted = 0
+        while keys := self._store.keys(PLAN_FAMILY, scope_id, after=None, limit=limit):
+            for key in keys:
+                parsed = parse_key(key)
+                if parsed is not None:
+                    self._drop_children(scope_id, parsed.plan_id)
+            self._store.delete(keys)
+            deleted += len(keys)
+        return deleted
+
     def _live(self, scope_id: str, plan_id: str) -> ForgetPlanV2:
         plan = self.plan(scope_id, plan_id)
         if plan is None or plan.state in TERMINAL:

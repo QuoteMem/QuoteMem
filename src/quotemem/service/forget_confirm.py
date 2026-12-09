@@ -582,7 +582,8 @@ class StatementConfirm(StatementForgetBase):
                 return StatementConfirmed(apply_plan(
                     cast(StatementForget, self), scope, lambda: grant,
                     request.client_session_id, plan))
-            report = self._confirm_report(scope, grant, request, ran)
+            with _read_once():
+                report = self._confirm_report(scope, grant, request, ran)
             if verdict_wanted("statement_confirm") and all(
                     row.outcome in ("verified", "forgotten_earlier") for row in report.outcomes):
                 veto = verdict(VerdictInput(
@@ -593,9 +594,31 @@ class StatementConfirm(StatementForgetBase):
                 if not veto.clear:
                     # A hook found something of the plan left: the confirmation is not
                     # complete, and says what remains.
-                    return replace(report, outcomes=(*report.outcomes, _LEFT),
-                                   remains=veto.remains)
+                    report = replace(report, outcomes=(*report.outcomes, _LEFT),
+                                     remains=veto.remains)
+            self._record_confirmed(scope, request, report)
             return report
+
+    def _record_confirmed(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
+                          report: StatementConfirmed) -> None:
+        """Record the request's confirmation (complete forgets only), with what it removed and
+        withheld.
+
+        A verified confirmation settles the request: the statement stays read up to the
+        prepare's commit, and what another Add stored after the prepare's read was checked
+        against this confirmation's tombstones (`_confirm_swept`), so its next round reads only
+        what changed after that read. One answering ``incomplete`` (what it forgot left
+        readable, a tombstone a repeated confirmation could not name, a verdict hook's veto)
+        settles nothing: its next round reads the whole scope, so it reads again what this one
+        left readable, not only what changed after it."""
+        entry = self._entry(scope, asked=_asked_of(request))
+        if entry is None:
+            return
+        verified = all(row.outcome in ("verified", "forgotten_earlier")
+                       for row in report.outcomes)
+        self._record_handled(
+            scope, entry.request, statement="forgotten" if verified else None,
+            forgotten=report.forgotten or 0, withheld=report.withheld or 0)
 
     def _confirm_report(
         self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetStatementRequestV1,
@@ -785,14 +808,6 @@ class StatementConfirm(StatementForgetBase):
         affected += [ForgetStatementAffectedV1(memory_id=memory_id, effect="unreadable")
                      for memory_id in sorted(witnessed - set(self._witnesses(scope, witnessed)))
                      if memory_id in before and memory_id not in reported | removed | planned]
-        entry = self._entry(scope, asked=_asked_of(request))
-        if entry is not None:
-            # The statement stays read up to the prepare's commit: what another Add stored
-            # after the prepare's read was checked against this confirmation's tombstones
-            # (`_confirm_swept`).
-            self._record_handled(
-                scope, entry.request, statement="forgotten",
-                forgotten=len(removed), withheld=withheld)
         # What it made unreadable: the memories gone and those it reports hidden.
         now = {row.memory_id: row for row in self._memories(scope, past=True)}
         unseen = {*(before - set(now)), *(row.memory_id for row in affected
@@ -1368,6 +1383,7 @@ from quotemem.service.forget_statement import (
     _own_values,
     _Ran,
     _ran_here,
+    _read_once,
     _requesting,
     _restates,
     _shows,

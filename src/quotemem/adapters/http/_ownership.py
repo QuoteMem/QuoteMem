@@ -93,6 +93,10 @@ def _raise_stop(kind: _Stop) -> None:
     raise RuntimeError("The HTTP operation terminated unexpectedly") from None
 
 
+LATE_REFUSAL_SECONDS = 1.0
+"""What a refusal sent after its response allowance passed may still take to send."""
+
+
 async def _send_stopping_refusal(
     scope: Scope, receive: Receive, send: Send, budget: RequestBudget,
     response_deadline: float,
@@ -126,9 +130,12 @@ async def _send_refusal(
     scope: Scope, receive: Receive, send: Send, budget: RequestBudget,
     response_deadline: float, mapped: HTTPErrorResponse,
 ) -> None:
-    remaining = response_deadline - asyncio.get_running_loop().time()
-    if remaining <= 0:
-        raise QuoteMemError("delivery_busy", "No response allowance remains")
+    # A refusal whose allowance already passed (the work's end was noticed late: a busy
+    # event loop) is still sent, within `LATE_REFUSAL_SECONDS`: the client then waits and
+    # sends again. Raising instead left Uvicorn to answer 500, which a client counts as a
+    # failure, just as late.
+    remaining = max(response_deadline - asyncio.get_running_loop().time(),
+                    LATE_REFUSAL_SECONDS)
     response = Response(
         mapped.body.model_dump_json().encode("utf-8"),
         status_code=mapped.status_code,

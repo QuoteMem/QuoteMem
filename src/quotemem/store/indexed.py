@@ -22,8 +22,10 @@ from quotemem.core.entities import (
     CandidateStatus,
     EntityRef,
     EntityState,
+    EvidenceState,
     LinkType,
     MemoryLifecycle,
+    RouteState,
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ULID, ArtifactId, ControlId, ScopeId
@@ -60,6 +62,11 @@ if TYPE_CHECKING:
 
 MAX_PAGE_SIZE = 512
 MAX_IN_VALUES = 32
+EVIDENCE_TEXT_FIELDS: tuple[str, ...] = (
+    "object_id", "scope_kind", "scope_id", "session_id", "request_id", "ordinal", "part_no",
+    "byte_start", "state", "text", "withheld_spans", "ingested_commit_seq",
+)
+"""The Evidence fields `IndexedReader.evidence_texts` pages: what reads a message's text."""
 IdempotencyKey = Annotated[str, Field(pattern=r"^idem_[A-Za-z0-9_-]{43}$")]
 
 
@@ -536,6 +543,19 @@ class _EvidenceReferenceHeader(StrictModel):
     tenant_id: TenantId
     scope_kind: ScopeKind
     scope_id: ScopeId
+
+
+class _EvidenceReadHeader(StrictModel):
+    """What decides whether a part's bytes are readable (``core.readability``): its scope,
+    state, route, expiry and withheld ranges; never its text or vector."""
+
+    object_id: ULID
+    scope_kind: ScopeKind
+    scope_id: ScopeId
+    state: EvidenceState
+    route_state: RouteState
+    expires_at: SystemTimestamp | None
+    withheld_spans: list[dict[str, Any]] | None
 
 
 class _EntityHeader(StrictModel):
@@ -1470,6 +1490,43 @@ class IndexedReader:
             raise QuoteMemError("schema_invalid", "Invalid stored finalize membership") from error
         return tuple(value.model_dump(mode="json") for value in values)
 
+    def evidence_texts(
+        self, scope: ScopeV1, *, after: str | None = None, limit: int = MAX_PAGE_SIZE,
+    ) -> list[dict[str, Any]]:
+        """Page a scope's Evidence parts of every state with only the fields that read their
+        text: identity, message coordinates, state, text, withheld spans and ingest commit.
+
+        A reader of every message's text (the forget kernel's Evidence surface) pays for a
+        page of whole parts with each part's vector and image; this page selects
+        ``EVIDENCE_TEXT_FIELDS`` alone, in ascending object_id order after the exclusive
+        cursor. It is provable by the scope's Evidence membership, as an ``EvidenceRows``
+        page is; it grants no eligibility and applies no state filter.
+
+        Raises:
+            QuoteMemError: For invalid scope or page arguments, or a malformed or
+                substituted stored row.
+        """
+        self._check_page(after, limit, _ULID)
+        query = EvidenceRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
+
+        def statement(table: Table) -> Select[Any]:
+            selected = select(*self._columns("evidence", table, EVIDENCE_TEXT_FIELDS)).where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id)
+            if after is not None:
+                selected = selected.where(table.c.object_id > after)
+            return selected.order_by(table.c.object_id).limit(limit)
+
+        rows = self._select("evidence", statement, complete=False,
+                            membership=_page_membership(query))
+        identities = [str(row.get("object_id")) for row in rows]
+        if len(rows) > limit or any(
+            set(row) != set(EVIDENCE_TEXT_FIELDS)
+            or (row["scope_kind"], row["scope_id"]) != (query.scope_kind, query.scope_id)
+            or after is not None and row["object_id"] <= after for row in rows
+        ) or identities != sorted(set(identities)):
+            raise QuoteMemError("schema_invalid", "Evidence text projection changed its page")
+        return rows
+
     def latest_finalize_input(self, scope: ScopeV1, *, before: int) -> str | None:
         """Locate the latest earlier owner input for incremental inventory reuse.
 
@@ -1924,6 +1981,58 @@ class IndexedReader:
                                 "Invalid stored session request identities") from error
         return values
 
+    def scope_request_keys(
+        self, scope: ScopeV1, *, after: tuple[str, str] | None = None,
+        limit: int = MAX_PAGE_SIZE,
+    ) -> tuple[tuple[str, str], ...]:
+        """Page the distinct ``(session_id, request_id)`` pairs of a scope's Evidence.
+
+        SQL selects only the two identities, from every Evidence lifecycle, in ascending
+        pair order after the exclusive pair cursor: a check whether any request of the
+        scope has Evidence reads one short pair per request, never a part's text or vector.
+
+        Raises:
+            QuoteMemError: For invalid scope or page arguments, or malformed returned
+                identities, ordering or page size.
+        """
+        query = self._scope_query(scope.scope_kind, scope.scope_id)
+        if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
+            raise QuoteMemError("invalid_request",
+                                "Indexed page size is outside its resource bound")
+        try:
+            cursor = None if after is None else (
+                _EXTERNAL_ID.validate_python(after[0], strict=True),
+                _EXTERNAL_ID.validate_python(after[1], strict=True))
+        except (ValidationError, IndexError, TypeError) as error:
+            raise QuoteMemError("invalid_request", "Invalid indexed page cursor") from error
+
+        def statement(table: Table) -> Select[Any]:
+            selected = select(table.c.session_id, table.c.request_id).distinct().where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id,
+            )
+            if cursor is not None:
+                selected = selected.where(or_(
+                    table.c.session_id > cursor[0],
+                    and_(table.c.session_id == cursor[0], table.c.request_id > cursor[1]),
+                ))
+            return selected.order_by(table.c.session_id, table.c.request_id).limit(limit)
+
+        rows = self._select("evidence", statement, complete=False)
+        try:
+            if any(set(row) != {"session_id", "request_id"} for row in rows):
+                raise ValueError("Request key projection has other columns")
+            values = tuple((_EXTERNAL_ID.validate_python(row["session_id"], strict=True),
+                            _EXTERNAL_ID.validate_python(row["request_id"], strict=True))
+                           for row in rows)
+            if len(values) > limit or list(values) != sorted(set(values)) or (
+                cursor is not None and any(value <= cursor for value in values)
+            ):
+                raise ValueError("Request key projection violates its exact page")
+        except (ValidationError, ValueError) as error:
+            raise QuoteMemError("schema_invalid",
+                                "Invalid stored scope request identities") from error
+        return values
+
     def session_source_coordinates(
         self, scope: ScopeV1, session_id: str, request_id: str,
         *, after: str | None = None, limit: int = 128,
@@ -2080,6 +2189,22 @@ class IndexedReader:
         """
         return self._headers_by_identity(
             object_ids, _EvidenceReferenceHeader, "Invalid stored Evidence reference header",
+        )
+
+    def evidence_read_headers(
+        self, object_ids: Sequence[str],
+    ) -> dict[str, dict[str, Any] | None]:
+        """Read what decides each part's readability, 32 per statement: scope, state,
+        route, expiry and withheld ranges (`_EvidenceReadHeader`), never text or vectors.
+
+        Returns:
+            Each distinct locator's header, or None for an absent locator.
+
+        Raises:
+            QuoteMemError: For any invalid locator or malformed/substituted metadata.
+        """
+        return self._headers_by_identity(
+            object_ids, _EvidenceReadHeader, "Invalid stored Evidence read header",
         )
 
     def source_ordering_headers(

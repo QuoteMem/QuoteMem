@@ -874,9 +874,14 @@ class WriterReplies:
         found: dict[UnitCallNumber, tuple[ArtifactId, StoredInferenceOutput]] = {}
         for reference, body in self.writer.find_logical_candidates(identity.run_id,
                                                                    "llm_output"):
+            # A unit's replies are those of its input in its context: two units of one Add
+            # whose messages repeat the same text share an input digest, not a context
+            # (the messages around them), and each keeps its own reply.
             if not isinstance(body, StoredInferenceOutput) or (
                 body.purpose, body.input_digest, body.inference_binding_digest,
-            ) != (identity.purpose, identity.input_digest, identity.inference_binding_digest):
+                body.context_digest,
+            ) != (identity.purpose, identity.input_digest, identity.inference_binding_digest,
+                  request.context_digest):
                 continue
             if body.call_no in found:
                 raise QuoteMemError("artifact_digest_collision",

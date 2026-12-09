@@ -24,9 +24,8 @@ import { fileURLToPath } from 'node:url';
 
 import { homeDir } from './core/proc.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-export const HOOK_PATH = path.join(here, 'hook.mjs');
-export const SERVER_PATH = path.join(here, 'server.mjs');
+export const HOOK_PATH = fileURLToPath(new URL('./hook.mjs', import.meta.url));
+export const SERVER_PATH = fileURLToPath(new URL('./server.mjs', import.meta.url));
 export const EVENTS = { SessionStart: 3, UserPromptSubmit: 15, Stop: 3, Interrupt: 2, SessionEnd: 3 };
 // What Codex forwards from its environment to the MCP server (it starts stdio
 // servers with a minimal one): the same settings the hooks read, including

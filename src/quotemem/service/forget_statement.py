@@ -523,6 +523,36 @@ def _ran_here() -> Iterator[_Ran]:
         _RAN.reset(token)
 
 
+_READ: Final = contextvars.ContextVar[
+    dict[tuple[object, ...], tuple[int, int, object]] | None]("quotemem_forget_read", default=None)
+"""What one operation read of the scope's current memories, with the ``commit_seq`` and the
+storage epoch it read them at (`_read_once`)."""
+
+
+@contextmanager
+def _read_once() -> Iterator[None]:
+    """Let one operation (a prepare, a confirmation) read the scope's current memories once
+    for each state of them: `StatementForget._memories` keeps what it read with the
+    ``commit_seq`` it read at, which every lifecycle change of a memory, revision or entity
+    advances, and the Writer's storage epoch, after which the row cache names every Evidence
+    row a mutation changed (`Writer.evidence_changed_since`); a later call of the operation
+    while neither moved is answered from it. A confirmation read them about fifteen times,
+    each a page of every memory and a read of every head, between writes of its own records
+    that change none of them. Nothing is kept past the operation; a nested operation shares
+    its caller's reads."""
+    token = _READ.set({}) if _READ.get() is None else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            _READ.reset(token)
+
+
+def _commit_seq(writer: Writer) -> int:
+    """The store's ``commit_seq``; -1 before its first commit."""
+    return -1 if writer.get_control("commit_seq") is None else writer.get_counter("commit_seq")
+
+
 _REQUESTS: Final = contextvars.ContextVar[tuple[ContentBindingDigest, ...]](
     "quotemem_forget_requests", default=())
 """The forget requests whose forgets run in this context (`_requesting`)."""
@@ -3455,7 +3485,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         """
         for _ in range(PREPARE_ATTEMPTS):
             noted = (self._owner.wait_unheld(scope), self._epoch(scope))
-            prepared = build()
+            with _read_once():
+                prepared = build()
             if self._marks(scope) == noted and self._at_heads(scope, prepared):
                 return prepared
         raise QuoteMemError("erasure_in_progress", "Forgets of the scope kept changing the plan")
@@ -7625,6 +7656,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
     def forget_earlier(
         self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, session_id: str,
         statement: str, sources: Set[tuple[str, str]], enforces: int | None = None,
+        keep: Set[str] = frozenset(),
     ) -> int:
         """Forget ``statement`` again over the Evidence of ``sources`` alone; how many
         memories went (a rebuild's safety pass, ``quotemem.agent.rebuild``).
@@ -7638,9 +7670,10 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         names, two of its topic keywords, or a vector within ``SHADOW_COSINE`` of its own,
         the rule by which the interactive Search withholds a hit), so a memory the rebuild
         drew again, in the statement's words or in other words, is forgotten whatever its
-        judge decides. This may forget an earlier memory the old store kept and its Search
-        withheld behind the same shadow, or one about another fact that names the same
-        name: a rebuild errs toward forgetting what was said before a forget. Each other
+        judge decides. A memory of ``keep`` is no candidate: the old store held it after
+        every forget (its statement and quoted words, ``journal.JournalHeldV1``), so a
+        memory it kept that the same shadow hides from its Search, or that is about another
+        fact naming the same name, stays as it stayed there. Each other
         candidate restating the statement (`_restates`) or at ``DENSE_FLOOR`` or more to
         its vector is judged against it, ``MAX_FORGET_CANDIDATES`` at most, and taken when
         it states it or part of it and states no other fact (`forget_match.exclusion`).
@@ -7654,8 +7687,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 answered votes; the forget's own errors.
         """
         earlier = self._evidence_of(scope, sources)
-        rows = [row for row in self._memories(scope)
-                if row.quotes and all(span.evidence_id in earlier for span in row.quotes)]
+        rows = [row for row in self._memories(scope) if row.memory_id not in keep
+                and row.quotes and all(span.evidence_id in earlier for span in row.quotes)]
         if not rows:
             return 0
         words = _words(statement)
@@ -9630,7 +9663,15 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         head is readable (``p_ver``) too, which the memory list shows as past."""
         writer = self._writer
         found: list[_Candidate] = []
+        kept = _READ.get()
+        key = ("memories", scope.scope_kind, scope.scope_id, after, past)
         with writer.write_scope():
+            seq = _commit_seq(writer)
+            known = None if kept is None else kept.get(key)
+            if known is not None and known[0] == seq and not writer.evidence_changed_since(
+                    known[1]):
+                return list(cast(tuple[_Candidate, ...], known[2]))
+            epoch = writer.storage_epoch
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
             read = readability(txn)
             for item in txn.pages(MemoryTableRows(scope_kind=scope.scope_kind,
@@ -9648,6 +9689,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                                             tuple(snapshot.embedding), snapshot.embedding_space,
                                             tuple(snapshot.keywords),
                                             tuple(map(tuple, snapshot.support_groups))))
+            if kept is not None and seq >= 0 and _commit_seq(writer) == seq:
+                kept[key] = (seq, epoch, tuple(found))
         return found
 
     def _quoted(self, scope: ScopeV1, quotes: Sequence[QuoteSpanV1]) -> list[str]:

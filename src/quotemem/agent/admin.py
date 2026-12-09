@@ -40,9 +40,10 @@ runtime's request lifetime, as an HTTP request does, so a shutdown drains it.
   ``sentence_values``, ``value_holders``, ``writer_turn`` and ``sweep_values``.
 - ``delete_user``: erases one user's memories and sources. Their Adds are held
   off and their Add owner drains; consent is withdrawn (``store.consent_withdrawal``),
-  so an Add received before the deletion is never stored; every memory is
-  forgotten (the memory, its revisions, links, names and candidates are
-  deleted) and every source is erased (privacy erase:
+  so an Add received before the deletion is never stored; the user's forget plans
+  are closed (``ForgetLedger.drop_scope``); every memory is forgotten by the store's
+  forget alone (``ForgetService.forget_deleted``: the memory, its revisions, links,
+  names and candidates are deleted) and every source is erased (privacy erase:
   the Evidence text, the judge records, extraction replies, proposals,
   embeddings and reception payloads citing it, and the forget tombstones whose
   sources are all erased). The report counts what remains, which should be
@@ -69,6 +70,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from quotemem.agent.exact_values import ExactValues
+from quotemem.agent.journal import held_digest
 from quotemem.agent.secrets import ValueKey
 from quotemem.agent.value_port import (
     FactCheck,
@@ -93,7 +95,7 @@ from quotemem.api.completion_recovery import (
 from quotemem.api.memory_forget import MemoryForgetPrepareRequestV1
 from quotemem.api.memory_graph import GraphCache, MemoryGraph, MemoryGraphRequestV1
 from quotemem.api.memory_list import MemoryListing, MemoryListRequestV1
-from quotemem.api.memory_retire import MemoryRetire, QuotedRange, memories_quoting
+from quotemem.api.memory_retire import MemoryRetire, QuotedRange, memories_held, memories_quoting
 from quotemem.core.bootstrap import InitializedWorkspace
 from quotemem.core.controls import ForgottenBaseV1
 from quotemem.core.entities import QuoteSpanV1, SupersedeRelation
@@ -115,6 +117,7 @@ from quotemem.service.runtime import BenchController, ControllerFactory, ForgetF
 from quotemem.store.add_outcome import read_admitted_add
 from quotemem.store.consent_withdrawal import withdraw_consent
 from quotemem.store.erasure_gate import known_gate
+from quotemem.store.forget_ledger import ledger_of
 from quotemem.store.indexed import (
     MAX_PAGE_SIZE,
     CandidateRows,
@@ -821,8 +824,22 @@ class AgentStore:
 
         return self._admitted(run)
 
+    def held_memories(self, user_id: str,
+                      held: Set[tuple[QuotedRange, str]]) -> frozenset[str]:
+        """The ids of the user's active memories an old store held when it was exported: each
+        quotes only ranges of ``held`` named with its statement's digest
+        (``journal.held_digest``, ``api.memory_retire.memories_held``)."""
+        def run(captured: _Captured) -> frozenset[str]:
+            scope = self._scope(captured, user_id)
+            writer = captured.ready.writer
+            with writer.mutex:
+                return memories_held(writer, scope, held, held_digest)
+
+        return self._admitted(run) if held else frozenset()
+
     def forget_earlier(self, user_id: str, statement: str,
-                       sources: Set[tuple[str, str]], *, enforces: int | None = None) -> int:
+                       sources: Set[tuple[str, str]], *, enforces: int | None = None,
+                       keep: Set[str] = frozenset()) -> int:
         """Forget ``statement`` again over the Evidence of ``sources`` alone; how many
         memories went.
 
@@ -833,7 +850,8 @@ class AgentStore:
         when its words or the forget shadow match it, else when the judge finds it states the
         fact; a later restatement is untouched.
         ``enforces`` is the old store's admission time of that forget: the forget shadow
-        keeps the stamps the replay gave it.
+        keeps the stamps the replay gave it. The memories of ``keep`` (`held_memories`: the
+        old store held them after every forget) are never forgotten.
 
         Raises:
             QuoteMemError: ``provider_unavailable`` when a pick decision got fewer than two
@@ -853,7 +871,7 @@ class AgentStore:
             )
             return forget.forget_earlier(
                 scope, lambda: self._grant(captured, scope), session_id="quotemem-rebuild",
-                statement=statement, sources=sources, enforces=enforces)
+                statement=statement, sources=sources, enforces=enforces, keep=keep)
 
         return self._admitted(run)
 
@@ -1537,6 +1555,9 @@ class AgentStore:
             # as one a forget overtook (``service/add_followup.py``), even when the user has no
             # source left to erase.
             withdraw_consent(writer, scope, now=self._clock_ms())
+            # The user's open forget plans close first: a confirmation sent during the
+            # deletion finds no plan, and no plan keeps what it read of the user.
+            ledger_of(writer, self._clock_ms).drop_scope(scope.scope_id)
             forgotten, refused = self._forget_all(captured, user_id, scope)
             self._wait_idle(captured, scope)
             erased = self._erase_all(captured, scope)
@@ -1598,12 +1619,8 @@ class AgentStore:
             if item is None:
                 continue  # Deleted with an earlier unit (a correcting memory).
             try:
-                prepared = service.prepare_memory_forget(MemoryForgetPrepareRequestV1(
-                    schema_version=1, user_id=user_id, client_session_id="agent-delete-user",
-                    request_id=f"delete-user-{memory_id}", memory_id=memory_id,
-                    expected_revision_id=cast(str, item["current_revision_id"]),
-                ))
-                service.forget_memory(prepared.confirmation)
+                service.forget_deleted(user_id, memory_id, cast(str, item["current_revision_id"]),
+                                       "agent-delete-user")
                 forgotten += 1
             except QuoteMemError as error:
                 if error.code == "scope_denied" and writer.get_row("item", memory_id) is None:

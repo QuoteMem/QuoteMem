@@ -57,7 +57,14 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.request_budget import RequestBudget, bind_budget, current_budget
 
 FORGET_WAIT_SECONDS: Final = 5.0
-"""How long a forget waits in its request for another erasure of its scope."""
+"""How long a forget waits in its request for an erasure fence no turn holds (one a failed
+run left, which only recovery ends) before it answers ``erasure_in_progress``."""
+QUEUE_WAIT_SECONDS: Final = 600.0
+"""How long a forget waits in its request for another forget of its scope that holds the
+scope's turn or withholds what it takes: it queues behind that forget (a confirmation of a
+store of 5,000 memories runs for minutes) instead of answering ``erasure_in_progress`` for
+its client to send again, a client that gives up after a few tries (the plugin's forget
+job)."""
 READ_WAIT_SECONDS: Final = 2.0
 """How long Search, History, Why and the memory list wait for a running erasure."""
 FORGET_HIDE_SECONDS: Final = 120.0

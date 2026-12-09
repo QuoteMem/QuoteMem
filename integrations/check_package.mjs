@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 import { check as checkCore, coreFiles } from './core/sync.mjs';
 import { check as checkBundles } from './hooks/bundle.mjs';
+import { npm, packList, unshippedModules } from './check_imports.mjs';
 import { checkServerJson, serverSources } from './check_server_json.mjs';
 import { docVersionProblems } from './check_versions.mjs';
 
@@ -137,34 +138,17 @@ ok(legacy === '', `QUOTEMEM_DSH_* is renamed QUOTEMEM_AUTO; still in: ${legacy.s
 
 // ----------------------------------------------------------------- npm pack
 const WINDOWS = process.platform === 'win32';
-// npm itself, run by this Node. On Windows `npm` is npm.cmd, which Node runs
-// only through a shell; npm's own script is run directly instead: the one
-// `npm run` names, else the one installed beside node.
-function npmCommand() {
-  const beside = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
-  const script = [process.env.npm_execpath, beside]
-    .find((file) => file && /npm-cli\.c?js$/.test(file) && fs.existsSync(file));
-  return script ? [process.execPath, [script]] : ['npm', []];
-}
-function npm(args, options) {
-  const [command, prefix] = npmCommand();
-  return execFileSync(command, [...prefix, ...args], options);
-}
-function packList() {
-  const out = npm(['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  return JSON.parse(out)[0];
-}
 
 let packInfo = null;
 if (process.argv.includes('--pack') || process.argv.includes('--install')) {
-  packInfo = packList();
+  packInfo = packList(root);
   const packed = new Set(packInfo.files.map((f) => f.path));
   const required = [
     'package.json', 'README.md', 'LICENSE', 'NOTICE', 'plugin.json', 'mcp.json',
     ...Object.values(pkg.bin ?? {}), pkg.main, patch.replace(/^\.\//, ''),
     ...Object.values(pkg.exports ?? {}).map((target) => target.replace(/^\.\//, '')),
     ...coreFiles().map((name) => `integrations/core/${name}`),
-    'integrations/cli/install.mjs', 'integrations/cli/service.mjs', 'integrations/cli/open.mjs', 'integrations/cli/setup-ui.mjs', 'integrations/cli/setup-ui/index.html', 'integrations/cli/setup-ui/setup.js', 'integrations/cli/setup-ui/setup.css', 'integrations/cli/desktop.mjs', 'integrations/dsh/automem.mjs', 'integrations/dsh/skills/quotemem/SKILL.md',
+    'integrations/cli/install.mjs', 'integrations/cli/service.mjs', 'integrations/cli/open.mjs', 'integrations/cli/setup-ui.mjs', 'integrations/cli/setup-ui/index.html', 'integrations/cli/setup-ui/setup.js', 'integrations/cli/setup-ui/setup.css', 'integrations/cli/desktop.mjs', 'integrations/cli/import-offer.mjs', 'integrations/dsh/automem.mjs', 'integrations/dsh/skills/quotemem/SKILL.md',
     'integrations/hooks/hosts.mjs', 'integrations/hooks/env.mjs', 'integrations/hooks/mcp.mjs', 'integrations/hooks/core/index.mjs',
     'integrations/claude-code/scripts/hook.mjs', 'integrations/claude-code/core/index.mjs', 'integrations/claude-code/server.mjs',
     'integrations/codex/hook.mjs', 'integrations/codex/install.mjs', 'integrations/codex/server.mjs', 'integrations/codex/core/index.mjs',
@@ -180,6 +164,8 @@ if (process.argv.includes('--pack') || process.argv.includes('--install')) {
     ok(!/(^|\/)(check_[a-z_]+|sync|bundle)\.mjs$/.test(file), `npm pack would include a maintenance script: ${file}`);
     ok(!/^(src|benchmarks)\//.test(file) && !file.endsWith('.py'), `npm pack would include Python code: ${file}`);
   }
+  // A module a shipped script loads must ship too.
+  for (const problem of unshippedModules(root, packed)) ok(false, problem);
   // A relative link in a shipped Markdown file must name a shipped file.
   for (const file of packed) {
     if (!/\.mdc?$/.test(file)) continue;
@@ -258,6 +244,13 @@ if (process.argv.includes('--install') && problems.length === 0) {
       if (/[\\/]integrations[\\/]/.test(result.stdout)) ok(named(installedDir), `quotemem install ${tool} does not point at the installed package`);
     }
     ok(fs.readdirSync(home).length === 0, `a dry run wrote into HOME: ${fs.readdirSync(home).join(', ')}`);
+    // Connecting a tool for real loads what --write needs (the history-import offer too).
+    const writeHome = path.join(tmp, 'write-home');
+    fs.mkdirSync(writeHome);
+    const writeEnv = { ...env, HOME: writeHome, USERPROFILE: writeHome, CODEX_HOME: path.join(writeHome, '.codex') };
+    const written = run(bin('quotemem'), ['install', 'cursor', '--write'], { cwd: writeHome, env: writeEnv });
+    expect('quotemem install cursor --write', written, /\S/);
+    ok(!/ERR_MODULE_NOT_FOUND/.test(`${written.stdout}${written.stderr ?? ''}`), 'quotemem install cursor --write could not load a module of the installed package');
     // The package entry points resolve as an installed dependency.
     const probe = [
       "const { createRequire } = require('node:module');",

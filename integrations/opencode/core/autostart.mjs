@@ -30,8 +30,9 @@
 //   localhost, 127.0.0.1 or [::1]), and only when ~/.quotemem/service.env
 //   exists and QUOTEMEM_AUTOSTART is not off.
 // - Exactly one instance across every tool and process: the starter takes
-//   service.lock with O_EXCL. A lock whose process is gone is stale; one whose
-//   process is no longer the service (a reused pid) is stale too.
+//   service.lock exclusively; the lock file is created whole. A lock whose
+//   process is gone is stale; one whose process is no longer the service (a
+//   reused pid) is stale too.
 // - Nothing waits for the start: the call that triggered it goes on without
 //   memory (recall is skipped, captures stay queued), and later calls find
 //   the service once it answers.
@@ -58,7 +59,7 @@ import { lockOwned, readJson, tryLock, writeFileAtomic } from './lock.mjs';
 import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, powershellEnv, powershellPath, recordOutlived, spawnDetached } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
-export const SERVICE_RELEASE = '0.5.4';
+export const SERVICE_RELEASE = '0.5.5';
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 export const DEFAULT_PORT = 28765;
 /** The service URL when nothing else names one. */

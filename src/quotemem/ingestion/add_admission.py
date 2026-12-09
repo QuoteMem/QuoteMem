@@ -402,7 +402,14 @@ class AddAdmissionQueue:
             check()
             with self._condition:
                 generation = self._generation
-            opened = fence_open()
+                scope = self._scopes.get(scope_id)
+                reception = None if scope is None else scope.receptions.get(run_id)
+                leading = scope is not None and reception is not None and (
+                    scope.selected == run_id or self._ready_head(scope) is reception)
+            # Only the input that can take the turn reads the Writer's fence. Each change of
+            # the queue wakes every waiter of the scope: a full queue of waiters that each
+            # read the Writer on every wake made draining it quadratic.
+            opened = fence_open() if leading else False
             with self._condition:
                 if self._clock() > deadline:
                     raise QuoteMemError("delivery_busy",

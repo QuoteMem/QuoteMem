@@ -1801,6 +1801,116 @@ test('tryLock: a stale lock is broken by one process at a time; a guard is remov
   assert.deepEqual(fs.readdirSync(path.dirname(file)), [], 'nothing left aside');
 });
 
+test('tryLock: a process killed while it takes the flusher\'s lock leaves it whole or absent; the next flusher sends at once', async () => {
+  const server = await serve({ '/memory/add': () => ({ body: { success: true } }) });
+  const lockUrl = pathToFileURL(path.join(CORE, 'lock.mjs')).href;
+  for (const point of ['before', 'after']) {
+    const settings = await testSettings(server.url, newDir());
+    const queue = new DiskQueue(settings, memoryLog());
+    const seen = path.join(newDir(), 'seen.json');
+    fs.mkdirSync(path.dirname(seen), { recursive: true });
+    // The flusher's lock is taken in a process killed just before or just
+    // after the lock file is put in place; it notes what it put there.
+    const script = `import fs from 'node:fs';
+const { tryLock } = await import(${JSON.stringify(lockUrl)});
+const [file, seen, point] = process.argv.slice(1);
+const link = fs.linkSync;
+fs.linkSync = (from, to) => {
+  fs.writeFileSync(seen, JSON.stringify({ there: fs.existsSync(to), text: fs.readFileSync(from, 'utf8') }));
+  if (point === 'after') link(from, to);
+  process.kill(process.pid, 'SIGKILL');
+};
+tryLock(file);
+fs.writeFileSync(seen, 'not killed');`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, queue.lockFile, seen, point], { stdio: 'ignore' });
+    await new Promise((resolve) => { child.on('exit', resolve); });
+    const noted = core.readJson(seen);
+    assert.equal(noted?.there, false, `${point}: killed while it put the lock in place`);
+    assert.equal(JSON.parse(noted.text).pid, child.pid, `${point}: the record is written before the lock exists`);
+    if (point === 'before') assert.equal(fs.existsSync(queue.lockFile), false, 'no lock without its record');
+    else assert.equal(core.readJson(queue.lockFile)?.pid, child.pid, 'the lock holds its whole record');
+    queue.enqueue([addJob(settings, 'S', 1, `killed ${point}`)]);
+    assert.equal(await runFlusher(settings, memoryLog()), 'empty', `${point}: the dead process's lock does not hold the queue`);
+    assert.equal(server.of('/memory/add').filter((r) => r.body.messages[0].content === `killed ${point}`).length, 1);
+  }
+  // A lock file with no record (cut short by a crash, or made in place on a
+  // file system without hard links) holds the queue only while it is new.
+  const settings = await testSettings(server.url, newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  queue.enqueue([addJob(settings, 'S', 1, 'empty lock')]);
+  fs.mkdirSync(path.dirname(queue.lockFile), { recursive: true });
+  fs.writeFileSync(queue.lockFile, '');
+  assert.equal(await runFlusher(settings, memoryLog()), 'busy', 'a new empty lock is taken as held');
+  const old = new Date(Date.now() - 10_000);
+  fs.utimesSync(queue.lockFile, old, old);
+  assert.equal(await runFlusher(settings, memoryLog()), 'empty', 'an old one is broken');
+  assert.equal(server.of('/memory/add').filter((r) => r.body.messages[0].content === 'empty lock').length, 1);
+});
+
+test('createWhole: a file system that refuses a link gets the file made in place; one that is there is never replaced', async () => {
+  const { createWhole } = await import(pathToFileURL(path.join(CORE, 'lock.mjs')).href);
+  const dir = tempDir();
+  const file = path.join(dir, 'x.lock');
+  const refused = () => { throw Object.assign(new Error('no hard links'), { code: 'ENOTSUP' }); };
+  createWhole(file, 'whole', { link: refused });
+  assert.equal(fs.readFileSync(file, 'utf8'), 'whole');
+  assert.throws(() => createWhole(file, 'other'), { code: 'EEXIST' });
+  assert.throws(() => createWhole(file, 'other', { link: refused }), { code: 'EEXIST' });
+  assert.equal(fs.readFileSync(file, 'utf8'), 'whole', 'kept');
+  assert.deepEqual(fs.readdirSync(dir), ['x.lock'], 'no temporary file left');
+});
+
+test('createWhole: a link that made the file but reported EEXIST (an NFS retry) is ours; another process\'s file is not', async () => {
+  const { createWhole } = await import(pathToFileURL(path.join(CORE, 'lock.mjs')).href);
+  const dir = tempDir();
+  const file = path.join(dir, 'x.lock');
+  const retried = (from, to) => {
+    fs.linkSync(from, to);
+    throw Object.assign(new Error('file exists'), { code: 'EEXIST' });
+  };
+  createWhole(file, 'ours', { link: retried });
+  assert.equal(fs.readFileSync(file, 'utf8'), 'ours');
+  assert.deepEqual(fs.readdirSync(dir), ['x.lock'], 'no temporary file left');
+  const theirs = (from, to) => {
+    fs.writeFileSync(to, 'theirs');
+    throw Object.assign(new Error('file exists'), { code: 'EEXIST' });
+  };
+  const other = path.join(dir, 'y.lock');
+  assert.throws(() => createWhole(other, 'ours', { link: theirs }), { code: 'EEXIST' });
+  assert.equal(fs.readFileSync(other, 'utf8'), 'theirs', 'kept');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['x.lock', 'y.lock'], 'no temporary file left');
+});
+
+test('createWhole: a write that fails leaves no temporary file and no lock; a temporary name taken already is replaced', async () => {
+  const { createWhole } = await import(pathToFileURL(path.join(CORE, 'lock.mjs')).href);
+  const dir = tempDir();
+  const file = path.join(dir, 'x.lock');
+  const full = () => { throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); };
+  assert.throws(() => createWhole(file, 'whole', { write: full }), { code: 'ENOSPC' });
+  assert.deepEqual(fs.readdirSync(dir), [], 'no temporary file and no lock left');
+  const halfway = (fd, bytes, offset) => {
+    fs.writeSync(fd, bytes, offset, 1);
+    throw Object.assign(new Error('input/output error'), { code: 'EIO' });
+  };
+  assert.throws(() => createWhole(file, 'whole', { write: halfway }), { code: 'EIO' });
+  assert.deepEqual(fs.readdirSync(dir), [], 'a temporary file written in part is removed too');
+  const names = [];
+  const taken = (name, ...rest) => {
+    names.push(name);
+    if (names.length === 1) {
+      fs.writeFileSync(name, 'another process\'s');
+      throw Object.assign(new Error('file exists'), { code: 'EEXIST' });
+    }
+    return fs.openSync(name, ...rest);
+  };
+  createWhole(file, 'whole', { open: taken });
+  assert.equal(fs.readFileSync(file, 'utf8'), 'whole', 'made under a new temporary name, not reported as there');
+  assert.equal(names.length, 2);
+  assert.notEqual(names[0], names[1]);
+  assert.match(path.basename(names[1]), new RegExp(`^x\\.lock\\.${process.pid}\\.[0-9a-f]{16}\\.tmp$`));
+  assert.deepEqual(fs.readdirSync(dir).sort(), [path.basename(names[0]), 'x.lock'].sort(), 'the other temporary file is not touched; ours is gone');
+});
+
 test('locks: a pid that a later process got is not the lock\'s owner; the owner and a process it handed the lock to keep it', { skip: process.platform === 'darwin' && 'macOS reads the pid only' }, async () => {
   const file = path.join(tempDir(), 'reused.lock');
   const host = os.hostname();

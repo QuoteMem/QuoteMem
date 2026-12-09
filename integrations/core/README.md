@@ -62,9 +62,13 @@ listening:
   with the usual note and captures stay in the disk queue; later requests
   find the service. A start in progress does not open the recall breaker.
 - One instance only, across every tool and process: the starter takes
-  `~/.quotemem/service.lock` with `O_EXCL` and records the service's pid and
-  start time. A lock whose process is gone is stale; a recorded process that
-  is no longer the service (a reused pid) is stale too (on Windows a
+  `~/.quotemem/service.lock` exclusively and records the service's pid and
+  start time. The lock file is written beside its place and linked into it
+  whole, so on a file system with hard links (every common local one) it
+  never exists without its record; elsewhere it is created in place, and one
+  left empty is taken as stale after a few seconds. A lock whose process is
+  gone is stale; a recorded process that is no longer the service (a reused
+  pid) is stale too (on Windows a
   detached background check finds that, so no hook waits for PowerShell).
   The host name is not compared, only the boot time and pid. A start whose
   process died within a minute is not repeated before that minute passes.

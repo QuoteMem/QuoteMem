@@ -4,7 +4,8 @@ An agent store is upgraded across releases by rebuilding it from its own verbati
 evidence, never by migrating internal tables (``quotemem export`` and ``quotemem
 rebuild``). The journal is the hand-off between the two: it holds what the user
 said, in the order the store received it, and what the user asked to forget, and
-nothing derived (no memory, vector, judge record or internal identity).
+nothing derived (no memory, vector, judge record or internal identity) but the
+coordinates of words some memories quote (``retired``, ``held``) and digests.
 
 Format ``quotemem-source-journal``, version 2, or version 3 when it holds a
 ``forgotten_value`` range (`journal_version`); a reader reads versions 1, 2 and 3 (version 1
@@ -46,6 +47,12 @@ JSON object per line, keys sorted. Lines in order:
    memory the store still holds current also quotes are not named: they cannot
    tell the two apart. Coordinates only: the words are the message's own, already
    in ``content``.
+   ``held`` (absent when empty) lists, for a user who has a forget, the quoted words of
+   each memory the store held when exported: the ``message``, ``byte_start``/``byte_end``
+   as for ``retired``, and ``statement``, the SHA-256 of the memory's statement
+   (`held_digest`), never its words. A rebuild's safety pass never forgets again a
+   memory the replay drew with the same statement from the same words: the store kept
+   it through every forget (``quotemem.agent.rebuild``).
 3. ``forget`` records, in the order the store carried them out: ``user_id``,
    ``at_ms``, ``statement_count`` and ``sealed``, the statements of the memories
    one forget operation retired, as a JSON list sealed with AES-256-GCM under the
@@ -58,8 +65,8 @@ JSON object per line, keys sorted. Lines in order:
    again over the Evidence of the Adds ingested at or before it alone
    (``AgentStore.forget_earlier``): a current memory the replay drew again from what
    was said before a forget is forgotten again, without a vote when its words or the
-   forget shadow match it, else when the judge finds it states the fact. They are the
-   only forgotten content
+   forget shadow match it, else when the judge finds it states the fact, unless the
+   store held it (``held``). They are the only forgotten content
    the journal holds, and never appear in clear; the file is still written with
    mode 0600, since the Adds are the user's own words.
 4. ``end``: the record counts and ``sha256``, the SHA-256 of every byte before
@@ -163,6 +170,20 @@ class JournalRetiredV1(_Record):
     after: JournalAddRefV1
 
 
+class JournalHeldV1(_Record):
+    """Quoted words of a memory the store held when exported, and its statement's digest."""
+
+    message: Annotated[int, Field(ge=0)]
+    byte_start: Annotated[int, Field(ge=0)]
+    byte_end: Annotated[int, Field(ge=1)]
+    statement: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+def held_digest(statement: str) -> str:
+    """The ``statement`` of a ``held`` range: the SHA-256 of a memory's statement."""
+    return hashlib.sha256(statement.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
 class JournalAddV1(_Record):
     """One Add request as the store holds it."""
 
@@ -175,6 +196,8 @@ class JournalAddV1(_Record):
     withheld: list[JournalWithheldV1] = Field(default_factory=list[JournalWithheldV1])
     erased_parts: Annotated[int, Field(ge=0)] = 0
     retired: list[JournalRetiredV1] = Field(default_factory=list[JournalRetiredV1])
+    held: list[JournalHeldV1] = Field(default_factory=list[JournalHeldV1],
+                                      exclude_if=lambda value: not value)
 
 
 class JournalForgetV1(_Record):

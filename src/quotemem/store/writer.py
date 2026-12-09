@@ -3395,6 +3395,13 @@ class Writer:
         watch._note()  # pyright: ignore[reportPrivateUsage]
         return self._rows_cache().borrow_unchanged(watch)
 
+    def evidence_changed_since(self, token: int) -> bool:
+        """Whether an Evidence row may have changed after ``token`` (a `storage_epoch` read
+        before the asker's reads): True when one was retired since, or when the row cache
+        cannot tell (a full retirement or a forgotten journal)."""
+        retired = self._rows_cache().evidence_retired_since(token)
+        return retired is None or bool(retired)
+
     @property
     def storage_epoch(self) -> int:
         """Return a token that advances on every in-process HeavenBase row mutation.
@@ -5351,7 +5358,7 @@ class Writer:
         from quotemem.core.run_inputs import SessionAdmissionRunInputV1, SessionDurableRunInputV1
         from quotemem.core.technical_types import RequestProgressV1
         from quotemem.ingestion.receipts import inspect_ledger
-        from quotemem.store.indexed import ArtifactRows, EvidenceRows, IndexedReader
+        from quotemem.store.indexed import ArtifactRows, IndexedReader
 
         with self.mutex:
             generation = self.ref_generation
@@ -5467,29 +5474,27 @@ class Writer:
         # The canonical empty session cursor, the one exempt Control, was removed.
         if reader.control_provenance(run_id, limit=1):
             raise QuoteMemError("service_unhealthy", "Inputless Add has nonexempt Control effects")
+        scope = ScopeV1(scope_kind=run["scope_kind"], scope_id=run["scope_id"])
         if family_key is not None:
             # The saved input's business key is bound to this Run's idempotency key
             # above, and the family identity is an injective digest of the scope,
             # session_id and request_id: exactly the Evidence of that one request
             # shares it. Its coordinates answer without decoding the scope's other
             # Evidence, whose full scan made every Add linear in its user's history.
-            scope = ScopeV1(scope_kind=run["scope_kind"], scope_id=run["scope_id"])
             if reader.session_source_coordinates(scope, *family_key, limit=1):
                 raise QuoteMemError("service_unhealthy", "Inputless family already has Evidence")
-        query = EvidenceRows.model_validate(
-            {"scope_kind": run["scope_kind"], "scope_id": run["scope_id"]}
-        )
-        after = None
-        while family_key is None and (page := reader.page(query, after=after)):
-            after = page[-1]["object_id"]
-            for evidence in page:
+        # Without a saved input, every request of the scope with Evidence is read by its
+        # identities alone: an Add resent while a forget holds its scope proves this again on
+        # every resend, and a page of whole parts (text and vector) made each resend linear
+        # in the user's history.
+        keys: tuple[tuple[str, str], ...] = ()
+        while family_key is None and (keys := reader.scope_request_keys(
+                scope, after=keys[-1] if keys else None)):
+            for session_id, request_id in keys:
                 family = {
                     "scope_kind": run["scope_kind"],
                     "scope_id": run["scope_id"],
-                    "business_key": {
-                        "session_id": evidence["session_id"],
-                        "request_id": evidence["request_id"],
-                    },
+                    "business_key": {"session_id": session_id, "request_id": request_id},
                 }
                 identity = "idem_" + base64url(
                     hashlib.sha256(canonical_json(family).encode()).digest()

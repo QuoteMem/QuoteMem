@@ -77,7 +77,7 @@ import { DIRECT_START_FILE, spawnDetached, spawnDetachedAsync } from './proc.mjs
 import { AUTH_PAUSE_MS, backoffMs, pollDelayMs, rotateJob, sendAdd, validJob } from './send.mjs';
 import { serviceToken } from './token.mjs';
 
-export const FLUSHER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'flusher.mjs');
+export const FLUSHER_PATH = fileURLToPath(new URL('./flusher.mjs', import.meta.url));
 /** A job file's name: its stamp (ms), pid, sequence, owner and key. */
 export const JOB_FILE = /^(\d{15})-(\d+)-(\d{6})-([0-9a-f]{16})-([0-9a-f]{16})\.json$/;
 // A job file of the earlier layout, whose name names no owner.

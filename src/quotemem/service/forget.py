@@ -307,6 +307,34 @@ class ForgetService:
             controller_run_id=outcome.controller_run_id, receipt_ref=receipt_ref,
             receipt=outcome.receipt, scope_state=scope_state, remains=remains, local=state)
 
+    def forget_deleted(self, user_id: str, memory_id: str, revision_id: str,
+                       session_id: str) -> None:
+        """Forget one memory of a user being deleted (``agent.admin``'s ``delete_user``) by the
+        store's forget alone.
+
+        A deletion forgets every memory of the user and then erases every source, so nothing
+        of the user stays for a forget's other steps to judge or keep: no plan of the sentences
+        that restate the memory (the erase removes every sentence), no replacer (each memory
+        goes in its own turn: ``support_only``), no remainder of a part it withholds embedded
+        for Search (the erase removes the part), no check of what was stored after the
+        prepare (consent is withdrawn first, so nothing was), no kept record and no verdict
+        over the scope's surfaces (the deletion's report counts what remains). Each of those
+        reads the whole scope, which made a deletion quadratic in the user's history. Only
+        a service a deletion made for itself calls this: it stops embedding remainders.
+
+        Raises:
+            QuoteMemError: As ``ForgetOwner.prepare`` and ``ForgetOwner.forget``.
+        """
+        scope, grant = self._scope(user_id)
+        self._owner.embed_remainders_with(None)
+        prepared = self._owner.prepare(scope, grant, session_id=session_id,
+                                       memory_id=memory_id, expected_revision_id=revision_id,
+                                       support_only=True)
+        self._owner.forget(scope, grant, session_id=session_id, memory_id=memory_id,
+                           expected_revision_id=revision_id,
+                           expected_content_hash=prepared.expected_content_hash,
+                           intent=prepared.intent_key)
+
     def prepare_statement_forget(
         self, request: MemoryForgetStatementPrepareRequestV1,
     ) -> MemoryForgetStatementPreparedV1:

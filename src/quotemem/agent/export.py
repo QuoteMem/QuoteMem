@@ -15,7 +15,10 @@ what a rebuild across releases needs:
   memory that ended without a surviving successor (its successor was forgotten or
   erased), and when it ended, which the journal names as ``retired`` so a rebuild
   ends it again at the same point of the replay. A range a memory still active
-  also quotes is left out and counted (``ambiguous_retired``).
+  also quotes is left out and counted (``ambiguous_retired``). For a user who has a
+  forget, the quoted ranges of each memory still active and its statement's digest,
+  which the journal names as ``held`` so a rebuild's safety pass keeps what the store
+  kept.
 
 A folder that kept secrets (``QUOTEMEM_KEEP_SECRETS``) is exported with them as stored,
 and its header says ``kept_secrets``. Its forgotten statements are exported with every
@@ -56,11 +59,13 @@ from quotemem.agent.journal import (
     JournalAddV1,
     JournalEndV1,
     JournalHeaderV1,
+    JournalHeldV1,
     JournalMessageV1,
     JournalRetiredV1,
     JournalStoreV1,
     JournalWithheldV1,
     ReplayEntry,
+    held_digest,
     journal_version,
     write_journal,
 )
@@ -306,12 +311,24 @@ class _RetiredSpan:
 _NO_END: Final = 2 ** 63
 """The ``retired_at`` of a memory that records no end time: no bound."""
 type _Retired = Mapping[_MessageKey, list[_RetiredSpan]]
+type _Held = Mapping[_MessageKey, list[tuple[int, int, str]]]
+"""Per message, (byte start, byte end, statement digest) of each quote of a held memory."""
 
 
-def _retired(
+def _forgetting(connection: sqlite3.Connection) -> set[str]:
+    """The user scopes that hold a tombstone: those a rebuild's safety pass reaches."""
+    if not {"scope_kind", "scope_id"} <= _columns(connection, TOMBSTONE_TABLE):
+        return set()
+    return {str(scope) for (scope,) in connection.execute(
+        f'SELECT DISTINCT "scope_id" FROM "{TOMBSTONE_TABLE}" WHERE "scope_kind" = ?',
+        ("user",))}
+
+
+def _memory_ranges(
     connection: sqlite3.Connection, users: Mapping[str, str], skips: ExportSkips,
-) -> _Retired:
-    """The quoted ranges of every memory that ended without a surviving successor.
+) -> tuple[_Retired, _Held]:
+    """The quoted ranges of every memory that ended without a surviving successor, and
+    those of every memory held, of the users who have a forget.
 
     A memory ``superseded``, ``corrected`` or ``retracted`` that no ``supersedes``
     link of a remaining, unerased memory names lost its successor to a forget or an
@@ -320,6 +337,9 @@ def _retired(
     quote of a memory still active is left out (``skips.ambiguous_retired``): the
     words cannot tell the ended memory from the current one. A store without these
     tables has none.
+
+    A memory still active of a user with a tombstone (`_forgetting`) is held: its head's
+    quotes are returned with its statement's digest (``journal.held_digest``).
     """
     tables = {name: _columns(connection, name) for name in (MEMORY_TABLE, REVISION_TABLE,
                                                              LINK_TABLE, EVIDENCE_TABLE)}
@@ -332,7 +352,7 @@ def _retired(
                          "state"},
     }
     if any(not tables[name] for name in (MEMORY_TABLE, REVISION_TABLE, LINK_TABLE)):
-        return {}
+        return {}, {}
     for name, columns in needed.items():
         if missing := sorted(columns - tables[name]):
             raise QuoteMemError(
@@ -367,15 +387,25 @@ def _retired(
             yield row[:4], start, end
 
     current: dict[_MessageKey, list[tuple[int, int]]] = {}
+    held: dict[_MessageKey, list[tuple[int, int, str]]] = {}
+    forgetting = _forgetting(connection)
     for scope, raw in cast(Iterator[tuple[str, object]], connection.execute(
         f'SELECT i."scope_id", r."snapshot" FROM "{MEMORY_TABLE}" AS i '
         f'JOIN "{REVISION_TABLE}" AS r ON r."object_id" = i."current_revision_id" '
         f'WHERE i."scope_kind" = ? AND i."lifecycle_state" = ? ORDER BY i."object_id"',
         ("user", "active"),
     )):
-        if scope in users:
-            for key, start, end in quotes(scope, raw):
-                current.setdefault(key, []).append((start, end))
+        if scope not in users:
+            continue
+        snapshot = _json(raw)
+        statement = cast(dict[str, Any], snapshot).get("statement") if isinstance(
+            snapshot, dict) else None
+        digest = held_digest(statement) if scope in forgetting and isinstance(
+            statement, str) and statement else None
+        for key, start, end in quotes(scope, raw):
+            current.setdefault(key, []).append((start, end))
+            if digest is not None:
+                held.setdefault(key, []).append((start, end, digest))
     states = tuple(_ENDED)
     cursor = connection.execute(
         f'SELECT i."scope_id", i."lifecycle_state", i."commit_seq", i."retired_at", '
@@ -402,7 +432,7 @@ def _retired(
             found.setdefault(key, []).append(_RetiredSpan(
                 start, end, _ENDED[state], int(sequence),
                 _NO_END if retired_at is None else int(retired_at)))
-    return found
+    return found, held
 
 
 def _after(entries: list[JournalAddV1], meta: list[tuple[str, int, int]], quoting: int,
@@ -450,7 +480,8 @@ def _hide_marked(request: _Request, exact: ExactValues) -> None:
 
 def _requests(
     connection: sqlite3.Connection, users: Mapping[str, str], skips: ExportSkips,
-    retired: _Retired, marked: Callable[[str], ExactValues | None] = _unmarked,
+    retired: _Retired, held: _Held,
+    marked: Callable[[str], ExactValues | None] = _unmarked,
 ) -> list[JournalAddV1]:
     requests: dict[tuple[str, str, str], _Request] = {}
     for row in _rows(
@@ -520,6 +551,7 @@ def _requests(
         if exact is not None:
             _hide_marked(request, exact)
         messages: list[JournalMessageV1] = []
+        holding: set[JournalHeldV1] = set()
         for ordinal, message in sorted(request.messages.items()):
             if all(text is None for _, _, text, _ in message.pieces):
                 skips.erased_messages += 1
@@ -534,6 +566,13 @@ def _requests(
                     skips.unplaced_retired += 1
                     continue
                 pending.append((len(entries), len(messages), place[0], place[1], span))
+            # A held quote a withheld range or an erased part cuts has no place: the
+            # memory quoting it is not named, and the safety pass reaches it as before.
+            for byte_start, byte_end, digest in held.get(
+                    (request.scope_id, request.session_id, request.request_id, ordinal), ()):
+                if (place := located(byte_start, byte_end)) is not None and place[1] > place[0]:
+                    holding.add(JournalHeldV1(message=len(messages), byte_start=place[0],
+                                              byte_end=place[1], statement=digest))
             messages.append(JournalMessageV1(
                 role=message.role, content=content, timestamp=message.timestamp,
                 utc_offset_minutes=message.utc_offset_minutes,
@@ -548,6 +587,8 @@ def _requests(
                 withheld=sorted(request.withheld, key=lambda span: (
                     span.ordinal, span.byte_start, span.byte_end)),
                 erased_parts=request.erased,
+                held=sorted(holding, key=lambda span: (
+                    span.message, span.byte_start, span.byte_end, span.statement)),
             ))
             meta.append((request.scope_id, request.ingested_commit_seq, request.ingested_at))
     ended: dict[int, set[JournalRetiredV1]] = {}
@@ -688,7 +729,7 @@ def read_store(data_dir: Path) -> StoreContent:
             marked: Callable[[str], ExactValues | None] = (
                 marked_values(data_dir.expanduser(), workspace) if kept else _unmarked)
             entries: list[ReplayEntry] = [
-                *_requests(connection, users, skips, _retired(connection, users, skips),
+                *_requests(connection, users, skips, *_memory_ranges(connection, users, skips),
                            marked),
                 *_forgets(connection, users, cache(lambda: WithheldSeal(
                     LocalKeyring.load(workspace / "tenant.key").digest))),

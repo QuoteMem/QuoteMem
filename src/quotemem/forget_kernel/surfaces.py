@@ -415,10 +415,17 @@ class StoreSurfaces:
     _evidence: dict[str, _Evidence | None] = field(
         default_factory=lambda: dict[str, _Evidence | None](), init=False, repr=False)
 
+    def _headers(self, ids: Sequence[str]) -> None:
+        """Read the Evidence headers of ``ids`` by their readability fields alone
+        (`IndexedReader.evidence_read_headers`): a whole part holds its text and vector."""
+        found = self.store.indexed_reader().evidence_read_headers(ids)
+        for evidence_id in ids:
+            row = found.get(evidence_id)
+            self._evidence[evidence_id] = None if row is None else _Evidence.of(row)
+
     def _head(self, evidence_id: str) -> _Evidence | None:
         if evidence_id not in self._evidence:
-            (row,) = self.store.get_rows(RowKind.EVIDENCE, [evidence_id])
-            self._evidence[evidence_id] = None if row is None else _Evidence.of(row)
+            self._headers([evidence_id])
         return self._evidence[evidence_id]
 
     def _prefetch(self, rows: Iterable[Mapping[str, Any] | None]) -> None:
@@ -428,10 +435,7 @@ class StoreSurfaces:
             snapshot = _snapshot_map(row)
             spans = cast("list[Mapping[str, Any]]", snapshot.get("quote_spans", []))
             wanted.update(str(span["evidence_id"]) for span in spans)
-        ids = sorted(wanted - self._evidence.keys())
-        for evidence_id, found in zip(ids, self.store.get_rows(RowKind.EVIDENCE, ids),
-                                      strict=True):
-            self._evidence[evidence_id] = None if found is None else _Evidence.of(found)
+        self._headers(sorted(wanted - self._evidence.keys()))
 
     def _readable(self, scope_kind: str, scope_id: str) -> Callable[[Mapping[str, Any]], bool]:
         """``p_ver`` over the store's Evidence as the readers apply it: a version is readable
@@ -490,11 +494,24 @@ class StoreSurfaces:
                               int(revision["commit_seq"]), text)
 
     def evidence(self, scope_kind: str, scope_id: str) -> Iterator[Row]:
-        """Every message, parts joined."""
-        from quotemem.store.indexed import EvidenceRows
+        """Every message, parts joined: the parts are paged with their text fields only
+        (`IndexedReader.evidence_texts`), never their vectors."""
+        from quotemem.core.query import ScopeV1
 
-        yield from message_rows(self._pages(EvidenceRows.model_validate(
-            {"scope_kind": scope_kind, "scope_id": scope_id})))
+        scope = ScopeV1.model_validate({"scope_kind": scope_kind, "scope_id": scope_id})
+        reader = self.store.indexed_reader()
+
+        def parts() -> Iterator[dict[str, Any]]:
+            after: str | None = None
+            while True:
+                page: list[dict[str, Any]] = reader.evidence_texts(scope, after=after,
+                                                                    limit=PAGE)
+                yield from page
+                if len(page) < PAGE:
+                    return
+                after = str(page[-1]["object_id"])
+
+        yield from message_rows(parts())
 
     def names(self, scope_kind: str, scope_id: str) -> Iterator[Row]:
         """Every entity name row."""

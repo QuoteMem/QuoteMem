@@ -230,6 +230,7 @@ from quotemem.store.entity_ops import (
 )
 from quotemem.store.erasure_gate import (
     FORGET_WAIT_SECONDS,
+    QUEUE_WAIT_SECONDS,
     background,
     check_request_end,
     gate_for,
@@ -2236,7 +2237,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
             }).model_dump(mode="json")
             txn.put("tombstone", sealed_tombstone(writer.withheld_seal(), stone))
             written += 1
-        first = fence.spans[:_SPAN_BATCH]
+        first = fence.spans[:_span_batch_end(fence.spans, 0)]
         touched = withhold_spans(txn, first, reason="forgotten", run_id=fence.worker_run_id)
         counts = fence.counts.model_copy(update={
             "tombstones_written": written,
@@ -2286,7 +2287,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
         txn = self._open_txn(scope, fence.worker_run_id, self._clock())
         done = fence.spans_done
         if done < len(fence.spans):
-            batch = fence.spans[done:done + _SPAN_BATCH]
+            batch = fence.spans[done:_span_batch_end(fence.spans, done)]
             touched = withhold_spans(txn, batch, reason="forgotten", run_id=fence.worker_run_id)
             counts = fence.counts.model_copy(update={
                 "evidence_spans_withheld": fence.counts.evidence_spans_withheld
@@ -4582,13 +4583,13 @@ class ForgetOwner(OwnerExact, OwnerWording):
         return memory_ids, list(unique.values())
 
     def wait_unheld(self, scope: ScopeV1) -> int:
-        """Let a prepare wait, up to ``FORGET_WAIT_SECONDS`` within its request, until no
+        """Let a prepare wait, up to ``QUEUE_WAIT_SECONDS`` within its request, until no
         accepted forget of the scope withholds anything (`ErasureGate.wait_unheld`), so its
         preview reads the scope as that forget leaves it; ``erasure_in_progress`` after.
         Returns the scope's hold generation at the instant nothing was withheld."""
         held = self._writer.mutex._is_owned()  # pyright: ignore[reportPrivateUsage]
         return gate_for(self._writer).wait_unheld(
-            scope.scope_id, deadline=wait_deadline(FORGET_WAIT_SECONDS), mutex_held=held)
+            scope.scope_id, deadline=wait_deadline(QUEUE_WAIT_SECONDS), mutex_held=held)
 
     @contextmanager
     def erasure_turn(self, scope: ScopeV1, *, patient: bool = False) -> Iterator[None]:
@@ -4596,10 +4597,10 @@ class ForgetOwner(OwnerExact, OwnerWording):
         confirmation of a statement plan, an in-chat forget): nothing else erases the scope
         between its checks and its forgets, and a forget that arrives meanwhile waits.
 
-        A ``patient`` caller (an in-chat forget, whose client is the Add) waits past
-        ``FORGET_WAIT_SECONDS``, keeping what it withholds and what it picked rather than
-        failing and running again, up to `PATIENT_WAIT_SECONDS` and a margin before its
-        request's end (`patient_deadline`), so the forget runs within its budget."""
+        A ``patient`` caller (an in-chat forget, whose client is the Add) waits, keeping what
+        it withholds and what it picked rather than failing and running again, up to
+        `PATIENT_WAIT_SECONDS` and a margin before its request's end (`patient_deadline`), so
+        the forget runs within the Add's budget."""
         with one_operation(), self._turn(scope, user_request(), patient=patient):
             yield
 
@@ -4611,7 +4612,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
         When the thread's outermost turn ends, the store's write-ahead log is emptied
         (`quotemem.store.log_checkpoint`): its older page images may still hold what the
         operation in the turn deleted. A coroutine leaves that to the background."""
-        deadline = patient_deadline() if patient else wait_deadline(FORGET_WAIT_SECONDS)
+        deadline = patient_deadline() if patient else wait_deadline(QUEUE_WAIT_SECONDS)
         held = self._writer.mutex._is_owned()  # pyright: ignore[reportPrivateUsage]
         with gate_for(self._writer).turn(scope.scope_id, user=user, deadline=deadline,
                                          mutex_held=held):
@@ -4634,8 +4635,11 @@ class ForgetOwner(OwnerExact, OwnerWording):
         check_request_end()
         if self._writer.mutex._is_owned():  # pyright: ignore[reportPrivateUsage]
             return admit()
+        # A fence no turn holds is one a failed run left, which only recovery ends: it is
+        # waited for `FORGET_WAIT_SECONDS`, not for the whole queue wait of the turn.
         return gate_for(self._writer).retry_fenced(
-            admit, deadline=deadline, fenced=lambda: self._fenced(scope))
+            admit, deadline=min(deadline, wait_deadline(FORGET_WAIT_SECONDS)),
+            fenced=lambda: self._fenced(scope))
 
     def _in_turn[T](self, scope: ScopeV1, user: bool, operation: Callable[[], T]) -> T:
         """Run ``operation`` in the scope's erasure turn (`_turn`, `_admit_in_turn`)."""
@@ -5572,6 +5576,18 @@ def _entities(snapshot: MemorySnapshotV2) -> set[str]:
         return set()
     return {snapshot.entity_id, *snapshot.about_entity_ids,
             *(entry.entity_id for entry in snapshot.naming)}
+
+
+def _span_batch_end(spans: Sequence[QuoteSpanV1], done: int) -> int:
+    """Where the batch of S that starts at ``done`` ends: ``_SPAN_BATCH`` spans, and every
+    following span of a row the batch holds. Each batch counts the rows it changed, so a row
+    whose spans two batches reached was counted twice; the receipt then held more rows than
+    sources and the forget failed at its very end, needing repair (bound_512)."""
+    end = min(done + _SPAN_BATCH, len(spans))
+    rows = {span.evidence_id for span in spans[done:end]}
+    while end < len(spans) and spans[end].evidence_id in rows:
+        end += 1
+    return end
 
 
 def _count_newly_withheld(spans: Sequence[QuoteSpanV1], touched: set[str]) -> int:

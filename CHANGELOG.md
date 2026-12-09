@@ -4,6 +4,40 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.5.5 - 2026-12-09
+
+### Fixed
+
+- Deleting a user no longer reads the whole store again for every memory: the user's waiting
+  forgets are closed first and each memory goes by the store's forget alone, so a deletion of a
+  large store takes a fraction of the time.
+- A forget sent while another forget of the same user runs waits for it instead of being refused,
+  so the plugin no longer gives it up after a few tries.
+- Forget confirmations and the Adds after them are faster on large stores: the check of what a
+  forget left readable reads only what it needs of each message.
+- Adds sent while a forget runs no longer slow it down or end in HTTP 500, and an Add whose
+  messages repeat the same text no longer fails with 429 and stores nothing.
+- Connecting an app with `quotemem install <tool> --write` no longer ends
+  with a crash after writing the entries: a file the history-import offer
+  needs was missing from the npm package and the desktop app.
+- `quotemem export` followed by `quotemem rebuild` keeps every memory the old
+  store listed. The rebuild's last check after a forget could take a memory
+  the old store had kept because it was close to the forgotten one; the
+  journal now names the memories the store still holds, by their quoted
+  words and a digest of their statement, and the rebuild keeps those. The
+  rebuild also no longer leaves the words of a forgotten statement in the new
+  store's search records.
+- `quotemem rebuild` of a large store with forgets no longer ends with "The new
+  store did not drain" after it has written every record: it waits up to 15
+  minutes for the new store to finish its upkeep.
+- A chat turn queued while an earlier background flusher was killed at the
+  wrong moment is now sent at once, instead of waiting for the next message.
+- A forget that withholds many quoted spans no longer fails at its very end and needs repair when
+  one message's spans fall on both sides of a batch: that message was counted twice.
+- A forget asked again after one that answered incomplete reads every memory again, so
+  it finds what the first one left readable. Before, it read only what had changed since
+  and could answer that nothing matched while the forgotten value was still readable.
+
 ## 0.5.4 - 2026-12-09
 
 ### Added
