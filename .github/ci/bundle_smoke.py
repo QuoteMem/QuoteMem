@@ -334,8 +334,11 @@ def smoke(tree: Path, work: Path, port: int) -> None:
     code, said = run([bundle.node, bundle.cli, "--version"], env)
     check(code == 0 and said.endswith(bundle.version),
           f"the bundled Node CLI is {bundle.version} ({said!r})")
-    code, said = run([sys.executable, "-I", Path(__file__).with_name("server_smoke.py"),
-                      "--python", bundle.python], env, timeout=900)
+    # -X utf8: the runner's Python prints the bundle path, which holds CJK, and a Windows
+    # runner's ANSI code page (cp1252) cannot encode it; -I ignores PYTHONIOENCODING.
+    code, said = run([sys.executable, "-I", "-X", "utf8",
+                      Path(__file__).with_name("server_smoke.py"), "--python", bundle.python],
+                     env, timeout=900)
     check(code == 0 and "SMOKE OK" in said, "server_smoke.py passes with the bundled Python"
           + ("" if code == 0 else f": {said[-800:]}"))
 
