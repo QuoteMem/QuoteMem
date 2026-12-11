@@ -147,6 +147,83 @@ class WriterRecoveryStore:
                 calls = () if label is None else (label,)
             self._commit(scope, owner, updated, now, *calls)
 
+    def commit_provider_pause_resume(
+        self, scope: ScopeV1, request: CompletionResumeRequestV3, joined: RetiredOwnerJoined,
+    ) -> None:
+        """Resume a provider-paused owner whose allowance also ended, in one transaction.
+
+        A provider pause stops the owner with ``manual_attention`` and
+        ``provider_error``; its allowance may also run out, and the V3 observation
+        then reports the cause ``provider`` on an exhausted budget. The paused
+        owner is not ``running``, so the exhausted-allowance resume refuses it;
+        this path resumes it instead, on the same proofs the automatic recovery
+        uses: the owner's stored ``result_index:provider_failure`` is re-read and
+        proved current, the observed budget version and resume count are compared
+        (compare-and-swap), the pool's join proof is validated, and
+        ``explicit_resume_allowance`` grants the counted fresh allowance against
+        the owner's shared resume cap, its admitted privacy epochs and its lease
+        heartbeat.
+
+        The transaction also grants the paused call its next send allowance:
+        one extra send per exhausted extraction call (``resumed_outage_allowances``)
+        or one more call for the refused label child (``resumed_label_allowance``).
+        Every send reserved before the resume stays spent.
+
+        Args:
+            scope: The owner's scope.
+            request: The V3 resume request naming the observed owner, budget
+                version and resume count.
+            joined: The pool's issued retirement and callback-join proof.
+        """
+        from quotemem.store.writer import RowWrite
+
+        writer = self._writer
+        work_budget_ms = (
+            self._work_budget_ms if request.work_budget_ms is None else request.work_budget_ms
+        )
+        with writer.write_scope():
+            owner, budget, now = self._resumable(scope, request.owner_run_id, joined)
+            selection = self.paused_failure(scope)
+            if selection is None or selection.owner_run_id != request.owner_run_id:
+                raise QuoteMemError("operation_conflict",
+                                    "The observed provider pause is no longer current")
+            if not isinstance(budget.value, FinalizeBudgetV2) or (
+                budget.version, budget.value.recovery_count,
+            ) != (request.budget_version, request.recovery_count) or (
+                owner["status"], owner["failure_code"],
+            ) != ("manual_attention", PROVIDER_PAUSE_FAILURE_CODE):
+                raise QuoteMemError("operation_conflict",
+                                    "The observed provider pause is no longer current")
+            allowance = explicit_resume_allowance(
+                recovery_count=budget.value.recovery_count,
+                admitted_epochs=(budget.value.erase_epoch, budget.value.consent_epoch),
+                current_epochs=self._epochs(scope), heartbeat_at=self._heartbeat(scope, owner),
+                now=now, allowance_ms=self._allowance(scope, work_budget_ms),
+            )
+            active = FinalizeBudgetV2.model_validate({
+                **budget.value.model_dump(mode="json"), "state": "active",
+                "owner_attempt": owner["attempt"] + 1, "admitted_at": allowance.admitted_at,
+                "deadline_at": allowance.deadline_at,
+                "recovery_count": allowance.recovery_count,
+            })
+            updated = RowWrite("control", writer.materialize_control(
+                budget.key, active.model_dump(mode="json"), budget.version + 1, now,
+                owner["object_id"],
+            ))
+            calls: tuple[RowWrite, ...] = ()
+            if selection.kind == "extract":
+                calls = resumed_outage_allowances(
+                    writer, owner, now=now, deadline_at=active.deadline_at,
+                )
+            elif selection.kind == "source_labels":
+                from quotemem.store.source_labels import resumed_label_allowance
+
+                label = resumed_label_allowance(
+                    writer, owner, now=now, deadline_at=active.deadline_at,
+                )
+                calls = () if label is None else (label,)
+            self._commit(scope, owner, updated, now, *calls)
+
     def commit_refused_resume(
         self, scope: ScopeV1, request: CompletionResumeRequestV3, joined: RetiredOwnerJoined,
     ) -> None:

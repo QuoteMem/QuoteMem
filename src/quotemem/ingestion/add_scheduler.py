@@ -81,6 +81,7 @@ from quotemem.ingestion.add_owner import OwnerExecutor, OwnerStalled, OwnerStopp
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.ingestion.boundary import AddRequestV1
 from quotemem.ingestion.early_parts import known_early
+from quotemem.ingestion.owner_recovery import completion_resume_route
 from quotemem.ingestion.segment import message_chunk_index
 from quotemem.ingestion.service import (
     AddReceipt,
@@ -329,11 +330,15 @@ class OwnerRecovery(RecoveryOperations, Protocol):
 
     ``inspect_recovery``/``resume_recovery`` observe and resume a provider pause
     (``ProviderFailureV1``); ``resume_refused`` resumes a refused
-    budget on the same owner and frozen prefix.
+    budget on the same owner and frozen prefix; ``resume_provider_paused``
+    resumes a provider-paused owner whose allowance also ended.
     """
 
     def resume_refused(self, scope: ScopeV1, request: CompletionResumeRequestV3) -> None:
         """Replace the observed refusal through the owner's explicit resume."""
+
+    def resume_provider_paused(self, scope: ScopeV1, request: CompletionResumeRequestV3) -> None:
+        """Resume the observed provider-paused owner whose allowance also ended."""
 
     def repair_quarantine(self, scope: ScopeV1, request: CompletionResumeRequestV3) -> None:
         """Lift the observed quarantine through its owner's explicit resume."""
@@ -1565,9 +1570,13 @@ class AddController:
 
         An exhausted allowance resumes in place. A refusal, which only V3
         observes, resumes through explicit recovery, which re-dispatches the
-        refused unit on the owner's next attempt. A quarantined scope, whose V3
-        failure cause is ``integrity``, is repaired by the explicit resume of the
-        owner its receipt names, whatever its allowance. Each resume grants
+        refused unit on the owner's next attempt. A provider pause (the V3 cause
+        ``provider``) resumes through the same provider proof the automatic
+        recovery uses, whether or not its allowance also ended: a paused owner is
+        not ``running``, so the exhausted-allowance resume refuses it. A
+        quarantined scope, whose V3 failure cause is ``integrity``, is repaired by
+        the explicit resume of the owner its receipt names, whatever its
+        allowance. Each resume grants
         a fresh allowance of at most 1,740 seconds, counts against the owner's
         shared cap and may follow the original deadline; an active
         allowance of a scope that is not quarantined never resumes.
@@ -1578,22 +1587,29 @@ class AddController:
         """
         observed = self.inspect_completion_budget(request)
         budget = observed.budget
-        quarantined = isinstance(observed, CompletionRecoveryResponseV3) and (
-            observed.failure_cause == "integrity"
+        cause = observed.failure_cause if isinstance(
+            observed, CompletionRecoveryResponseV3
+        ) else None
+        route = completion_resume_route(
+            failure_cause=cause,
+            budget_state=None if budget is None else budget.state,
+            observed=budget is not None and (
+                budget.owner_run_id, observed.budget_version, budget.recovery_count,
+            ) == (request.owner_run_id, request.budget_version, request.recovery_count),
         )
-        if budget is None or (
-            budget.owner_run_id, observed.budget_version, budget.recovery_count,
-        ) != (request.owner_run_id, request.budget_version, request.recovery_count) or (
-            not quarantined and budget.state not in {"exhausted", "refused"}
-        ):
+        if route is None:
             raise QuoteMemError("operation_conflict",
                                 "Observed completion budget is no longer current")
         scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", request.user_id))
-        if quarantined:
+        if route == "quarantine":
             if not isinstance(request, CompletionResumeRequestV3):
                 raise QuoteMemError("operation_conflict", "A quarantine repair requires V3 resume")
             self._recovery.repair_quarantine(scope, request)
-        elif isinstance(budget, FinalizeBudgetRefusalV4):
+        elif route == "provider":
+            if not isinstance(request, CompletionResumeRequestV3):
+                raise QuoteMemError("operation_conflict", "A provider pause requires V3 resume")
+            self._recovery.resume_provider_paused(scope, request)
+        elif route == "refused":
             if not isinstance(request, CompletionResumeRequestV3):
                 raise QuoteMemError("operation_conflict", "A completed refusal requires V3 resume")
             self._recovery.resume_refused(scope, request)
