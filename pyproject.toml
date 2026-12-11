@@ -90,7 +90,7 @@ extend-exclude = ["src/quotemem/_vendor"]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.pyright]
-include = ["src"]
+include = ["src", "tests"]
 exclude = ["**/node_modules", "**/__pycache__", "**/.*", "src/quotemem/_vendor"]
 extraPaths = ["src/quotemem/_vendor"]
 typeCheckingMode = "strict"

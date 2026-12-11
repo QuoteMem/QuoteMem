@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from quotemem.api.completion_recovery import CompletionResumeRequestV3
     from quotemem.ingestion.add_scheduler import OwnerScheduling
     from quotemem.service.bench_workers import RetiredOwnerJoined
+    from quotemem.store.request_completion import FailureCause
 
 MAX_RESUME_ALLOWANCE_MS: Final = DEFAULT_COMPLETION_WORK_BUDGET_MS
 """The longest fresh allowance one explicit resume grants."""
@@ -210,6 +211,70 @@ def require_selected(
         raise QuoteMemError("operation_conflict",
                             "The observed provider pause is no longer current")
     return selection
+
+
+# ---------------------------------------------------------------- explicit dispatch
+
+
+type CompletionResumeRoute = Literal["quarantine", "provider", "refused", "exhausted"]
+"""Which proof an explicit completion resume of one stopped owner takes.
+
+- ``quarantine``: the scope holds a quarantine receipt (``integrity``); the
+  resume of the owner its receipt names lifts it.
+- ``provider``: the owner is paused on a provider failure and its allowance
+  also ended; its stored ``result_index:provider_failure`` is the proof, and
+  the paused call gets one more send.
+- ``refused``: the budget is refused (the whole-output faults); the refused
+  unit's call runs again.
+- ``exhausted``: the budget ran out with no pause recorded; the owner's
+  allowance is renewed in place.
+"""
+
+
+def completion_resume_route(
+    *, failure_cause: FailureCause | None, budget_state: str | None, observed: bool,
+) -> CompletionResumeRoute | None:
+    """Choose the proof one explicit completion resume of a stopped owner takes.
+
+    A quarantined scope is repaired first: its receipt names the owner to
+    resume, whatever else holds. A provider pause comes next: a paused owner is
+    not ``running``, so the exhausted-allowance resume would refuse it, and the
+    owner's stored provider-failure proof is the one that may resume it. A
+    refused budget then resumes its refused unit, and an exhausted budget with
+    no pause resumes its allowance in place.
+
+    Only a stopped owner resumes. A live allowance of an unquarantined scope
+    never does, whatever stopped it: resuming it would extend an allowance
+    that has not ended and let one owner spend two.
+
+    Args:
+        failure_cause: The V3 observation's content-free cause of the owner's
+            stop, or None while nothing stopped it.
+        budget_state: The observed budget's state (``active``, ``exhausted``
+            or ``refused``), or None without a budget.
+        observed: Whether the observation still matches the request's owner,
+            budget version and resume count.
+
+    Returns:
+        The route, or None when the observation cannot resume.
+
+    Raises:
+        QuoteMemError: ``operation_conflict`` when the observation no longer
+            matches what the caller observed.
+    """
+    if not observed:
+        raise QuoteMemError("operation_conflict",
+                            "Observed completion budget is no longer current")
+    if failure_cause == "integrity":
+        return "quarantine"
+    if budget_state not in {"exhausted", "refused"}:
+        # A live allowance of an unquarantined scope never resumes.
+        return None
+    if failure_cause == "provider":
+        return "provider"
+    if budget_state == "refused":
+        return "refused"
+    return "exhausted"
 
 
 # ---------------------------------------------------------------- per position
@@ -499,6 +564,12 @@ class RecoveryStore(Protocol):
         """Resume the paused owner on its next attempt in one Writer transaction."""
         ...
 
+    def commit_provider_pause_resume(
+        self, scope: ScopeV1, request: CompletionResumeRequestV3, joined: RetiredOwnerJoined,
+    ) -> None:
+        """Resume a provider-paused owner whose allowance also ended, in one transaction."""
+        ...
+
     def commit_refused_resume(
         self, scope: ScopeV1, request: CompletionResumeRequestV3, joined: RetiredOwnerJoined,
     ) -> None:
@@ -554,6 +625,23 @@ class ExplicitRecovery:
         with self._store.exclusive():
             joined = self._join(BenchWork(scope.scope_id, request.owner_run_id, "finalize"))
             self._store.commit_refused_resume(scope, request, joined)
+        self._scheduling.resume(joined)
+
+    def resume_provider_paused(self, scope: ScopeV1, request: CompletionResumeRequestV3) -> None:
+        """Resume the observed provider-paused owner whose allowance also ended.
+
+        A provider pause stops the owner with ``manual_attention``; its budget may
+        also be exhausted, and the V3 observation then reports the cause
+        ``provider``. The exhausted-allowance resume refuses a paused owner, so
+        this path resumes it on the stored provider-failure proof instead, with
+        the same counted allowance, privacy, clock and join proofs every other
+        counted resume uses.
+
+        The scheduler has authorized the caller and compared the observed budget.
+        """
+        with self._store.exclusive():
+            joined = self._join(BenchWork(scope.scope_id, request.owner_run_id, "finalize"))
+            self._store.commit_provider_pause_resume(scope, request, joined)
         self._scheduling.resume(joined)
 
     def repair_quarantine(self, scope: ScopeV1, request: CompletionResumeRequestV3) -> None:

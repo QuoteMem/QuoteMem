@@ -4,6 +4,15 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+### Fixed
+
+- An Add owner paused on a provider failure whose work budget had also ended can be repaired
+  again. The explicit repair of such an owner now takes the provider failure's own proof, the
+  same one the automatic recovery uses, instead of the exhausted allowance's: a paused owner is
+  not running, so the exhausted allowance refused it and the owner could not be revived once the
+  automatic recovery had used its 32 resumptions. The repair keeps the shared resume cap, the
+  owner's frozen prefix, its privacy epochs and its lease.
+
 ## 0.5.5 - 2026-12-09
 
 ### Fixed

@@ -43,10 +43,13 @@ jobs:
           uv pip install --constraints .github/ci/constraints.txt --editable ".[dev,bench]"
 
       - name: Lint (ruff)
-        run: uv run --no-sync ruff check src .github/ci .github/release
+        run: uv run --no-sync ruff check src tests .github/ci .github/release
 
       - name: Release script tests
         run: uv run --no-sync python -m unittest discover -s .github/release
+
+      - name: Server unit tests
+        run: uv run --no-sync python -m unittest discover -s tests
 
       - name: Type check (pyright, strict)
         run: uv run --no-sync pyright
