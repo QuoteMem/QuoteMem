@@ -60,6 +60,7 @@ the conversation.
 
 | Page | What it covers |
 |---|---|
+| [A conversation, step by step](how-it-works.md) | How a move, a correction and a forget change what an agent can recall |
 | [How QuoteMem works](architecture.md) | A store's files and tables, an Add, reads, forgets |
 | [Run the memory service](service.md) | Install, `quotemem serve`, the HTTP routes |
 | [Configuration](configuration.md) | The review, and every setting of `quotemem serve` and `quotemem bench serve` |
