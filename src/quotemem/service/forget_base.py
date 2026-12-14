@@ -18,19 +18,26 @@ if TYPE_CHECKING:
         ForgetStatementTargetV1,
         MemoryForgetStatementRequestV1,
     )
-    from quotemem.core.controls import ForgetHandledEntryV1, HandledInChat, HandledStatement
+    from quotemem.core.controls import (
+        ForgetHandledEntryV1,
+        ForgetKeptPlanV1,
+        HandledInChat,
+        HandledStatement,
+    )
     from quotemem.core.entities import MemorySnapshotV2, QuoteSpanV1
     from quotemem.core.forget_pick import Send
     from quotemem.core.forget_state import ForgetRewordV1, ForgetSeedV1
     from quotemem.core.identity import ContentBindingDigest
     from quotemem.core.query import ScopeV1
     from quotemem.providers.auth import PrincipalGrant
+    from quotemem.service.forget_person import PersonRecord, ToldSentence
     from quotemem.service.forget_statement import (
         ChatForgetOutcome,
         MemorySentences,
         TargetState,
         Within,
         _Asked,
+        _AskedPerson,
         _Candidate,
         _Entry,
         _Judged,
@@ -55,12 +62,16 @@ if TYPE_CHECKING:
             ...
 
         def _names(self, scope: ScopeV1, memory_ids: Sequence[str], *,
-                   ties: bool = False, aliases: bool = False,
-                   every: bool = False) -> frozenset[tuple[str, str]]:
+                   ties: bool = False, aliases: bool = False, every: bool = False,
+                   person: _AskedPerson | None = None) -> frozenset[tuple[str, str]]:
             ...
 
         def _sentence_scope(self, scope: ScopeV1, rows: Iterable[_Candidate],
                             ) -> frozenset[tuple[str, int, int]]:
+            ...
+
+        def _shared(self, scope: ScopeV1, memory_ids: Sequence[str],
+                    person: _AskedPerson) -> dict[str, frozenset[str]]:
             ...
 
         def _whole_of(self, scope: ScopeV1, statements: Sequence[str],
@@ -98,6 +109,9 @@ if TYPE_CHECKING:
                        ) -> dict[str, frozenset[str]]:
             ...
 
+        def _hidden_by_words(self, scope: ScopeV1, statements: Sequence[str]) -> set[str]:
+            ...
+
         def _hidden_by(
             self, scope: ScopeV1, forgotten: Sequence[tuple[str, Sequence[str]]], *,
             asked: Set[ContentBindingDigest] = frozenset(), left: Sequence[str] = (),
@@ -109,7 +123,10 @@ if TYPE_CHECKING:
         def _heads(self, scope: ScopeV1, memory_ids: Sequence[str]) -> dict[str, MemorySnapshotV2]:
             ...
 
-        def _pick_sender(self) -> Send:
+        def _pick_sender(self, *, once: bool = False) -> Send:
+            ...
+
+        def _kept_plan(self, scope: ScopeV1, plan: ContentBindingDigest) -> list[ForgetKeptPlanV1]:
             ...
 
         def _asked_key(self, scope: ScopeV1, asked: _Asked) -> str:
@@ -152,6 +169,50 @@ if TYPE_CHECKING:
                     since: int | None = None, asked: Set[str] = frozenset()) -> set[str]:
             ...
 
+        def _people_taken(self, bound: Set[str],
+                          planned: Mapping[str, MemorySnapshotV2]) -> frozenset[str]:
+            ...
+
+        def _open_renames(self, scope: ScopeV1, asked: Set[str]) -> set[str]:
+            ...
+
+        def _person_records(self, scope: ScopeV1) -> dict[str, PersonRecord]:
+            ...
+
+        def _people_named(self, scope: ScopeV1, records: Mapping[str, PersonRecord],
+                          entities: Set[str], spans: Sequence[QuoteSpanV1]) -> frozenset[str]:
+            ...
+
+        def _unrecorded_name(self, scope: ScopeV1, statement: str) -> str | None:
+            ...
+
+        def _unrecorded_spans(self, scope: ScopeV1, statement: str) -> list[QuoteSpanV1]:
+            ...
+
+        def _told_sentences(self, scope: ScopeV1, records: Mapping[str, PersonRecord],
+                            whole: Set[str], raw: str | None = None) -> list[ToldSentence]:
+            ...
+
+        def _told_left(self, scope: ScopeV1, records: Mapping[str, PersonRecord],
+                       people: Set[str], told: Sequence[ToldSentence]) -> list[str]:
+            ...
+
+        def _person_left(self, scope: ScopeV1, records: Mapping[str, PersonRecord],
+                         whole: Set[str], named: Set[str]) -> bool:
+            ...
+
+        def _kind(self, entity: str) -> str | None:
+            ...
+
+        def _name_token_spans(self, scope: ScopeV1, targets: Sequence[str],
+                              names: Set[tuple[str, str]], sessions: Set[str],
+                              within: Within | None = None) -> list[QuoteSpanV1]:
+            ...
+
+        def _sessions(self, scope: ScopeV1, rows: Iterable[_Candidate], session_id: str,
+                      ) -> frozenset[str]:
+            ...
+
         def _quote_pieces(self, quotes: Sequence[QuoteSpanV1]) -> list[str]:
             ...
 
@@ -166,6 +227,7 @@ if TYPE_CHECKING:
             spans: Sequence[QuoteSpanV1], *, statement: str | None = None,
             intent: str | None = None, seed: ForgetSeedV1 | None = None,
             enforces: int | None = None, rewordings: Sequence[ForgetRewordV1] = (),
+            naming: ForgetSeedV1 | None = None,
         ) -> ForgetStatementOutcomeV1:
             ...
 
@@ -208,8 +270,25 @@ if TYPE_CHECKING:
         def _withheld_now(self, spans: Sequence[QuoteSpanV1]) -> list[QuoteSpanV1]:
             ...
 
+        def _epoch(self, scope: ScopeV1) -> int:
+            ...
+
+        def _prepared_claim_spans(
+            self, scope: ScopeV1, request: MemoryForgetStatementRequestV1, record: _PlanRecord,
+        ) -> list[QuoteSpanV1]:
+            ...
+
         def _plan_words(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
                         record: _PlanRecord | None) -> ForgetSeedV1 | None:
+            ...
+
+        def _plan_text(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
+                       record: _PlanRecord | None) -> str | None:
+            ...
+
+        @staticmethod
+        def _naming_seed(words: str | None, told: Sequence[str],
+                         vector: Callable[[], ForgetSeedV1 | None]) -> ForgetSeedV1 | None:
             ...
 
         @staticmethod
@@ -270,6 +349,7 @@ if TYPE_CHECKING:
             support_only: bool = False, modifier: bool = False,
             rewordings: Sequence[ForgetRewordV1] = (),
             asked: Set[ContentBindingDigest] = frozenset(), name_asked: bool = False,
+            naming: ForgetSeedV1 | None = None,
         ) -> ForgetStatementOutcomeV1:
             ...
 

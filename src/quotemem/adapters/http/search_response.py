@@ -16,5 +16,6 @@ def encode_search_response(result: SearchResult) -> bytes:
     return SearchResponseV1(
         data=tuple(SearchHitV1(
             id=hit.id, content=hit.content, score=hit.score, created_at=hit.created_at,
+            trust_tier=hit.trust_tier,
         ) for hit in result.hits),
     ).model_dump_json(exclude_none=True).encode("utf-8")

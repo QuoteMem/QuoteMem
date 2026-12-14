@@ -9,7 +9,8 @@
 import os from 'node:os';
 import path from 'node:path';
 
-import { SERVICE_RELEASE, localService, plainHttpUrl, readEnvFile, serviceUrl, setAddress } from './autostart.mjs';
+import { SERVICE_RELEASE, localService, plainHttpUrl, readEnvFile, serviceUrl, setAddress, setupNote } from './autostart.mjs';
+import { thisComputerByName } from './listener.mjs';
 import { homeDir } from './proc.mjs';
 import { resolveToken } from './token.mjs';
 
@@ -103,23 +104,6 @@ export function resolveUser(env = process.env) {
 }
 
 /**
- * Whether a URL host names this computer other than as the listener check
- * (listener.mjs thisComputerHost) names it: this computer's own host name, or
- * a loopback alias of /etc/hosts. Such a URL gets a warning to use 127.0.0.1.
- */
-function thisComputerByName(hostname) {
-  const host = hostname.toLowerCase().replace(/\.$/, '');
-  if (['localhost.localdomain', 'ip6-localhost', 'ip6-loopback'].includes(host)) return true;
-  let own = '';
-  try {
-    own = os.hostname().toLowerCase().replace(/\.$/, '');
-  } catch {
-    return false;
-  }
-  return Boolean(own) && (host === own || host === own.split('.')[0]);
-}
-
-/**
  * Resolve the adapter settings.
  * @param {object} config - the host's plugin config (all fields optional).
  * @param {object} env - the process environment.
@@ -159,7 +143,7 @@ export function resolveSettings(config = {}, env = process.env, host = {}) {
       out.url = parsed.href.replace(/\/+$/, '');
       const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) || /^(?:[a-z0-9_-]+\.)*localhost\.?$/.test(parsed.hostname);
       if (thisComputerByName(parsed.hostname)) {
-        out.warnings.push(`QUOTEMEM_URL names this computer by the host name ${parsed.hostname}; use http://127.0.0.1${parsed.port ? `:${parsed.port}` : ''} instead, so the plugins check that the program on the port is your QuoteMem service before they send the token`);
+        out.warnings.push(`QUOTEMEM_URL names this computer by the host name ${parsed.hostname}; the plugins use its loopback address for the listener check and requests`);
       } else if (parsed.protocol === 'http:' && !loopback) {
         out.warnings.push('QUOTEMEM_URL uses plain http to a non-loopback host; the token is sent unencrypted');
       }
@@ -184,7 +168,7 @@ export function resolveSettings(config = {}, env = process.env, host = {}) {
     out.problem = out.localService?.configured
       ? 'no token: the memory service has not created its token yet, and QUOTEMEM_AUTOSTART is off; start it once with `quotemem serve`'
       : out.localService
-      ? 'no token and no memory service set up; run `npx quotemem setup` once (the memory service then starts by itself whenever an agent needs it), or start `quotemem serve` yourself'
+      ? `no token and no memory service set up. ${setupNote('no-setup')}`
       : 'no token; for a service on another computer, copy its token (`quotemem serve` keeps it in <data-dir>/token) into a private file and set QUOTEMEM_TOKEN_FILE to that file';
   } else if (!out.problem && !out.token) {
     // set up and not started yet: the token is read once the service exists
@@ -205,15 +189,21 @@ export function resolveSettings(config = {}, env = process.env, host = {}) {
   out.topK = integer(pick('topK', 'QUOTEMEM_TOP_K'), 5, 1, 20);
   out.maxInjectChars = integer(pick('maxInjectChars', 'QUOTEMEM_MAX_INJECT_CHARS'), 4000, MIN_INJECT_CHARS, 50_000);
   out.recallTimeoutMs = integer(pick('recallTimeoutMs', 'QUOTEMEM_RECALL_TIMEOUT_MS'), 3000, 100, 15_000);
-  const minScore = Number.parseFloat(String(pick('recallMinScore', 'QUOTEMEM_RECALL_MIN_SCORE') ?? ''));
+  const minScoreSet = pick('recallMinScore', 'QUOTEMEM_RECALL_MIN_SCORE');
+  const minScore = Number.parseFloat(String(minScoreSet ?? ''));
   // The agent service's score is a relevance in [0, 1), not scaled to the
   // best hit, and the service delivers no hit below 0.25:
   // gated mode adds no threshold of its own (null). `always` mode searches
   // on every message, coding requests included, and asks for 0.3, a step
   // above the service's floor, so fewer hits that only share a topic go in.
-  // Any number is used as given. A hit without a score passes only in gated
-  // mode.
-  out.recallMinScore = Number.isFinite(minScore) ? minScore : out.recall === 'always' ? ALWAYS_MIN_SCORE : null;
+  // A number from 0 to below 1 is used as given; any other value is reported
+  // and the default applies (1 or more would keep every hit out). A hit
+  // without a score passes only in gated mode.
+  const minScoreOk = Number.isFinite(minScore) && minScore >= 0 && minScore < 1;
+  if (present(minScoreSet) && !minScoreOk) {
+    out.warnings.push(`QUOTEMEM_RECALL_MIN_SCORE must be a relevance from 0 to below 1; ${String(minScoreSet).slice(0, 40)} is ignored`);
+  }
+  out.recallMinScore = minScoreOk ? minScore : out.recall === 'always' ? ALWAYS_MIN_SCORE : null;
   // `questions`: a plain first-person statement ("I prefer Rust") does not
   // trigger a search unless the message asks something; `broad` also
   // searches on such statements.

@@ -30,7 +30,7 @@ from typing import Annotated, Any, Final, Literal
 from pydantic import Field, TypeAdapter, ValidationError
 
 from quotemem.core.admission import admission_identity, canonicalize_admission
-from quotemem.core.entities import USER, EntityRef, NameKind
+from quotemem.core.entities import USER, EntityRef, StoredNameKind
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ULID, ContentBindingDigest, new_ulid
 from quotemem.core.query import ScopeV1
@@ -57,7 +57,8 @@ MAX_ENTITY_NAMES: Final = 32
 
 MAX_FIND: Final = 64
 MAX_LIST: Final = 128
-_NAME_ORDER: Final[dict[NameKind, int]] = {"name": 0, "alias": 1, "former": 2}
+_NAME_ORDER: Final[dict[StoredNameKind, int]] = {
+    "name": 0, "alias": 1, "former": 2, "descriptive": 3}
 _ULID: Final[TypeAdapter[str]] = TypeAdapter(ULID)
 _ENTITY_REF: Final[TypeAdapter[str]] = TypeAdapter(EntityRef)
 _EXTERNAL: Final[TypeAdapter[str]] = TypeAdapter(ExternalId)
@@ -69,7 +70,7 @@ class EntityNameV1(StrictModel):
     """One readable name of an entity and the memory that names it."""
 
     name: str
-    kind: NameKind
+    kind: StoredNameKind
     naming_memory_id: ULID
 
 
@@ -141,7 +142,8 @@ def _readable(rows: MemoryRows, names: Sequence[EntityNameRowV1]) -> list[Entity
     kept: list[EntityNameRowV1] = []
     for row in names:
         item = rows.memory(row.naming_memory_id)
-        if read.p_name(row, item, None if item is None else rows.head(item).snapshot):
+        if item is not None and not rows.withheld(item) and read.p_name(
+                row, item, rows.head(item).snapshot):
             kept.append(row)
     return kept
 

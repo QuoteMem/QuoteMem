@@ -347,19 +347,36 @@ def _lexicon_month(folded: str, source_time: int) -> tuple[int, int, TimeGranula
     return None
 
 
+_Window = tuple[int, int | None, TimeGranularity]
+_INTRODUCED: Final = re.compile(r"(since|on|in)\s+(.+)", re.IGNORECASE)
+"""An expression introduced by 'since', 'on' or 'in', and its rest."""
+
+
+def _opens(introduced: re.Match[str] | None) -> bool:
+    """Whether an expression is introduced by 'since': a boundary with no invented end."""
+    return introduced is not None and introduced[1].casefold() == "since"
+
+
 def _introduced_absolute(
     text: str, zone: timezone = UTC,
 ) -> tuple[int, int | None, TimeGranularity] | None:
     """An absolute window, a leading 'on'/'in' naming the date's own window and 'since'
     opening a boundary with no invented end (as in locate_calendar_adjunct)."""
-    introduced = re.fullmatch(r"(since|on|in)\s+(.+)", text, re.IGNORECASE)
+    introduced = _INTRODUCED.fullmatch(text)
     window = _absolute(introduced[2] if introduced is not None else text, zone)
-    if window is not None and introduced is not None and introduced[1].casefold() == "since":
+    if window is not None and _opens(introduced):
         return window[0], None, window[2]
     return window
 
 
-_Window = tuple[int, int | None, TimeGranularity]
+def _introduced_relative(text: str, source_time: int) -> _Window | None:
+    """A relative window, and 'since' one ('since yesterday', 'since last month') opening a
+    boundary at its start with no invented end, as an absolute 'since' does."""
+    introduced = _INTRODUCED.fullmatch(text.strip())
+    if introduced is None or not _opens(introduced):
+        return _relative(text, source_time)
+    window = _relative(introduced[2], source_time)
+    return None if window is None else (window[0], None, window[2])
 
 
 def _readings(
@@ -375,7 +392,8 @@ def _readings(
     except (ValueError, OverflowError):
         absolute = None
     try:
-        relative = None if source_observed_at is None else _relative(text, source_observed_at)
+        relative = (None if source_observed_at is None
+                    else _introduced_relative(text, source_observed_at))
     except (ValueError, OverflowError):
         relative = None
     return absolute, relative

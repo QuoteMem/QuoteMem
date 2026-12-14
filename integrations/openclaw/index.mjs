@@ -13,6 +13,7 @@
 // Gateway stops. Every handler swallows its own errors: a slow or missing
 // QuoteMem service only means a turn without memory. The MCP tools come from
 // the manifest (openclaw.plugin.json `mcpServers`).
+import { requestHistory } from './core/history.mjs';
 import path from 'node:path';
 
 import { FORGET_WAIT_MS, HookMemory, SERVICE_RELEASE, fileSink, homeDir, makeLog, resolveSettings, sha16 } from './core/index.mjs';
@@ -165,6 +166,20 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
       return undefined;
     }
   }, { timeoutMs: turnBudget });
+
+  // OpenClaw exposes provider payloads only to explicitly authorized plugins.
+  api.on('before_model_request', async (event, ctx) => {
+    const known = runs.get(ctx?.runId);
+    const memory = known?.memory ?? (fromUser(ctx) && memoryFor(ctx));
+    const payload = event?.payload;
+    if (!memory || !payload) return undefined;
+    for (const key of ['messages', 'contents', 'input']) {
+      if (!Array.isArray(payload[key])) continue;
+      const filtered = await requestHistory(memory.settings, payload[key]);
+      if (filtered !== payload[key]) return { payload: { ...payload, [key]: filtered } };
+    }
+    return undefined;
+  });
 
   api.on('agent_end', async (event, ctx) => {
     try {

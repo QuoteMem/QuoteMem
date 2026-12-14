@@ -33,6 +33,8 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
+import { isIP } from 'node:net';
+import os from 'node:os';
 
 import { olderState, refused } from './autostart.mjs';
 import { portOwnerAsync, userPort } from './proc.mjs';
@@ -68,22 +70,42 @@ export function plainAddress(address) {
 // that always mean this computer.
 const LOCALHOST_NAME = /^(?:[a-z0-9_-]+\.)*localhost\.?$/;
 
+const hostNameWithoutDot = (name) => (name.endsWith('.') ? name.slice(0, -1) : name).toLowerCase();
+
+/** Host names of this computer that are pinned to a loopback address. */
+export function thisComputerByName(hostname) {
+  const host = hostNameWithoutDot(hostname);
+  if (['localhost.localdomain', 'ip6-localhost', 'ip6-loopback'].includes(host)) return true;
+  const own = hostNameWithoutDot(os.hostname());
+  const short = own.split('.')[0];
+  return Boolean(short) && [own, short, `${short}.local`].includes(host);
+}
+
 /**
  * Whether a URL host names this computer: `localhost` (also `localhost.` and
  * a name under it, such as `app.localhost`), an IPv4 loopback address
  * (127.x.y.z, also IPv4-mapped as `[::ffff:7f00:1]`), ::1, or the
- * unspecified 0.0.0.0 and `[::]`, which connect to this computer. For this
- * computer's own host name, config.mjs warns to use 127.0.0.1.
+ * unspecified 0.0.0.0 and `[::]`, a local host name or an assigned interface address.
  */
 export function thisComputerHost(hostname) {
   const host = plainAddress(hostname);
-  return LOCALHOST_NAME.test(host) || host === '::1' || host === '::' || host === '0.0.0.0' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  if (LOCALHOST_NAME.test(host) || host === '::1' || host === '::' || host === '0.0.0.0' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (!isIP(host)) return thisComputerByName(host);
+  return Object.values(os.networkInterfaces()).some((entries) => entries?.some(({ address, family }) => {
+    try {
+      const numeric = family === 'IPv6' ? new URL(`http://[${address}]`).hostname : address;
+      return plainAddress(numeric) === host;
+    } catch {
+      return false;
+    }
+  }));
 }
 
 /** The address a check and a request reach for such a host: a `localhost` name and 0.0.0.0 are 127.0.0.1, `[::]` is ::1. */
 export function listenerAddress(hostname) {
   const host = plainAddress(hostname);
-  if (LOCALHOST_NAME.test(host) || host === '0.0.0.0') return '127.0.0.1';
+  if (['ip6-localhost', 'ip6-loopback'].includes(hostNameWithoutDot(host))) return '::1';
+  if (LOCALHOST_NAME.test(host) || thisComputerByName(host) || host === '0.0.0.0') return '127.0.0.1';
   return host === '::' ? '::1' : host;
 }
 
@@ -230,7 +252,7 @@ function askListener(url, challenge, timeoutMs, signal, agent) {
  *   caller treats it as its own refused connection.
  */
 export async function checkListener(settings, { timeoutMs = LISTENER_TIMEOUT_MS, signal, connection = null } = {}) {
-  if (!settings?.url || !onThisComputer(settings.url)) return { ok: true, url: settings?.url };
+  if (!settings?.url || (!connection && !onThisComputer(settings.url))) return { ok: true, url: settings?.url };
   const url = pinnedUrl(settings.url);
   let parsed;
   try {

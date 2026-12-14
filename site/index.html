@@ -38,6 +38,8 @@
     "url": "https://quotemem.github.io/QuoteMem/",
     "inLanguage": "en",
     "image": "https://quotemem.github.io/QuoteMem/assets/og-image.png",
+    "softwareVersion": "0.6.0",
+    "screenshot": "https://quotemem.github.io/QuoteMem/assets/console-overview.webp",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Windows, macOS, Linux",
     "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
@@ -59,7 +61,7 @@
       <a class="brand" href="index.html">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-          <img src="assets/logo.svg" alt="QuoteMem" width="164" height="44">
+          <img src="assets/logo.svg" alt="QuoteMem" width="164" height="44" loading="lazy">
         </picture>
       </a>
       <nav class="nav" aria-label="Main navigation">
@@ -86,11 +88,15 @@
           <a class="button button-primary" href="#quick-start">Quick start</a>
           <a class="button button-secondary" href="https://github.com/QuoteMem/QuoteMem">GitHub</a>
         </div>
-        <p class="desktop-note">No terminal? <a href="https://github.com/QuoteMem/QuoteMem/releases/latest">Download the desktop app</a>: Windows (zip) and Mac with Apple silicon (dmg); no Node.js or uv needed.</p>
+        <p class="desktop-note">No terminal? <a href="https://github.com/QuoteMem/QuoteMem/releases/latest">Download the desktop app</a> for Windows (zip) or a Mac with Apple silicon (dmg). It runs without Node.js or uv.</p>
+        <div class="desktop-note release-note" data-release="./release.json" hidden>
+          <p>Latest version <strong></strong> · <time></time> · <a>What’s new</a></p>
+          <p class="release-summary" hidden></p>
+        </div>
       </div>
       <figure class="hero-art">
         <div class="hero-mark">
-          <img src="assets/icon.svg" alt="" width="188" height="188">
+          <img src="assets/icon.svg" alt="" width="188" height="188" loading="lazy">
         </div>
         <figcaption class="source">
           <span class="source-label">Source quote</span>
@@ -102,50 +108,71 @@
     <section class="section shell showcase" aria-labelledby="showcase-title">
       <div class="section-intro split">
         <h2 id="showcase-title">Watch your memory grow</h2>
-        <p>The console draws your memories as a universe and as a web. Play time and each new person joins from the memory that brought them in. Click a clip to download its full-length GIF (about 6–7 MB).</p>
+        <p>The memory web shows who’s connected. The memory universe shows how those connections change over time. Play the timeline to see when each person joins.</p>
       </div>
       <div class="clip-grid">
         <figure class="clip">
-          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-cosmos-play.gif">
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-cosmos-play-still.webp">
-              <img src="assets/memory-universe-cosmos-play.webp" alt="The Memory universe in the Cosmos look, in 3D: lanes of light around your planet, with new people joining as time plays." width="900" height="565" loading="lazy" decoding="async">
-            </picture>
-            <span class="sr-only">(GIF download)</span>
-          </a>
-          <figcaption><strong>Memory universe</strong>, Cosmos look: lanes of light around your planet.</figcaption>
+          <picture>
+            <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-web-isles-still.webp">
+            <img src="assets/memory-web-isles.webp" alt="Bridges link the islands of people who share a memory." width="900" height="563" loading="lazy" decoding="async">
+          </picture>
+          <figcaption><strong>Memory web</strong> · Cloud Isles</figcaption>
         </figure>
         <figure class="clip">
-          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-play.gif">
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-play-still.webp">
-              <img src="assets/memory-universe-play.webp" alt="The Memory universe in the Comic look, playing time: your trace runs through the middle, each person is a lane beside it, each memory a notch, and new people rise from the memories that brought them in." width="800" height="502" loading="lazy" decoding="async">
-            </picture>
-            <span class="sr-only">(GIF download)</span>
-          </a>
-          <figcaption><strong>Memory universe</strong>, Comic look: each person a lane, each memory a notch.</figcaption>
+          <div class="demo">
+            <video src="assets/memory-web-real.mp4" poster="assets/memory-web-real-still.webp" width="900" height="562" muted loop playsinline controls preload="none" loading="lazy" aria-label="Nine friends stand around you on Place Bellecour in Lyon. You pick Emma and Noah. They meet, and the assistant tells you what you did together."></video>
+            <img src="assets/memory-web-real-still.webp" alt="Nine friends stand around you on Place Bellecour in Lyon, joined to you by the memories you share." width="900" height="563" loading="lazy" decoding="async">
+          </div>
+          <figcaption><strong>Memory web</strong> · Parallel City, in Lyon. Map data: Métropole de Lyon</figcaption>
         </figure>
         <figure class="clip">
-          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-play.gif">
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-web-play-still.webp">
-              <img src="assets/memory-web-play.webp" alt="The Memory web in the Cosmos look, playing time: you are the star at the centre, people and projects join as planets, and the links of shared memories grow between them." width="900" height="565" loading="lazy" decoding="async">
-            </picture>
-            <span class="sr-only">(GIF download)</span>
-          </a>
-          <figcaption><strong>Memory web</strong>, Cosmos look: who is connected to whom.</figcaption>
+          <picture>
+            <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-isles-still.webp">
+            <img src="assets/memory-universe-isles.webp" alt="A path opens above the clouds for each new person." width="900" height="563" loading="lazy" decoding="async">
+          </picture>
+          <figcaption><strong>Memory universe</strong> · Cloud Isles</figcaption>
         </figure>
         <figure class="clip">
-          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-comic-play.gif">
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-web-comic-play-still.webp">
-              <img src="assets/memory-web-comic-play.webp" alt="The Memory web in the Comic look: your sun at the centre, planets with name plates, and ink links growing as time plays." width="800" height="502" loading="lazy" decoding="async">
-            </picture>
-            <span class="sr-only">(GIF download)</span>
-          </a>
-          <figcaption><strong>Memory web</strong>, Comic look: ink links grow as time plays.</figcaption>
+          <picture>
+            <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-cosmos-still.webp">
+            <img src="assets/memory-universe-cosmos.webp" alt="Each planet traces a timeline. Each mark is a memory." width="900" height="563" loading="lazy" decoding="async">
+          </picture>
+          <figcaption><strong>Memory universe</strong> · Cosmos</figcaption>
         </figure>
       </div>
+      <div class="look-grid" role="group" aria-label="Memory web looks" tabindex="0">
+        <figure>
+          <img src="assets/look-isles.webp" alt="Wooden bridges between grassy islands above the clouds." width="540" height="338" loading="lazy" decoding="async">
+          <figcaption><strong>Cloud Isles</strong>Bridges in the sky</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/look-real.webp" alt="People on the plaza beside the sunlit water." width="540" height="338" loading="lazy" decoding="async">
+          <figcaption><strong>Parallel City</strong>Sunset by the water, or a square in Lyon</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/look-pixel.webp" alt="Pixel characters on islands above a patchwork of fields." width="540" height="338" loading="lazy" decoding="async">
+          <figcaption><strong>Pixel</strong>Tiny figures in the sky</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/look-cosmos.webp" alt="Glowing paths between planets in a star field." width="540" height="338" loading="lazy" decoding="async">
+          <figcaption><strong>Cosmos</strong>Planets and starlight</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/look-comic.webp" alt="Bright planets around a sun drawn in ink." width="540" height="338" loading="lazy" decoding="async">
+          <figcaption><strong>Comic</strong>Ink and halftone dots</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section shell assistant" aria-labelledby="assistant-title">
+      <div class="section-intro split">
+        <h2 id="assistant-title">Ask your memories</h2>
+        <p>With a chat model set up, the assistant answers questions from your memories and shows you which ones it used.</p>
+      </div>
+      <figure class="demo assistant-demo">
+        <video class="screenshot" src="assets/assistant-memories-en.mp4" poster="assets/assistant-en.webp" width="1412" height="1000" muted loop playsinline controls preload="none" loading="lazy" aria-label="The assistant works out how long a project took and shows the memories it used."></video>
+        <img class="screenshot" src="assets/assistant-en.webp" alt="The assistant shows a project timeline with links to the original memories." width="1412" height="1000" loading="lazy">
+      </figure>
     </section>
 
     <section class="section features" aria-labelledby="features-title">
@@ -161,8 +188,8 @@
             <p>When a fact changes, the old memory stays linked as past. Corrections also keep earlier versions in the history.</p>
           </article>
           <article class="feature">
-            <h3>Forgetting is checked</h3>
-            <p>Forgotten facts leave search results and their source words are withheld. New additions are checked against the forget record.</p>
+            <h3>Choose who to forget</h3>
+            <p>Tell your agent who to forget, by any of their names. If a memory mentions other people, QuoteMem keeps what it knows about them.</p>
           </article>
           <article class="feature">
             <h3>One memory across tools</h3>
@@ -206,7 +233,7 @@
           <p class="story-kind">Forget</p>
           <h3>The dentist appointment</h3>
           <blockquote>“Please forget that I have a dentist appointment.”</blockquote>
-          <p>The appointment stops appearing in recall. QuoteMem withholds the source words and checks future additions against the forget record.</p>
+          <p>The appointment disappears from search. If QuoteMem can’t remove something cleanly, it hides it and tells you in the reply.</p>
           <a href="assets/quotemem-forgetting.svg">See what forgetting does</a>
         </article>
       </div>
@@ -220,7 +247,8 @@
         </div>
         <ul class="chips">
           <li>Claude Code</li><li>Codex CLI</li><li>Cursor</li><li>Gemini CLI</li><li>Cline</li>
-          <li>goose</li><li>OpenCode</li><li>OpenClaw</li><li>DSH</li><li>Any MCP client</li>
+          <li>goose</li><li>OpenCode</li><li>OpenClaw</li><li>DSH</li>
+          <li>WorkBuddy</li><li>Claude Desktop</li><li>Cherry Studio</li><li>Any MCP client</li>
         </ul>
       </div>
     </section>
@@ -233,17 +261,24 @@
       <figure class="console-overview">
         <picture class="screenshot">
           <source media="(prefers-color-scheme: dark)" srcset="assets/console-overview-dark.webp">
-          <img src="assets/console-overview.webp" alt="QuoteMem console overview with the memory counts, agent activity and model status." width="2880" height="1800" loading="lazy">
+          <img src="assets/console-overview.webp" alt="The overview shows 203 current memories, two hours of activity and both models working." width="2880" height="1800" loading="lazy">
         </picture>
       </figure>
       <div class="console-grid">
         <figure>
-          <img class="screenshot" src="assets/console-agents.webp" alt="Agents view displaying which tools are using memory now and which are connected." width="2880" height="1800" loading="lazy">
+          <img class="screenshot" src="assets/console-agents.webp" alt="Claude Code is using memory. Codex and Claude Desktop are connected, and every card shows zero errors." width="2880" height="1800" loading="lazy">
           <figcaption><strong>See which agents are active.</strong> Check who is connected and what each tool has done recently.</figcaption>
         </figure>
         <figure>
-          <img class="screenshot" src="assets/console-memory.webp" alt="Memories view with a drawer open to show the source quotes and version history of one memory." width="2880" height="1800" loading="lazy">
+          <img class="screenshot" src="assets/console-memory.webp" alt="A memory about a 10 km run with Mike is open beside the list, with the original quote, subjects and dates." width="2880" height="1800" loading="lazy">
           <figcaption><strong>Inspect and manage every memory.</strong> Read its quotes and history. Add, correct or forget memories by hand.</figcaption>
+        </figure>
+        <figure class="system-data">
+          <picture class="screenshot">
+            <source media="(prefers-color-scheme: dark)" srcset="assets/console-system-dark.webp">
+            <img src="assets/console-system.webp" alt="The Versions table shows an office location corrected from Pudong to Xuhui in consecutive rows." width="2880" height="1800" loading="lazy">
+          </picture>
+          <figcaption><strong>Look inside the tables.</strong> Open System data to see every memory, its versions and the rows behind it. Under Subjects, you can attach one photo to yourself, a person or a pet, and it stays encrypted on your computer.</figcaption>
         </figure>
       </div>
     </section>
@@ -252,8 +287,9 @@
       <div class="shell quick-grid">
         <div class="quick-intro">
           <h2 id="start-title">Quick start</h2>
-          <p>The npm route below needs Node.js 20.3 or later and <a href="https://docs.astral.sh/uv/">uv</a> on your PATH. The default preset uses a <a href="https://bailian.console.aliyun.com/">DashScope API key</a>.</p>
-          <p>The desktop app needs neither Node.js nor uv. <a href="https://github.com/QuoteMem/QuoteMem/releases/latest">Download it</a> for Windows 10 or 11 (x64, zip) or a Mac with Apple silicon on macOS 13.5 or later (dmg), then read the <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md">desktop app guide</a>.</p>
+          <p><strong>Upgrading?</strong> 0.6.0 can’t use data from earlier versions. Start with a new, empty data folder. Bring back past Claude Code, Codex and Cursor sessions with <code>quotemem import</code>.</p>
+          <p>The npm route below needs Node.js 20.3 or later and <a href="https://docs.astral.sh/uv/">uv</a> on your PATH. The default preset uses a <a href="https://bailian.console.aliyun.com/">DashScope API key</a> for the China region.</p>
+          <p>The desktop app needs neither Node.js nor uv. <a href="https://github.com/QuoteMem/QuoteMem/releases/latest">Download it</a> for Windows 10 or 11 (x64, zip) or a Mac with Apple silicon on macOS 13.5 or later (dmg), then read the <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md">desktop app guide</a>. The Windows app uninstalls cleanly.</p>
           <a href="https://github.com/QuoteMem/QuoteMem#quick-start">Read the full quick start</a>
         </div>
         <ol class="steps">
@@ -268,11 +304,11 @@
           </li>
           <li>
             <h3>Connect an agent</h3>
-            <p>For Cursor, run <code>quotemem install cursor --write</code>, then copy the rule it prints into your project. Run <code>quotemem doctor</code> to check the setup.</p>
+            <p>For Cursor, run <code>quotemem install cursor --write</code>, then copy the rule it prints into each project. Run <code>quotemem doctor</code> to check the setup.</p>
           </li>
           <li>
             <h3>Say something worth keeping</h3>
-            <p>Say “I live in Beijing.” Ask “Where do I live?” in a fresh chat. Run <code>quotemem memories</code> to see the stored quote, or ask the agent to forget the fact.</p>
+            <p>Say “I live in Beijing.” After a few turns or five idle minutes, check <code>quotemem memories</code> for the quote. Then ask “Where do I live?” in a fresh chat.</p>
           </li>
         </ol>
       </div>
@@ -283,23 +319,27 @@
       <div class="questions">
         <details>
           <summary>Is my data sent anywhere?</summary>
-          <p>The memory store lives on your computer. QuoteMem sends text to the chat and embedding providers you configure for tasks such as extracting and finding memories. The default preset uses Alibaba Cloud Model Studio (DashScope).</p>
+          <p>Your store lives on your computer. QuoteMem sends relevant text to the model providers you choose, with the phone numbers and email addresses it recognizes replaced first. You can also set up an encrypted cloud copy.</p>
         </details>
         <details>
           <summary>Which models can I use?</summary>
-          <p>The default preset uses DeepSeek to extract and review memories, and Qwen for embeddings. The custom preset lets you choose OpenAI-compatible chat and embedding endpoints. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md">See the configuration guide</a>.</p>
+          <p>The default preset uses DeepSeek for chat and review, and Qwen for embeddings. You can choose OpenAI-compatible endpoints and set a separate review model in Settings. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md">See the configuration guide</a>.</p>
         </details>
         <details>
           <summary>Does it start when I log in?</summary>
-          <p>QuoteMem starts when an agent first needs it and keeps running in the background. Run <code>quotemem stop</code> to stop it.</p>
+          <p>The desktop app starts at sign-in by default. You can turn this off. With npm, the service starts when first needed. Run <code>quotemem stop</code> to stop it.</p>
+        </details>
+        <details>
+          <summary>How long does a large store take to reopen after a crash?</summary>
+          <p>On a Windows PC, a store with 18,000 memories reopened about 20 seconds after a crash, or 50 if the crash hit a write. It used to take two and a half minutes or more.</p>
         </details>
         <details>
           <summary>How do I forget something?</summary>
-          <p>Ask your agent in chat, or choose Forget in the console. The console shows what will change before you confirm. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md">Read about forgetting</a>.</p>
+          <p>Ask in your own words in chat, or choose Forget in the console. The console shows what will change before you confirm. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md">Read about forgetting</a>.</p>
         </details>
         <details>
           <summary>Which tools can connect?</summary>
-          <p>QuoteMem has integrations for Claude Code, Codex CLI, Cursor, Gemini CLI, Cline, goose, OpenCode, OpenClaw and DSH. Any MCP client can also use the memory tools. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md">Find instructions for your tool</a>.</p>
+          <p>QuoteMem has integrations for Claude Code, Codex CLI, Cursor, Gemini CLI, Cline, goose, OpenCode, OpenClaw, DSH, WorkBuddy, Claude Desktop and Cherry Studio. Any MCP client can also use the memory tools. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md">Find instructions for your tool</a>.</p>
         </details>
         <details>
           <summary>Is QuoteMem free?</summary>
@@ -311,7 +351,7 @@
 
   <footer class="site-footer">
     <div class="shell footer-inner">
-      <p><img src="assets/icon.svg" alt="" width="28" height="28"> Made by Quei</p>
+      <p><img src="assets/icon.svg" alt="" width="28" height="28" loading="lazy"> Made by Quei</p>
       <nav aria-label="Footer">
         <a href="https://github.com/QuoteMem/QuoteMem/blob/main/LICENSE">MIT License</a>
         <a href="https://github.com/QuoteMem/QuoteMem">GitHub</a>

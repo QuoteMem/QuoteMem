@@ -5,8 +5,8 @@
    shape the views draw. adaptGraph() is pure (no DOM, storage or network), so a test can run it
    outside the browser on the same fixtures the dev server serves.
 
-   Nothing read here is written to localStorage, IndexedDB or the URL: memory text and names
-   live only in this page's memory. The user id goes in a request body, never in a URL. */
+   Memory text and names live only in this page's memory. Only the viewer's choices are
+   cached by figure-choice.js. The user id goes in a request body, never in a URL. */
 
 const API = "../api/";
 const KEY_STORE = "quotemem.console.key"; // the console's page key (sessionStorage, per tab)
@@ -166,11 +166,11 @@ function readStore(area, key) {
   try { return window[area].getItem(key); } catch (e) { return null; }
 }
 
-async function call(method, route, body) {
+async function call(method, route, body, signal) {
   const headers = { Accept: "application/json" };
   const key = readStore("sessionStorage", KEY_STORE);
   if (key) { headers["x-quotemem-console"] = key; }
-  const init = { method, credentials: "same-origin", cache: "no-store", headers };
+  const init = { method, credentials: "same-origin", cache: "no-store", headers, signal };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
@@ -180,6 +180,16 @@ async function call(method, route, body) {
   if (res.status === 401) { throw new LoadError("session", 401); }
   if (!res.ok) { throw new LoadError("data", res.status); }
   return res;
+}
+
+/* A place operation starts work in the service. Reading the list never starts a download. */
+export async function places(action, place) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await call(action ? "POST" : "GET", "places", action ? { action, place } : undefined, controller.signal);
+    return await response.json();
+  } finally { clearTimeout(timer); }
 }
 
 /* The user the console tab shows; else the console's own pick (its saved choice, else the
@@ -213,29 +223,75 @@ export async function digest(text) {
   return `fnv-${bytes.length}-${h.toString(16)}`;
 }
 
+/* A graph the service could not deliver because forgets kept changing it while it was built
+   (429 delivery_busy) is asked for again, calmly: GRAPH_RETRIES more times, a moment apart. */
+const GRAPH_RETRIES = 3;
+const GRAPH_RETRY_MS = 800;
+
 async function readGraph(user) {
-  const res = await call("POST", "graph", { schema_version: 1, user_id: user });
-  const text = await res.text();
-  let graph;
-  try { graph = JSON.parse(text); } catch (err) { throw new LoadError("data", res.status); }
-  return { graph, text };
+  for (let attempt = 0; ; attempt += 1) {
+    let res;
+    try {
+      res = await call("POST", "graph", { schema_version: 1, user_id: user });
+    } catch (err) {
+      if (!(err instanceof LoadError) || err.status !== 429 || attempt >= GRAPH_RETRIES) { throw err; }
+      await new Promise((resolve) => { setTimeout(resolve, GRAPH_RETRY_MS * (attempt + 1)); });
+      continue;
+    }
+    const text = await res.text();
+    let graph;
+    try { graph = JSON.parse(text); } catch (err) { throw new LoadError("data", res.status); }
+    return { graph, text };
+  }
 }
 
-/* The shown user's graph, adapted: {user, users, data, digest}. Throws a LoadError. */
+/* Keep the graph independent of the optional figure request, including its retries. */
+export const figureSyncKey = (user) => "quotemem.universe.figure-sync." + user;
+
+export function figureVersion(user) {
+  try { return JSON.parse(readStore("localStorage", figureSyncKey(user)))?.version || 0; }
+  catch (err) { return 0; }
+}
+
+export async function readFigures(user) {
+  const stamp = figureVersion(user);
+  try {
+    const response = await call("POST", "figures/index", { user_id: user }, AbortSignal.timeout(8000));
+    const answer = await response.json();
+    const figures = answer?.figures;
+    if (figures && typeof figures === "object" && !Array.isArray(figures)) { return { stamp, figures }; }
+  } catch (err) { /* The browser's copy still works. */ }
+  return null;
+}
+
+export async function writeFigure(user, subject, look, n) {
+  const body = { user_id: user, entity_id: subject, look, figure: n };
+  return (await call("POST", "figures", body, AbortSignal.timeout(8000))).json();
+}
+
+/* The shown user's graph, adapted, and the still independent promise for the choices. */
 export async function loadGraph() {
   const answer = await (await call("GET", "users")).json().catch(() => { throw new LoadError("data", 200); });
   const { user, count } = pickUser(answer, readStore("sessionStorage", VIEW_USER), readStore("localStorage", SAVED_USER));
   if (!user) { throw new LoadError("data", 200); }
-  const { graph, text } = await readGraph(user);
+  const listing = readGraph(user);
+  const figures = readFigures(user);
+  const { graph, text } = await listing;
   let data;
   try { data = adaptGraph(graph); } catch (err) { throw new LoadError("data", 200); }
-  return { user, users: count, data, digest: await digest(text) };
+  return { user, users: count, data, digest: await digest(text), figures };
 }
 
 /* The digest of a fresh read of the same user's graph. */
 export async function graphDigest(user) {
   const { text } = await readGraph(user);
   return digest(text);
+}
+
+/* The graph has no pending flag. Read the smallest list page, even for an empty graph. */
+export async function readPending(user) {
+  const res = await call("POST", "memories", { user_id: user, status: "all", limit: 1 });
+  return window.QMUniverse.pendingForget(await res.json());
 }
 
 /* The forget mark now (changed by every committed forget or erasure); undefined on failure. */
@@ -245,4 +301,36 @@ export async function readMark(user) {
     const body = await res.json();
     return body && (typeof body.mark === "string" || body.mark === null) ? body.mark : undefined;
   } catch (err) { return undefined; }
+}
+
+/* Keep the graph independent of photo availability. Only an open card asks for pixels. */
+export async function photoIndex(user, memoryIds, subject) {
+  const res = await call("POST", "attachments/index", {
+    user_id: user, memory_ids: memoryIds, subject_id: subject,
+  });
+  return res.json();
+}
+
+export async function photoThumbs(user, itemIds) {
+  const res = await call("POST", "attachments/thumbs", { user_id: user, item_ids: itemIds });
+  return (await res.json()).items;
+}
+
+/* A frame's width over its height; a very long or tall picture is cut to fit. */
+export function photoShape(photo) {
+  return Math.min(1.6, Math.max(0.7, photo.w / photo.h || 1));
+}
+
+export async function countPhotos(user, memories) {
+  for (let i = 0; i < memories.length; i += 200) {
+    const batch = memories.slice(i, i + 200);
+    const data = await photoIndex(user, batch.map(m => m.id));
+    batch.forEach(m => {
+      const photos = data.memories[m.id] || [], n = photos.length;
+      if (!n) { return; }
+      const shapes = photos.filter(p => p.state === "shown").map(photoShape);
+      m.photos = { shapes, hidden: n - shapes.length }; // the card's frames, before its own answer
+      m.photoBadge = " · 📎 " + n;
+    });
+  }
 }

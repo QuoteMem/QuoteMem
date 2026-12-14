@@ -20,6 +20,7 @@ from quotemem.core.envelope import ENVELOPE_HEADER
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.ingestion_limits import MAX_ADD_MESSAGES
 from quotemem.core.query import AsOfV1
+from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL, MESSAGE_ROLE_USER
 from quotemem.core.technical_types import ExternalId
 from quotemem.core.time_order import TimeOrderV1
 from quotemem.ingestion.boundary import AddMessageV1, AddRequestV1, parse_add_request
@@ -155,8 +156,10 @@ def parse_add_body(body: bytes) -> AddRequestV1:
     """Normalize one HTTP Add payload before any application side effect.
 
     Messages retain only role, content, timestamp and ``utc_offset_minutes`` (the
-    sender's UTC offset, which needs a timestamp), plus explicitly versioned
-    speaker metadata for user/assistant messages. All other message fields
+    sender's UTC offset, which needs a timestamp), the undated import flag and versioned
+    speaker metadata for user/assistant messages. User messages may also carry
+    a forget turn key that binds an independently read prompt to its Add.
+    All other message fields
     (including ``name``, unversioned ``speaker`` and SDK-only entity bindings)
     are ignored before admission: they neither affect digests nor grant speaker
     attribution. Other nonempty string roles are normalized to ``system`` source
@@ -189,6 +192,9 @@ def parse_add_body(body: bytes) -> AddRequestV1:
             invalid types, empty/non-string roles, or the byte and field limits.
     """
     raw = _object_body(body)
+    tools = raw.pop("include_tool_output", False)
+    if type(tools) is not bool:
+        raise QuoteMemError("invalid_request", "include_tool_output requires a boolean")
     source_version = raw.get("source_metadata_version")
     if "source_metadata_version" in raw and (
         type(source_version) is not int or source_version != 1
@@ -212,9 +218,12 @@ def parse_add_body(body: bytes) -> AddRequestV1:
         content = supplied.get("content")
         if isinstance(content, str) and not content.strip():
             continue
-        if role not in ("user", "assistant", "system"):
+        keep_tool = tools and role == MESSAGE_ROLE_TOOL
+        if role not in ("user", "assistant", "system") and not keep_tool:
             role = "system"
-        allowed = {"role", "content", "timestamp", "utc_offset_minutes"}
+        allowed = {"role", "content", "timestamp", "utc_offset_minutes", "undated_import"}
+        if role == MESSAGE_ROLE_USER:
+            allowed.add("forget_turn_key")
         if source_version == 1 and role in ("user", "assistant"):
             allowed |= {"speaker", "source_participant"}
         fields = {key: value for key, value in supplied.items() if key in allowed}
@@ -244,6 +253,7 @@ class _WireModel(StrictModel):
 class SearchRequestV1(_WireModel):
     """Exact Search wire input, with no session, principal, or scope selector."""
 
+    exclude_untrusted: bool = Field(default=False, exclude_if=lambda value: not value)
     query: Annotated[str, Field(min_length=1, repr=False)]
     user_id: Annotated[ExternalId, Field(repr=False)]
     top_k: Annotated[int, Field(ge=1, le=1000)]
@@ -445,6 +455,9 @@ class SearchHitV1(_WireModel):
     content: Annotated[str, Field(min_length=1, repr=False)]
     score: Annotated[float | None, Field(allow_inf_nan=False)] = None
     created_at: str | None = None
+    trust_tier: Literal["untrusted"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @field_validator("id", "content")
     @classmethod

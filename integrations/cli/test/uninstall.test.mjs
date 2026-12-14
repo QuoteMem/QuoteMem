@@ -9,12 +9,14 @@
 //
 //   node --test integrations/cli/test/uninstall.test.mjs
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { tempDir } from '../../core/test/helpers.mjs';
+import { ended, memoryLog, stopChild, tempDir, testSettings, waitFor } from '../../core/test/helpers.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const MACOS = path.join(REPO, 'packaging', 'macos');
@@ -27,6 +29,8 @@ delete process.env.XDG_DATA_HOME;
 delete process.env.QUOTEMEM_DATA_DIR;
 
 const desktop = await import('../desktop.mjs');
+const { ensureService, resetAutostartMemo } = await import('../../core/autostart.mjs');
+const { DiskQueue, buildJobs } = await import('../../core/index.mjs');
 const { install } = await import('../install.mjs');
 const { stopSucceeded } = await import('../service.mjs');
 
@@ -80,6 +84,91 @@ const writeJson = (file, value) => {
   fs.writeFileSync(file, `${JSON.stringify(value)}\n`, { mode: 0o600 });
 };
 const runtimeFile = (home) => path.join(home, '.quotemem', 'runtime.json');
+
+test('desktop uninstall fences plugin starts before stopping the service', async () => {
+  const mac = fresh();
+  const dir = path.dirname(runtimeFile(mac.home));
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'service.env'), 'QUOTEMEM_CHAT_API_KEY=stub\n', { mode: 0o600 });
+  resetAutostartMemo();
+  const pluginStart = () => ensureService({
+    url: 'http://127.0.0.1:24811', localService: { dir, enabled: true, host: '127.0.0.1', port: 24811 },
+  }, { env: { ...mac.env, PATH: mac.home }, spawnFn: () => assert.fail('no process may start during uninstall') });
+  const s = stubs();
+  const report = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...s, stop: async () => {
+    assert.equal(pluginStart().state, 'paused', 'a plugin cannot start the service while uninstall stops it');
+    return s.stop();
+  } });
+  assert.equal(report.code, 0);
+  assert.equal(pluginStart().state, 'paused', 'installed hooks stay unable to start the removed copy');
+});
+
+test('uninstall identifies a worker that will not stop and succeeds after it closes', async () => {
+  const mac = fresh();
+  const ready = path.join(mac.home, 'worker-ready');
+  const source = `import { watchWorker, lifecycleDir } from ${JSON.stringify(new URL('../../core/lifecycle.mjs', import.meta.url).href)};
+    import fs from 'node:fs';
+    watchWorker(lifecycleDir(), { program: 'Codex background worker' }, () => {});
+    fs.writeFileSync(${JSON.stringify(ready)}, 'yes');
+    setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', source], { env: process.env, stdio: 'ignore' });
+  try {
+    await waitFor(() => fs.existsSync(ready), 5000, 'registered worker');
+    const s = stubs();
+    const report = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...s, waitMs: 250 });
+    assert.equal(report.code, 1);
+    assert.match(desktop.uninstallSummary(report), /Codex background worker \(PID \d+\) did not stop.*Close the named program/);
+    assert.deepEqual(s.calls.trash, []);
+    assert.equal(s.calls.stop, 1, 'the service is stopped even when the worker is still closing');
+    assert.equal(ended(child), false, 'uninstall does not force-close the host');
+    stopChild(child);
+    await waitFor(() => ended(child), 5000, 'the test worker to exit');
+    const retry = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...s, waitMs: 1000 });
+    assert.equal(retry.code, 0);
+    assert.equal(s.calls.trash.length, 1);
+  } finally {
+    stopChild(child);
+  }
+});
+
+test('the shipped Codex flusher exits on uninstall with an unsent turn still saved', async () => {
+  const mac = fresh();
+  const settings = await testSettings('http://127.0.0.1:9', path.join(mac.home, 'codex-state'));
+  const queue = new DiskQueue(settings, memoryLog());
+  const [job] = buildJobs(settings, 'codex:uninstall', 1, 1, [{ role: 'user', content: 'A turn kept on disk', timestamp: 1 }]);
+  job.nextAt = Date.now() + 60_000;
+  queue.enqueue([job]);
+  const epoch = randomUUID();
+  queue.noteCaptureLoss(epoch);
+  queue.trimStoppedCapture(epoch);
+  const retention = path.join(queue.ownerDir, 'capture-retention.lock');
+  assert.equal(fs.existsSync(retention), false);
+  const initial = queue.entries().map((entry) => fs.readFileSync(entry.file, 'utf8'));
+  assert.equal(initial.length, 1);
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../../codex/core/flusher.mjs', import.meta.url))], {
+    env: { ...process.env, QUOTEMEM_FLUSHER_SETTINGS: JSON.stringify(settings), QUOTEMEM_TOKEN: settings.token }, stdio: 'ignore',
+  });
+  try {
+    await waitFor(() => queue.flusherRunning(), 5000, 'the Codex flusher holding its queue');
+    const s = stubs();
+    const report = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...s, waitMs: 3000, stop: async () => {
+      assert.equal(ended(child), true, 'the worker has exited before service stop');
+      return s.stop();
+    } });
+    assert.equal(report.code, 0, desktop.uninstallLines(report).join('\n'));
+    assert.deepEqual(queue.entries().map((entry) => fs.readFileSync(entry.file, 'utf8')), initial);
+    assert.equal(queue.captureLoss(), epoch);
+    assert.equal(fs.existsSync(retention), false);
+    const dir = path.dirname(runtimeFile(mac.home));
+    const state = JSON.parse(fs.readFileSync(path.join(dir, 'lifecycle.json'), 'utf8'));
+    assert.equal(state.uninstalled, true);
+    assert.equal(state.paused, true);
+    assert.equal(fs.existsSync(path.join(dir, 'lifecycle.lock')), false);
+    assert.equal(queue.startFlusher({ env: process.env }), false, 'the next hook cannot start a worker');
+  } finally {
+    stopChild(child);
+  }
+});
 
 test('uninstallTarget: only a desktop app that is QuoteMem\'s and stays where it is', () => {
   const mac = fresh();
@@ -162,13 +251,13 @@ test('uninstallDesktop: the sign-in item and the service of another QuoteMem cop
   process.env.USERPROFILE = mac.home;
   desktop.setAutostart(true, { env: mac.env, platform: 'darwin', launcher: other.launcher });
   writeJson(runtimeFile(mac.home), { release: 'x', python: other.python });
-  const s = stubs();
+  const s = stubs({ stop: { stopped: false, kept: other.python, message: 'The other service keeps running.' } });
   const report = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...s });
   assert.equal(report.code, 0);
   assert.deepEqual(report.steps.map((item) => [item.step, item.ok, item.kept]), [
     ['autostart', true, other.launcher], ['apps', true, null], ['service', true, other.python],
   ]);
-  assert.equal(s.calls.stop, 0, 'the other copy\'s service keeps running');
+  assert.equal(s.calls.stop, 1, 'service ownership is checked independently of runtime.json');
   // The dialog of `QuoteMem --remove` says what was kept, not that the service stopped.
   const summary = desktop.uninstallSummary(report);
   assert.doesNotMatch(summary, /记忆服务已停止|memory service is stopped|out of sign-in/);
@@ -179,7 +268,7 @@ test('uninstallDesktop: the sign-in item and the service of another QuoteMem cop
   assert.ok(fs.existsSync(desktop.agentFile(mac.env, 'darwin')));
   assert.ok(fs.existsSync(runtimeFile(mac.home)), 'the record names the other copy');
 
-  // A copy that is gone keeps nothing: its sign-in item is removed and the service stopped.
+  // The sign-in entry is removed when its launcher is gone.
   fs.rmSync(other.apps, { recursive: true });
   const again = stubs();
   const gone = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...again });
@@ -200,6 +289,78 @@ test('uninstallDesktop: a failed step still tries the others and moves nothing t
   assert.deepEqual([s.calls.trash, s.calls.reveal, report.trashed, report.left], [[], [], [], []]);
   assert.match(desktop.uninstallLines(report).join('\n'), /Not finished: service failed, so nothing was moved to the Trash/);
   assert.match(desktop.uninstallSummary(report), /没能完成卸载（未能修改：记忆服务）.*\n\nQuoteMem could not finish uninstalling \(it could not change: service\)/s);
+});
+
+test('the Windows uninstall uses the service owner and leaves a different runtime registered', async () => {
+  const mac = fresh();
+  const folder = path.join(mac.home, 'Windows copy');
+  const launcher = path.join(folder, 'QuoteMem.exe');
+  const python = path.join(folder, 'python', 'python.exe');
+  const node = path.join(folder, 'node', 'node.exe');
+  writeJson(runtimeFile(mac.home), { python: mac.python });
+  const registry = { read: () => `"${launcher}" signin`, remove() { removed += 1; } };
+  let removed = 0;
+  const stop = async (_env, options) => {
+    assert.equal(options.runtime, python);
+    return { stopped: true, message: 'The memory service stopped.' };
+  };
+  const report = await desktop.uninstallDesktop({ platform: 'win32', folder, launcher, node }, {
+    env: { ...mac.env, USERPROFILE: mac.home }, registry, stop,
+    trash: () => assert.fail('Windows removes integrations without moving the folder'),
+  });
+  assert.equal(report.code, 0);
+  assert.equal(removed, 1);
+  assert.equal(JSON.parse(fs.readFileSync(runtimeFile(mac.home), 'utf8')).python, mac.python);
+});
+
+test('Windows uninstall succeeds with the Run value already absent', { skip: process.platform !== 'win32' }, async () => {
+  const mac = fresh();
+  const folder = path.join(mac.home, 'Windows copy');
+  const registry = desktop.windowsRegistry({ valueName: `QuoteMem-test-${randomUUID()}` });
+  const target = {
+    platform: 'win32', folder, launcher: path.join(folder, 'QuoteMem.exe'),
+    node: path.join(folder, 'node', 'node.exe'),
+  };
+  const report = await desktop.uninstallDesktop(target, { env: mac.env, registry, ...stubs() });
+  assert.equal(report.code, 0, JSON.stringify(report.steps));
+  assert.ok(report.steps.find((step) => step.step === 'autostart').ok);
+});
+
+test('Windows autostart off succeeds with the Run value already absent', { skip: process.platform !== 'win32' }, () => {
+  const registry = desktop.windowsRegistry({ valueName: `QuoteMem-test-${randomUUID()}` });
+  const errors = [];
+  const code = desktop.cmdAutostart(['off'], {
+    platform: 'win32', registry, out: { write() {} }, err: { write: (text) => errors.push(text) },
+  });
+  assert.equal(code, 0, errors.join(''));
+  assert.equal(registry.read(), null);
+  registry.remove();
+});
+
+test('registry read failures remain visible to status and uninstall', async () => {
+  const registry = { read() { throw new Error('The registry denied access'); } };
+  const errors = [];
+  assert.equal(desktop.cmdAutostart(['status'], {
+    platform: 'win32', registry, err: { write: (text) => errors.push(text) },
+  }), 1);
+  assert.match(errors.join(''), /registry denied access/);
+  const mac = fresh();
+  const report = await desktop.uninstallDesktop({
+    platform: 'win32', folder: mac.home, launcher: path.join(mac.home, 'QuoteMem.exe'), node: mac.node,
+  }, { env: mac.env, registry, ...stubs() });
+  assert.equal(report.code, 1);
+  assert.match(report.steps[0].lines[0], /registry denied access/);
+  assert.ok(report.steps.find((step) => step.step === 'service').ok);
+});
+
+test('macOS autostart off distinguishes a missing LaunchAgent from an unreadable entry', () => {
+  const mac = fresh();
+  const options = { env: mac.env, platform: 'darwin', launcher: mac.launcher };
+  assert.equal(desktop.setAutostart(false, options).ok, true);
+  fs.mkdirSync(desktop.agentFile(mac.env, 'darwin'), { recursive: true });
+  const result = desktop.setAutostart(false, options);
+  assert.equal(result.ok, false);
+  assert.match(result.message, /EISDIR/);
 });
 
 test('uninstallDesktop: an app entry that cannot be taken out keeps both apps out of the Trash', async () => {
@@ -317,7 +478,7 @@ function collector() {
   return { write(chunk) { chunks.push(String(chunk)); return true; }, text: () => chunks.join('') };
 }
 
-test('quotemem uninstall: the desktop app on a Mac only, run by its own Node; --json and --summary; usage errors', async () => {
+test('quotemem uninstall: the desktop app uses its own Node and offers JSON and summary', async () => {
   const run = async (argv, options) => {
     const out = collector();
     const err = collector();
@@ -326,9 +487,9 @@ test('quotemem uninstall: the desktop app on a Mac only, run by its own Node; --
   };
   const npm = await run([], { env: { HOME: root }, platform: 'darwin' });
   assert.equal(npm.code, 2);
-  assert.match(npm.err, /Only the QuoteMem desktop app on a Mac/);
+  assert.match(npm.err, /installed QuoteMem desktop app/);
   const windows = await run([], { env: { HOME: root }, platform: 'win32' });
-  assert.deepEqual([windows.code, /Uninstall QuoteMem\.exe/.test(windows.err)], [2, true]);
+  assert.deepEqual([windows.code, /installed QuoteMem desktop app/.test(windows.err)], [2, true]);
   assert.equal((await run(['--yes'], { env: {}, platform: 'darwin' })).code, 2);
   assert.equal((await run(['--json', '--summary'], { env: {}, platform: 'darwin' })).code, 2);
   assert.match((await run(['--help'], { env: {}, platform: 'darwin' })).out, /^usage: quotemem uninstall/);
@@ -355,7 +516,7 @@ test('quotemem uninstall: the desktop app on a Mac only, run by its own Node; --
   // so nothing is uninstalled.
   const other = await run([], { env, platform: 'darwin', node: process.execPath, uninstall });
   assert.equal(other.code, 2);
-  assert.match(other.err, /running its own Node/);
+  assert.match(other.err, /installed QuoteMem desktop app/);
   assert.equal(targets.length, 3);
 });
 

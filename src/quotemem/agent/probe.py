@@ -13,13 +13,14 @@ naming the reported model. A passed chat probe reports the model the reply named
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, cast
 
 import httpx
 
-from quotemem.agent.routing import ProviderRoutes, Role
+from quotemem.agent.routing import EMBEDDING_PROBE_EXTENSION, ProviderRoutes, Role
 from quotemem.agent.settings import CANONICAL_CHAT_BASE_URL, CANONICAL_EMBEDDING_BASE_URL
 from quotemem.core.model_identity import admits_model
 from quotemem.providers.config import EMBEDDING_MODEL
@@ -77,13 +78,17 @@ def _refused(role: Role, response: httpx.Response, structured: str) -> ProbeResu
     code, hint = _status_hint(role, response.status_code, structured)
     if provider_code == "Arrearage":
         hint = f"The {role} provider's account is overdue (Arrearage); top it up"
+    elif provider_code == "AccessDenied":
+        hint = f"Activate the {role} model and check that your account or API key can use it"
     return ProbeResult(False, role, code, hint, provider_code)
 
 
 def _status_hint(role: Role, status: int, structured: str) -> tuple[str, str]:
     prefix = "QUOTEMEM_CHAT" if role == "chat" else "QUOTEMEM_EMBED"
-    if status in {401, 403}:
+    if status == 401:
         return f"http_{status}", f"The {role} provider refused the key; check {prefix}_API_KEY"
+    if status == 403:
+        return "http_403", f"Check that your account or API key can use {prefix}_MODEL"
     if status == 404:
         return "http_404", f"Check {prefix}_BASE_URL (it ends before /chat/completions or " \
             f"/embeddings) and {prefix}_MODEL"
@@ -122,15 +127,17 @@ def probe_embedding(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult
         response = client.post(CANONICAL_EMBEDDING_BASE_URL + "/embeddings", json={
             "model": EMBEDDING_MODEL, "input": ["QuoteMem provider probe"],
             "dimensions": routes.dimensions, "encoding_format": "float",
-        }, timeout=PROBE_TIMEOUT_SECONDS)
+        }, timeout=PROBE_TIMEOUT_SECONDS, extensions={EMBEDDING_PROBE_EXTENSION: True})
     except httpx.HTTPError as error:
         return ProbeResult(False, "embedding", type(error).__name__,
-                           "The embedding provider is unreachable; check QUOTEMEM_EMBED_BASE_URL")
+                           "Check QUOTEMEM_EMBED_BASE_URL, the network and any proxy settings")
     if not response.is_success:
         return _refused("embedding", response, "")
     try:
         raw = cast(dict[str, Any], response.json())
-        vector = cast(list[Any], cast(list[Any], raw["data"])[0]["embedding"])
+        vector = cast(object, cast(list[Any], raw["data"])[0]["embedding"])
+        if not isinstance(vector, list):
+            raise ValueError("embedding must be a list")
     except (ValueError, KeyError, IndexError, TypeError):
         return ProbeResult(False, "embedding", "reply_shape",
                            "The embedding reply is not an OpenAI-compatible embeddings object")
@@ -138,11 +145,26 @@ def probe_embedding(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult
         raw.get("model") != EMBEDDING_MODEL
     ):
         return _mismatch("embedding", routes, raw.get("model"))
-    if len(vector) != routes.dimensions:
+    values = cast(list[object], vector)
+    if len(values) < routes.dimensions:
+        return ProbeResult(False, "embedding", "dimension_mismatch",
+                           f"The model returns fewer than {routes.dimensions} dimensions; "
+                           "choose a model that can return the configured dimensions")
+    if len(values) > routes.dimensions:
         return ProbeResult(False, "embedding", "dimension_mismatch",
                            f"The model returns more than {routes.dimensions} dimensions; set "
                            "QUOTEMEM_EMBED_SEND_DIMENSIONS=true if it accepts a dimensions "
                            "parameter, or choose a smaller model")
+    try:
+        valid = all(
+            isinstance(value, int | float) and not isinstance(value, bool)
+            and math.isfinite(value) for value in values
+        ) and any(values)
+    except OverflowError:
+        valid = False
+    if not valid:
+        return ProbeResult(False, "embedding", "vector_invalid",
+                           "The model must return a finite, nonzero embedding vector")
     return ProbeResult(True, "embedding")
 
 
@@ -166,7 +188,7 @@ def probe_chat(client: httpx.Client, routes: ProviderRoutes, *, judge: bool = Fa
             extensions={"aml_judge_attempt": 1} if judge else None)
     except httpx.HTTPError as error:
         return ProbeResult(False, "chat", type(error).__name__,
-                           "The chat provider is unreachable; check QUOTEMEM_CHAT_BASE_URL")
+                           "Check QUOTEMEM_CHAT_BASE_URL, the network and any proxy settings")
     if not response.is_success:
         return _refused("chat", response, structured)
     try:

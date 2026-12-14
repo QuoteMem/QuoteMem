@@ -16,8 +16,8 @@ name: Release
 # `pypi` and `npm` environments, which are limited to v* tags; the MCP Registry
 # trusts the GitHub OIDC token of this repository's owner.
 #
-# Nothing is published until the `verify`, `node-tests`, `validate-server-json`
-# and desktop bundle jobs pass: the npm tests on Node 20 and 24, the
+# Nothing is published until the commit passes CI (including npm tests on Node 20 and 24)
+# and the `verify`, `validate-server-json` and desktop bundle jobs pass: the
 # package contents, the server smoke test, the built wheel installed in a fresh
 # environment with every dependency resolved from PyPI alone, so a dependency
 # that is not on PyPI yet stops the release before anything is uploaded, and
@@ -148,26 +148,21 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  node-tests:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  verify-ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
-    strategy:
-      fail-fast: true
-      matrix:
-        node: ['20', '24']
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: ${{ matrix.node }}
-          package-manager-cache: false
-      - name: The adapters' tests
-        run: npm test
+      - name: Verify CI passed on the tagged commit
+        run: bash .github/release/require_ci.sh
 
   verify:
     needs: build
@@ -386,7 +381,7 @@ jobs:
     # this repository, running in the `pypi` environment. The desktop bundle
     # jobs gate it too: they are the release's first run of the wheel on
     # Windows and macOS. publish-npm runs after it, so they gate npm as well.
-    needs: [build, verify, node-tests, validate-server-json, bundle-windows, bundle-macos-arm64]
+    needs: [build, verify, verify-ci, validate-server-json, bundle-windows, bundle-macos-arm64]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
@@ -481,7 +476,7 @@ jobs:
     # repository. No checkout: the tarball's own package.json is the manifest.
     # It runs after publish-pypi: the npm package starts the service with
     # `uvx --from quotemem==X.Y.Z`, so that version is on PyPI first.
-    needs: [build, verify, node-tests, validate-server-json, publish-pypi]
+    needs: [build, verify, verify-ci, validate-server-json, publish-pypi]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
@@ -610,7 +605,34 @@ jobs:
           files+=(release/SHA256SUMS)
           cat release/SHA256SUMS
           ls -l "${files[@]}"
-          notes="QuoteMem ${VERSION}: \`pip install quotemem==${VERSION}\` (PyPI) and \`npm install quotemem@${VERSION}\` (npm). Desktop app, no Python or Node needed: QuoteMem-${VERSION}-windows-x64.zip for Windows 10 and 11 (unzip it, then double-click QuoteMem.exe) and QuoteMem-${VERSION}-macos-arm64.dmg for a Mac with Apple silicon. Neither is code-signed: README.txt in each shows how to open it the first time. SHA256SUMS lists the checksums of the attached files; the wheel, the sdist and the .tgz are the files published to PyPI and npm."
+          notes="**${VERSION} starts with an empty folder. Import your conversations.**
+
+          Keep the old folder separate. QuoteMem ${VERSION} cannot open data from earlier versions. After setup, run \`quotemem import claude-code\`, \`quotemem import codex\` or \`quotemem import cursor\` and check the preview.
+
+          ## What’s new since 0.5.0
+
+          - Set up the desktop app on Windows or a Mac with Apple silicon. Preview the cost of importing your chats before you confirm.
+          - Share memories with WorkBuddy, Claude Desktop and Cherry Studio. Choose separate models for chat, review and embeddings.
+          - Ask the console assistant about a memory or two people, then follow a quote back to the original text. Add photos and dated diary entries. Forgetting someone also deletes photos they’re tagged in, including group pictures.
+          - Choose your own figure on the **You** card in Parallel City, Cloud Isles and Pixel. In Parallel City, open **Place** to try [Lyon, Place Bellecour](https://github.com/QuoteMem/QuoteMem/releases/tag/lyon-bellecour-2-1.0) (50 MB download, 94 MB on disk). Map data from Métropole de Lyon, 2018 to 2023.
+          - Give a new value and ask QuoteMem to forget the old one in the same message. QuoteMem keeps the new value. In our small test of four situations tried three times each, a prerelease build of ${VERSION} removed the old value and kept the new one in 11 of 12 tries. Version 0.5.5 did both in none of 12.
+          - QuoteMem checks what you can still read before saying it has forgotten something. It can tell people apart in one message and keep their facts when you correct a name.
+          - Forget by ID without a model using \`local_only\`. In our scripted test on a large store, a standard forget by ID took a few minutes, down from over a quarter of an hour.
+          - QuoteMem filters recognised forgotten details from old imports and late messages. Supported chat hooks can mask them when you resume a conversation.
+
+          Thanks to shao-zhijie for [#8](https://github.com/QuoteMem/QuoteMem/pull/8). [Full changelog](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md)
+
+          ## Known issues
+
+          - Forgetting one detail can take nearby facts too. Check what was removed.
+          - If you give the old and new numbers in one sentence, the new number can still appear only in the original text.
+          - For several hundred memories, choose **Continue** if prompted and review the next plan.
+          - A forgotten fact can come back in other words, especially in another language. Check after importing old chats.
+          - MCP-only tools keep their own history. Start a new chat to leave it behind.
+
+          ## Downloads
+
+          Install with \`pip install quotemem==${VERSION}\` or \`npm install quotemem@${VERSION}\`. Desktop users can open \`README.txt\` in \`QuoteMem-${VERSION}-windows-x64.zip\` or \`QuoteMem-${VERSION}-macos-arm64.dmg\`. See \`SHA256SUMS\` for checksums. Of the attachments, the wheel, the sdist and the .tgz are the files published to PyPI and npm."
           # Only the highest vX.Y.Z tag becomes Latest, so a backport or a rerun of an old tag does not.
           highest="$(gh api --paginate "repos/${GH_REPO}/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
           latest=false
@@ -750,3 +772,20 @@ jobs:
           done
           echo "::error::the MCP Registry did not accept ${NAME} ${VERSION}; see the messages above, then rerun this job"
           exit 1
+
+  refresh-homepage:
+    # GITHUB_TOKEN suppresses release: published workflow runs, but allows
+    # workflow_dispatch. Use main for the current site, even when releasing an older tag.
+    # A homepage refresh never fails or blocks a release: this job only dispatches the
+    # separate Pages workflow, and its own failure shows in Actions without failing the run.
+    needs: github-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch Pages on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main

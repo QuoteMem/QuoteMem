@@ -1,0 +1,54 @@
+{
+ "Female_Adult_01": {
+  "f001_body_color.tga": "real-avatar-f001_body_color.webp",
+  "f001_body_normal.tga": "real-avatar-f001_body_normal.webp",
+  "f001_body_specular.tga": "real-avatar-f001_body_specular.webp",
+  "f001_head_color.tga": "real-avatar-f001_head_color.webp",
+  "f001_head_normal.tga": "real-avatar-f001_head_normal.webp",
+  "f001_head_specular.tga": "real-avatar-f001_head_specular.webp",
+  "f001_opacity_color.tga": "real-avatar-f001_opacity_color.webp"
+ },
+ "Female_Adult_11": {
+  "f011_body_color.tga": "real-avatar-f011_body_color.webp",
+  "f011_body_normal.tga": "real-avatar-f011_body_normal.webp",
+  "f011_body_specular.tga": "real-avatar-f011_body_specular.webp",
+  "f011_head_color.tga": "real-avatar-f011_head_color.webp",
+  "f011_head_normal.tga": "real-avatar-f011_head_normal.webp",
+  "f011_head_specular.tga": "real-avatar-f011_head_specular.webp",
+  "f011_opacity_color.tga": "real-avatar-f011_opacity_color.webp"
+ },
+ "Female_Adult_14": {
+  "f017_body_color.tga": "real-avatar-f017_body_color.webp",
+  "f017_body_normal.tga": "real-avatar-f017_body_normal.webp",
+  "f017_body_specular.tga": "real-avatar-f017_body_specular.webp",
+  "f017_head_color.tga": "real-avatar-f017_head_color.webp",
+  "f017_head_normal.tga": "real-avatar-f017_head_normal.webp",
+  "f017_head_specular.tga": "real-avatar-f017_head_specular.webp",
+  "f017_opacity_color.tga": "real-avatar-f017_opacity_color.webp"
+ },
+ "Male_Adult_03": {
+  "m004_body_color.tga": "real-avatar-m004_body_color.webp",
+  "m004_body_normal.tga": "real-avatar-m004_body_normal.webp",
+  "m004_body_specular.tga": "real-avatar-m004_body_specular.webp",
+  "m004_head_color.tga": "real-avatar-m004_head_color.webp",
+  "m004_head_normal.tga": "real-avatar-m004_head_normal.webp",
+  "m004_head_specular.tga": "real-avatar-m004_head_specular.webp",
+  "m004_opacity_color.tga": "real-avatar-m004_opacity_color.webp"
+ },
+ "Male_Adult_12": {
+  "m007_body_color.tga": "real-avatar-m007_body_color.webp",
+  "m007_body_normal.tga": "real-avatar-m007_body_normal.webp",
+  "m007_body_specular.tga": "real-avatar-m007_body_specular.webp",
+  "m007_head_color.tga": "real-avatar-m007_head_color.webp",
+  "m007_head_normal.tga": "real-avatar-m007_head_normal.webp",
+  "m007_head_specular.tga": "real-avatar-m007_head_specular.webp"
+ },
+ "Male_Adult_17": {
+  "m022_body_color.tga": "real-avatar-m022_body_color.webp",
+  "m022_body_normal.tga": "real-avatar-m022_body_normal.webp",
+  "m022_body_specular.tga": "real-avatar-m022_body_specular.webp",
+  "m022_head_color.tga": "real-avatar-m022_head_color.webp",
+  "m022_head_normal.tga": "real-avatar-m022_head_normal.webp",
+  "m022_head_specular.tga": "real-avatar-m022_head_specular.webp"
+ }
+}

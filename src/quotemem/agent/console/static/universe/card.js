@@ -11,7 +11,14 @@
    focus, so the card stays usable while time plays. */
 
 import { t, tn, formatDate, formatDateTime, number } from "./i18n.js";
-import { strength, statusAt, typeColor, entityHues } from "./common.js";
+import { strength, statusAt, typeColor, entityHues, ownAt } from "./common.js";
+import { openAssistant } from "./assist.js";
+import { ISLES, REAL } from "./skin.js";
+import { choose, chosen, lastChosen } from "./figure-choice.js";
+import { photoIndex, photoShape, photoThumbs } from "./data.js";
+
+// the Cloud Isles skin: the subjects' type icons on their chips, as on the name plates (isles-icons.js)
+const ISLE_ICONS = ISLES ? await import("./isles-icons.js") : null;
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -34,11 +41,62 @@ function linkButton(text, onClick, cls, fkey) {
   return b;
 }
 
+/* The card's back stack: the subjects and memories the card showed before a link inside it
+   moved it on. A link in the card goes through history.go (the card it leaves is pushed);
+   any other change of the selection (a planet, the entity picker, a pick, a station, Esc or
+   the close button) empties it. history.back() reopens the last one exactly as clicking it
+   would: through state.select, so the card and the view's focus follow as usual. The history
+   follows the selection on its own subscription, so create it before anything else listens
+   to "select" (the card reads it while it renders). */
+export const BACK_DEPTH = 30;
+const histories = new WeakMap(); // state → its card history
+
+export function createCardHistory(state, depth = BACK_DEPTH) {
+  const stack = [];
+  let inCard = false; // the selection is changing because of the card itself
+  const sameAs = (a, b) => Boolean(a && b && a.kind === b.kind && a.id === b.id);
+  function move(target) {
+    inCard = true;
+    try { state.select(target); } finally { inCard = false; }
+  }
+  state.on("select", (sel) => { if (!inCard || !sel) { stack.length = 0; } });
+  const history = {
+    get depth() { return stack.length; },
+    peek() { return stack.length ? stack[stack.length - 1] : null; },
+    go(target) {
+      const from = state.selection;
+      if (!target || sameAs(from, target)) { return; }
+      if (from) { stack.push({ kind: from.kind, id: from.id }); }
+      move(target);
+      // a target the data does not know leaves the selection as it was: forget the push
+      if (from && sameAs(state.selection, from)) { stack.pop(); return; }
+      if (stack.length > depth) { stack.splice(0, stack.length - depth); }
+    },
+    back() {
+      while (stack.length) {
+        const prev = stack.pop();
+        move(prev);
+        if (sameAs(state.selection, prev)) { return true; } // else it is gone from the data: try the one before
+      }
+      return false;
+    },
+  };
+  histories.set(state, history);
+  return history;
+}
+
+/* Move the card from inside it: through the back stack when the page keeps one. */
+function go(state, target) {
+  const history = histories.get(state);
+  if (history) { history.go(target); } else { state.select(target); }
+}
+
 function entityChip(state, id) {
   const e = state.data.entity(id);
-  const b = linkButton(state.data.displayName(id), () => state.select({ kind: "entity", id }), "entity-chip", "ent:" + id);
+  const b = linkButton(state.data.displayName(id), () => go(state, { kind: "entity", id }), "entity-chip", "ent:" + id);
   const dot = el("span", "dot");
   dot.dataset.type = e ? e.type : "other";
+  if (ISLE_ICONS) { b.prepend(ISLE_ICONS.isleIcon(e ? e.type : "other", "isl-icon isl-chip-icon")); }
   // the chip wears the entity's identity hue (its rim, label swatch, arcs and strand ends)
   const hue = entityHues(state.data).css.get(id);
   if (hue) { dot.style.backgroundColor = hue; dot.style.boxShadow = `0 0 6px ${hue}`; b.style.borderColor = `${hue}66`; }
@@ -46,10 +104,37 @@ function entityChip(state, id) {
   return b;
 }
 
-function header(panel, kindLabel, chips, onClose) {
+/* What the back arrow names: a subject's name, or a memory's statement cut short. */
+export function backName(state, target) {
+  if (target.kind === "entity") { return state.data.displayName(target.id); }
+  const m = state.data.memory(target.id);
+  const text = m ? m.statement : "";
+  return text.length > 28 ? text.slice(0, 27).trimEnd() + "…" : text;
+}
+
+/* The back arrow, at the head of the card's top row while the back stack holds something. */
+function backButton(state) {
+  const history = histories.get(state);
+  const target = history ? history.peek() : null;
+  if (!target) { return null; }
+  const label = t("card.back", { name: backName(state, target) });
+  const b = el("button", "icon-btn card-back");
+  b.type = "button";
+  b.dataset.fkey = "back";
+  b.title = label;
+  b.setAttribute("aria-label", label);
+  b.appendChild(el("span", "back-mark", "←"));
+  b.addEventListener("click", () => history.back());
+  return b;
+}
+
+function header(panel, state, kindLabel, chips, onClose) {
   const top = el("div", "card-top");
-  top.appendChild(el("span", "card-kind", kindLabel));
-  chips.forEach((c) => top.appendChild(c));
+  const back = backButton(state);
+  if (back) { top.appendChild(back); }
+  const labels = el("div", "card-labels");
+  labels.append(el("span", "card-kind", kindLabel), ...chips);
+  top.appendChild(labels);
   // Phones: the card opens as a half-height sheet; this expands it (hidden on wide screens).
   const grow = el("button", "icon-btn card-grow");
   grow.type = "button";
@@ -136,13 +221,48 @@ function memoryEvents(m) {
   return events.sort((a, b) => a.at - b.at);
 }
 
+/* The Cloud Isles skin: a plank or plaza tile holding several memories (state.bucket, set by the
+   Memory web when one is clicked) lists them, oldest first, each with its date and its state's
+   plank colour; a row selects that memory and the list stays while one of its memories is shown. */
+function isleBucketIds(state, m) {
+  const b = ISLES ? state.bucket : null;
+  return b && Array.isArray(b.ids) && b.ids.length > 1 && b.ids.includes(m.id) ? b : null;
+}
+
+function isleBucketList(panel, state, b, at) {
+  const box = el("section", "isl-bucket");
+  const shown = b.ids.map((id) => state.data.memory(id)).filter((mm) => mm && mm.created_at_ms <= at);
+  box.appendChild(el("p", "isl-bucket-title",
+    tn(b.plaza ? "isles.bucket.tile" : "isles.bucket.plank", shown.length)));
+  const list = el("ol", "isl-bucket-list");
+  shown.forEach((mm) => {
+    const status = statusAt(mm, at);
+    const li = el("li");
+    const row = el("button", "isl-bucket-item");
+    row.type = "button";
+    row.dataset.fkey = "bucket:" + mm.id;
+    row.dataset.state = status === "past" ? "past" : status === "possibly_outdated" ? "outdated"
+      : ownAt(mm, at) ? "own" : "current"; // the planks' own-words rule (common.js), as of the time shown
+    if (mm.id === state.selection.id) { row.setAttribute("aria-current", "true"); }
+    row.appendChild(el("span", "isl-bucket-date", formatDate(mm.created_at_ms)));
+    row.appendChild(el("span", null, mm.statement));
+    row.addEventListener("click", () => go(state, { kind: "memory", id: mm.id }));
+    li.appendChild(row);
+    list.appendChild(li);
+  });
+  box.appendChild(list);
+  panel.appendChild(box);
+}
+
 /* What the memory card says at `at`, as a key: a change means a rebuild. */
 function memoryKey(state, m, at) {
   const st = strength(m, at);
   const said = m.quotes.filter((q) => q.said_at_ms !== null && q.said_at_ms <= at).length;
   const events = memoryEvents(m).filter((ev) => ev.at <= at).length;
   const next = m.superseded_by ? state.data.memory(m.superseded_by) : null;
-  return `m|${m.id}|${st ? st.status : "-"}|${said}|${events}|${next && next.created_at_ms <= at ? 1 : 0}`;
+  const bucket = isleBucketIds(state, m);
+  return `m|${m.id}|${st ? st.status : "-"}|${said}|${events}|${next && next.created_at_ms <= at ? 1 : 0}`
+    + (bucket ? `|${bucket.ids.join(",")}` : "");
 }
 
 function memoryCard(panel, state, m, onClose) {
@@ -151,7 +271,7 @@ function memoryCard(panel, state, m, onClose) {
   const status = statusAt(m, at);
   const anchors = state.data.anchors(m);
   const refs = {};
-  header(panel, t(anchors.length > 1 ? "card.shared_memory" : "card.memory"), [
+  header(panel, state, t(anchors.length > 1 ? "card.shared_memory" : "card.memory"), [
     chip(t("kind." + m.kind), "chip-kind"),
     chip(status ? t("status." + status) : t("status.not_yet"), "chip-status status-" + (status || "not_yet")),
   ], onClose);
@@ -159,6 +279,8 @@ function memoryCard(panel, state, m, onClose) {
   const h = el("h2", "card-title", m.statement);
   h.id = "card-heading";
   panel.appendChild(h);
+  const bucket = isleBucketIds(state, m);
+  if (bucket) { isleBucketList(panel, state, bucket, at); }
 
   // The user's words said by now; the rest under "Later".
   const words = section(panel, t("card.words"));
@@ -171,6 +293,7 @@ function memoryCard(panel, state, m, onClose) {
     const box = later(words, after.length, "later-words");
     after.forEach((q) => box.appendChild(quoteBlock(q, true)));
   }
+  photoStrip(panel, state);
 
   if (st) {
     const s = section(panel, t("card.strength"));
@@ -196,6 +319,10 @@ function memoryCard(panel, state, m, onClose) {
   actions.appendChild(linkButton(t("card.open_table"), () => {
     window.location.assign("../#memories?memory=" + encodeURIComponent(m.id));
   }, "btn ghost", "table"));
+  // Ask the assistant about this memory, here: its panel opens beside the view (assist.js).
+  actions.appendChild(linkButton(t("card.ask"), () => {
+    openAssistant({ memoryId: m.id, label: m.statement, saidMs: m.created_at_ms, title: t("card.ask") });
+  }, "btn card-ask", "ask"));
   panel.appendChild(actions);
 
   // Dates as of now: last confirmed and last changed never look past the scrubbed time.
@@ -225,7 +352,7 @@ function memoryCard(panel, state, m, onClose) {
     if (!old) { return; }
     const p = el("p", "card-link");
     p.appendChild(el("span", "card-link-label", `${t("card.replaces")} (${t("card.relation." + (m.relation || "update"))})`));
-    p.appendChild(linkButton(old.statement, () => state.select({ kind: "memory", id }), "", "mem:" + id));
+    p.appendChild(linkButton(old.statement, () => go(state, { kind: "memory", id }), "", "mem:" + id));
     hist.appendChild(p);
   });
   const next = m.superseded_by ? state.data.memory(m.superseded_by) : null;
@@ -264,7 +391,7 @@ function memoryCard(panel, state, m, onClose) {
 function replacedBy(state, next) {
   const p = el("p", "card-link");
   p.appendChild(el("span", "card-link-label", `${t("card.replaced_by")} (${t("card.relation." + (next.relation || "update"))})`));
-  p.appendChild(linkButton(next.statement, () => state.select({ kind: "memory", id: next.id }), "", "mem:" + next.id));
+  p.appendChild(linkButton(next.statement, () => go(state, { kind: "memory", id: next.id }), "", "mem:" + next.id));
   return p;
 }
 
@@ -281,13 +408,86 @@ function entityFacts(state, e, at) {
 function entityKey(state, e, at) {
   const f = entityFacts(state, e, at);
   return `e|${e.id}|${f.mine.length}|${f.counts.current}|${f.counts.past}|${f.counts.possibly_outdated}|` +
-    `${f.strongest.map((x) => x.m.id).join(",")}|${f.partners.map(([id, n]) => id + n).join(",")}`;
+    `${f.strongest.map((x) => x.m.id).join(",")}|${f.partners.map(([id, n]) => id + n).join(",")}|${figuresOf(state, e) ? 1 : 0}`;
+}
+
+/* The figures the look has for the person on the card (figures.js), where the view shown draws people:
+   { count, index, auto }, or null. Parallel City draws them in the Memory web only. */
+function figuresOf(state, e) {
+  if (!state.figures || (e.id !== "user" && e.type !== "person")) { return null; }
+  if (state.view !== "web" && (state.view !== "universe" || REAL)) { return null; }
+  const now = state.figures.figures(e.id);
+  return now && now.count > 1 ? now : null;
+}
+
+/* "Figure": step through the look's figures for this person, or go back to the automatic one. The map
+   redraws the person by itself (figure-choice.js onChoice). Returns what brings the row up to date; it
+   stays in place then, so the focus and the spoken line do too. */
+function figureRow(panel, state, e) {
+  const row = el("div", "card-figure");
+  row.setAttribute("role", "group");
+  row.setAttribute("aria-label", t("card.figure"));
+  const count = el("span", "figure-n");
+  const note = el("span", "figure-note", t("card.figure.random"));
+  note.id = "figure-note";
+  note.setAttribute("aria-hidden", "true"); // read once, as the group's description
+  const said = el("span", "sr-only"); // speaks after a press only
+  said.setAttribute("role", "status");
+  const set = (n) => {
+    choose(state.figures.user, e.id, state.figures.look(), n);
+    const now = figuresOf(state, e);
+    if (!now) { return; }
+    update();
+    said.textContent = t(n === null ? "card.figure.auto_now" : "card.figure.now",
+      { n: number(now.index + 1), count: number(now.count) });
+  };
+  const step = (by, mark, key) => {
+    const b = el("button", "icon-btn");
+    b.type = "button";
+    b.dataset.fkey = key;
+    b.title = t("card." + key);
+    b.setAttribute("aria-label", b.title);
+    b.appendChild(el("span", "figure-mark", mark));
+    b.addEventListener("click", () => {
+      const now = figuresOf(state, e);
+      if (now) { set((now.index + by + now.count) % now.count); }
+    });
+    return b;
+  };
+  const auto = el("button", "chip figure-auto", t("card.figure.auto"));
+  auto.type = "button";
+  auto.dataset.fkey = "figure.auto";
+  auto.addEventListener("click", () => set(null));
+  function update() {
+    const now = figuresOf(state, e);
+    if (!now) { return; }
+    count.textContent = `${number(now.index + 1)} / ${number(now.count)}`;
+    const automatic = e.id === "user"
+      ? chosen(state.figures.user, e.id, state.figures.look()) === null
+      : lastChosen(state.figures.user, e.id) === null;
+    auto.setAttribute("aria-pressed", String(automatic));
+    const random = e.id !== "user" && automatic && state.figures.words(e.id) === undefined;
+    if (random && !note.parentNode) {
+      row.appendChild(note);
+      row.setAttribute("aria-describedby", note.id);
+    } else if (!random && note.parentNode) {
+      row.removeAttribute("aria-describedby");
+      row.removeChild(note);
+    }
+  }
+  row.append(el("span", "figure-label", t("card.figure")), step(-1, "‹", "figure.prev"), count,
+    step(1, "›", "figure.next"), auto, said);
+  update();
+  panel.appendChild(row);
+  return update;
 }
 
 function entityCard(panel, state, e, onClose) {
   const at = asOf(state);
   const { data } = state;
-  header(panel, t("card.entity"), [chip(t("type." + e.type), "chip-type type-" + e.type)], onClose);
+  const typeChip = chip(t("type." + e.type), "chip-type type-" + e.type);
+  if (ISLE_ICONS) { typeChip.prepend(ISLE_ICONS.isleIcon(e.type, "isl-icon isl-chip-icon")); }
+  header(panel, state, t("card.entity"), [typeChip], onClose);
   const h = el("h2", "card-title card-title-entity", data.fullName(e.id)); // the full name: labels are cut
   h.id = "card-heading";
   const swatch = el("span", "swatch");
@@ -315,9 +515,13 @@ function entityCard(panel, state, e, onClose) {
   const actions = el("div", "card-actions");
   actions.appendChild(linkButton(t("card.open_trace"), () => { state.setEntity(e.id); state.setView("universe"); }, "btn", "trace"));
   actions.appendChild(linkButton(t("card.show_web"), () => { state.setEntity(e.id); state.setView("web"); }, "btn ghost", "web"));
+  // On phones the sheet takes the floating button's place. Use its current subject selection.
+  actions.appendChild(linkButton(t("card.ask"), () => openAssistant({ title: t("card.ask") }),
+    "btn card-ask subject-ask", "ask"));
   panel.appendChild(actions);
 
-  if (!f.mine.length) { panel.appendChild(el("p", "card-note", t("card.none"))); return null; }
+  const figure = (e.id === "user" || f.mine.length) && figuresOf(state, e) ? figureRow(panel, state, e) : null;
+  if (!f.mine.length) { panel.appendChild(el("p", "card-note", t("card.none"))); return figure; }
 
   const dates = el("dl", "card-dates");
   dates.appendChild(el("dt", null, t("card.first")));
@@ -325,13 +529,14 @@ function entityCard(panel, state, e, onClose) {
   dates.appendChild(el("dt", null, t("card.last")));
   dates.appendChild(el("dd", null, formatDate(f.mine[f.mine.length - 1].created_at_ms)));
   panel.appendChild(dates);
+  photoStrip(panel, state);
 
   const strong = section(panel, t("card.strongest"));
   const list = el("ul", "mem-list");
   const fills = [];
   f.strongest.forEach(({ m, s }) => {
     const li = el("li");
-    const b = linkButton(m.statement, () => state.select({ kind: "memory", id: m.id }), "mem-link", "mem:" + m.id);
+    const b = linkButton(m.statement, () => go(state, { kind: "memory", id: m.id }), "mem-link", "mem:" + m.id);
     const bar = el("span", "mini-meter");
     const fill = el("span", "mini-fill");
     fill.style.width = `${Math.round(s * 100)}%`;
@@ -354,6 +559,7 @@ function entityCard(panel, state, e, onClose) {
   }
   return (s2) => {
     const now = asOf(s2);
+    if (figure) { figure(); }
     fills.forEach(({ m, fill }) => { const st = strength(m, now); if (st) { fill.style.width = `${Math.round(st.value * 100)}%`; } });
   };
 }
@@ -368,7 +574,10 @@ export function renderCard(panel, state, onClose) {
   const m = sel.kind === "memory" ? state.data.memory(sel.id) : null;
   const e = sel.kind === "entity" ? state.data.entity(sel.id) : null;
   if (!m && !e) { clear(panel); cardState.delete(panel); return; }
-  const key = `${state.lang}|${state.view}|` + (m ? memoryKey(state, m, at) : entityKey(state, e, at));
+  const history = histories.get(state);
+  const back = history ? history.peek() : null; // the back arrow and what it names
+  const key = `${state.lang}|${state.view}|${back ? back.kind + ":" + back.id : "-"}|` +
+    (m ? memoryKey(state, m, at) : entityKey(state, e, at));
   const prev = cardState.get(panel);
   if (prev && prev.key === key) { if (prev.update) { prev.update(state); } return; }
 
@@ -391,3 +600,58 @@ export function renderCard(panel, state, onClose) {
 }
 
 export { typeColor };
+
+/* The photos of a memory or a subject. One or two keep their own shape at one height; more are
+   squares, three to a row, at most two rows: the last frame then says how many more there are.
+   A memory's frames stand empty before its answer comes (countPhotos, data.js), so nothing under
+   them moves; each is filled only by its own photo. */
+const FRAMES = 6;
+async function photoStrip(panel, state) {
+  const { photoUser, selection } = state;
+  const memory = selection.kind === "memory";
+  const strip = el("section", "card-section card-photos");
+  panel.appendChild(strip);
+  const draw = (shapes, hidden) => {
+    clear(strip);
+    if (!shapes.length && !hidden) { return []; }
+    strip.appendChild(el("h3", "card-h", t("card.photos")));
+    const frames = el("ul", "photo-frames" + (shapes.length < 3 ? " is-few" : ""));
+    const full = shapes.length > FRAMES ? FRAMES - 1 : shapes.length;
+    shapes.slice(0, full).forEach((shape) => {
+      const frame = el("li", "photo-frame");
+      frame.style.setProperty("--shape", String(shape));
+      frames.appendChild(frame);
+    });
+    const drawn = Array.from(frames.children);
+    if (full < shapes.length) {
+      frames.appendChild(el("li", "photo-frame photo-more", t("card.more_photos", { n: number(shapes.length - full) })));
+    }
+    if (shapes.length) { strip.appendChild(frames); }
+    if (hidden) { strip.appendChild(el("p", "card-note photo-held", tn("card.hidden_photo", hidden))); }
+    return drawn;
+  };
+  const known = memory ? state.data.memory(selection.id)?.photos : null;
+  if (known) { draw(known.shapes, known.hidden); }
+  try {
+    const data = await photoIndex(photoUser, memory ? [selection.id] : [], memory ? undefined : selection.id);
+    if (!strip.isConnected) { return; }
+    const photos = memory ? data.memories[selection.id] || [] : data.tagged;
+    const shown = photos.filter((p) => p.state === "shown");
+    const frames = draw(shown.map(photoShape), photos.length - shown.length);
+    if (!frames.length) { return; }
+    const ids = shown.slice(0, frames.length).map((p) => p.item_id);
+    const batch = await photoThumbs(photoUser, ids);
+    if (!strip.isConnected) { return; }
+    for (const item of batch) {
+      const at = ids.indexOf(item.item_id);
+      if (at < 0 || shown[at].rev !== item.rev) { continue; }
+      const image = el("img");
+      image.src = item.thumb;
+      image.alt = t("card.photo_alt", { n: number(at + 1), total: number(shown.length) });
+      frames[at].replaceChildren(image);
+    }
+  } catch (error) {
+    clear(strip);
+    strip.appendChild(el("p", "card-note", t("card.photos_unavailable")));
+  }
+}

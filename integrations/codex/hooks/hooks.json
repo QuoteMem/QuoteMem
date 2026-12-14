@@ -2,19 +2,19 @@
   "description": "QuoteMem automatic memory: silent capture, recall and forget",
   "hooks": {
     "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "node \"${PLUGIN_ROOT}/hook.mjs\" SessionStart", "timeout": 3 }] }
+      { "hooks": [{ "type": "command", "command": "node \"${PLUGIN_ROOT}/hook.mjs\" SessionStart", "commandWindows": "node (Join-Path $env:PLUGIN_ROOT 'hook.mjs') SessionStart; exit $LASTEXITCODE", "timeout": 3 }] }
     ],
     "UserPromptSubmit": [
-      { "hooks": [{ "type": "command", "command": "node \"${PLUGIN_ROOT}/hook.mjs\" UserPromptSubmit", "timeout": 15 }] }
+      { "hooks": [{ "type": "command", "command": "node \"${PLUGIN_ROOT}/hook.mjs\" UserPromptSubmit", "commandWindows": "node (Join-Path $env:PLUGIN_ROOT 'hook.mjs') UserPromptSubmit; exit $LASTEXITCODE", "timeout": 15 }] }
     ],
     "Stop": [
-      { "hooks": [{ "type": "command", "command": "node \"${PLUGIN_ROOT}/hook.mjs\" Stop", "timeout": 3 }] }
+      { "hooks": [{ "type": "command", "command": "node \"${PLUGIN_ROOT}/hook.mjs\" Stop", "commandWindows": "node (Join-Path $env:PLUGIN_ROOT 'hook.mjs') Stop; exit $LASTEXITCODE", "timeout": 3 }] }
     ],
     "Interrupt": [
-      { "hooks": [{ "type": "command", "command": "node \"${PLUGIN_ROOT}/hook.mjs\" Interrupt", "timeout": 2 }] }
+      { "hooks": [{ "type": "command", "command": "node \"${PLUGIN_ROOT}/hook.mjs\" Interrupt", "commandWindows": "node (Join-Path $env:PLUGIN_ROOT 'hook.mjs') Interrupt; exit $LASTEXITCODE", "timeout": 2 }] }
     ],
     "SessionEnd": [
-      { "hooks": [{ "type": "command", "command": "node \"${PLUGIN_ROOT}/hook.mjs\" SessionEnd", "timeout": 3 }] }
+      { "hooks": [{ "type": "command", "command": "node \"${PLUGIN_ROOT}/hook.mjs\" SessionEnd", "commandWindows": "node (Join-Path $env:PLUGIN_ROOT 'hook.mjs') SessionEnd; exit $LASTEXITCODE", "timeout": 3 }] }
     ]
   }
 }

@@ -315,7 +315,6 @@ def prepare_recall(
     if EVIDENCE_ROUTES & set(routes):
         sources = cache.evidence(grant.scope_id)
         evidence_vectors = sources.vectors
-        held = root.held_evidence(grant.scope_id)
 
         def shown(document: EvidenceDocument) -> bool:
             return (mode not in {"auto", "core_hook"} or (
@@ -323,15 +322,9 @@ def prepare_recall(
                 and document.row.trust_tier not in {"inferred", "untrusted"})
             ) and said_by(document.row, mode, at)
 
-        evidence = tuple(
-            document
-            for document in sources.documents
-            if read.p_evr(document.row, held=document.row.object_id in held)
-            and shown(document)
-        )
-        remainders = tuple(document for document in sources.remainders
-                           if document.row.object_id not in held and read.p_src(document.row)
-                           and shown(document))
+        evidence, remainders = (
+            tuple(document for document in parts if shown(document))
+            for parts in _readable_parts(root, cache, read, grant.scope_id))
         evidence_statistics = sources.statistics
         if named and "evidence_dense" in routes:
             evidence_typicality = sources.typicality
@@ -441,6 +434,63 @@ def said_by(row: SourceRowV2, mode: MemoryMode, at: int | None) -> bool:
     return said <= at
 
 
+def _readable_parts(
+    root: RecallSnapshot, cache: SnapshotRecallCache, read: Readability, scope_id: str,
+) -> tuple[tuple[EvidenceDocument, ...], tuple[EvidenceDocument, ...]]:
+    """The stored parts a read may show and the forget remainders it may show a part by.
+
+    A part is readable (``p_evr``: active, indexed, unexpired, with no withheld byte); a part a
+    complete forget withheld bytes of shows by its current remainder alone, and is missing when
+    it has none (``EvidenceCorpus``). Neither is one a pending candidate holds.
+    """
+    sources, held = cache.evidence(scope_id), root.held_evidence(scope_id)
+    return (
+        tuple(document for document in sources.documents
+              if read.p_evr(document.row, held=document.row.object_id in held)),
+        tuple(document for document in sources.remainders
+              if document.row.object_id not in held and read.p_src(document.row)))
+
+
+@dataclass(frozen=True, slots=True)
+class PlainPopulation:
+    """What a plain Search of one scope may rank before any forget rule (`plain_population`):
+    `PreparedRecall`'s fields of the same names."""
+
+    scope_id: str
+    memories: tuple[MemoryDocument, ...]
+    evidence: tuple[EvidenceDocument, ...]
+    remainders: tuple[EvidenceDocument, ...]
+
+
+def plain_population(
+    root: RecallSnapshot, cache: SnapshotRecallCache, *, scope_kind: str, scope_id: str,
+    now: int,
+) -> PlainPopulation:
+    """The documents `prepare_recall` gives a ``plain`` Search of the scope, without a query.
+
+    The caller authorizes the scope.
+
+    Args:
+        root: The read pin's snapshot.
+        cache: A recall cache of exactly ``root``.
+        scope_kind: The exact scope's kind.
+        scope_id: The exact scope's id.
+        now: The read's trusted clock.
+
+    Returns:
+        The eligible memories, the readable parts and the forget remainders.
+
+    Raises:
+        QuoteMemError: ``binding_mismatch`` for a cache of another root.
+    """
+    if cache.root is not root:
+        raise QuoteMemError("binding_mismatch", "Recall cache belongs to another snapshot")
+    read = Readability(scope_kind, scope_id, now, root.get_source)
+    return PlainPopulation(
+        scope_id, _eligible(cache.memory(scope_id), read, "plain", None, None),
+        *_readable_parts(root, cache, read, scope_id))
+
+
 def listed_memories(
     root: RecallSnapshot, cache: SnapshotRecallCache, *, scope_kind: str, scope_id: str,
     now: int,
@@ -472,11 +522,7 @@ def listed_memories(
     corpus = cache.memory(scope_id)
     memories = _eligible(corpus, read, "plain", None, None, replaced=True)
     plain = {document.memory_id for document in _eligible(corpus, read, "plain", None, None)}
-    held = root.held_evidence(scope_id)
-    evidence = tuple(
-        document for document in cache.evidence(scope_id).documents
-        if read.p_evr(document.row, held=document.row.object_id in held)
-    )
+    evidence, _ = _readable_parts(root, cache, read, scope_id)
     return memories, evidence, frozenset(
         document.memory_id for document in memories if document.memory_id not in plain)
 

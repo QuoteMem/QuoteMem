@@ -38,7 +38,7 @@ function home({ uvx = false } = {}) {
   fs.mkdirSync(path.join(dir, '.quotemem'), { recursive: true, mode: 0o700 });
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(path.join(dir, '.quotemem', 'service.env'), `QUOTEMEM_DATA_DIR=${dataDir}\n`, { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, '.quotemem', 'service.env'), `QUOTEMEM_DATA_DIR=${dataDir}\nQUOTEMEM_CHAT_API_KEY=fixture-key\n`, { mode: 0o600 });
   // A uvx that is never run here: ensureService only needs one on PATH.
   if (uvx) fs.writeFileSync(path.join(bin, windows ? 'uvx.exe' : 'uvx'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const env = { HOME: dir, USERPROFILE: dir, PATH: `${bin}${path.delimiter}${process.env.PATH}`, QUOTEMEM_USER_ID: 'quei', QUOTEMEM_STATE_DIR: path.join(dir, 'state') };

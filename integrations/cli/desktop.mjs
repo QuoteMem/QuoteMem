@@ -30,6 +30,7 @@ const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name))
 // Every module the uninstall needs is loaded here, at load time: once the app is in the Trash,
 // the setup page's server keeps running from it but could load nothing more.
 const { RUNTIME_FILE, bundledRuntime, dataDirOf, readServiceEnv, serviceEnvironment, servicePaths, stopService } = await core('autostart.mjs');
+const { shutdownLifecycle } = await core('lifecycle.mjs');
 const { homeDir, powershellEnv, powershellPath } = await core('proc.mjs');
 
 /** The argument the sign-in entry passes to the launcher: Windows (QuoteMem.exe), macOS. */
@@ -120,20 +121,19 @@ export function launcherOfRunValue(data) {
 
 /** The Run key through PowerShell: read() (data or null), write(data), remove(). */
 export function windowsRegistry({ env = process.env, valueName = RUN_VALUE } = {}) {
-  const key = `HKCU:\\${RUN_KEY}`;
-  const ps = (script, extra = {}) => execFileSync(powershellPath(env), ['-NoProfile', '-NonInteractive', '-Command', script], {
+  const ps = (script, extra = {}) => execFileSync(powershellPath(env), ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'; ${script}`], {
     env: { ...powershellEnv(env), QM_RUN_NAME: valueName, ...extra }, encoding: 'utf8', timeout: 30_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
   return {
     read() {
-      const out = ps(`$p = Get-ItemProperty -LiteralPath '${key}' -Name $env:QM_RUN_NAME -ErrorAction SilentlyContinue; if ($null -ne $p) { [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$p.($env:QM_RUN_NAME)))) }`).trim();
-      return out ? Buffer.from(out, 'base64').toString('utf8') : null;
+      const out = ps(`$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('${RUN_KEY}'); if ($null -eq $key) { return }; try { $value = $key.GetValue($env:QM_RUN_NAME, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); if ($null -ne $value) { [Console]::Out.Write(':' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$value))) } } finally { $key.Dispose() }`).trim();
+      return out ? Buffer.from(out.slice(1), 'base64').toString('utf8') : null;
     },
     write(data) {
-      ps(`if (-not (Test-Path -LiteralPath '${key}')) { New-Item -Path '${key}' -Force | Out-Null }; New-ItemProperty -LiteralPath '${key}' -Name $env:QM_RUN_NAME -Value $env:QM_RUN_DATA -PropertyType String -Force | Out-Null`, { QM_RUN_DATA: data });
+      ps(`$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('${RUN_KEY}'); try { $key.SetValue($env:QM_RUN_NAME, $env:QM_RUN_DATA, [Microsoft.Win32.RegistryValueKind]::String) } finally { $key.Dispose() }`, { QM_RUN_DATA: data });
     },
     remove() {
-      ps(`Remove-ItemProperty -LiteralPath '${key}' -Name $env:QM_RUN_NAME -ErrorAction SilentlyContinue`);
+      ps(`$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('${RUN_KEY}', $true); if ($null -eq $key) { return }; try { $key.DeleteValue($env:QM_RUN_NAME, $false) } finally { $key.Dispose() }`);
     },
   };
 }
@@ -181,29 +181,40 @@ export function launcherOfAgent(text) {
   return match ? unxml(match[1]) : null;
 }
 
+function readAgent(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function autostartError(action, error) {
+  const reason = String(error?.stderr ?? '').trim().split(/\r?\n/, 1)[0] || error?.message || error?.code || 'error';
+  return `Could not ${action} the start at sign-in (${reason}).`;
+}
+
 // ------------------------------------------------------------------- common
 
 /**
  * Whether the desktop app starts at sign-in here.
  * @returns {{supported: boolean, on: boolean, target: string|null,
- *   launcher: string|null, current: boolean}} - `target`: the launcher the
+ *   launcher: string|null, current: boolean, error?: string}} - `target`: the launcher the
  *   entry runs; `current`: it is this app's launcher.
  */
 export function autostartState({ env = process.env, platform = process.platform, registry, launcher } = {}) {
   const own = launcher === undefined ? desktopLauncher({ env, platform }) : launcher;
   let target = null;
-  if (platform === 'win32') {
-    try {
+  let error;
+  try {
+    if (platform === 'win32') {
       target = launcherOfRunValue((registry ?? windowsRegistry({ env })).read());
-    } catch {
-      target = null;
+    } else if (platform === 'darwin') {
+      target = launcherOfAgent(readAgent(agentFile(env, platform)));
     }
-  } else if (platform === 'darwin') {
-    try {
-      target = launcherOfAgent(fs.readFileSync(agentFile(env, platform), 'utf8'));
-    } catch {
-      target = null;
-    }
+  } catch (cause) {
+    error = autostartError('read', cause);
   }
   const same = (a, b) => (platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
   return {
@@ -212,6 +223,7 @@ export function autostartState({ env = process.env, platform = process.platform,
     target,
     launcher: own ?? null,
     current: Boolean(target && own && same(target, own)),
+    ...(error ? { error } : {}),
   };
 }
 
@@ -246,13 +258,12 @@ export function setAutostart(on, { env = process.env, platform = process.platfor
       fs.renameSync(tmp, file);
       return { ok: true, on: true, target: own, message: `QuoteMem starts when you sign in (${file}).` };
     }
-    let text = null;
-    try { text = fs.readFileSync(file, 'utf8'); } catch { /* none */ }
+    const text = readAgent(file);
     if (text !== null && !launcherOfAgent(text)) return { ok: true, on: false, target: null, message: `${file} is not QuoteMem's, so it is kept.` };
     if (text !== null) fs.rmSync(file, { force: true });
     return { ok: true, on: false, target: null, message: 'QuoteMem no longer starts when you sign in.' };
   } catch (error) {
-    return { ok: false, on: !on, target: null, message: `Could not change the start at sign-in (${error?.code ?? error?.message ?? 'error'}).` };
+    return { ok: false, on: !on, target: null, message: autostartError('change', error) };
   }
 }
 
@@ -269,6 +280,10 @@ export function cmdAutostart(argv, { env = process.env, out = process.stdout, er
   }
   if (what === 'status') {
     const state = autostartState({ env, platform, registry });
+    if (state.error) {
+      err.write(`${state.error}\n`);
+      return 1;
+    }
     if (!state.supported && !state.on) out.write('autostart: not available (only the QuoteMem desktop app starts at sign-in)\n');
     else out.write(`autostart: ${state.on ? `on (${state.target}${state.current || !state.launcher ? '' : '; not this app'})` : 'off'}\n`);
     return 0;
@@ -282,12 +297,12 @@ export function cmdAutostart(argv, { env = process.env, out = process.stdout, er
 
 export const UNINSTALL_USAGE = `usage: quotemem uninstall [--json | --summary]
 
-Uninstalls the QuoteMem desktop app on a Mac (the app this runs from), as
-the Uninstall button of QuoteMem Settings does, without asking: it turns
+Uninstalls the desktop app this runs from, as the Uninstall button of
+QuoteMem Settings does, without asking: it turns
 the start at sign-in off, takes QuoteMem out of the apps it connected
 (WorkBuddy, Claude Desktop, Cursor, and WorkBuddy's rule file), stops the
-memory service, deletes ~/.quotemem/runtime.json, and moves QuoteMem and
-QuoteMem Settings to the Trash. The start at sign-in and the service of
+memory service it started and deletes its runtime record. On macOS it also
+moves QuoteMem and QuoteMem Settings to the Trash. The start at sign-in and service of
 another QuoteMem copy are kept. Memories and settings stay. --json prints
 the report as JSON; --summary prints a short Chinese and English summary
 for a dialog (the details go to stderr).
@@ -407,11 +422,10 @@ export function revealBundles(files, { run = execFileSync } = {}) {
 }
 
 /**
- * Uninstall the Mac desktop app `target` (uninstallTarget). Every removal
+ * Uninstall the desktop app `target` (uninstallTarget). Every removal
  * step is tried: the sign-in item (kept when it starts another QuoteMem copy
  * that still exists), the app entries the app's Node (target.node) wrote,
- * the service (kept when runtime.json names another copy's Python that
- * still exists), and runtime.json when it names this app's Python. Only
+ * the service this app started, and runtime.json when it names this app's Python. Only
  * when all of them succeeded are QuoteMem Settings.app and QuoteMem.app
  * moved to the Trash; an app whose folder this user cannot change, or whose
  * move fails, stays and Finder shows it. An app no longer where it was
@@ -423,15 +437,39 @@ export function revealBundles(files, { run = execFileSync } = {}) {
  *   autostart, apps, service, runtime; code: 0, 1 (a step failed) or APPS_LEFT;
  *   notes: `settings-elsewhere` when QuoteMem Settings.app was not beside the app.
  */
-export async function uninstallDesktop(target, { env = process.env, stop = stopService, trash = trashBundles, reveal = revealBundles } = {}) {
-  const platform = 'darwin';
+export async function uninstallDesktop(target, {
+  env = process.env, stop = stopService, trash = trashBundles, reveal = revealBundles, registry, waitMs,
+} = {}) {
+  const bundle = target.platform === 'win32' ? target.folder : target.app;
+  const ownPython = target.platform === 'win32'
+    ? path.join(bundle, 'python', 'python.exe')
+    : path.join(bundle, 'Contents', 'Resources', 'python', 'bin', 'python3');
+  const report = await shutdownLifecycle(servicePaths(env).dir, { bundle, env, runtime: ownPython, retire: true, waitMs }, async (workers, verify) => {
+    const service = await stop(env, { runtime: ownPython, release: null });
+    if (workers) return { error: workers };
+    if (stopSucceeded(service)) {
+      const error = await verify();
+      if (error) return { error };
+    }
+    return removeDesktop(target, { env, trash, reveal, registry, ownPython, service });
+  });
+  if (!report.error) return report;
+  return {
+    code: 1, steps: [{ step: 'workers', ok: false, kept: null, lines: [report.error] }],
+    trashed: [], left: [], notes: [], ...keptFolders(env),
+  };
+}
+
+function removeDesktop(target, { env, trash, reveal, registry, ownPython, service }) {
+  const { platform } = target;
   const steps = [];
   const step = (name, ok, lines, kept = null) => steps.push({ step: name, ok, kept, lines });
 
-  const signin = autostartState({ env, platform, launcher: target.launcher });
-  if (signin.on && !signin.current && isFile(signin.target)) step('autostart', true, [`The start at sign-in runs another QuoteMem (${signin.target}); it is kept.`], signin.target);
+  const signin = autostartState({ env, platform, launcher: target.launcher, registry });
+  if (signin.error) step('autostart', false, [signin.error]);
+  else if (signin.on && !signin.current && isFile(signin.target)) step('autostart', true, [`The start at sign-in runs another QuoteMem (${signin.target}); it is kept.`], signin.target);
   else {
-    const result = setAutostart(false, { env, platform, launcher: target.launcher });
+    const result = setAutostart(false, { env, platform, launcher: target.launcher, registry });
     step('autostart', result.ok, [result.message]);
   }
 
@@ -440,13 +478,9 @@ export async function uninstallDesktop(target, { env = process.env, stop = stopS
 
   const record = path.join(servicePaths(env).dir, RUNTIME_FILE);
   const python = recordedPython(record);
-  const ownPython = path.join(target.app, 'Contents', 'Resources', 'python', 'bin', 'python3');
   const ours = Boolean(python) && samePath(python, ownPython);
-  if (python && !ours && isFile(python)) step('service', true, [`The memory service runs from another QuoteMem (${python}); it is kept.`], python);
-  else {
-    const result = await stop(env);
-    step('service', stopSucceeded(result), [result.message]);
-  }
+  const stopped = stopSucceeded(service);
+  step('service', stopped, [service.message, ...(stopped ? [] : ['Close the QuoteMem memory service, then try again.'])], service.kept);
 
   if (ours) {
     try {
@@ -459,9 +493,9 @@ export async function uninstallDesktop(target, { env = process.env, stop = stopS
 
   const trashed = [];
   const left = [];
-  const notes = target.settings ? [] : ['settings-elsewhere'];
+  const notes = platform === 'darwin' && !target.settings ? ['settings-elsewhere'] : [];
   const failed = steps.some((item) => !item.ok);
-  if (!failed) {
+  if (!failed && platform === 'darwin') {
     const movable = [];
     for (const bundle of [target.settings, target.app].filter(Boolean)) {
       try {
@@ -486,7 +520,7 @@ export async function uninstallDesktop(target, { env = process.env, stop = stopS
   return { code, steps, trashed, left, notes, ...keptFolders(env) };
 }
 
-const STEP_NAMES = { autostart: 'sign-in', apps: 'apps', service: 'service', runtime: 'runtime record' };
+const STEP_NAMES = { autostart: 'sign-in', apps: 'apps', service: 'service', runtime: 'runtime record', workers: 'background programs' };
 
 /** The report of uninstallDesktop as lines for a terminal or a log. */
 export function uninstallLines(report) {
@@ -500,7 +534,7 @@ export function uninstallLines(report) {
   return lines;
 }
 
-const STEP_NAMES_ZH = { autostart: '登录项', apps: '已连接的应用', service: '记忆服务', runtime: '运行记录' };
+const STEP_NAMES_ZH = { autostart: '登录项', apps: '已连接的应用', service: '记忆服务', runtime: '运行记录', workers: '后台程序' };
 
 /**
  * The report of uninstallDesktop for the dialog of `QuoteMem --remove`: in
@@ -515,6 +549,7 @@ export function uninstallSummary(report) {
     const failed = report.steps.filter((item) => !item.ok).map((item) => item.step);
     zh.push(`QuoteMem 没能完成卸载（未能修改：${failed.map((name) => STEP_NAMES_ZH[name] ?? name).join('、')}），因此没有移到废纸篓。详情见 ~/.quotemem/launch.log。可以再试一次。`);
     en.push(`QuoteMem could not finish uninstalling (it could not change: ${failed.map((name) => STEP_NAMES[name] ?? name).join(', ')}), so nothing was moved to the Trash. See ~/.quotemem/launch.log. You can try again.`);
+    en.push(...report.steps.filter((item) => !item.ok).flatMap((item) => item.lines));
   } else {
     const kept = (name) => report.steps.find((item) => item.step === name)?.kept ?? null;
     const signin = kept('autostart');
@@ -558,16 +593,18 @@ export async function cmdUninstall(argv, { env = process.env, out = process.stdo
     err.write(UNINSTALL_USAGE);
     return 2;
   }
-  if (platform === 'win32') {
-    err.write(`On Windows, double-click ${UNINSTALLER} in the QuoteMem folder.\n`);
-    return 2;
-  }
   const target = uninstallTarget({ env, platform, node });
   if (!target) {
-    err.write('Only the QuoteMem desktop app on a Mac uninstalls itself this way (QuoteMem.app running its own Node, not from the disk image). For the npm package, run `npm uninstall -g quotemem`.\n');
+    err.write('Run this command from the installed QuoteMem desktop app. For the npm package, run `npm uninstall -g quotemem`.\n');
     return 2;
   }
-  const report = await uninstall(target, { env });
+  const windows = target.platform === 'win32';
+  const launcher = windows ? path.join(target.folder, 'QuoteMem.exe') : null;
+  if (windows && !samePath(node, path.join(target.folder, 'node', 'node.exe'))) {
+    err.write(`Use ${UNINSTALLER} from the QuoteMem folder.\n`);
+    return 2;
+  }
+  const report = await uninstall(windows ? { ...target, launcher, node } : target, { env });
   if (argv[0] === '--json') out.write(`${JSON.stringify(report, null, 2)}\n`);
   else if (argv[0] === '--summary') {
     err.write(`${uninstallLines(report).join('\n')}\n`);

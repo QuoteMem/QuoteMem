@@ -13,6 +13,7 @@ from pydantic import Field, ValidationError, ValidationInfo, model_validator
 
 from quotemem.core.add_outcome import AddCompletionRecordV1
 from quotemem.core.commit_plan import CommitJournalV1, CommitPlanV1
+from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_bounds import ExtractionRefusalDetailV1
 from quotemem.core.extraction_context import ExtractContextV2
@@ -372,17 +373,23 @@ class DigestSettlementSetV1(StrictModel):
     `DigestSettlementV1`. Entries are sorted by `position_key`
     and name each position once, so the same settlements have the same bytes.
     The variant is registered, with marker key `settlements`, together with the
-    store metadata of `DigestSettlementV1`'s identity fields.
+    store metadata of `DigestSettlementV1`'s identity fields. ``unquoted_cut`` is what the
+    owner's withholding transaction withholds outside every position
+    (``statement_settlement.Settlement.unquoted_cut``), sorted and unique.
     """
 
     settlements: list[DigestSettlementV1]
+    unquoted_cut: list[QuoteSpanV1] = Field(default_factory=list[QuoteSpanV1])
 
     @model_validator(mode="after")
     def ordered_positions(self) -> Self:
-        """Require unique position keys in sorted order."""
+        """Require unique position keys in sorted order, and sorted unique spans."""
         keys = [settlement.position_key for settlement in self.settlements]
         if keys != sorted(set(keys)):
             raise ValueError("Settlements are sorted by position_key and name each position once")
+        spans = [(span.evidence_id, span.byte_start, span.byte_end) for span in self.unquoted_cut]
+        if spans != sorted(set(spans)):
+            raise ValueError("The unquoted cut is sorted and unique")
         return self
 
 

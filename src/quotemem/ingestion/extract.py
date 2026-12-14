@@ -21,11 +21,11 @@ import hashlib
 import logging
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, cast
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Protocol, cast
 
 from pydantic import ValidationError
 
@@ -59,6 +59,7 @@ from quotemem.core.inference import (
     RetryPolicyV1,
     StoredInferenceOutput,
 )
+from quotemem.core.ingestion_limits import MAX_EVIDENCE_PART_BYTES
 from quotemem.core.name_check import (
     MAX_CALL_CHECKS,
     MAX_UNIT_CHECKS,
@@ -83,7 +84,9 @@ from quotemem.core.name_check import (
     combine,
     directed,
 )
+from quotemem.core.provider_budget import CallAllowanceEnded, SendsSpent
 from quotemem.core.provider_diagnostics import regenerable_refusal
+from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 from quotemem.core.session_rollup import (
     ROLLUP_MAX_TOKENS,
     ROLLUP_PROMPT,
@@ -97,6 +100,8 @@ from quotemem.core.session_rollup import (
 )
 from quotemem.core.statement import fit_statement
 from quotemem.decide.transport import provider_sender
+from quotemem.forget.hidden import HiddenSource
+from quotemem.forget.recall_hide import stage_hidden
 from quotemem.ingestion.context import ExtractionContext, build_request
 from quotemem.ingestion.extraction_admission import Admission, admit
 from quotemem.providers.adapters import ProviderError
@@ -117,7 +122,13 @@ from quotemem.providers.contracts import (
 )
 from quotemem.providers.egress_guard import extraction_texts, request_texts
 from quotemem.providers.reuse import stored_output, stored_result
-from quotemem.service.forget_hooks import HOOKS, AddParseInput, add_parsed
+from quotemem.service.forget_hooks import (
+    HOOKS,
+    AddParseInput,
+    AddTurnSource,
+    HookStore,
+    add_parsed,
+)
 
 if TYPE_CHECKING:
     from quotemem.ingestion.extraction_stage import StoredReply, UnitCallNumber
@@ -130,16 +141,55 @@ _DECLARED = re.compile(r"[NR][0-9]+")
 _CHECK_ERRORS = frozenset({"provider_unavailable", "schema_invalid"})
 """Call failures that leave a name check's items unanswered; any other error propagates."""
 
-ExtractionAllowance = Callable[[InferenceBindingV1], AbstractContextManager[None]]
-"""Enter the unit call's durable send/deadline allowance for its frozen binding.
+class ExtractionAllowance(Protocol):
+    """Bind a durable deadline and reserve physical sends for extraction or one name vote."""
 
-The owner binds the unit and logical-call identity into this callable. Its
-context must reserve every physical send through ``provider_attempts`` and
-bound the call by the persisted deadline through ``request_budget``
-(``store.extraction_budget.extraction_allowance``). It must preserve spent sends on interruption. It
-is required, including for explicit resume; this module
-neither substitutes an in-memory allowance nor resets a persisted allowance.
-"""
+    def __call__(
+        self, binding: InferenceBindingV1, *, name_vote: int | None = None,
+    ) -> AbstractContextManager[None]:
+        """Enter the allowance, retaining spent sends across interruption and resume."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class PartRequestRanges:
+    """Message byte ranges read by the parse, and the settled request portions within them."""
+
+    read: tuple[tuple[int, int], ...]
+    requests: tuple[tuple[int, int], ...]
+
+
+type RequestRanges = Mapping[str, PartRequestRanges]
+"""The admission reading of one unit's fresh user sources, by Evidence part."""
+
+
+def request_projection(context: ExtractionContext) -> RequestRanges:
+    """Project the admission reading through the same character-to-Evidence map as quotes."""
+    if not context.request_parses:
+        return {}
+    read: dict[str, list[tuple[int, int]]] = {}
+    requests: dict[str, list[tuple[int, int]]] = {}
+    for source in context.sources:
+        parses = context.request_parses.get(source.source_id)
+        if parses is None:
+            continue
+        for part in source.run.parts:
+            start = max(part.byte_start, source.run.byte_start)
+            end = min(part.byte_end, source.run.byte_end)
+            if start < end:
+                read.setdefault(part.object_id, []).append((start, end))
+        for sentence in parses:
+            if not sentence.refuses:
+                continue
+            for low, high in source.readable_ranges():
+                start, end = max(low, sentence.start), min(high, sentence.end)
+                if start >= end:
+                    continue
+                for span in source.masked.spans(start, end) or ():
+                    requests.setdefault(span.evidence_id, []).append(
+                        (span.byte_start, span.byte_end))
+    return {part: PartRequestRanges(tuple(ranges), tuple(requests.get(part, ())))
+            for part, ranges in read.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +208,7 @@ class ExtractionResult:
         structure: Under ``QUOTEMEM_EXTRACT_STRUCTURE=on``, the extraction call's facts with
             the structure their reply named (``core/extraction_structure.py``), for the shadow
             log only; None with the setting off.
+        request_ranges: The fresh user sources' admission reading in Evidence coordinates.
     """
 
     binding: InferenceBindingV1
@@ -165,6 +216,8 @@ class ExtractionResult:
     result: InferenceResult
     admission: Admission
     structure: ReplyStructure | None = None
+    hidden_sources: tuple[HiddenSource, ...] = ()
+    request_ranges: RequestRanges = field(default_factory=dict[str, PartRequestRanges])
 
 
 def _whole_output_fault(error: ProviderError) -> WholeOutputFault | None:
@@ -484,12 +537,18 @@ class CheckVotes:
 
 
 def _vote(provider: StructuredInferenceProvider, request: InferenceRequest,
-          check: Callable[[], None] | None) -> tuple[InferenceResult | None, str, int]:
+          check: Callable[[], None] | None, allowance: ExtractionAllowance,
+          binding: InferenceBindingV1, vote: int) -> tuple[InferenceResult | None, str, int]:
     """Send one vote of a call: its result or None, its outcome and its milliseconds."""
     began = time.monotonic()
+    entered = False
     try:
-        with provider_attempts_from(check):
+        with provider_attempts_from(check), allowance(binding, name_vote=vote):
+            entered = True
             result = provider.infer(request)
+    except (SendsSpent, CallAllowanceEnded):
+        outcome = "failed:allowance" if entered else "unavailable:allowance"
+        return None, outcome, round((time.monotonic() - began) * 1000)
     except ProviderError as error:
         return None, f"failed:{error.error_class}", round((time.monotonic() - began) * 1000)
     except QuoteMemError as error:
@@ -500,13 +559,14 @@ def _vote(provider: StructuredInferenceProvider, request: InferenceRequest,
 
 
 def ask_checks(provider: StructuredInferenceProvider, request: InferenceRequest, count: int,
-               check: Callable[[], None] | None, *, unit: str = "") -> CheckVotes:
+               check: Callable[[], None] | None, *, allowance: ExtractionAllowance,
+               binding: InferenceBindingV1, first_vote: int, unit: str = "") -> CheckVotes:
     """Send one call of ``count`` checks once per vote and read every vote.
 
     The votes are `NAME_CHECK_VOTES` separate calls of the same request (same prompt and
     message, without reasoning where the provider takes that), sent at the same time, each in a
-    copy of the caller's context under exactly the attempt check ``check``. A vote that fails
-    (any provider failure, a timeout or a refusal) or whose reply is not valid for its checks
+    copy of the caller's context with its own allowance and the attempt check ``check``. A vote
+    that fails (a provider failure, a timeout or a refusal) or whose reply is invalid
     leaves its answers ``unavailable``; any other error, a revoked authorization among them,
     propagates. One content-free log line a vote.
 
@@ -515,6 +575,9 @@ def ask_checks(provider: StructuredInferenceProvider, request: InferenceRequest,
         request: The call's request (`name_check_request`).
         count: The checks the request lists.
         check: The attempt check bound before the extraction call's allowance.
+        allowance: The durable allowances for the unit's votes.
+        binding: The unit's frozen extraction binding.
+        first_vote: The first vote's index among the unit's checks.
         unit: The unit's input digest prefix, for the log.
 
     Returns:
@@ -522,8 +585,11 @@ def ask_checks(provider: StructuredInferenceProvider, request: InferenceRequest,
     """
     with ThreadPoolExecutor(max_workers=NAME_CHECK_VOTES,
                             thread_name_prefix="quotemem-name-check") as pool:
-        futures = [pool.submit(contextvars.copy_context().run, _vote, provider, request, check)
-                   for _number in range(NAME_CHECK_VOTES)]
+        futures = [
+            pool.submit(contextvars.copy_context().run, _vote, provider, request, check,
+                        allowance, binding, vote)
+            for vote in range(first_vote, first_vote + NAME_CHECK_VOTES)
+        ]
         sent = [future.result() for future in futures]
     usage = NameCheckUsageV1()
     resolved: str | None = None
@@ -546,7 +612,8 @@ def ask_checks(provider: StructuredInferenceProvider, request: InferenceRequest,
     votes = tuple(tuple(answers[index] for answers in found) for index in range(count))
     _LOG.info("Name check votes: unit=%s items=%d certain=%d", unit, count,
               sum(1 for pair in votes if combine([directed(vote) for vote in pair])[1] == "high"))
-    return CheckVotes(votes, usage, resolved, len(sent))
+    return CheckVotes(votes, usage, resolved,
+                      sum(outcome != "unavailable:allowance" for _, outcome, _ in sent))
 
 
 def name_checks(
@@ -554,6 +621,7 @@ def name_checks(
     provider: StructuredInferenceProvider, items: Sequence[CheckItem],
     check: Callable[[], None] | None,
     bind: Callable[[str, object], ContentBindingDigest] | None = None,
+    *, allowance: ExtractionAllowance, binding: InferenceBindingV1,
 ) -> NameChecksV3:
     """Ask a unit's name checks and record their votes (``core/name_check.py``).
 
@@ -561,10 +629,9 @@ def name_checks(
     items in all; later items are ``unavailable`` by rule (``beyond``), and so is an item that
     quotes no sentence of the user's, without a call. Each call is sent once per vote
     (`ask_checks`: `NAME_CHECK_VOTES` separate calls of one request), so a unit sends at most
-    three calls of checks times two votes, each with at most two attempts. Every vote runs
-    under exactly the attempt check bound before the extraction call's allowance, so every send
-    still checks grant, lease, cancellation and privacy and none spends the extraction call's
-    own sends. A vote that fails or whose reply is not valid for its items leaves its answers
+    three calls of checks times two votes, each with at most two reserved attempts. Every send
+    checks grant, lease, cancellation and privacy before spending its vote's allowance.
+    A vote that fails or whose reply is not valid for its items leaves its answers
     ``unavailable``: a check never fails, pauses or retries the extraction. Any other error, a
     revoked authorization among them, propagates.
 
@@ -575,6 +642,8 @@ def name_checks(
         items: The reply's check items (``Admission.check_items``).
         check: The attempt check bound before the extraction call's allowance.
         bind: The keyed content binding of the requests, or None.
+        allowance: The durable allowances for the unit's votes.
+        binding: The unit's frozen extraction binding.
 
     Returns:
         The checks to record with the reply, their votes, the calls sent, their tokens and the
@@ -591,6 +660,8 @@ def name_checks(
         chunk = [asked[number] for number in numbers]
         request = name_check_request(context, policy, check_message(chunk), bind)
         found = ask_checks(provider, request, len(chunk), check,
+                           allowance=allowance, binding=binding,
+                           first_vote=start // MAX_CALL_CHECKS * NAME_CHECK_VOTES,
                            unit=context.record.input_digest[:16])
         for number, pair in zip(numbers, found.votes, strict=True):
             votes[number] = pair
@@ -669,6 +740,7 @@ def extract(
     authorize: Callable[[], None],
     allowance: ExtractionAllowance,
     bind: Callable[[str, object], ContentBindingDigest] | None = None,
+    store: HookStore | None = None,
 ) -> ExtractionResult | None:
     """Send one logical extraction call for a frozen unit and admit its reply.
 
@@ -684,6 +756,7 @@ def extract(
             the allowance so a revoked send fails before its reservation.
         bind: The workspace's keyed content binding, for the name check's request
             digests; None keeps the unit's.
+        store: The user's store, for the words a message's request parse is shown.
 
     Returns:
         The verbatim result and pure admission, or None without allocating an
@@ -713,7 +786,7 @@ def extract(
     In an ``agent`` release, when the merged reply's admission needs name checks
     (``Admission.check_items``: a fact gives a stored one a name a letter or two off one of
     its names, or writes their name that way), they are asked next (`name_checks`: each call
-    of checks sent twice, as two votes), outside the call's send allowance, and recorded with
+    of checks sent twice, as two votes), with their own send allowances, and recorded with
     the reply (`with_name_checks`), whose admission then reads their votes; their tokens stay
     apart from the reply's usage. The second admission needs exactly the checks the first did,
     else ``binding_mismatch``.
@@ -776,6 +849,7 @@ def extract(
             plain_corrections=agent_release(policy), names_rules=agent_release(policy),
         )
 
+    hidden_sources: list[HiddenSource] = []
     if HOOKS.add_parse:
         # The request parse of the sentences the request readers pick in the fresh user
         # sources, which admission reads (``forget_hooks.add_parsed``).
@@ -787,12 +861,14 @@ def extract(
                 inference_binding_for_policy(policy), concurrency=MAX_JUDGE_CONCURRENCY,
                 read_timeout_ms=extraction_pipeline(
                     policy.parameters.pipeline_version).judge_read_timeout_ms), bind),
-            bind=bind)))
+            bind=bind, stage_hidden=hidden_sources.append, store=store,
+            turns=add_turn_sources(context))))
     admission = admitted_reply(output)
     if admission.check_items:
         items = admission.check_items
-        output = with_name_checks(output, name_checks(context, policy, provider, items, check,
-                                                      bind))
+        output = with_name_checks(output, name_checks(
+            context, policy, provider, items, check, bind, allowance=allowance, binding=binding,
+        ))
         admission = admitted_reply(output)
         if admission.check_mismatch or admission.check_items != items:
             raise QuoteMemError("binding_mismatch",
@@ -805,7 +881,40 @@ def extract(
         usage=usage, provider_request_id=result.provider_request_id,
         provider_attempts=result.provider_attempts, admission=admission.record,
     )
-    return ExtractionResult(binding, request, admitted, admission, structure)
+    request_ranges: RequestRanges = request_projection(context) if (
+        policy.parameters.quote_grounding == QUESTION_SUPPORT_RULE) else {}
+    return ExtractionResult(
+        binding, request, admitted, admission, structure,
+        hidden_sources=tuple(hidden_sources), request_ranges=request_ranges,
+    )
+
+
+def add_turn_sources(context: ExtractionContext) -> dict[str, AddTurnSource]:
+    """Locate the fresh user sources and their readable previous user message at the pin."""
+    previous: dict[str, str | None] = {}
+    turns: dict[str, AddTurnSource] = {}
+    for source in context.sources:
+        if source.role != MESSAGE_ROLE_USER:
+            continue
+        message = source.run.message
+        binding = source.run.head.forget_turn_binding
+        readable = source.readable_ranges() == ((0, len(source.text)),)
+        if source.fresh:
+            before = previous.get(message.session_id, "") if readable else None
+            turns[source.source_id] = AddTurnSource(
+                binding, message.session_id, message.request_id, message.ordinal, before,
+            )
+        # The renderer can keep only a prefix or suffix of a message. A short
+        # terminal part proves the source ended before the splitter's ceiling.
+        run = source.run
+        last = run.parts[-1]
+        complete = (run.byte_start == 0 and run.byte_end == last.byte_end
+                    and last.byte_end - last.byte_start < MAX_EVIDENCE_PART_BYTES - 3)
+        previous[message.session_id] = (
+            source.text if readable and complete and source.attribution.authenticated_self
+            and run.label is None else None
+        )
+    return turns
 
 
 def log_refusals(unit: str, admission: Admission) -> None:
@@ -958,7 +1067,8 @@ class WriterReplies:
                 )
             return reference
         self.authorize()
+        now = self.clock()
+        stage_hidden(self.writer, self.ticket, extraction.hidden_sources, now=now)
         return self.writer.put_logical_artifact(
-            self.ticket, "llm_output", body, security_level="restricted",
-            created_at=self.clock(),
+            self.ticket, "llm_output", body, security_level="restricted", created_at=now,
         )

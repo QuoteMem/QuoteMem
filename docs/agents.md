@@ -1,11 +1,9 @@
 # Use with your agents
 
-One npm package, `quotemem`, carries every agent adapter, the MCP server and
-a small command, `quotemem`. Everything runs on your own computer: the agents'
-plugins share one memory service (`quotemem serve`, on `127.0.0.1:28765`), so a
-fact learned in one agent is recalled in the others. Every adapter uses the
-same memory: `QUOTEMEM_USER_ID`, the memory name `npx quotemem setup` saves (your OS
-user name unless you give another).
+One npm package, `quotemem`, carries the agent adapters, the MCP server
+and the command. The plugins share a local service. That service uses the
+model providers you configure. The default setup uses one main user across
+tools. Setup saves the name in `QUOTEMEM_USER_ID`.
 
 Quick start (to run a clone instead, follow "From a clone" below):
 
@@ -82,11 +80,49 @@ Quick start (to run a clone instead, follow "From a clone" below):
    bypass list or for this computer.
 
 The service keeps running after the agents exit, because they all share it.
-`npx quotemem status` shows whether it runs, its pid, URL and log;
-`npx quotemem stop` stops it. It starts again when an agent needs it, unless
-`QUOTEMEM_AUTOSTART=0` is set where the agents start. Only one instance is
-ever started, and only for a service URL on this computer (`QUOTEMEM_URL`
-unset, or `localhost`, `127.0.0.1` or `[::1]`).
+`npx quotemem status` shows whether it runs, its pid, URL and log.
+`npx quotemem stop` stops the service and its background senders. Agents
+with automatic capture keep saving turns on this computer. The chat shows a
+stopped notice and `npx quotemem status` and `npx quotemem doctor` give the
+same instructions. Run `npx quotemem start` to resume. Setup, opening the
+desktop app and an enabled sign-in launch also resume memory. To turn off
+automatic starts before the service is first used, set `QUOTEMEM_AUTOSTART=0`
+where the agents start. The plugins share one local service and start it
+only for a service URL on this computer (`QUOTEMEM_URL` unset, or
+`localhost`, `127.0.0.1` or `[::1]`).
+
+### Starting 0.6.0 after an earlier release
+
+Stop the old service, quit connected tools and set the old data folder
+aside. Start 0.6.0 with an empty data folder. Replacing the program leaves
+existing data in place. See [Start fresh](service.md#start-fresh) before
+opening the new app. After setup, restart the agent so it loads the new
+plugin. Use [import](service.md#import-past-conversations) for saved chats.
+
+### Resuming after a pause on the same version
+
+If you see “memory is stopped”, run `npx quotemem start`. Check
+`npx quotemem status` and save a fresh turn. The background sender can now
+send queued turns in order. Look for a fact you mentioned during the pause.
+
+While stopped, each automatic-capture queue keeps up to 200 pending batches
+per user and service by default (`QUOTEMEM_CAPTURE_QUEUE_MAX`), with up to
+64 MiB of those batch files and a 30-day retention window. A normal batch
+holds three turns, so 200 batches can hold about 600 ordinary turns. Large
+turns can span batches, and closing a chat can save a smaller batch. The
+queue makes room by discarding the oldest unsent batches and flags the loss
+in the next supported chat notice. A paused queue is checked as turns are
+queued and when it starts sending again. The quota covers Add batches and
+excludes pending forget requests, batches sent without a confirmed result,
+and partial turns still in session files. Separate agent profiles have
+separate queues.
+
+When a host can only attach context to a prompt, the agent relays the notice
+in its next reply. Older Codex installations that use only `notify` write
+the notice to the hook's stderr. Older Cursor hosts can attach a notice at
+the start of a new chat, and a resumed print-mode chat may have no display
+hook. In MCP-only clients, `quotemem_health` reports the pause and an
+explicit Add says when a turn could not be saved.
 
 **Where the plugins find the service.** The default local address is
 `http://127.0.0.1:28765`. The plugin can discover a running local service from its
@@ -245,6 +281,32 @@ Claude Code and Codex marketplace commands read this GitHub repository, so
 they need no npm package. DSH installs the bundle from npm, or from a packed
 tarball of the clone (see the [DSH guide](../integrations/dsh/README.md)).
 
+### Resuming a chat after a forget
+
+Each tool keeps its own transcript. In OpenCode and DSH the plugin sends
+previous message text, including replies, recall notes and tool results, to
+your local QuoteMem service for a check before the model call. The service
+returns only character positions. The plugin masks matches in the outgoing
+copy. The current prompt and the saved chat stay as you wrote them.
+
+Gemini CLI can mask matching text through `BeforeModel`. Non-text tool
+parts stay in place. OpenClaw can mask matches in the outgoing request
+when the plugin has model request and conversation access and permission
+to modify the prompt. These checks also apply when you resume a chat.
+
+Other turn hooks
+can give a reminder in the same chat after a successful automatic forget.
+Codex and Claude Code show a message. Some tools pass the reminder to the
+model to relay. Tools connected only over MCP have no next-prompt hook.
+They keep their own history and can send it to their model.
+
+The check looks for matching text. A paraphrase, attachment or provider
+cache can still carry the fact. With a remote, unavailable or slow service
+the chat proceeds with its original history. Start a new chat to leave the
+whole transcript behind.
+
+### Saving and recalling turns
+
 "Seamless" means the agent's own hooks or plugin do the work: the
 conversation is saved every few turns, memory questions get the relevant
 quoted memories as hidden context, and "forget …" requests are carried out
@@ -374,6 +436,30 @@ its Python in `~/.quotemem/runtime.json`. The npm plugins of the same release
 on that computer then start the service with that Python instead of `uvx`, so
 they need no uv and never start a second service. A plugin of another release
 uses `uvx` as before.
+
+### Codex in the ChatGPT desktop app
+
+On macOS, Codex in the ChatGPT app uses the same `~/.codex` as the Codex
+CLI. Install the QuoteMem plugin with the Codex commands in the
+[install matrix](#install-matrix). If you have only the app, run those
+commands with its bundled executable at
+`/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`.
+Both the hooks and the MCP server need `node` on the app's PATH.
+
+In ChatGPT, open **Settings** > **Hooks** > **From Plugins** > **QuoteMem**
+and choose **Trust all**. Codex starts running the hooks after they are
+trusted. The trust is saved in `~/.codex/config.toml` and also applies
+in the CLI. If turns are missing, check `~/.codex/quotemem/quotemem.log`.
+
+To keep the app's memories apart from those of Codex started by another
+launcher, start the shared service with `QUOTEMEM_MULTI_USER=1` (or
+`quotemem serve --multi-user`). For a service the plugins start, add the
+setting to `~/.quotemem/service.env` and restart the service. Set a different
+`QUOTEMEM_USER_ID` in each launcher's environment. For Orca, set it in the
+environment Orca passes to Codex. For ChatGPT on macOS, run
+`launchctl setenv QUOTEMEM_USER_ID <id>` and quit and reopen the app. The
+setting lasts until you log out. A launcher with no override uses the
+name saved by QuoteMem setup, or your OS user name.
 
 ## Agent support at a glance
 

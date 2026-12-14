@@ -53,6 +53,29 @@ function run(args, { env, cwd, input = '' }) {
 
 const quotemem = (args, options) => run([CLI, ...args], options);
 
+test('stop is visible in status and doctor; only writing a plugin install resumes it', async () => {
+  const home = freshHome();
+  const env = { ...process.env, HOME: home, USERPROFILE: home, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_URL: 'http://127.0.0.1:29929', QUOTEMEM_AUTOSTART: '0' };
+  const options = { env, cwd: path.join(home, 'project') };
+  const stop = await quotemem(['stop'], options);
+  assert.equal(stop.code, 0, stop.err);
+  for (const command of ['status', 'doctor']) {
+    const result = await quotemem([command], options);
+    assert.match(result.out, /memory is stopped\. Turns are kept on this computer\. Run `quotemem start` to resume/);
+  }
+  const paused = () => JSON.parse(fs.readFileSync(path.join(home, '.quotemem', 'lifecycle.json'))).paused;
+  const dry = await quotemem(['install', 'continue'], options);
+  assert.equal(dry.code, 0, dry.err);
+  assert.equal(paused(), true);
+  const install = await quotemem(['install', 'continue', '--write'], options);
+  assert.equal(install.code, 0, install.err);
+  assert.equal(paused(), false);
+  assert.equal((await quotemem(['stop'], options)).code, 0);
+  const setup = await quotemem(['setup', '--yes', '--no-check'], { ...options, env: { ...env, QUOTEMEM_CHAT_API_KEY: 'test-provider-key' } });
+  assert.equal(setup.code, 0, setup.err || setup.out);
+  assert.equal(paused(), false);
+});
+
 test('one memory: every adapter and the MCP server default user_id to the OS user name', async () => {
   const server = await serve({
     '/memory/search': () => ({ body: { data: [HIT('01JX0000000000000000000001', 'I moved to Lisbon last spring.', { score: 0.9 })] } }),
@@ -328,6 +351,7 @@ test('doctor and status send no token to a program on the port that cannot prove
   const doctor = await quotemem(['doctor'], { env, cwd });
   assert.equal(doctor.code, 1, doctor.out);
   assert.match(doctor.out, /FAIL {2}no token and no memory data were sent to http:\/\/127\.0\.0\.1:\d+: the program on its port is not shown to be this user's QuoteMem service: it answered the check without this user's token/);
+  assert.doesNotMatch(doctor.out, / ok {2}service answers \/health/);
   const status = await quotemem(['status'], { env, cwd });
   assert.equal(status.code, 1, status.out);
   assert.match(status.out, /problem: no token and no memory data were sent to http:\/\/127\.0\.0\.1:\d+: /);
@@ -497,7 +521,7 @@ test('service commands: memories, repair and delete-user get the plugins\' URL a
   const dir = path.join(home, '.quotemem');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const write = (file, text) => fs.writeFileSync(file, text, { mode: 0o600 });
-  write(path.join(dir, 'service.env'), 'QUOTEMEM_TOKEN=service-env-token\nQUOTEMEM_HTTP_AUTH_SECRET=service-env-secret\nQUOTEMEM_DATA_DIR=~/store\nQUOTEMEM_CHAT_MODEL=m1\n');
+  write(path.join(dir, 'service.env'), 'QUOTEMEM_TOKEN=service-env-token\nQUOTEMEM_HTTP_AUTH_SECRET=service-env-secret\nQUOTEMEM_DATA_DIR=~/store\nQUOTEMEM_CHAT_MODEL=m1\nQUOTEMEM_CHAT_API_KEY=fixture-key\n');
   write(path.join(home, 'remote-token'), 'remote-file-token\n');
   const base = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, HOME: home, USERPROFILE: home, QM_FAKE_UVX_ENV: envOut, QM_FAKE_UVX_ARGS: argsOut, QUOTEMEM_AUTOSTART: '0' };
   /** What one command hands to uvx, with `hostFile` as ~/.quotemem/env (none when null). */

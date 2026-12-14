@@ -38,6 +38,8 @@
     "url": "https://quotemem.github.io/QuoteMem/zh/",
     "inLanguage": "zh-Hans",
     "image": "https://quotemem.github.io/QuoteMem/assets/og-image.png",
+    "softwareVersion": "0.6.0",
+    "screenshot": "https://quotemem.github.io/QuoteMem/assets/console-overview-zh.webp",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Windows, macOS, Linux",
     "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
@@ -59,7 +61,7 @@
       <a class="brand" href="index.html">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="../assets/logo-dark.svg">
-          <img src="../assets/logo.svg" alt="QuoteMem" width="164" height="44">
+          <img src="../assets/logo.svg" alt="QuoteMem" width="164" height="44" loading="lazy">
         </picture>
       </a>
       <nav class="nav" aria-label="主导航">
@@ -87,10 +89,14 @@
           <a class="button button-secondary" href="https://github.com/QuoteMem/QuoteMem">GitHub</a>
         </div>
         <p class="desktop-note">不用命令行？<a href="https://github.com/QuoteMem/QuoteMem/releases/latest">下载桌面版</a>：Windows（zip）和 Apple 芯片的 Mac（dmg），不需要 Node.js 或 uv。</p>
+        <div class="desktop-note release-note" data-release="../release.json" hidden>
+          <p>最新版本 <strong></strong> · <time></time> · <a>更新内容</a></p>
+          <p class="release-summary" hidden></p>
+        </div>
       </div>
       <figure class="hero-art">
         <div class="hero-mark">
-          <img src="../assets/icon.svg" alt="" width="188" height="188">
+          <img src="../assets/icon.svg" alt="" width="188" height="188" loading="lazy">
         </div>
         <figcaption class="source">
           <span class="source-label">原话</span>
@@ -102,50 +108,71 @@
     <section class="section shell showcase" aria-labelledby="showcase-title">
       <div class="section-intro split">
         <h2 id="showcase-title">看着记忆慢慢长出来</h2>
-        <p>记忆控制台把你的记忆画成记忆宇宙和记忆网。播放时间，每个新人物都从引出他的那条记忆中升起。点开任一动图可下载完整录屏 GIF（约 6–7 MB）。</p>
+        <p>记忆网展示谁和谁有联系，记忆宇宙记录这些联系如何随时间变化。播放时间线，看看每个人何时走进你的记忆。</p>
       </div>
       <div class="clip-grid">
         <figure class="clip">
-          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-cosmos-play.gif">
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="../assets/memory-universe-cosmos-play-still.webp">
-              <img src="../assets/memory-universe-cosmos-play.webp" alt="星空外观的 3D 记忆宇宙：你的星球周围是一条条光带，随着时间播放，新的人陆续加入。" width="900" height="565" loading="lazy" decoding="async">
-            </picture>
-            <span class="sr-only">（下载 GIF）</span>
-          </a>
-          <figcaption><strong>记忆宇宙</strong>，星空外观：你的星球周围的一条条光带。</figcaption>
+          <picture>
+            <source media="(prefers-reduced-motion: reduce)" srcset="../assets/memory-web-isles-still-zh.webp">
+            <img src="../assets/memory-web-isles-zh.webp" alt="共同的记忆把一座座小岛连起来。" width="900" height="563" loading="lazy" decoding="async">
+          </picture>
+          <figcaption><strong>记忆网</strong> · 云岛</figcaption>
         </figure>
         <figure class="clip">
-          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-play.gif">
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="../assets/memory-universe-play-still.webp">
-              <img src="../assets/memory-universe-play.webp" alt="漫画外观的记忆宇宙，正在播放时间：你的轨迹贯穿中间，每个人是旁边的一条线，每条记忆是一个刻度，新的人从引出他们的记忆中升起。" width="800" height="502" loading="lazy" decoding="async">
-            </picture>
-            <span class="sr-only">（下载 GIF）</span>
-          </a>
-          <figcaption><strong>记忆宇宙</strong>，漫画外观：每个人一条线，每条记忆一个刻度。</figcaption>
+          <div class="demo">
+            <video src="../assets/memory-web-real-zh.mp4" poster="../assets/memory-web-real-still-zh.webp" width="900" height="562" muted loop playsinline controls preload="none" loading="lazy" aria-label="里昂白莱果广场上，九位朋友围在你身边。你选中林晨和周然，他们走到一起，助手说出你们上次一起做了什么。"></video>
+            <img src="../assets/memory-web-real-still-zh.webp" alt="里昂白莱果广场上，九位朋友围在你身边，你们共有的记忆把大家连在一起。" width="900" height="563" loading="lazy" decoding="async">
+          </div>
+          <figcaption><strong>记忆网</strong> · 镜城里的里昂。地图数据：大里昂都会区</figcaption>
         </figure>
         <figure class="clip">
-          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-play.gif">
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="../assets/memory-web-play-still.webp">
-              <img src="../assets/memory-web-play.webp" alt="星空外观的记忆网，正在播放时间：你是中心的恒星，人和项目作为行星加入，共同记忆的连线在它们之间生长。" width="900" height="565" loading="lazy" decoding="async">
-            </picture>
-            <span class="sr-only">（下载 GIF）</span>
-          </a>
-          <figcaption><strong>记忆网</strong>，星空外观：谁和谁相连。</figcaption>
+          <picture>
+            <source media="(prefers-reduced-motion: reduce)" srcset="../assets/memory-universe-isles-still-zh.webp">
+            <img src="../assets/memory-universe-isles-zh.webp" alt="每出现一个人，云上就多出一条路。" width="900" height="563" loading="lazy" decoding="async">
+          </picture>
+          <figcaption><strong>记忆宇宙</strong> · 云岛</figcaption>
         </figure>
         <figure class="clip">
-          <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-comic-play.gif">
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="../assets/memory-web-comic-play-still.webp">
-              <img src="../assets/memory-web-comic-play.webp" alt="漫画外观的记忆网：中心是你的太阳，行星带着名牌，墨线连接随时间播放而生长。" width="800" height="502" loading="lazy" decoding="async">
-            </picture>
-            <span class="sr-only">（下载 GIF）</span>
-          </a>
-          <figcaption><strong>记忆网</strong>，漫画外观：墨线随时间生长。</figcaption>
+          <picture>
+            <source media="(prefers-reduced-motion: reduce)" srcset="../assets/memory-universe-cosmos-still-zh.webp">
+            <img src="../assets/memory-universe-cosmos-zh.webp" alt="每颗星球都有一条时间线，每个刻度都是一条记忆。" width="900" height="563" loading="lazy" decoding="async">
+          </picture>
+          <figcaption><strong>记忆宇宙</strong> · 星空</figcaption>
         </figure>
       </div>
+      <div class="look-grid" role="group" aria-label="记忆网外观" tabindex="0">
+        <figure>
+          <img src="../assets/look-isles.webp" alt="木桥连接着云层上的绿岛。" width="540" height="338" loading="lazy" decoding="async">
+          <figcaption><strong>云岛</strong>云间架起木桥</figcaption>
+        </figure>
+        <figure>
+          <img src="../assets/look-real-zh.webp" alt="落日映在水面上，人们站在广场上。" width="540" height="338" loading="lazy" decoding="async">
+          <figcaption><strong>镜城</strong>水边的落日，或里昂的广场</figcaption>
+        </figure>
+        <figure>
+          <img src="../assets/look-pixel.webp" alt="像素小人站在田野上空的岛屿上。" width="540" height="338" loading="lazy" decoding="async">
+          <figcaption><strong>像素</strong>小小的像素人</figcaption>
+        </figure>
+        <figure>
+          <img src="../assets/look-cosmos.webp" alt="星空中，发光的线条连接着行星。" width="540" height="338" loading="lazy" decoding="async">
+          <figcaption><strong>星空</strong>星光与行星</figcaption>
+        </figure>
+        <figure>
+          <img src="../assets/look-comic.webp" alt="色彩鲜明的星球围绕着墨线勾勒的太阳。" width="540" height="338" loading="lazy" decoding="async">
+          <figcaption><strong>漫画</strong>墨线与网点</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section shell assistant" aria-labelledby="assistant-title">
+      <div class="section-intro split">
+        <h2 id="assistant-title">问问你的记忆</h2>
+        <p>设置好对话模型后，助手会根据你的记忆回答问题，并列出用到的记忆。</p>
+      </div>
+      <figure class="demo assistant-demo">
+        <video class="screenshot" src="../assets/assistant-memories-zh.mp4" poster="../assets/assistant-zh.webp" width="1412" height="1000" muted loop playsinline controls preload="none" loading="lazy" aria-label="记忆助手根据两条记忆算出 Harbor 从设计评审到公测用了多久。"></video>
+        <img class="screenshot" src="../assets/assistant-zh.webp" alt="记忆助手列出 Harbor 通过设计评审和开始公测的两条记忆。" width="1412" height="1000" loading="lazy">
+      </figure>
     </section>
 
     <section class="section features" aria-labelledby="features-title">
@@ -161,8 +188,8 @@
             <p>事实变了，旧记忆会标为过去，并关联到新记忆。说错了再更正，也能在历史里看到之前的版本。</p>
           </article>
           <article class="feature">
-            <h3>忘掉的事，再提时也会核查</h3>
-            <p>忘掉的事实不再出现在检索结果中，对应的原话会被隐去。每次新增记忆，都会核对遗忘记录。</p>
+            <h3>只忘掉你指定的人</h3>
+            <p>直接在对话里说出想忘掉谁，用大名、小名或别的称呼都行。同一条记忆里提到的其他人会保留下来。</p>
           </article>
           <article class="feature">
             <h3>不同工具，同一份记忆</h3>
@@ -206,7 +233,7 @@
           <p class="story-kind">遗忘</p>
           <h3>忘掉看牙预约</h3>
           <blockquote>「请忘掉我预约了看牙这件事。」</blockquote>
-          <p>搜索记忆时不会再返回这条预约。QuoteMem 会隐去相关原话，并在以后新增记忆时核对遗忘记录。</p>
+          <p>搜索时不再出现这条预约。遇到无法彻底删除的内容，QuoteMem 会将它隐藏，并在回复中告诉你。</p>
           <a href="../assets/quotemem-forgetting.svg">看图了解如何遗忘（英文）</a>
         </article>
       </div>
@@ -220,7 +247,8 @@
         </div>
         <ul class="chips">
           <li>Claude Code</li><li>Codex CLI</li><li>Cursor</li><li>Gemini CLI</li><li>Cline</li>
-          <li>goose</li><li>OpenCode</li><li>OpenClaw</li><li>DSH</li><li>任意 MCP 客户端</li>
+          <li>goose</li><li>OpenCode</li><li>OpenClaw</li><li>DSH</li>
+          <li>WorkBuddy</li><li>Claude Desktop</li><li>Cherry Studio</li><li>任意 MCP 客户端</li>
         </ul>
       </div>
     </section>
@@ -232,18 +260,25 @@
       </div>
       <figure class="console-overview">
         <picture class="screenshot">
-          <source media="(prefers-color-scheme: dark)" srcset="../assets/console-overview-dark.webp">
-          <img src="../assets/console-overview.webp" alt="QuoteMem 控制台总览，显示记忆数量、智能体活动和模型状态。" width="2880" height="1800" loading="lazy">
+          <source media="(prefers-color-scheme: dark)" srcset="../assets/console-overview-dark-zh.webp">
+          <img src="../assets/console-overview-zh.webp" alt="概览显示 129 条当前记忆、近两小时的活动和两个正常运行的模型。" width="2880" height="1800" loading="lazy">
         </picture>
       </figure>
       <div class="console-grid">
         <figure>
-          <img class="screenshot" src="../assets/console-agents.webp" alt="智能体页面，显示哪些工具已连接、哪些正在使用记忆。" width="2880" height="1800" loading="lazy">
+          <img class="screenshot" src="../assets/console-agents-zh.webp" alt="Claude Code 正在使用记忆，Codex 和 Claude Desktop 已连接，所有卡片的错误数均为零。" width="2880" height="1800" loading="lazy">
           <figcaption><strong>看看谁正在用记忆。</strong> 已连接的智能体和各工具的近期操作一目了然。</figcaption>
         </figure>
         <figure>
-          <img class="screenshot" src="../assets/console-memory.webp" alt="记忆列表与已展开的详情面板，展示一条记忆的原话和历史版本。" width="2880" height="1800" loading="lazy">
+          <img class="screenshot" src="../assets/console-memory-zh.webp" alt="记忆详情面板显示上海马拉松的完赛时间为 4 小时 12 分，并列出记录这一成绩的原话。" width="2880" height="1800" loading="lazy">
           <figcaption><strong>查看和管理每条记忆。</strong> 翻看原话和历史版本，也可以手动添加、更正或忘掉记忆。</figcaption>
+        </figure>
+        <figure class="system-data">
+          <picture class="screenshot">
+            <source media="(prefers-color-scheme: dark)" srcset="../assets/console-system-dark-zh.webp">
+            <img src="../assets/console-system-zh.webp" alt="版本表中相邻两行显示住址从北京朝阳变为上海静安。" width="2880" height="1800" loading="lazy">
+          </picture>
+          <figcaption><strong>查看系统数据。</strong>在表格里查看每条记忆、历次版本和背后的数据行。在「主体」里，你可以给自己、他人或宠物各配一张照片，照片加密保存在本机。</figcaption>
         </figure>
       </div>
     </section>
@@ -252,8 +287,9 @@
       <div class="shell quick-grid">
         <div class="quick-intro">
           <h2 id="start-title">快速开始</h2>
-          <p>下面的 npm 安装方式需要 PATH 中有 Node.js 20.3 或以上版本和 <a href="https://docs.astral.sh/uv/">uv</a>。默认预设需要一个<a href="https://bailian.console.aliyun.com/">阿里云百炼 API 密钥</a>。</p>
-          <p>桌面版不需要 Node.js 和 uv。<a href="https://github.com/QuoteMem/QuoteMem/releases/latest">下载桌面版</a>：Windows 10 或 11（x64，zip），或 macOS 13.5 及以上、Apple 芯片的 Mac（dmg）。步骤见<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md#中文说明">桌面版说明</a>。</p>
+          <p><strong>从旧版升级？</strong>0.6.0 不兼容旧版数据。请从新的空数据目录开始，用 <code>quotemem import</code> 重新导入 Claude Code、Codex 和 Cursor 的历史会话。</p>
+          <p>下面的 npm 安装方式需要 PATH 中有 Node.js 20.3 或以上版本和 <a href="https://docs.astral.sh/uv/">uv</a>。默认预设需要一个<a href="https://bailian.console.aliyun.com/">阿里云百炼（中国内地）API 密钥</a>。</p>
+          <p>桌面版不需要 Node.js 和 uv。<a href="https://github.com/QuoteMem/QuoteMem/releases/latest">下载桌面版</a>：Windows 10 或 11（x64，zip），或 macOS 13.5 及以上、Apple 芯片的 Mac（dmg）。步骤见<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md#中文说明">桌面版说明</a>。Windows 版支持彻底卸载。</p>
           <a href="https://github.com/QuoteMem/QuoteMem#quick-start">查看完整步骤</a>
         </div>
         <ol class="steps">
@@ -268,11 +304,11 @@
           </li>
           <li>
             <h3>接入一个工具</h3>
-            <p>以 Cursor 为例，运行 <code>quotemem install cursor --write</code>，把输出的规则复制到项目中。运行 <code>quotemem doctor</code> 检查配置。</p>
+            <p>以 Cursor 为例，运行 <code>quotemem install cursor --write</code>，把输出的规则复制到每个项目中。运行 <code>quotemem doctor</code> 检查配置。</p>
           </li>
           <li>
             <h3>试着记一件事</h3>
-            <p>先说「我住在北京」，再开一个新对话问「我住在哪儿？」。用 <code>quotemem memories</code> 查看记下的原话，也可以请智能体忘掉这件事。</p>
+            <p>先说「我住在北京」。再聊几轮，或等五分钟不发消息，用 <code>quotemem memories</code> 确认原话已保存。再开一个新对话，问「我住在哪儿？」</p>
           </li>
         </ol>
       </div>
@@ -283,15 +319,19 @@
       <div class="questions">
         <details>
           <summary>我的数据会发到哪里？</summary>
-          <p>记忆库保存在你的电脑上。提取或查找记忆时，QuoteMem 会把相关文本发送给你配置的对话模型和嵌入模型服务。默认预设使用阿里云百炼（DashScope）。</p>
+          <p>记忆库保存在你的电脑上。QuoteMem 会把相关文字发给你选择的模型服务商，发送前先把它认出的手机号和邮箱替换掉。你也可以设置加密的云端副本。</p>
         </details>
         <details>
           <summary>可以用哪些模型？</summary>
-          <p>默认使用 DeepSeek 提取和审核记忆，用 Qwen 生成嵌入向量。选择自定义预设后，可以接入兼容 OpenAI 接口的对话和嵌入模型服务。<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md">查看配置说明</a>。</p>
+          <p>默认用 DeepSeek 对话和审核，用 Qwen 生成嵌入向量。你可以接入兼容 OpenAI 的服务，也可以在设置里单独指定审核模型。<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md">查看配置说明</a>。</p>
         </details>
         <details>
           <summary>开机登录时会自动启动吗？</summary>
-          <p>智能体第一次需要用到记忆时才会启动 QuoteMem，之后服务会在后台继续运行。可以用 <code>quotemem stop</code> 停止服务。</p>
+          <p>桌面版默认在登录时启动，你可以关闭这个选项。用 npm 安装时，服务会在首次使用时启动。运行 <code>quotemem stop</code> 即可停止服务。</p>
+        </details>
+        <details>
+          <summary>意外退出后，重新打开大型记忆库要多久？</summary>
+          <p>在一台 Windows 电脑上，存有 18,000 条记忆的库在崩溃后约 20 秒就能重新打开；如果崩溃时正在写入，约需 50 秒。以前需要两分半钟以上。</p>
         </details>
         <details>
           <summary>怎么忘掉一件事？</summary>
@@ -299,7 +339,7 @@
         </details>
         <details>
           <summary>哪些工具能用 QuoteMem？</summary>
-          <p>Claude Code、Codex CLI、Cursor、Gemini CLI、Cline、goose、OpenCode、OpenClaw 和 DSH 都有接入方式。任何 MCP 客户端也可以调用记忆工具。<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md">查看各工具的设置方法</a>。</p>
+          <p>Claude Code、Codex CLI、Cursor、Gemini CLI、Cline、goose、OpenCode、OpenClaw、DSH、WorkBuddy、Claude Desktop 和 Cherry Studio 都有接入方式。任何 MCP 客户端也可以调用记忆工具。<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md">查看各工具的设置方法</a>。</p>
         </details>
         <details>
           <summary>QuoteMem 免费吗？</summary>
@@ -311,7 +351,7 @@
 
   <footer class="site-footer">
     <div class="shell footer-inner">
-      <p><img src="../assets/icon.svg" alt="" width="28" height="28"> Quei 制作</p>
+      <p><img src="../assets/icon.svg" alt="" width="28" height="28" loading="lazy"> Quei 制作</p>
       <nav aria-label="页脚">
         <a href="https://github.com/QuoteMem/QuoteMem/blob/main/LICENSE">MIT 许可证</a>
         <a href="https://github.com/QuoteMem/QuoteMem">GitHub</a>

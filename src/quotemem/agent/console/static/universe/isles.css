@@ -1,0 +1,448 @@
+/* QuoteMem memory universe: the Cloud Isles skin's interface (isles-skin.js adds it and
+   body.skin-isles only when that skin is on). A bright daylight chrome over the islands and the
+   cloud sea: cream panels with ink text, 2 px ink borders and soft offset shadows, rounded
+   corners, gold and amber as the accents (amber is the user's). Quote text keeps the console's
+   own font so it stays easy to read. The transit map keeps its own look.
+
+   Every text pair below reads at 4.5:1 or more on its fill: ink (#1f1a30), dusk slate (#4a4458),
+   clay (#86512c), dark amber (#8a5a00), leaf (#2c6e3f), lichen (#5c6450) and lake (#1d5c86) on
+   cream (#fff7e2), sheet (#fffdf6) and the hover fill (#f3e3b8); ink on gold; cream on the name
+   plates' ink. Amber, gold and the rules are never used for text on cream. */
+
+body.skin-isles {
+  --isl-ink: #1f1a30;       /* text, outlines, offset shadows, the name plates */
+  --isl-cream: #fff7e2;     /* panels */
+  --isl-cream-2: #f3e3b8;   /* a hovered or raised fill */
+  --isl-sheet: #fffdf6;     /* quote boxes and wells inside a panel */
+  --isl-rule: #d8c79c;      /* quiet rules inside a panel (never text) */
+  --isl-text-2: #4a4458;    /* secondary text */
+  --isl-value: #86512c;     /* numbers and values */
+  --isl-gold: #ffd35a;      /* the chosen control, the info button */
+  --isl-amber: #e0a73a;     /* the user: their figure and their own words (borders, spines) */
+  --isl-amber-text: #8a5a00;
+  --isl-leaf: #2c6e3f;      /* current */
+  --isl-lichen: #5c6450;    /* past */
+  --isl-lake: #1d5c86;      /* links */
+  --isl-grass: #6cc24a;     /* meters: the islands' grass */
+  --isl-plate: #241e40;     /* the name plates */
+  --isl-plate-text: #fff7e2;
+  --isl-pick0: #4cc6ff; --isl-pick1: #45e0a2; --isl-pick2: #f06ad6; --isl-pick3: #c8ee5c;
+  --isl-shadow: 3px 3px 0 var(--isl-ink);
+  --isl-soft: 0 6px 18px rgba(31, 26, 48, 0.18);
+  --isl-r: 10px;
+  --isl-r-sm: 7px;
+  /* Latin titles and numbers: a rounded sans in bold where it reads well; CJK keeps the console's
+     own faces. */
+  --isl-letter: ui-rounded, "SF Pro Rounded", "Nunito", "Varela Round", system-ui, "Segoe UI", "DejaVu Sans",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+html[lang|="zh"] body.skin-isles { --isl-letter: var(--font); }
+
+/* ---- The bars: top bar and time bar -------------------------------------------------------- */
+body.skin-isles:where(:not([data-view="transit"])) .topbar,
+body.skin-isles:where(:not([data-view="transit"])) .timebar { background: var(--isl-cream); box-shadow: none; }
+body.skin-isles:where(:not([data-view="transit"])) .topbar { border-bottom: 2px solid var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .timebar { border-top: 2px solid var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .brand-mark { border-radius: var(--isl-r-sm); }
+body.skin-isles:where(:not([data-view="transit"])) .brand-name {
+  font-family: var(--isl-letter); font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--isl-ink); text-shadow: 2px 2px 0 var(--isl-cream-2);
+}
+body.skin-isles:where(:not([data-view="transit"])) .brand-sub { color: var(--isl-text-2); }
+
+/* Controls: cream blocks, an ink border and a hard offset shadow; the chosen option a gold block */
+body.skin-isles:where(:not([data-view="transit"])) .view-switch,
+body.skin-isles:where(:not([data-view="transit"])) .entity-pick,
+body.skin-isles:where(:not([data-view="transit"])) .chip-btn,
+body.skin-isles:where(:not([data-view="transit"])) .sound-btn,
+body.skin-isles:where(:not([data-view="transit"])) .u-mode,
+body.skin-isles:where(:not([data-view="transit"])) .u-look,
+body.skin-isles:where(:not([data-view="transit"])) .u-best,
+body.skin-isles:where(:not([data-view="transit"])) .pick-chip,
+body.skin-isles:where(:not([data-view="transit"])) .pick-clear,
+body.skin-isles:where(:not([data-view="transit"])) .moment-switch,
+body.skin-isles:where(:not([data-view="transit"])) .timebar .icon-btn {
+  border-radius: var(--isl-r-sm); background: var(--isl-cream); border: 2px solid var(--isl-ink); color: var(--isl-ink);
+  box-shadow: var(--isl-shadow);
+}
+body.skin-isles:where(:not([data-view="transit"])) .seg,
+body.skin-isles:where(:not([data-view="transit"])) .u-mode-opt { border-radius: var(--isl-r-sm); color: var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .entity-pick { color: var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .entity-pick select,
+body.skin-isles:where(:not([data-view="transit"])) .pick-open,
+body.skin-isles:where(:not([data-view="transit"])) .pick-drop { color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .entity-pick select option { background: var(--isl-cream); color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .seg:hover,
+body.skin-isles:where(:not([data-view="transit"])) .u-mode:hover,
+body.skin-isles:where(:not([data-view="transit"])) .u-look:hover,
+body.skin-isles:where(:not([data-view="transit"])) .u-best:hover,
+body.skin-isles:where(:not([data-view="transit"])) .chip-btn:hover,
+body.skin-isles:where(:not([data-view="transit"])) .sound-btn:hover,
+body.skin-isles:where(:not([data-view="transit"])) .pick-clear:hover,
+body.skin-isles:where(:not([data-view="transit"])) .timebar .icon-btn:hover { background: var(--isl-cream-2); color: var(--isl-ink); border-color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .u-look .u-mode-opt:hover { color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .seg[aria-selected="true"],
+body.skin-isles:where(:not([data-view="transit"])) .seg[aria-checked="true"],
+body.skin-isles:where(:not([data-view="transit"])) .u-mode-opt.is-on {
+  color: var(--isl-ink); background: var(--isl-gold); box-shadow: inset 0 -2px 0 var(--isl-amber); font-weight: 700;
+}
+body.skin-isles:where(:not([data-view="transit"])) .u-mode-opt.is-on:hover { color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .u-best:active,
+body.skin-isles:where(:not([data-view="transit"])) .u-mode-opt:active { transform: translate(1px, 1px); }
+body.skin-isles:where(:not([data-view="transit"])) .u-mode,
+body.skin-isles:where(:not([data-view="transit"])) .u-look,
+body.skin-isles:where(:not([data-view="transit"])) .u-best { font-weight: 700; }
+body.skin-isles:where(:not([data-view="transit"])) .sound-ctl.is-on .sound-btn { background: var(--isl-gold); color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .sound-ctl.is-armed .sound-btn { opacity: 0.75; }
+/* keyboard focus: a lake-blue ring outside the offset shadow */
+body.skin-isles:where(:not([data-view="transit"])) .topbar :focus-visible,
+body.skin-isles:where(:not([data-view="transit"])) .timebar :focus-visible,
+body.skin-isles:where(:not([data-view="transit"])) .u-controls :focus-visible,
+body.skin-isles:where(:not([data-view="transit"])) .picks :focus-visible,
+body.skin-isles:where(:not([data-view="transit"])) .legend :focus-visible,
+body.skin-isles:where(:not([data-view="transit"])) .card-panel :focus-visible,
+body.skin-isles:where(:not([data-view="transit"])) .isl-bucket :focus-visible {
+  outline: 3px solid var(--isl-lake); outline-offset: 2px; box-shadow: none; border-radius: var(--isl-r-sm);
+}
+
+/* The sound panel under its button */
+body.skin-isles:where(:not([data-view="transit"])) .sound-panel {
+  border-radius: var(--isl-r); background: var(--isl-cream); border: 2px solid var(--isl-ink); box-shadow: var(--isl-shadow), var(--isl-soft);
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+body.skin-isles:where(:not([data-view="transit"])) .sound-volume { accent-color: var(--isl-value); }
+body.skin-isles:where(:not([data-view="transit"])) .sound-readout { color: var(--isl-text-2); font-family: var(--isl-letter); }
+body.skin-isles:where(:not([data-view="transit"])) .sound-name,
+body.skin-isles:where(:not([data-view="transit"])) .sound-note,
+body.skin-isles:where(:not([data-view="transit"])) .sound-note a { color: var(--isl-text-2); font-family: var(--isl-letter); }
+body.skin-isles:where(:not([data-view="transit"])) .sound-ctl:not(.is-on) .sound-readout { color: var(--isl-text-2); }
+
+/* The caption over the sky: ink lettering with a cream outline */
+body.skin-isles:where(:not([data-view="transit"])) .caption-title,
+body.skin-isles:where(:not([data-view="transit"])) .caption-hint,
+body.skin-isles:where(:not([data-view="transit"])) .caption-note {
+  color: var(--isl-ink); opacity: 1;
+  text-shadow: 1px 0 0 var(--isl-cream), -1px 0 0 var(--isl-cream), 0 1px 0 var(--isl-cream), 0 -1px 0 var(--isl-cream), 1px 1px 2px var(--isl-cream);
+}
+body.skin-isles:where(:not([data-view="transit"])) .caption-title { font-family: var(--isl-letter); font-weight: 800; letter-spacing: 0.02em; }
+
+/* Telemetry: a cream card with an amber spine, values in clay */
+body.skin-isles:where(:not([data-view="transit"])) .web-tele,
+body.skin-isles:where(:not([data-view="transit"])) .u-telemetry {
+  background: var(--isl-cream); border: 2px solid var(--isl-ink); border-left: 5px solid var(--isl-amber); border-radius: var(--isl-r);
+  box-shadow: var(--isl-shadow); color: var(--isl-text-2); font-family: var(--isl-letter); letter-spacing: 0.04em;
+}
+body.skin-isles:where(:not([data-view="transit"])) .tele-t,
+body.skin-isles:where(:not([data-view="transit"])) .u-tele-t { color: var(--isl-ink); font-family: var(--isl-letter); font-weight: 800; text-shadow: none; }
+body.skin-isles:where(:not([data-view="transit"])) .tele-k { opacity: 1; color: var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .tele-v { color: var(--isl-value); }
+
+/* Before the first picture: the sky, not the night of the other looks */
+body.skin-isles:where(:not([data-view="transit"])) .stage { background: linear-gradient(#b4d8f1, #d8eaf6 55%, #eff5f7); }
+
+/* Picked islands: cream tags, the pick's colour a round swatch with its number */
+body.skin-isles:where(:not([data-view="transit"])) .picks-label {
+  padding: 1px 8px; border-radius: var(--isl-r-sm); background: var(--isl-cream); color: var(--isl-ink);
+  font-family: var(--isl-letter); font-weight: 700; box-shadow: 0 0 0 2px var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .pick-chip.is-current { background: var(--isl-cream-2); }
+body.skin-isles:where(:not([data-view="transit"])) .pick-dot { box-shadow: 0 0 0 2px var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .pick-drop:hover,
+body.skin-isles:where(:not([data-view="transit"])) .pick-open:hover .pick-name { color: var(--isl-value); }
+
+/* The first-load hint */
+body.skin-isles:where(:not([data-view="transit"])) .gesture-hint {
+  border-radius: var(--isl-r); background: var(--isl-cream); border: 2px solid var(--isl-ink); box-shadow: var(--isl-shadow), var(--isl-soft);
+  backdrop-filter: none; -webkit-backdrop-filter: none; color: var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .gesture-item { color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .gesture-item .icon { stroke: var(--isl-value); }
+body.skin-isles:where(:not([data-view="transit"])) .gesture-close { border-radius: var(--isl-r-sm); background: var(--isl-gold); color: var(--isl-ink); font-weight: 700; border: 2px solid var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .gesture-close:hover { background: var(--isl-cream-2); }
+
+/* The time bar: a cream track of soft blocks, a gold play button, an amber thumb */
+body.skin-isles:where(:not([data-view="transit"])) .timebar .play { background: var(--isl-gold); color: var(--isl-ink); box-shadow: var(--isl-shadow), inset 0 -2px 0 var(--isl-amber); }
+body.skin-isles:where(:not([data-view="transit"])) .timebar .play:hover { background: var(--isl-cream-2); color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .timebar .play:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .scrub input[type="range"]::-webkit-slider-runnable-track {
+  height: 6px; border-radius: 6px; background: repeating-linear-gradient(90deg, var(--isl-cream-2) 0 6px, var(--isl-cream) 6px 8px);
+  box-shadow: 0 0 0 2px var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .scrub input[type="range"]::-moz-range-track {
+  height: 6px; border-radius: 6px; background: repeating-linear-gradient(90deg, var(--isl-cream-2) 0 6px, var(--isl-cream) 6px 8px);
+  box-shadow: 0 0 0 2px var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .scrub input[type="range"]::-webkit-slider-thumb {
+  width: 14px; height: 20px; margin-top: -7px; border-radius: 6px; background: var(--isl-amber);
+  box-shadow: inset 0 -3px 0 #b97f12, 0 0 0 2px var(--isl-ink), 2px 2px 0 2px var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .scrub input[type="range"]::-moz-range-thumb {
+  width: 14px; height: 20px; border: 0; border-radius: 6px; background: var(--isl-amber);
+  box-shadow: inset 0 -3px 0 #b97f12, 0 0 0 2px var(--isl-ink), 2px 2px 0 2px var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .tick { color: var(--isl-text-2); font-family: var(--isl-letter); }
+body.skin-isles:where(:not([data-view="transit"])) .tick-year { color: var(--isl-ink); font-weight: 700; }
+body.skin-isles:where(:not([data-view="transit"])) .time-label { color: var(--isl-value); font-family: var(--isl-letter); font-weight: 800; text-shadow: none; }
+
+/* The "How to read it" button: an "i" on gold with its name beside it (the name folds away on a
+   phone). It stays in the time bar, under every view. */
+body.skin-isles:where(:not([data-view="transit"])) .timebar .icon-btn.isl-info {
+  display: inline-flex; align-items: center; gap: 6px; width: auto; padding: 0 12px 0 8px;
+  background: var(--isl-gold); color: var(--isl-ink); font-weight: 700; font-size: 13px; white-space: nowrap;
+}
+body.skin-isles:where(:not([data-view="transit"])) .timebar .icon-btn.isl-info:hover { background: var(--isl-cream-2); }
+body.skin-isles:where(:not([data-view="transit"])) .timebar .icon-btn.isl-info[aria-expanded="true"] { background: var(--isl-ink); color: var(--isl-cream); }
+body.skin-isles .isl-info-icon { width: 20px; height: 20px; stroke-width: 2.2; }
+body.skin-isles .isl-info-icon .dot { stroke-width: 2.6; }
+
+/* ---- The card ------------------------------------------------------------------------------- */
+body.skin-isles:where(:not([data-view="transit"])) .card-panel {
+  border-radius: var(--isl-r); background: var(--isl-cream); color: var(--isl-ink);
+  border: 2px solid var(--isl-ink); box-shadow: 5px 5px 0 var(--isl-ink), var(--isl-soft);
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+  scrollbar-color: var(--isl-rule) var(--isl-cream); scrollbar-width: thin;
+}
+body.skin-isles:where(:not([data-view="transit"])) .card-kind {
+  padding: 2px 8px; margin-right: 6px; border-radius: var(--isl-r-sm); background: var(--isl-gold); color: var(--isl-ink);
+  font-family: var(--isl-letter); font-weight: 800; letter-spacing: 0.08em; box-shadow: 2px 2px 0 var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .chip {
+  border-radius: 999px; border: 2px solid var(--isl-rule); background: var(--isl-sheet); color: var(--isl-text-2); padding: 1px 9px;
+}
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .chip-status.status-current { color: var(--isl-leaf); border-color: #8fc48f; }
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .chip-status.status-past { color: var(--isl-lichen); border-color: #a7ae98; border-style: dotted; }
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .chip-status.status-possibly_outdated { color: var(--isl-amber-text); border-color: var(--isl-amber); border-style: dashed; }
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .chip-status.status-not_yet { color: var(--isl-text-2); border-style: dashed; }
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .icon-btn {
+  width: 32px; height: 32px; border-radius: var(--isl-r-sm); border: 2px solid var(--isl-ink); background: var(--isl-cream); color: var(--isl-ink);
+  box-shadow: 2px 2px 0 var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .card-figure { color: var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .icon-btn:hover { background: var(--isl-gold); color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .card-title { color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .swatch { width: 14px; height: 14px; box-shadow: 0 0 0 2px var(--isl-ink); }
+/* section headings: clay capitals after a small round grass dot */
+body.skin-isles:where(:not([data-view="transit"])) .card-h {
+  display: flex; align-items: center; gap: 7px; color: var(--isl-value); font-family: var(--isl-letter); font-weight: 800; letter-spacing: 0.08em;
+}
+body.skin-isles:where(:not([data-view="transit"])) .card-h::before {
+  content: ""; width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--isl-grass); box-shadow: 0 0 0 1.5px var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .card-note { color: var(--isl-text-2); }
+
+/* Words said: a sheet with a soft rule; the user's own words carry an amber spine (the speaker
+   line says who, so the colour is never the only cue) */
+body.skin-isles:where(:not([data-view="transit"])) .quote { border-left: 0; padding: 0; }
+body.skin-isles:where(:not([data-view="transit"])) .quote + .quote { margin-top: 14px; }
+body.skin-isles:where(:not([data-view="transit"])) .quote-text {
+  padding: 8px 12px 9px 14px; border-radius: var(--isl-r-sm); background: var(--isl-sheet); color: var(--isl-ink);
+  border: 2px solid var(--isl-rule); border-left: 5px solid var(--isl-amber);
+}
+body.skin-isles:where(:not([data-view="transit"])) .quote[data-voice="assistant"] .quote-text { border-left-color: #b9b2c8; }
+body.skin-isles:where(:not([data-view="transit"])) .quote[data-voice="assistant"] .quote-text::before,
+body.skin-isles:where(:not([data-view="transit"])) .quote[data-voice="assistant"] .quote-text::after { color: var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .quote-meta { margin-top: 6px; color: var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .quote-who { color: var(--isl-amber-text); opacity: 1; font-family: var(--isl-letter); font-weight: 800; }
+body.skin-isles:where(:not([data-view="transit"])) .quote[data-voice="assistant"] .quote-who { color: var(--isl-text-2); }
+/* words said after the scrubbed time: a dashed sheet in softer text (full opacity keeps it legible) */
+body.skin-isles:where(:not([data-view="transit"])) .quote.is-future { opacity: 1; }
+body.skin-isles:where(:not([data-view="transit"])) .quote.is-future .quote-text { border-style: dashed; color: var(--isl-text-2); }
+
+/* Photos: mounted on the sheet like the words, in the buttons' ink edge */
+body.skin-isles:where(:not([data-view="transit"])) .photo-frame {
+  padding: 3px; border: 2px solid var(--isl-ink); border-radius: var(--isl-r-sm); background: var(--isl-sheet); box-shadow: 2px 2px 0 var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .photo-frame img { border-radius: 3px; }
+body.skin-isles:where(:not([data-view="transit"])) .photo-more { color: var(--isl-value); font-family: var(--isl-letter); font-weight: 800; }
+
+/* Strength: a grass meter in a cream well */
+body.skin-isles:where(:not([data-view="transit"])) .meter { height: 12px; border-radius: 999px; border: 2px solid var(--isl-ink); background: var(--isl-sheet); }
+body.skin-isles:where(:not([data-view="transit"])) .meter-fill,
+body.skin-isles:where(:not([data-view="transit"])) .mini-fill { border-radius: 999px; background: var(--isl-grass); }
+body.skin-isles:where(:not([data-view="transit"])) .strength-num { color: var(--isl-value); font-family: var(--isl-letter); font-weight: 800; }
+
+/* Subjects: cream tags with the identity dot and the type's icon (the name is written) */
+body.skin-isles:where(:not([data-view="transit"])) .entity-chip {
+  border-radius: 999px; border: 2px solid var(--isl-ink) !important; background: var(--isl-sheet); color: var(--isl-ink);
+  box-shadow: 2px 2px 0 var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .entity-chip:hover { background: var(--isl-cream-2); }
+body.skin-isles:where(:not([data-view="transit"])) .entity-chip .dot { box-shadow: 0 0 0 1px var(--isl-ink) !important; }
+body.skin-isles:where(:not([data-view="transit"])) .chip-count { color: var(--isl-text-2); font-family: var(--isl-letter); }
+body.skin-isles .isl-chip-icon {
+  width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+}
+body.skin-isles .isl-chip-icon .isl-icon-fill { fill: currentColor; stroke: none; }
+
+/* Links, lists and buttons */
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .link-btn { color: var(--isl-lake); }
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .link-btn:hover { color: var(--isl-ink); text-decoration-thickness: 2px; }
+body.skin-isles:where(:not([data-view="transit"])) .card-link .link-btn { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 3px; }
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .entity-chip:hover,
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .btn:hover { text-decoration: none; }
+body.skin-isles:where(:not([data-view="transit"])) .card-link-label,
+body.skin-isles:where(:not([data-view="transit"])) .card-names-label { color: var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .card-names { color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .name-former { color: var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .mem-list { gap: 6px; }
+body.skin-isles:where(:not([data-view="transit"])) .mem-list li { padding: 5px 8px; border-radius: var(--isl-r-sm); background: var(--isl-sheet); border: 1.5px solid var(--isl-rule); }
+body.skin-isles:where(:not([data-view="transit"])) .mem-link { color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .mini-meter { height: 6px; border-radius: 999px; background: var(--isl-cream-2); box-shadow: 0 0 0 1px var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .btn {
+  border-radius: var(--isl-r-sm); border: 2px solid var(--isl-ink); background: var(--isl-gold); color: var(--isl-ink); font-weight: 700;
+  box-shadow: 3px 3px 0 var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .btn.ghost { background: var(--isl-cream); color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .btn:hover { background: var(--isl-cream-2); color: var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .card-panel .btn:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--isl-ink); }
+
+/* Dates and history: a dotted rule, round steps */
+body.skin-isles:where(:not([data-view="transit"])) .card-dates dt { color: var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .card-dates dd { color: var(--isl-ink); font-variant-numeric: tabular-nums; }
+body.skin-isles:where(:not([data-view="transit"])) .history { border-left: 2px dotted var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .history li::before { background: var(--isl-grass); box-shadow: 0 0 0 1.5px var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .history li.is-future { opacity: 1; color: var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .history-date { color: var(--isl-text-2); font-family: var(--isl-letter); }
+body.skin-isles:where(:not([data-view="transit"])) .card-later { border-top: 2px dashed var(--isl-rule); }
+body.skin-isles:where(:not([data-view="transit"])) .card-later-sum { color: var(--isl-text-2); }
+body.skin-isles:where(:not([data-view="transit"])) .card-later-sum::before { color: var(--isl-value); }
+
+/* ---- A bridge bucket's list (several memories in one day, week, month or year): the same cream
+   panel, one row per memory with its state's plank colour as a spine ---------------------------- */
+body.skin-isles .isl-bucket {
+  border-radius: var(--isl-r); background: var(--isl-cream); color: var(--isl-ink); border: 2px solid var(--isl-ink);
+  box-shadow: 4px 4px 0 var(--isl-ink), var(--isl-soft); padding: 10px 12px; font-size: 13px;
+}
+body.skin-isles .isl-bucket-title { margin: 0 0 6px; font-family: var(--isl-letter); font-weight: 800; color: var(--isl-value); }
+body.skin-isles .isl-bucket-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; max-height: 50vh; overflow-y: auto; }
+body.skin-isles .isl-bucket-item {
+  display: block; width: 100%; text-align: left; padding: 5px 8px; border-radius: var(--isl-r-sm); cursor: pointer;
+  background: var(--isl-sheet); color: var(--isl-ink); border: 1.5px solid var(--isl-rule); border-left: 5px solid #b87a44; font: inherit;
+}
+body.skin-isles .isl-bucket-item:hover { background: var(--isl-cream-2); }
+body.skin-isles .isl-bucket-item[aria-current="true"] { background: var(--isl-cream-2); box-shadow: inset 0 0 0 2px var(--isl-amber); }
+body.skin-isles .card-panel .isl-bucket { margin: 10px 0 12px; }
+body.skin-isles .isl-bucket-item[data-state="own"] { border-left-color: var(--isl-amber); }
+body.skin-isles .isl-bucket-item[data-state="past"] { border-left-color: #97a184; color: var(--isl-lichen); }
+body.skin-isles .isl-bucket-item[data-state="outdated"] { border-left-color: #8a6440; border-left-style: dashed; }
+body.skin-isles .isl-bucket-date { display: block; font-size: 11.5px; color: var(--isl-text-2); }
+
+/* ---- The legend: "How to read it" ------------------------------------------------------------ */
+body.skin-isles:where(:not([data-view="transit"])) .legend {
+  width: min(400px, calc(100% - 24px)); border-radius: var(--isl-r); background: var(--isl-cream); color: var(--isl-ink);
+  border: 2px solid var(--isl-ink); box-shadow: 5px 5px 0 var(--isl-ink), var(--isl-soft);
+  backdrop-filter: none; -webkit-backdrop-filter: none; font-size: 13px;
+  scrollbar-color: var(--isl-rule) var(--isl-cream); scrollbar-width: thin;
+}
+body.skin-isles:where(:not([data-view="transit"])) .legend-title {
+  font-family: var(--isl-letter); font-size: 14px; font-weight: 800; letter-spacing: 0.06em; color: var(--isl-ink);
+}
+body.skin-isles:where(:not([data-view="transit"])) .legend-list { gap: 9px; }
+body.skin-isles:where(:not([data-view="transit"])) .legend-list li { line-height: 1.45; }
+body.skin-isles:where(:not([data-view="transit"])) .legend-note { color: var(--isl-text-2); }
+/* every key a small drawing of what the islands draw (isles-icons.js) */
+body.skin-isles:where(:not([data-view="transit"])) .legend .key, body.skin-isles .legend .key .isl-swatch { width: 44px; height: 26px; }
+
+/* ---- The hover bubble: a cream speech bubble with an ink border, the reticle in ink -------- */
+body.skin-isles .hud { --hud: var(--isl-ink); --hud-soft: rgba(31, 26, 48, 0.35); }
+body.skin-isles .hud-selection { --hud: #b36b00; --hud-soft: rgba(179, 107, 0, 0.4); }
+body.skin-isles .hud-label {
+  padding: 6px 11px 7px; border: 2px solid var(--isl-ink); border-left-width: 2px; border-radius: var(--isl-r);
+  background: var(--isl-cream); box-shadow: 3px 3px 0 var(--isl-ink); backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+body.skin-isles .hud-meta { color: var(--isl-value); opacity: 1; font-family: var(--isl-letter); font-weight: 800; }
+body.skin-isles .hud-selection .hud-meta { color: var(--isl-amber-text); }
+body.skin-isles .hud-title { color: var(--isl-ink); }
+body.skin-isles .hud-sub { color: var(--isl-text-2); }
+/* a plank of several memories: how many more it holds; a memory that replaced an earlier one */
+body.skin-isles .hud-sub.isl-more { color: var(--isl-value); font-family: var(--isl-letter); font-weight: 800; }
+body.skin-isles .hud-sub.isl-note {
+  margin-top: 4px; padding-top: 4px; border-top: 1.5px dashed var(--isl-rule); color: var(--isl-lichen); font-style: italic;
+}
+body.skin-isles .hud-corner.isl-hud { max-width: 10px; max-height: 10px; }
+body.skin-isles .hud-tl.isl-hud { border-left-width: 3px; border-top-width: 3px; }
+body.skin-isles .hud-tr.isl-hud { border-right-width: 3px; border-top-width: 3px; }
+body.skin-isles .hud-bl.isl-hud { border-left-width: 3px; border-bottom-width: 3px; }
+body.skin-isles .hud-br.isl-hud { border-right-width: 3px; border-bottom-width: 3px; }
+body.skin-isles .hud.is-on .hud-corner.isl-hud { animation: isl-hud-close 320ms ease-out both; }
+@keyframes isl-hud-close { from { transform: translate(var(--dx), var(--dy)); } to { transform: none; } }
+body.skin-isles .hud-leader { height: 2px; background: repeating-linear-gradient(90deg, var(--hud) 0 4px, transparent 4px 7px); }
+
+/* ---- Name plates: an ink plate with cream text, opened by the type's icon on a disc in the
+   type's colour (isles-icons.js). CJK keeps the console's font; the plate never changes the
+   label's place (labels are placed by their measured box). ---- */
+body.skin-isles .label.isl-name { text-shadow: none; }
+body.skin-isles .label.isl-name .label-main {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 7px 2px 2px; background: var(--isl-plate); color: var(--isl-plate-text);
+  border: 1.5px solid var(--isl-cream); border-radius: 999px; box-shadow: 1px 2px 0 rgba(31, 26, 48, 0.55);
+}
+body.skin-isles .label.isl-name .label-main:not(:has(.isl-kind)) { padding-left: 7px; }
+/* a plate cut to a dot (no room for its name) shows only the dot, as in every look */
+body.skin-isles .label.isl-name.is-dot .label-main, body.skin-isles .label.isl-name.is-dot .label-sub { display: none; }
+body.skin-isles .label.isl-name.is-strong .label-main { border-color: var(--isl-gold); color: #ffe7a3; box-shadow: 0 0 0 2px var(--isl-amber), 1px 2px 0 rgba(31, 26, 48, 0.55); }
+body.skin-isles .label.isl-name .label-sub { margin-top: 3px; padding: 0 6px; border-radius: 999px; background: rgba(36, 30, 64, 0.82); color: var(--isl-plate-text); text-shadow: none; }
+/* the type's disc: its colour from the skin's table, the icon in ink */
+body.skin-isles .isl-kind {
+  display: inline-grid; place-items: center; flex: none; width: 19px; height: 19px; border-radius: 50%;
+  background: var(--isl-kind, #7c8398); color: var(--isl-ink); box-shadow: inset 0 -1.5px 0 rgba(31, 26, 48, 0.25);
+}
+body.skin-isles .label-focus .isl-kind { width: 22px; height: 22px; }
+body.skin-isles .isl-icon { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
+body.skin-isles .label-focus .isl-icon { width: 15px; height: 15px; }
+body.skin-isles .isl-icon .isl-icon-fill { fill: currentColor; stroke: none; }
+
+/* The Memory universe: the lanes are the point, so its plates are small and their hue, the lane's own, is a
+   plain bar; while a partner is in focus the other names are quiet (their size and place are kept) */
+body.skin-isles #view-universe .label.isl-name .label-main { padding: 0 6px 0 5px; border-width: 1px; line-height: 16px; box-shadow: 0 1px 2px rgba(31, 26, 48, 0.35); }
+body.skin-isles #view-universe .label-unow.isl-name .label-main { padding: 1px 8px 1px 7px; line-height: 20px; }
+body.skin-isles #view-universe .isl-name .label-hue { width: 5px; height: 11px; box-shadow: none; }
+body.skin-isles #view-universe .label.is-hidden { pointer-events: none; } /* a name faded out never answers for the body under it */
+body.skin-isles #view-universe .label.isl-name.is-dot { display: none; } /* a name with no room: nothing, the lane still has its figure */
+body.skin-isles #view-universe .label.is-quiet:not(.is-hidden) { opacity: 0.42; }
+
+/* a narrow phone: smaller plates, so each name finds room beside its own island */
+@media (max-width: 430px) {
+  body.skin-isles .label.isl-name .label-main { font-size: 12px; gap: 3px; padding: 0 6px 1px 1px; }
+  body.skin-isles .label.isl-name .isl-kind { width: 16px; height: 16px; }
+  body.skin-isles .label.isl-name .isl-icon { width: 11px; height: 11px; }
+  body.skin-isles #view-universe .label-upartner.isl-name .label-main { line-height: 14px; } /* as close as its rows (LANE_GAP_MIN_NARROW) */
+}
+
+/* Chinese: CJK stays in the console font (set above), upright, at least 12 px, no extra tracking */
+html[lang|="zh"] body.skin-isles:where(:not([data-view="transit"])) .card-h,
+html[lang|="zh"] body.skin-isles:where(:not([data-view="transit"])) .legend-title,
+html[lang|="zh"] body.skin-isles:where(:not([data-view="transit"])) .card-kind,
+html[lang|="zh"] body.skin-isles:where(:not([data-view="transit"])) .picks-label { letter-spacing: 0.04em; }
+html[lang|="zh"] body.skin-isles:where(:not([data-view="transit"])) .card-kind,
+html[lang|="zh"] body.skin-isles:where(:not([data-view="transit"])) .picks-label { font-size: 12px; }
+
+/* Phones: lighter shadows; the info button keeps its "i"; the legend a sheet over the stage */
+@media (max-width: 760px) {
+  body.skin-isles:where(:not([data-view="transit"])) .card-panel { box-shadow: 3px 3px 0 var(--isl-ink); }
+  body.skin-isles:where(:not([data-view="transit"])) .web-tele,
+  body.skin-isles:where(:not([data-view="transit"])) .u-telemetry { border-left-width: 4px; }
+  body.skin-isles:where(:not([data-view="transit"])) .timebar .icon-btn.isl-info { width: 36px; padding: 0; justify-content: center; }
+  body.skin-isles .isl-info-label { display: none; }
+  body.skin-isles:where(:not([data-view="transit"])) .legend { left: 8px; right: 8px; bottom: 8px; width: auto; max-height: calc(100% - 16px); box-shadow: 3px 3px 0 var(--isl-ink); }
+}
+/* No motion in the chrome: controls change in one step */
+@media (prefers-reduced-motion: reduce) {
+  body.skin-isles:where(:not([data-view="transit"])) .timebar .play:active,
+  body.skin-isles:where(:not([data-view="transit"])) .card-panel .btn:active { transform: none; }
+  body.skin-isles .hud.is-on .hud-corner.isl-hud { animation: none; }
+}
+/* Print drops backgrounds: keep the gold tags' fills and the legend's drawings */
+@media print {
+  body.skin-isles:where(:not([data-view="transit"])) .card-kind,
+  body.skin-isles:where(:not([data-view="transit"])) .picks-label,
+  body.skin-isles .isl-kind { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}
+
+/* A heavy bridge's count plate (the Memory web's only time-kind labels in this look): a small
+   wooden sign, cream digits on dark timber, as the guide's bridge shows it. */
+body.skin-isles #view-web .label-time .label-main {
+  padding: 0 6px 1px; font: 800 11.5px/1.35 var(--isl-letter); letter-spacing: 0.02em; text-shadow: none;
+  color: var(--isl-plate-text); background: #5a3a22; border: 1.5px solid var(--isl-cream); border-radius: 5px;
+  box-shadow: 1px 2px 0 rgba(31, 26, 48, 0.5);
+}

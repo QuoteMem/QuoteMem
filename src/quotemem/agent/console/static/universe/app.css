@@ -74,9 +74,16 @@ button, select, input { font: inherit; color: inherit; }
 .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
 .brand-name { font-weight: 650; letter-spacing: 0.01em; }
 .brand-sub { font-size: 12px; color: var(--muted); }
+/* The view switch is centred on the screen whatever the brand and the tools hold (no move when the
+   entity names fill in), at the same box as the console's switch on its Memories page. Its fill and
+   border are the opaque colours a 7% and a 16% teal make over the top bar's own colour (it is the
+   page's, --space), so they look the same but never add up: a translucent fill drawn again into a
+   tile that was not cleared (seen in a software renderer after a GPU canvas came and went) turned
+   the bar teal. */
 .view-switch {
-  display: inline-flex; padding: 3px; gap: 2px; margin: 0 auto;
-  background: rgba(127, 182, 196, 0.07); border: 1px solid var(--panel-line); border-radius: 999px;
+  position: absolute; top: 9px; left: 50%; transform: translateX(-50%); width: max-content;
+  display: inline-flex; padding: 3px; gap: 2px; margin: 0;
+  background: rgb(14, 23, 27); border: 1px solid rgb(32, 48, 54); border-radius: 999px;
 }
 .seg {
   display: inline-flex; align-items: center; gap: 6px;
@@ -93,32 +100,38 @@ button, select, input { font: inherit; color: inherit; }
 a.brand { color: inherit; text-decoration: none; }
 a.seg { text-decoration: none; }
 .view-tabs { display: contents; }
-/* Each segment: its icon and one label on one line (never wrapped); the short label only where
-   the four long ones no longer fit. */
-.view-switch { min-width: 0; flex: 0 1 auto; }
+/* Each segment: its icon and one label on one line (never wrapped). The labels follow the width,
+   the same rule as the console's switch: the long names with icons from 1400 px, the short names
+   with icons from 1180 px, the short names alone below, and on phones a second row of short names. */
 .view-switch .seg { min-width: 0; white-space: nowrap; }
 .view-switch .seg span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .view-switch .seg-short { display: none; }
-/* Tablets and small laptops: the brand's words and the tabs' icons go (up to 1100 px), and the tools
-   keep their own size so only the tabs' labels can give way */
-@media (min-width: 761px) and (max-width: 1100px) {
-  .topbar { gap: 10px; padding: 0 12px; }
-  .brand-text { display: none; }
+@media (max-width: 1399px) {
+  .view-switch .seg > span:not(.seg-short) { display: none; }
+  .view-switch .seg-short { display: inline; }
+}
+@media (max-width: 1179px) {
   .view-switch .seg { padding: 6px 10px; }
   .view-switch .seg .icon { display: none; }
+}
+/* Tablets and small laptops: the brand's words go (up to 1100 px), the tools keep their own size,
+   and the entity picker narrows so the centred switch keeps clear of it */
+@media (min-width: 760px) and (max-width: 1100px) {
+  .topbar { gap: 10px; padding: 0 12px; }
+  .brand-text { display: none; }
   .topbar-tools { flex: none; }
   .chip-btn { white-space: nowrap; }
   .topbar .entity-pick select { max-width: 150px; }
 }
-@media (min-width: 761px) and (max-width: 900px) {
-  .topbar .entity-pick select { max-width: 128px; }
+@media (min-width: 760px) and (max-width: 900px) {
+  .topbar .entity-pick select { max-width: 104px; }
 }
-/* the short labels wherever a long one would be cut (main.js sets .is-compact) */
-.topbar.is-compact .view-switch .seg > span:not(.seg-short) { display: none; }
-.topbar.is-compact .view-switch .seg-short { display: inline; }
-/* the brand's words and the language button stay on one line; only the tabs give way */
+@media (min-width: 760px) and (max-width: 819px) {
+  .topbar .entity-pick select { max-width: 80px; }
+}
+/* the brand's words and the language button stay on one line */
 .brand-name, .brand-sub, .chip-btn { white-space: nowrap; }
-@media (min-width: 761px) { .brand, .topbar-tools { flex: none; } }
+@media (min-width: 760px) { .brand, .topbar-tools { flex: none; } .topbar-tools { margin-left: auto; } }
 .topbar-tools { display: flex; align-items: center; gap: 8px; }
 .entity-pick {
   display: inline-flex; align-items: center; gap: 6px; color: var(--muted);
@@ -140,7 +153,7 @@ a.seg { text-decoration: none; }
 }
 .chip-btn:hover { background: var(--hover); }
 
-/* Sound (sound.js): the speaker button; its volume slider shows on hover, focus or a long press */
+/* Sound (sound.js): the speaker button; its panel (three volume sliders) shows on hover, focus or a long press */
 .sound-ctl { position: relative; display: inline-flex; }
 .sound-btn { border-color: var(--panel-line); background: rgba(127, 182, 196, 0.05); }
 .sound-btn .icon-sound-on { display: none; }
@@ -159,17 +172,33 @@ a.seg { text-decoration: none; }
   opacity: 1; visibility: visible; transform: none; transition-delay: 0s;
 }
 .sound-panel {
-  display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: var(--r);
+  display: grid; grid-template-columns: auto 112px auto; align-items: center; gap: 6px 10px;
+  padding: 8px 12px; border-radius: var(--r);
   background: var(--panel); border: 1px solid var(--panel-line);
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
 }
-.sound-volume { width: 128px; margin: 0; accent-color: var(--ink); cursor: pointer; }
+.sound-name { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.sound-volume { width: 112px; margin: 0; accent-color: var(--ink); cursor: pointer; }
 .sound-readout { min-width: 34px; text-align: right; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .sound-ctl:not(.is-on) .sound-readout { color: var(--faint); }
+.sound-note { grid-column: 1 / -1; margin: 2px 0 0; max-width: 260px; font-size: 11px; line-height: 1.4; color: var(--faint); }
+.sound-note a { color: var(--muted); }
+/* Phones: the panel spans the screen under the speaker button (anchored at the button, its
+   fixed slider column and English labels would pass the screen's left edge) */
+@media (max-width: 480px) {
+  .sound-pop { position: fixed; top: var(--sound-top, 44px); left: 8px; right: 8px; } /* --sound-top: the button's bottom (sound.js) */
+  .sound-panel { grid-template-columns: minmax(0, auto) minmax(80px, 1fr) auto; }
+  .sound-name { white-space: normal; }
+  .sound-volume { width: 100%; min-width: 0; }
+  .sound-note { max-width: none; }
+}
 
 /* Stage --------------------------------------------------------------------- */
 .stage { position: relative; overflow: hidden; background: radial-gradient(120% 90% at 50% 55%, #0b1a20 0%, var(--space) 60%); }
+/* the stage keeps its layers to itself: an overlay over a view (the easter egg's globe canvas) never
+   stacks with the top bar or the time bar */
+.stage { isolation: isolate; }
 .view { position: absolute; inset: 0; outline: none; }
 .view:focus-visible { box-shadow: inset 0 0 0 2px rgba(240, 200, 121, 0.6); border-radius: 0; }
 .stage-canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
@@ -209,7 +238,19 @@ a.seg { text-decoration: none; }
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35), 0 28px 64px rgba(0, 0, 0, 0.45);
   outline: none;
 }
+/* Leave the view controls reachable below a desktop card. The look and Place each
+   take another row when they no longer fit beside the mode switch. */
+@media (min-width: 761px) {
+  body:not([data-view="transit"]) .card-panel {
+    bottom: calc(68px + var(--look-row, 0px) + var(--place-row, 0px));
+  }
+  body.has-assist.skin-real[data-view="web"] { --place-row: 42px; }
+}
+@media (max-width: 1239px) {
+  body.skin-real[data-view="web"] { --place-row: 42px; }
+}
 .card-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.card-labels { display: contents; }
 .card-kind { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-right: 4px; }
 .card-close { margin-left: auto; }
 .icon-btn {
@@ -218,6 +259,9 @@ a.seg { text-decoration: none; }
 }
 .icon-btn:hover { background: var(--hover); color: var(--text); }
 .close-x { font-size: 20px; line-height: 1; }
+/* the back arrow: the first thing in the top row, a little nearer the edge than the kind label */
+.card-back { margin-left: -8px; }
+.back-mark { font-size: 18px; line-height: 1; }
 .chip {
   display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
   padding: 2px 9px; border-radius: 999px; border: 1px solid var(--panel-line); color: var(--muted);
@@ -286,6 +330,17 @@ a.seg { text-decoration: none; }
 .card-names-label { color: var(--muted); }
 .name-former { color: var(--past); }
 .card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+/* a person's figure: a quiet row, its buttons the card's own */
+.card-figure { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 14px; font-size: 12px; color: var(--muted); }
+.figure-note { flex-basis: 100%; line-height: 1.4; }
+.card-figure .icon-btn { width: 32px; height: 32px; }
+.figure-label { margin-right: 2px; }
+.figure-mark { font-size: 18px; line-height: 1; }
+.figure-n { min-width: 3.4em; text-align: center; font-variant-numeric: tabular-nums; }
+.figure-auto { margin-left: 4px; min-height: 28px; background: transparent; cursor: pointer; }
+.figure-auto:hover { text-decoration: underline; text-underline-offset: 3px; }
+.card-panel .figure-auto.chip[aria-pressed="true"] { border-color: currentColor; font-weight: 600; }
+.figure-auto[aria-pressed="true"]::before { content: "✓"; }
 .btn {
   border: 1px solid transparent; background: var(--ink); color: var(--space); font-weight: 600;
   padding: 7px 14px; border-radius: 999px; font-size: 13px;
@@ -308,35 +363,20 @@ a.seg { text-decoration: none; }
 }
 .legend-title { margin: 0 0 8px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
 .legend-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
-.legend-list li { display: flex; gap: 10px; align-items: flex-start; line-height: 1.4; }
-.legend-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
-.key { flex: none; width: 28px; height: 14px; margin-top: 2px; position: relative; }
-.key-star { background: radial-gradient(circle, #fff8e6 0 3px, rgba(247, 236, 208, 0.5) 4px, transparent 8px); }
-.key-planet { background: radial-gradient(circle, #8cc0cc 0 4px, rgba(127, 182, 196, 0.35) 5px, transparent 8px); }
-.key-arc { border-top: 2px solid rgba(232, 240, 238, 0.9); border-radius: 50% 50% 0 0 / 100% 100% 0 0; height: 10px; margin-top: 6px; box-shadow: 0 -2px 6px rgba(244, 241, 232, 0.35); }
-.key-filament { background: linear-gradient(90deg, rgba(127, 182, 196, 0.9), rgba(244, 241, 232, 0.5), rgba(207, 155, 176, 0.9)); height: 2px; margin-top: 8px; box-shadow: 0 0 6px rgba(244, 241, 232, 0.4); }
-.key-memory {
-  height: 10px; margin-top: 6px; border-top: 1.5px solid rgba(244, 241, 232, 0.95);
-  border-radius: 50% 50% 0 0 / 100% 100% 0 0; box-shadow: 0 -1px 4px rgba(244, 241, 232, 0.35);
-}
-.key-memory::after {
-  content: ""; position: absolute; right: 3px; top: -4px; width: 5px; height: 5px; border-radius: 50%;
-  background: radial-gradient(circle, rgba(240, 200, 121, 1) 0 1px, rgba(224, 167, 58, 0.4) 2px, transparent 3px);
-}
-.key-time {
-  height: 12px; margin-top: 3px; border-radius: 6px; filter: blur(1.5px);
-  background: radial-gradient(ellipse at 50% 50%, rgba(195, 200, 228, 0.5), rgba(143, 152, 204, 0.22) 55%, transparent 75%),
-    linear-gradient(90deg, rgba(46, 53, 99, 0), rgba(143, 152, 204, 0.4), rgba(46, 53, 99, 0));
-}
-.key-time::after { content: ""; position: absolute; right: 6px; top: -1px; width: 1.5px; height: 14px; background: rgba(224, 167, 58, 0.8); }
-.key-faded { border-top: 2px dashed rgba(127, 141, 148, 0.7); height: 0; margin-top: 8px; }
-.key-nebula { background: radial-gradient(ellipse, rgba(244, 241, 232, 0.35), transparent 70%); }
+.legend-list li { display: flex; gap: 12px; align-items: center; line-height: 1.4; }
+.legend-note { margin: 0 0 10px; color: var(--muted); font-size: 12px; }
+/* a row's key: the guide's drawing (guide.js) */
+.legend .key { flex: none; width: 40px; height: 20px; }
+.legend .key svg { display: block; overflow: visible; }
+.legend-list li > span:last-child { min-width: 0; text-wrap: pretty; } /* no last line of one character */
 
 /* Loading and fallback ------------------------------------------------------ */
 .screen {
   position: absolute; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 12px; background: var(--space); text-align: center; padding: 24px;
 }
+.tele-pending { max-width: min(36ch, calc(100vw - 176px)); margin-top: 4px; font: 12px/1.4 system-ui, sans-serif; letter-spacing: normal; text-transform: none; }
+.tele-pending:empty, .screen-sub:empty { display: none; }
 .screen-mark { border-radius: 14px; opacity: 0.95; }
 .screen-line { margin: 0; font-size: 15px; }
 .screen-sub { margin: 0; max-width: 440px; color: var(--muted); }
@@ -388,26 +428,64 @@ body[data-state="empty"] .timebar > *, body[data-state="session"] .timebar > *, 
 }
 
 /* Phones -------------------------------------------------------------------- */
-@media (max-width: 760px) {
-  :root { --top-h: 100px; --bar-h: 92px; }
-  .topbar { flex-wrap: wrap; align-content: center; gap: 8px 10px; padding: 6px 12px; }
+/* The top bar's phone layout starts below 760 px, as the console's does, so both pages agree at
+   every width: the brand and the tools on the first row, the four short names on the second. */
+@media (max-width: 759px) {
+  :root { --top-h: 100px; }
+  /* The switch is absolute. Reserve its row and let only the picker give up width. */
+  .topbar { gap: 10px; padding: 0 12px 49px; }
+  .brand { flex: none; min-width: 36px; min-height: 36px; }
   .brand-text { display: none; }
-  .view-switch { margin: 0; order: 3; width: 100%; justify-content: stretch; }
-  .view-switch .seg { flex: 1; justify-content: center; }
+  .view-switch { top: 53px; left: 12px; right: 12px; width: auto; transform: none; padding-block: 2px; }
   /* Four segments on one line: no icons, tighter, the label cut on the narrowest screens. */
-  .view-switch .seg { flex: 1 1 auto; min-width: 0; padding: 6px 6px; font-size: 12.5px; white-space: nowrap; }
+  .view-switch .seg { flex: 1 1 auto; justify-content: center; min-width: 36px; min-height: 36px; padding: 6px; font-size: 12.5px; white-space: nowrap; }
   .view-switch .seg .icon { display: none; }
   .view-switch .seg span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .topbar-tools { margin-left: auto; }
-  .entity-pick select { max-width: 150px; }
-  .timebar { flex-wrap: wrap; gap: 6px 10px; padding: 8px 12px; align-content: center; }
-  .scrub { order: 5; flex-basis: 100%; height: 40px; }
-  .time-label { margin-left: auto; min-width: 0; font-size: 14px; }
+  .topbar-tools { margin-left: auto; min-width: 0; }
+  .entity-pick { min-width: 0; }
+  .entity-pick select { min-width: 36px; max-width: 150px; min-height: 36px; }
+  .chip-btn { flex: none; min-height: 36px; }
+}
+@media (max-width: 760px) {
+  :root { --bar-h: 92px; }
+  /* Only the slider gets a second row. Allow for the thicker borders in Pixel and Cloud Isles. */
+  .timebar { display: grid; grid-template-columns: auto auto auto 1fr; gap: 2px 6px; padding: 0 12px; align-content: center; }
+  .moment-switch .seg { min-width: 36px; min-height: 36px; justify-content: center; padding: 4px; }
+  .scrub { grid-row: 2; grid-column: 1 / -1; height: 40px; }
+  .scrub input[type="range"] { top: 2px; height: 36px; }
+  .time-label { grid-column: 4; font-size: 14px; min-width: 0; }
   .card-panel { top: auto; left: 8px; right: 8px; bottom: 8px; width: auto; max-height: 58%; padding: 14px 14px 18px; }
   .view-caption { left: 12px; top: 8px; right: 12px; }
   .caption-hint { display: none; }
   .label-memory { display: none; }
 }
+@media (max-width: 390px) {
+  .moment-switch:not([hidden]) ~ .time-label { font-size: 12px; }
+}
+
+/* The trip from the console's memory list and back: a cross-document view transition. The view
+   switch and the brand keep their place (the same names as on the console), the console's rail
+   slides away, and the rest cross-fades, in about 250 ms. A browser without view transitions, or
+   a viewer who asks for less motion, simply changes page. The new page styles the transition, so
+   this file holds the rail's way out; the console's stylesheet holds its way back in. */
+@view-transition { navigation: auto; }
+@media (prefers-reduced-motion: reduce) { @view-transition { navigation: none; } }
+body > header.topbar > .view-switch { view-transition-name: qm-switch; }
+body > header.topbar > .brand { view-transition-name: qm-brand; }
+::view-transition-group(*),
+::view-transition-old(*),
+::view-transition-new(*) { animation-duration: 250ms; animation-timing-function: var(--ease); }
+::view-transition-old(qm-rail):only-child { animation-name: qm-rail-out; }
+@keyframes qm-rail-out { to { transform: translateX(-100%); } }
+@keyframes qm-rail-out-down { to { transform: translateY(100%); } }
+/* phones: the console's rail is its bottom tab bar */
+@media (max-width: 759px) {
+  ::view-transition-old(qm-rail):only-child { animation-name: qm-rail-out-down; }
+}
+/* Another look loads this page again (skin.js): the old picture lies over the new page, still, until
+   main.js fades it. */
+html:active-view-transition-type(look)::view-transition-old(root) { animation: none; z-index: 1; mix-blend-mode: normal; }
+html:active-view-transition-type(look)::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
 
 @media (prefers-reduced-motion: reduce) {
   * { transition-duration: 0ms !important; animation-duration: 0ms !important; }
@@ -465,8 +543,37 @@ body.lab { display: block; }
 .label-sub { margin-top: 1px; background: rgba(4, 9, 11, 0.42); }
 .stage-canvas.is-pointing { cursor: pointer; }
 
-/* View switching: the entering view fades in from the dark while its camera arrives. ---- */
-.view.is-entering { animation: view-in 900ms var(--ease) both; }
+/* View switching (main.js showView). The first view of a visit fades in from the dark. A view entered
+   from another one is not shown before its first picture; the one left stands over it until then and
+   fades (FADE_MS). ---- */
+.view.is-entering { animation: view-in 200ms var(--ease) both; }
+.view.is-building { visibility: hidden; }
+.view.is-building .place-opening, .view.is-building:has(.place-opening) .u-controls { visibility: visible; }
+.place-opening {
+  position: absolute; inset: 0; z-index: 3; pointer-events: none;
+  display: grid; place-content: center; justify-items: center; gap: 16px;
+  font-size: 16px; font-weight: 500; color: var(--text);
+  background: radial-gradient(ellipse at center, #13282e, var(--space) 72%);
+}
+.place-opening.is-light { background: none; }
+.place-opening.is-light span {
+  background: var(--panel-solid); padding: 12px 18px;
+  border: 1px solid var(--panel-line-strong); border-radius: var(--r-lg);
+}
+.place-opening progress {
+  appearance: none; border: 0; width: 230px; height: 3px; border-radius: 3px;
+  overflow: hidden; background: #40545a; accent-color: var(--ink);
+}
+.place-opening progress::-webkit-progress-bar { background: #40545a; }
+.place-opening progress::-webkit-progress-value { background: var(--ink); }
+.place-opening progress::-moz-progress-bar { background: var(--ink); }
+@media (prefers-reduced-motion: no-preference) {
+  .place-opening progress::-webkit-progress-value { transition: width 160ms linear; }
+  .view:has(.place-opening:not(.is-light)) .stage-canvas { opacity: 0; }
+  .view:has(.qm-twin-credits) .stage-canvas { transition: opacity 200ms ease-out; }
+}
+.view.is-leaving { z-index: 2; pointer-events: none; }
+.view.is-gone { opacity: 0; transition: opacity 160ms linear; }
 @keyframes view-in { from { opacity: 0; } to { opacity: 1; } }
 
 /* First-load hint: how to move around. ------------------------------------------------ */
@@ -519,6 +626,7 @@ body.lab { display: block; }
 /* The first-load hint keeps clear of the telemetry (bottom left) on wide screens. */
 @media (min-width: 761px) {
   .gesture-hint { max-width: calc(100% - 480px); bottom: 18px; }
+  .card-actions .subject-ask { display: none; }
 }
 
 /* Phones: the card is a half-height sheet the user can expand; while it is open the HUD
@@ -526,9 +634,16 @@ body.lab { display: block; }
 @media (max-width: 760px) {
   .card-panel { max-height: 46%; transition: max-height 260ms var(--ease); }
   .card-panel.is-expanded { max-height: 86%; }
+  /* Only the labels wrap. The optional back arrow and both sheet controls stay on top. */
+  .card-top { flex-wrap: nowrap; align-items: flex-start; gap: 6px; }
+  .card-top .icon-btn { min-width: 40px; min-height: 40px; }
+  .card-labels { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; min-height: 40px; gap: 6px; }
+  .card-top .card-labels .card-kind { margin-right: 0; }
+  .card-panel .card-top .card-labels .chip { padding-inline: 5px; }
   .card-grow { display: inline-grid; margin-left: auto; }
   .card-grow + .card-close { margin-left: 0; }
-  body.has-card .hud-label, body.has-card .hud-leader { display: none; }
+  /* Both kinds of card have their own Ask button, even at half height. */
+  body.has-card .u-fab, body.has-card .hud-label, body.has-card .hud-leader { display: none; }
   .gesture-hint { bottom: 86px; }
 }
 
@@ -628,6 +743,7 @@ body.has-legend .u-telemetry, body.has-legend .web-tele { opacity: 0; }
 /* 840 px and narrower: the time HUD (bottom left) is wider than the room beside all three pills, so the
    look takes its own row above 2D / 3D and Best view (wider, even a landscape phone keeps one row) */
 @media (max-width: 840px) {
+  body { --look-row: 42px; }
   .u-controls { flex-wrap: wrap-reverse; justify-content: flex-end; max-width: 240px; row-gap: 6px; }
   .u-look { order: 1; }
 }
@@ -640,7 +756,9 @@ body.has-legend .u-telemetry, body.has-legend .web-tele { opacity: 0; }
   .u-best { width: 34px; padding: 0; justify-content: center; }
   .u-best-text { display: none; }
   .u-controls { max-width: 170px; }
-  .u-look .u-mode-opt { padding: 0 5px; } /* the English pill then stays clear of the time HUD at 390 px */
+  .u-look .u-mode-opt { padding: 0 5px; }
+  /* four looks are wider than the room beside the time HUD: their row rises above it */
+  .u-look { margin-bottom: 68px; }
 }
 /* The look (skin.js): Cosmos or Comic, a pill like 2D / 3D at the head of the shown view's controls
    (main.js moves it there); out of sight before a view takes it, and never on the transit map */
@@ -650,3 +768,74 @@ body.has-legend .u-telemetry, body.has-legend .web-tele { opacity: 0; }
 .u-look .u-mode-opt:not(.is-on) { background: transparent; }
 .u-look .u-mode-opt:hover { color: #fff; }
 .u-look .u-mode-opt:focus-visible { outline: 2px solid rgba(147, 160, 242, 0.85); outline-offset: 1px; }
+/* the look just chosen, while the page loads again */
+.u-look .u-mode-opt.is-busy { animation: look-wait 600ms ease-in-out infinite alternate; }
+@keyframes look-wait { to { opacity: 0.45; } }
+
+/* The memory assistant, opened in place from a memory's card (assist.js): the console's own
+   panel in a frame on the right, between the top bar and the time bar, so the user, language,
+   sound and the whole time line stay in reach; the view keeps running beside it. From 1280 px
+   the card moves over beside the panel (narrower below 1440 px); below that it steps out of
+   the way while the panel is open (assist.js closes the panel to show a memory an answer
+   cites). On phones the panel takes the whole screen. */
+.u-assist {
+  position: fixed; z-index: 40; top: var(--top-h); right: 0; width: min(440px, 100%);
+  height: calc(100% - var(--top-h) - var(--bar-h)); /* a frame does not stretch between top and bottom */
+  border: 0; border-left: 1px solid var(--panel-line); background: var(--panel-solid);
+  box-shadow: -12px 0 40px rgba(0, 0, 0, 0.45); color-scheme: dark;
+}
+.u-assist[hidden] { display: none; }
+/* The small window opened from the floating button: its place and size come from the button's. */
+.u-assist.is-float { border: 1px solid var(--panel-line-strong); border-radius: 16px; box-shadow: 0 18px 60px rgba(0, 0, 0, 0.5); }
+/* The floating button (assist-float.js): the viewer drags it out of the way */
+.u-fab {
+  position: fixed; z-index: 35; left: 0; top: 0; width: 52px; height: 52px; padding: 0; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center; cursor: grab; touch-action: none; user-select: none;
+  background: #7fb6c4; color: #0b171b; border: 1px solid rgba(255, 255, 255, 0.28); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  transition: transform 220ms var(--ease), filter 160ms var(--ease);
+}
+.u-fab[hidden] { display: none; }
+.u-fab svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+.u-fab:hover { filter: brightness(1.1); }
+.u-fab:focus-visible { outline: 3px solid rgba(255, 255, 255, 0.85); outline-offset: 2px; }
+.u-fab.is-dragging { cursor: grabbing; transition: none; }
+@media (prefers-reduced-motion: reduce) { .u-fab { transition: none; } }
+@media (max-width: 760px) {
+  .u-assist { top: 0; height: 100%; }
+}
+/* the view's own controls (the look, 2D / 3D, Best view) and the first-load hint step left of it */
+@media (min-width: 761px) {
+  body.has-assist .u-controls, body.has-assist .gesture-hint { right: calc(min(440px, 100%) + 16px); }
+}
+@media (min-width: 761px) and (max-width: 1280px) { /* the view is 840 px or narrower beside it */
+  body.has-assist { --look-row: 42px; }
+  body.has-assist .u-controls { flex-wrap: wrap-reverse; justify-content: flex-end; max-width: 240px; row-gap: 6px; }
+  body.has-assist .u-look { order: 1; }
+}
+@media (min-width: 1280px) {
+  body.has-assist .card-panel { right: calc(min(440px, 100%) + 12px); }
+}
+@media (min-width: 1280px) and (max-width: 1439px) {
+  body.has-assist .card-panel { width: 320px; }
+}
+@media (max-width: 1279px) {
+  body.has-assist .card-panel { visibility: hidden; }
+}
+
+/* A memory's photos on its card (card.js), under the words: frames of one size, empty until each
+   picture comes. Every look gives the frame its own material in its own sheet; the base is the
+   glass card's hairline. */
+.card-photos:empty { display: none; }
+.photo-frames { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.photo-frames.is-few { display: flex; }
+.photo-frames.is-few .photo-frame { flex: 0 1 auto; height: 116px; aspect-ratio: var(--shape); }
+.photo-more { display: grid; place-items: center; font-size: 13px; font-weight: 600; color: var(--text); text-align: center; }
+.photo-frame { aspect-ratio: 1; overflow: hidden; border-radius: var(--r-sm); border: 1px solid var(--panel-line); background: var(--hover); }
+.photo-frame img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.photo-held:not(:first-of-type), .photo-frames + .photo-held { margin-top: 10px; }
+/* Parallel City: photographs of a real town are prints, with the paper's white edge */
+body.skin-real:where(:not([data-view="transit"])) .photo-frame {
+  padding: 5px; border: 0; border-radius: 1px; background: #f2efe8; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 5px 14px rgba(0, 0, 0, 0.35);
+}
+body.skin-real:where(:not([data-view="transit"])) .photo-more { background: none; box-shadow: inset 0 0 0 1px var(--panel-line); }
+body.skin-real:where(:not([data-view="transit"])) .photo-frame:empty { background: #f2efe8 content-box linear-gradient(#cfcbc1, #cfcbc1); }

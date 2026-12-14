@@ -580,15 +580,17 @@ function linuxStartTicks(pid) {
  * What tells the process with `pid` from a later one that gets the same pid
  * (Windows soon gives a pid again): `since`, a time no earlier than its
  * start (this process's own start, or now for a process it has started),
- * and on Linux `ticks`, its start in clock ticks since boot.
- * @returns {{since: number, ticks?: number}}
+ * Linux `ticks` and macOS `started` record the start time as the OS reports it.
+ * @returns {{since: number, ticks?: number, started?: number}}
  */
 export function processIdentity(pid = process.pid) {
   const now = Date.now();
   const origin = Math.ceil(Number(globalThis.performance?.timeOrigin));
   const since = pid === process.pid && Number.isFinite(origin) && origin <= now ? origin : now;
   const ticks = linuxStartTicks(pid);
-  return ticks === null ? { since } : { since, ticks };
+  if (ticks !== null) return { since, ticks };
+  const started = process.platform === 'darwin' ? processStartOnMac(pid) : null;
+  return started === null ? { since } : { since, started };
 }
 
 // macOS and the BSDs: when the process with `pid` started (ms since the
@@ -608,6 +610,13 @@ function psStartedAt(pid) {
   } catch {
     return null;
   }
+}
+
+let ownMacStart;
+function processStartOnMac(pid) {
+  if (pid !== process.pid) return psStartedAt(pid);
+  ownMacStart ??= psStartedAt(pid);
+  return ownMacStart;
 }
 
 // A process that started this long after an address record was written is
@@ -648,22 +657,17 @@ export function ownerRecord(extra = {}) {
 // cannot be told. A PowerShell start costs a few tenths of a second, so only
 // an owner that has not written its file for a while is asked about
 // (ownerGone's `quietMs`), and an answer is kept per owner (its pid and
-// `since`): one that shows the owner gone (no process, or one that started
-// after `since`) or that could not be told, for START_MEMO_MS; one that shows
-// the owner's own start, for SAME_MEMO_MS only, since the owner may exit and
-// Windows give its pid to another program.
+// `since`) only when it shows the owner gone. A live owner can exit and
+// Windows can immediately assign its pid to another process.
 const START_SCRIPT = "$p = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId=' + [int]$env:QUOTEMEM_START_PID) -OperationTimeoutSec 3 -ErrorAction Stop; if ($p) { Get-Date -Date $p.CreationDate -Format 'yyyy-MM-ddTHH:mm:ss.fffzzz' } else { 'gone' }";
 const START_MEMO_MS = 30_000;
-const SAME_MEMO_MS = 2000;
-const START_SLACK_MS = 1000;
 const OWN_SLACK_MS = 10_000;
 const startMemo = new Map();
 
 function windowsStartedAt(pid, since) {
   const key = `${pid}@${since}`;
   const known = startMemo.get(key);
-  const keep = (started) => (started !== null && started <= since + START_SLACK_MS ? SAME_MEMO_MS : START_MEMO_MS);
-  if (known && Date.now() - known.at < keep(known.started)) return known.started;
+  if (known && Date.now() - known.at < START_MEMO_MS) return known.started;
   let started = null;
   try {
     const run = spawnSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', START_SCRIPT], {
@@ -677,26 +681,28 @@ function windowsStartedAt(pid, since) {
   }
   const now = Date.now();
   for (const [other, entry] of startMemo) if (now - entry.at >= START_MEMO_MS) startMemo.delete(other);
-  startMemo.set(key, { started, at: now });
+  if (started !== null && started > since) startMemo.set(key, { started, at: now });
   return started;
 }
 
 // Whether the live process with `pid` is a later one than the owner `data`
-// records: on Linux its start ticks differ; this process started after the
-// owner's `since`; on Windows (only once the file has not been written for
-// `quietMs`) it started after the owner's `since`. False when it cannot be
-// told.
+// records: on Linux its start ticks differ, macOS compares the start time,
+// and Windows checks the start time after the file has been quiet long enough.
 function pidReused(data, pid, mtimeMs, quietMs) {
   if (process.platform === 'linux' && Number.isSafeInteger(data?.ticks)) {
     const ticks = linuxStartTicks(pid);
     return ticks !== null && ticks !== data.ticks;
+  }
+  if (process.platform === 'darwin' && Number.isFinite(data?.started)) {
+    const started = processStartOnMac(pid);
+    return started !== null && started !== data.started;
   }
   // This process's own pid, in a file written well before it started (a
   // lock handed to it was written just after its start, while it loaded).
   if (pid === process.pid) return Number.isFinite(data?.since) && processIdentity().since > data.since + OWN_SLACK_MS;
   if (process.platform === 'win32' && Number.isFinite(data?.since) && Number.isFinite(quietMs) && Date.now() - mtimeMs >= quietMs) {
     const started = windowsStartedAt(pid, data.since);
-    return started !== null && started > data.since + START_SLACK_MS;
+    return started !== null && started > data.since;
   }
   return false;
 }

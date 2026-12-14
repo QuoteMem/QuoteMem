@@ -6,44 +6,127 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Mapping, Sequence, Set
+from collections.abc import Collection, Iterable, Mapping, Sequence, Set
 from typing import Any, Final
 
 from quotemem.core.entities import (
     USER,
+    MemorySnapshotV2,
     QuoteSpanV1,
 )
 from quotemem.core.forget_pick import MAX_FORGET_CANDIDATES
+from quotemem.core.forgotten_names import NEUTRAL, occurrences
 from quotemem.core.query import ScopeV1
+from quotemem.core.recall_agent import content_terms
+from quotemem.core.statement import canonical_statement, token_seq
 from quotemem.core.written_names import (
     COMMON_WORDS,
     fold,
     latin_words,
+    name_words,
     near_either,
+    writes_near,
     written_name,
 )
-from quotemem.identity.records import COMPLETE, IdentityFieldsV1
+from quotemem.identity.index import confirmed_name_occurrences
+from quotemem.identity.records import COMPLETE, IdentityFieldsV1, NameIdentityV1
 from quotemem.service.forget_base import StatementForgetBase
 from quotemem.store.entity_ops import TxnRows
+from quotemem.store.indexed import EntityNameRows
+from quotemem.store.memory_commit import readability
+from quotemem.store.withheld_bytes import original_row
 
 
 class StatementIdentity(StatementForgetBase):
-    """What a forget reads of the names an Add held apart."""
+    """What a forget reads of scoped identity records."""
+
+    def _owned_names(
+        self, scope: ScopeV1, heads: Mapping[str, MemorySnapshotV2],
+        revisions: Mapping[str, str],
+    ) -> dict[str, tuple[tuple[str, str, QuoteSpanV1], ...]]:
+        """Read confirmed names from still-readable support groups of these heads."""
+        writer = self._writer
+        result: dict[str, tuple[tuple[str, str, QuoteSpanV1], ...]] = {}
+        with writer.write_scope():
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            read = readability(txn)
+            for memory_id, head in heads.items():
+                if head.erased or head.sensitivity_classes or head.structure is None:
+                    continue
+                current = txn.get("item", memory_id)
+                if current is None or current["current_revision_id"] != revisions.get(memory_id):
+                    continue
+                spans = tuple(head.quote_spans[index] for group in head.support_groups
+                              if read.p_group(head.quote_spans, group) for index in group)
+
+                def quote(hit: QuoteSpanV1, *,
+                          sources: Sequence[QuoteSpanV1] = spans) -> str | None:
+                    if hit.byte_start >= hit.byte_end or not any(
+                        span.evidence_id == hit.evidence_id and span.byte_start <= hit.byte_start
+                        and hit.byte_end <= span.byte_end for span in sources
+                    ):
+                        return None
+                    row = original_row(writer, txn.get("evidence", hit.evidence_id))
+                    if row is None:
+                        return None
+                    raw = row["text"].encode("utf-8")
+                    start = hit.byte_start - row["byte_start"]
+                    end = hit.byte_end - row["byte_start"]
+                    if not 0 <= start < end <= len(raw):
+                        return None
+                    try:
+                        return raw[start:end].decode("utf-8")
+                    except UnicodeDecodeError:
+                        return None
+
+                found = confirmed_name_occurrences(head, quote=quote)
+                if found:
+                    result[memory_id] = found
+        return result
+
+    def _former_names(
+        self, scope: ScopeV1, entity_ids: Collection[str],
+    ) -> tuple[tuple[str, str], ...]:
+        """Read the old names of accepted renames whose evidence still supports them."""
+        writer = self._writer
+        found: set[tuple[str, str]] = set()
+        with writer.write_scope():
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            read = readability(txn)
+            query = EntityNameRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                                   after_commit_seq=0)
+            for row in txn.pages(query):
+                entity_id = row["entity_id"]
+                data = row.get("identity")
+                if (entity_id == USER or entity_id not in entity_ids or not data
+                        or not data["former"]):
+                    continue
+                item = txn.get("item", row["naming_memory_id"])
+                if item is None or (item["scope_kind"], item["scope_id"]) != (
+                    scope.scope_kind, scope.scope_id
+                ) or item["current_revision_id"] != row["naming_revision_id"]:
+                    continue
+                record = NameIdentityV1.model_validate(data)
+                for ref in record.former:
+                    revision = txn.get("revision", ref.naming_revision_id)
+                    if revision is None:
+                        continue
+                    snapshot = MemorySnapshotV2.model_validate(revision["snapshot"])
+                    if ref.annotation_index >= len(snapshot.naming) or not read.p_ver(snapshot):
+                        continue
+                    annotation = snapshot.naming[ref.annotation_index]
+                    if annotation.entity_id == entity_id:
+                        found.add((entity_id, annotation.name))
+        return tuple(sorted(found))
 
     def _held_due(self, scope: ScopeV1, statements: Sequence[str], resolved: Set[str], *,
                   recorded: Set[str] | None = None,
                   ) -> tuple[frozenset[str], list[_Candidate]]:
-        """The entities an ``agent`` Add minted to hold facts apart that a request takes by the
-        link it recorded, with their current memories (``agent`` mode; no word list).
+        """Return directly addressed bearers and confirmed joins with their current facts.
 
-        They are those whose stored name (`_held_apart`) is, folded, a Latin word the request
-        writes in any case (`_asked_words`: "Forget Jhon from your memory.", "forget jhon",
-        "把Jhon忘掉"), whoever else bears that word, and those held apart from one of them or from
-        an entity the whole-person rule resolves the request to (``resolved``, `_whole_of`:
-        "everything about John", "everything about my brother"), transitively. Every current
-        memory anchoring one of them goes, whoever else it anchors. A confirmation passes the
-        ids its prepare recorded (``recorded``): they are kept, joined by what is held apart from
-        them since, never read again from the request. Nothing a memory says is read."""
+        A written spelling can identify its own bearer only when unique. Confirmation
+        keeps the prepared IDs and follows confirmed links. Neither an uncertain
+        link nor a spelling shared by two bearers authorizes a deletion."""
         heads = self._current_heads(scope)
         anchored = {entity for snapshot in heads.values()
                     for entity in (snapshot.entity_id, *snapshot.about_entity_ids)} - {USER}
@@ -52,8 +135,18 @@ class StatementIdentity(StatementForgetBase):
             due = set(recorded)
         else:
             words = _asked_words(statements)
-            due = {entity for entity, (_sources, written) in held.items()
-                   if written is not None and fold(written) in words}
+            # A written spelling identifies its own bearer only while unique. A separate
+            # person with the same name, or two held bearers, requires disambiguation.
+            bearers: dict[str, set[str]] = {}
+            for entity, given in _readable_names(heads).items():
+                for name in given:
+                    bearers.setdefault(fold(name), set()).add(entity)
+            for entity, (_, written) in held.items():
+                if written is not None:
+                    bearers.setdefault(fold(written), set()).add(entity)
+            due = {entity for entity, (_, written) in held.items()
+                   if written is not None and fold(written) in words
+                   and bearers[fold(written)] == {entity}}
         due |= self._apart_from(held, set(resolved) | due)
         if not due:
             return frozenset(), []
@@ -63,16 +156,9 @@ class StatementIdentity(StatementForgetBase):
 
     def _held_offered(self, scope: ScopeV1, statements: Sequence[str], due: Set[str],
                       known: Collection[str]) -> list[_Candidate]:
-        """The memories an ``agent`` Add held apart from someone a request names, which the
-        forget's pick reads beside its own candidates (``agent`` mode).
+        """Additional candidates from confirmed identities only.
 
-        A held-apart entity the request does not take by its link (``due``, `_held_due`) is
-        offered when a Latin word the request writes (`_asked_words`) is, or spells a letter or
-        two off (``written_names.near_either``), the name it was stored under or a word of a
-        readable name of an entity it was held apart from ("Forget that John is a chef.",
-        "forget max"). Its current memories not among ``known`` go, at most
-        ``MAX_FORGET_CANDIDATES``, by memory id; the pick decides each as it decides any
-        memory."""
+        A possible match is never a reason to send another person's facts to the pick."""
         words = _asked_words(statements)
         if not words:
             return []
@@ -88,7 +174,7 @@ class StatementIdentity(StatementForgetBase):
             return any(word == asked or near_either(word, asked) for asked in words)
 
         offered = {entity for entity, (sources, written) in held.items() if entity not in due
-                   and ((written is not None and names(fold(written))) or any(
+                   and sources and ((written is not None and names(fold(written))) or any(
                        names(fold(part)) for other in sources
                        for name in names_of.get(other, ()) for part in latin_words(name)))}
         known = set(known)
@@ -97,51 +183,123 @@ class StatementIdentity(StatementForgetBase):
             and {snapshot.entity_id, *snapshot.about_entity_ids} & offered
         )[:MAX_FORGET_CANDIDATES])
 
-    def _minted_link(self, txn: TxnRows, candidate: Mapping[str, Any], key: str,
-                     ) -> _Link | None:
-        """The link the identity record of the entity minted under ``key`` holds: the stored
-        entities its Add held a fact apart from and the name it was stored under, or None when
-        the candidate's position names no such entity or it held nothing apart
-        (`_recorded_link`). Nothing is recomputed from the Add's proposal."""
-        del txn
-        recorded = self._recorded_link(candidate, key)
-        if recorded is None or not recorded[0]:
-            return None
-        return recorded[0], recorded[1]
+    def _held_spellings(self, scope: ScopeV1, names: Set[tuple[str, str]],
+                        ) -> frozenset[tuple[str, str]]:
+        """Return other spellings of the names a request takes.
 
-    def _recorded_link(self, candidate: Mapping[str, Any], key: str,
-                       ) -> tuple[frozenset[str], str | None, str] | None:
-        """What the identity record of the entity minted under ``key`` says it was held apart
-        from, with the name its first written span reads as and the entity, or None when the
-        candidate's position names no such entity or it has no complete record."""
-        writer = self._writer
-        found: list[object] = [candidate.get("entity_id")]
-        if candidate.get("revision_id"):
-            revision = writer.get_row("revision", candidate["revision_id"])
-            if revision is not None:
-                found += list(revision["snapshot"].get("about_entity_ids", ()))
-        for entity in found:
-            if not isinstance(entity, str):
+        Only a confirmed join can contribute another entity's spelling. Also include
+        unclaimed words in a sentence already tied to the requested bearer, such as
+        a quoted spelling of a fact bound to that person."""
+        entities = {entity for entity, _ in names} - {USER}
+        if not entities:
+            return frozenset()
+        heads = self._current_heads(scope)
+        held = self._held_apart(scope, {
+            entity for snapshot in heads.values()
+            for entity in (snapshot.entity_id, *snapshot.about_entity_ids)} - {USER})
+        forgotten = [name for entity, name in names if entity in entities]
+        found = {(entity, written) for entity in self._apart_from(held, entities)
+                 if (written := held[entity][1]) is not None and writes_near(written, forgotten)}
+        known = {fold(word) for readable in _readable_names(heads).values()
+                 for name in readable for word in latin_words(name)}
+        for memory_id, snapshot in heads.items():
+            bearers = {snapshot.entity_id, *snapshot.about_entity_ids} & entities
+            asked = {fold(word) for entity, name in names if entity in bearers
+                     for word in latin_words(name)}
+            if not asked:
                 continue
-            row = writer.get_row("entity", entity)
-            if row is None or row["mint_key"] != key or row.get("identity") is None:
-                continue
-            record = IdentityFieldsV1.model_validate(row["identity"])
-            if record.state != COMPLETE:
-                return None
-            written = None
-            for span in record.as_written:
-                (text,) = self._quote_texts([QuoteSpanV1(
-                    evidence_id=span.evidence_id, byte_start=span.byte_start,
-                    byte_end=span.byte_end)])
-                if text and (written := written_name(text)) is not None:
-                    break
-            return frozenset(record.held_apart_from) - {USER}, written, entity
-        return None
+            # The sentences its quotes lie in: a quote may leave the spelling out ("lent me his
+            # drill" of "Mjke lent me his drill.").
+            said = self._quote_texts([
+                QuoteSpanV1(evidence_id=evidence_id, byte_start=start, byte_end=end)
+                for evidence_id, start, end in sorted(self._sentence_scope(
+                    scope, self._rows(scope, [memory_id])))])
+            found |= {(entity, word) for text in said
+                      for word in name_words(text) if fold(word) not in known
+                      and any(near_either(fold(word), other) for other in asked)
+                      for entity in bearers}
+        return frozenset(found)
+
+    def _spelled(self, scope: ScopeV1, names: Set[tuple[str, str]],
+                 ) -> frozenset[tuple[str, str]]:
+        """The pairs of ``names`` that are other spellings of the others (`_held_spellings`).
+        Such a spelling is withheld where its entity's own memories quote it, and a memory
+        holds it only by anchoring that entity: elsewhere the same word may be another's name
+        ("Bela" of the cousin Bela, or of "I had lunch with Bela today." told of the user
+        alone)."""
+        return frozenset(names) & self._held_spellings(scope, names)
+
+    def _recorded_link(self, row: Mapping[str, Any]) -> _Link | None:
+        """The bearer’s own spelling and any confirmed target.
+
+        A direct request for this spelling can reach its own bearer. An empty target
+        set can never authorize a cascade, an additional offer or a rewording.
+        """
+        if row.get("identity") is None:
+            return None
+        record = IdentityFieldsV1.model_validate(row["identity"])
+        held = record.confirmed_links() - {USER}
+        if record.state != COMPLETE or (not held and record.held_reason is None):
+            return None
+        written = None
+        for span in record.as_written:
+            (text,) = self._quote_texts([QuoteSpanV1(
+                evidence_id=span.evidence_id, byte_start=span.byte_start,
+                byte_end=span.byte_end)])
+            if text and (written := written_name(text)) is not None:
+                break
+        return (held, written) if held or written else None
 
 # The module's own helpers, imported after the class: the module imports this one
 # just before it defines its class (an import cycle that runs in either order).
 from quotemem.service.forget_statement import _Candidate, _Link, _readable_names
+
+
+def said_neutrally(statement: str, spellings: Sequence[str]) -> str | None:
+    """``statement`` with every occurrence of the ``spellings`` (`forgotten_names.occurrences`)
+    said as "someone" (``forgotten_names.NEUTRAL``): the spelling an Add held someone apart
+    under, whom no tie of the forgotten name's bearer may stand for ("Someone lent the user his
+    drill." of "Mjke lent the user his drill."). None when it would show none of them no more
+    or is no statement."""
+    text = statement
+    for spelling in spellings:
+        for start, end in reversed(occurrences(spelling, text)):
+            text = text[:start] + NEUTRAL + text[end:]
+    text = text[:1].upper() + text[1:]
+    try:
+        said = canonical_statement(text)
+    except ValueError:
+        return None
+    return None if said == statement or any(occurrences(spelling, said)
+                                             for spelling in spellings) else said
+
+def told_alike(written: str, said: Iterable[str], names: Iterable[str],
+               stored: Iterable[str]) -> bool:
+    """Whether a near spelling is the stored person's own: a sentence of ``said`` tells of
+    ``written`` what one of ``stored`` tells of one of their ``names``, word for word ("Mjke
+    lent me his drill." beside "My friend Mike lent me his drill."). A near spelling alone, or
+    one possible bearer, settles nothing: "My neighbour's kitten Maxx threw up." is no fact of
+    the cat Max, and a forget of Max leaves it."""
+    told = {f" {' '.join(words)} " for text in stored
+            if (words := _told_of(text, names)) is not None}
+    return any((words := _told_of(text, [written])) is not None
+               and content_terms(" ".join(words))
+               and any(f" {' '.join(words)} " in other for other in told) for text in said)
+
+
+def _told_of(text: str, names: Iterable[str]) -> list[str] | None:
+    """The words of a text that shows one of ``names``, without them; None for any other."""
+    words, shown = token_seq(text), False
+    for name in sorted({tuple(token_seq(name)) for name in names}, key=len, reverse=True):
+        at = 0
+        while name and at + len(name) <= len(words):
+            if tuple(words[at:at + len(name)]) == name:
+                del words[at:at + len(name)]
+                shown = True
+            else:
+                at += 1
+    return words if shown else None
+
 
 _LATIN_RUN: Final = re.compile(r"[A-Za-zß-ɏ]+")
 """A run of Latin letters, also inside Han text ("把Jhon忘掉")."""

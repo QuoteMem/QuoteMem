@@ -54,7 +54,7 @@ from quotemem.api.bench_query import QueryVectorCache
 from quotemem.api.bench_reader import ReaderNote
 from quotemem.api.bench_recovery import BenchRecoveryService, RecoveryOperations
 from quotemem.api.bench_rerank import PoolReranker
-from quotemem.api.bench_search import PluginDelivery, SearchUseCase
+from quotemem.api.bench_search import PluginDelivery, SearchUseCase, bench_ranked
 from quotemem.api.bench_service import BenchService, SearchOperation
 from quotemem.api.interactive_search import InteractiveSearch
 from quotemem.api.memory_forget import (
@@ -63,6 +63,7 @@ from quotemem.api.memory_forget import (
     StatementForgetOperations,
     StatementForgetService,
 )
+from quotemem.api.memory_list import MemoryListing
 from quotemem.core.add_outcome import AddOutcomeV1
 from quotemem.core.bootstrap import (
     InitializedWorkspace,
@@ -75,6 +76,7 @@ from quotemem.core.extraction_policy import ExtractionPolicyConfigV2, extraction
 from quotemem.core.failure_reason import FailureReason, failure_reason
 from quotemem.core.identity import ContentBindingDigest, scope_id
 from quotemem.core.inference import MAX_JUDGE_CONCURRENCY
+from quotemem.core.query import ScopeV1
 from quotemem.core.recall_policy import RecallPolicyConfigV4
 from quotemem.core.request_budget import (
     DEFAULT_REQUEST_CONTRACT_VERSION,
@@ -92,8 +94,8 @@ from quotemem.ingestion.early_parts import (
     forget_early,
     known_early,
 )
-from quotemem.ingestion.service import AddReceipt, AddService
-from quotemem.providers.auth import SingleUserAuth
+from quotemem.ingestion.service import AddReceipt, AddService, LeavingAddDispatch
+from quotemem.providers.auth import AuthRequest, SingleUserAuth
 from quotemem.providers.bindings import (
     inference_binding_for_policy,
     job_provider_bindings,
@@ -103,15 +105,22 @@ from quotemem.providers.config import ProviderConfig
 from quotemem.providers.contracts import EmbeddingRequest, EmbeddingResult
 from quotemem.providers.deadline_transport import AsyncClientFactory
 from quotemem.publication.history import MemoryReads
-from quotemem.service.add_followup import AddFollowups, FollowedDispatch, FollowupStore
+from quotemem.service.add_followup import (
+    AddFollowups,
+    FollowedDispatch,
+    FollowupStore,
+    ReadingDispatch,
+)
 from quotemem.service.auth import BenchExactUserAuth
 from quotemem.service.chat_forget import ChatForget, ChatForgetOperations
 from quotemem.service.delivery import DeliveryQueue, ScopedDeliveryQueues
-from quotemem.service.forget_hooks import CONTROL_FAMILIES, HOOKS
+from quotemem.service.forget_hooks import CONTROL_FAMILIES, HOOKS, HookStore
 from quotemem.service.forget_sequence import (
     PROBE_SECONDS,
     StoreExtras,
+    WriterStore,
     configure_store,
+    registered_user,
     search_prober,
 )
 from quotemem.service.heap_policy import limit_malloc_arenas, tune_collector
@@ -297,13 +306,19 @@ class _Reception(AddService):
 
     @contextmanager
     def add_reception(self, request: AddRequestV1) -> Iterator[AddDispatch]:
-        """The reception's dispatch; an accepting one answers only once its follow-up ran."""
+        """The reception's dispatch; an accepting one answers only once its follow-up ran.
+        A resend of an Add whose background run runs or ended reads that run and takes no
+        place in the admission queue (`ReadingDispatch`)."""
+        followups = self.followups
+        if followups is not None and followups.reads(request):
+            yield ReadingDispatch(followups, request)
+            return
         with super().add_reception(request) as dispatch:
-            followups = self.followups
             if followups is None or not isinstance(dispatch, AcceptingAddDispatch):
                 yield dispatch
             else:
-                yield FollowedDispatch(dispatch, followups, request)
+                yield FollowedDispatch(dispatch, followups, request, leave=(
+                    dispatch.leave if isinstance(dispatch, LeavingAddDispatch) else None))
 
     def early_forget_rule(self) -> str | None:
         """The rule `chat_forget` carries out a saved Add's forget requests under."""
@@ -440,6 +455,7 @@ class BenchRuntime:
         self._inspection_auth: BenchExactUserAuth | None = None
         self._stack = ExitStack()
         self._bootstrap_resources = WorkspaceBootstrapResources()
+        self.opening_progress: Callable[[str], None] | None = None
         self._owner = WorkspaceOwner(root, profile="bench")
         self._workspace: InitializedWorkspace | None = None
         self._publisher: StoreReadModel | None = None
@@ -593,6 +609,7 @@ class BenchRuntime:
                 ready = self._stack.enter_context(open_initialized_workspace(
                     self._root, self._config, self._environment, client=self._client,
                     owner=self._owner, resources=self._bootstrap_resources,
+                    progress=self.opening_progress,
                     async_client_factory=self._async_client_factory,
                 ))
             self._workspace = ready
@@ -698,7 +715,13 @@ class BenchRuntime:
                     ready.writer, publisher, auth, _NoEmbedding(), DeliveryQueue(),
                     profile="bench", clock=self._clock_ms,
                     interactive=replace(interactive, deadline_seconds=PROBE_SECONDS),
-                ), interactive.max_top_k),
+                    keeps_query=False,
+                ), interactive.max_top_k, partial(registered_user, ready.writer)),
+                # The held-word lookup by embedding searches as a forget's own Search
+                # (`bench_ranked`): its recall row keeps no words of the message.
+                search_embedded=None if interactive is None
+                else search_prober(bench_ranked(search), interactive.max_top_k,
+                                   partial(registered_user, ready.writer)),
             ))
             if self._measurement is None:
                 controller = self._factory(ready, publisher, auth, search=search)
@@ -758,7 +781,14 @@ class BenchRuntime:
                 if not isinstance(operations, ChatForgetOperations):
                     raise QuoteMemError("unsupported_variant",
                                         "In-chat forget requests need forget by statement")
-                reception.chat_forget = self._chat_forget = ChatForget(operations, rule)
+                def chat_store(user_id: str) -> HookStore:
+                    scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", user_id))
+                    auth.resolve(AuthRequest(requested_scope=scope, now_ms=self._clock_ms()))
+                    return WriterStore(ready.writer, self._clock_ms)
+
+                reception.chat_forget = self._chat_forget = ChatForget(
+                    operations, rule, store_for=chat_store,
+                )
             if interactive is not None and interactive.early_parts:
                 # The interactive Search also shows what a user's saved, unordered Adds say
                 # (``ingestion/early_parts.py``).
@@ -768,6 +798,12 @@ class BenchRuntime:
                 self._early.bind(reception, settles_requests=reception.chat_forget is not None,
                                  check=check)
                 self._early_reception = reception
+
+            def hidden(scope: ScopeV1) -> frozenset[str]:
+                # Resolve the registered publisher under the read's runtime lifetime.
+                listing = MemoryListing(ready.writer, publisher, auth, clock=self._clock_ms)
+                return listing.hidden(scope, agent=interactive is not None)
+
             return create_app(
                 application, self._credentials,
                 max_top_k=recall.parameters.max_top_k if interactive is None
@@ -789,8 +825,11 @@ class BenchRuntime:
                 # completion records the Add owner writes before release
                 # (``record_add_completion``).
                 memory_forget=memory_forget,
+                # Both Search profiles hide unsettled requests from History, Why and
+                # Add results. The interactive one also applies its forget shadow.
                 memory_reads=memory_read_http(
-                    MemoryReads(ready.writer, auth, publisher, clock=self._clock_ms),
+                    MemoryReads(ready.writer, auth, publisher, clock=self._clock_ms,
+                                hidden=hidden),
                     add_items=True,
                 ),
             )

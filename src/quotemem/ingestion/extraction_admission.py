@@ -72,6 +72,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_bounds import PROVIDER_PROPOSAL_CANONICAL_CHARS
 from quotemem.core.extraction_output import (
     NEW_ENTITY_HANDLES,
+    PROPER,
     UNRESOLVED_HANDLES,
     ExtractOutputV12,
     FactV12,
@@ -94,12 +95,22 @@ from quotemem.core.extraction_records import (
     GroupNoteV1,
     GroupRule,
     MergeV1,
+    ReadRequestSentenceV1,
+    ReadRequestSourceV1,
 )
+from quotemem.core.extraction_template_agent import NOT_SUBJECT_TYPES, OWNED_ONLY_TYPES
 from quotemem.core.extraction_template_v50 import WORKFLOW_EXTRACTION_TEMPLATE_V50
 from quotemem.core.forget_left import late_ask, told_after
 from quotemem.core.forget_match import tied_name
-from quotemem.core.forget_reword import replaced_values, reworded_statement
+from quotemem.core.forget_reword import (
+    change_parts,
+    contrast_tail,
+    replaced_values,
+    retired_assignment,
+    reworded_statement,
+)
 from quotemem.core.identity import canonical_json
+from quotemem.core.judge_structure import replaced_ranges
 from quotemem.core.name_check import (
     CONTEXT_AFTER,
     CONTEXT_BEFORE,
@@ -110,7 +121,10 @@ from quotemem.core.name_check import (
     UNAVAILABLE,
     Answer,
     CheckItem,
+    Current,
+    NameCheckEntryV3,
     NameChecksV3,
+    Verdict,
     binds,
     refuses,
     with_annotations,
@@ -154,6 +168,7 @@ from quotemem.core.statement import (
     MAX_NAMING,
     MAX_QUOTE_CHARS,
     MAX_REFERENT_CANDIDATES,
+    MAX_REPLY_FACTS,
     MAX_REVISES,
     MAX_SENSITIVITY_FINDINGS,
     MAX_SUPPORT_GROUPS,
@@ -182,8 +197,10 @@ from quotemem.ingestion.catalog import CatalogEntry
 from quotemem.ingestion.context import ExtractionContext, RenderedBinding
 from quotemem.ingestion.first_person import first_person
 from quotemem.ingestion.forget_requests import forget_requests, is_request, request_reach
+from quotemem.ingestion.name_index import spelling_variant, stated_variant
 from quotemem.ingestion.sources import RenderedSource
 from quotemem.ingestion.temporal import resolve_time
+from quotemem.service.forget_hooks import SentenceParse
 
 REFUSALS: Final[dict[FactRule, ReasonCode]] = {
     "no_valid_group": "extraction_item_invalid",
@@ -408,11 +425,16 @@ class AdmittedNaming:
         anchor_index (int): The named anchor's index in the fact's anchors.
         name (str): The name as written.
         name_kind (NameKind): ``name``, ``alias`` or ``former``.
+        check (Verdict | None): The accepted verdict for this exact annotation.
+        check_current (Current | None): The votes' agreed current name, or ``unsure``
+            if they disagree.
     """
 
     anchor_index: int
     name: str
     name_kind: NameKind
+    check: Verdict | None = None
+    check_current: Current | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -616,9 +638,11 @@ class _Notes:
     ) -> None:
         self.fields.append(FieldNoteV1(position=position, field=name, index=index, rule=rule))
 
-    def record(self, reply_facts: int) -> ExtractionAdmissionV2 | None:
+    def record(
+        self, reply_facts: int, request_readings: list[ReadRequestSourceV1],
+    ) -> ExtractionAdmissionV2 | None:
         if not any((self.declarations, self.facts, self.groups, self.anchors, self.fields,
-                    self.merges)):
+                    self.merges, request_readings)):
             return None
         return ExtractionAdmissionV2(
             reply_facts=reply_facts,
@@ -630,6 +654,7 @@ class _Notes:
                 n.position, n.field, -1 if n.index is None else n.index, n.rule,
             )),
             merges=sorted(self.merges, key=lambda note: note.position),
+            request_readings=request_readings,
         )
 
 
@@ -641,28 +666,68 @@ def _mention(text: str | None) -> str | None:
     return cut or None
 
 
+LABEL_WORDS: Final = 12
+LABEL_CHARS: Final = 96
+"""The bounds of a nameless new entity's descriptor as a label (`unlabelled`)."""
+_LABEL_BREAKS: Final = frozenset(".;:!?\n\r。；：！？")
+def not_a_subject(entity_type: str) -> bool:
+    """Whether a declared type is of a kind that is never a subject under the ``agent`` entity
+    rule (``core/extraction_template_agent.NOT_SUBJECTS``, the one list of it): "黄山",
+    "WeChat", "the C drive", "chat records" and "a meeting" stay words in the memory, which
+    Search and a forget read as text. Any other type is a subject's (a blacklist). A type of
+    several words is read by its last ("mobile app" is none, "service dog" is a subject)."""
+    words = unicodedata.normalize("NFKC", entity_type).casefold().replace("-", " ").split()
+    return bool(words) and words[-1] in NOT_SUBJECT_TYPES
+
+
+def unowned(owner: str | None, entity_type: str) -> bool:
+    """Whether a nameless declaration of a generic object type (``OWNED_ONLY_TYPES``) has no
+    owner in the reply (``owner``: "the C drive", "the documents"): then it is a generic
+    object, never a subject; "the user's red bike", whose owner is the user, is one."""
+    words = unicodedata.normalize("NFKC", entity_type).casefold().replace("-", " ").split()
+    return bool(words) and words[-1] in OWNED_ONLY_TYPES and owner is None
+
+
+def unlabelled(descriptor: str) -> bool:
+    """Whether a nameless new entity's descriptor is no label, under the ``agent`` template's
+    entity rule (``core/extraction_template_agent``): a label is one phrase (no sentence or
+    clause break) with a letter, at most `LABEL_WORDS` words and `LABEL_CHARS` characters,
+    since it becomes the entity's descriptive name ("the user's neighbor")."""
+    text = descriptor.strip()
+    return (not text or len(text) > LABEL_CHARS or len(text.split()) > LABEL_WORDS
+            or any(char in _LABEL_BREAKS for char in text)
+            or not any(char.isalpha() for char in text))
+
+
 @dataclass(frozen=True, slots=True)
 class _Declarations:
-    """The reply's declarations."""
+    """The reply's declarations; ``unlabelled`` holds the handles masked
+    ``descriptor_unusable`` or ``not_a_subject``, which `_anchors` never keeps as a primary
+    anchor while the fact has another, and replaces by the user when the user told it."""
 
     new: dict[str, NewEntityChoiceV1]
     masked_new: dict[str, NewEntityV12]
     unresolved: dict[str, UnresolvedChoiceV1]
     masked_unresolved: dict[str, UnresolvedChoiceV1]
     raw_new: dict[str, NewEntityV12]
+    unlabelled: frozenset[str] = frozenset()
+    called: Mapping[str, tuple[str, ...]] = field(default_factory=dict[str, tuple[str, ...]])
+    """Each kept new handle's names and ``called`` words, those of the declarations it joins
+    (`_one_subject`) included, its own declared name first (`_naming`)."""
 
 
 def _candidate(handle: str, context: ExtractionContext, new: dict[str, NewEntityChoiceV1]) -> (
     str | LocalKeyRefV1 | None
 ):
     if handle in new:
-        return LocalKeyRefV1(local_key=handle)
+        return LocalKeyRefV1(local_key=new[handle].local_key)
     entry = context.catalog.entry(handle)
     return None if entry is None else entry.entity_id
 
 
 def _declarations(
-    reply: ExtractOutputV12, context: ExtractionContext, texts: _Texts, notes: _Notes,
+    reply: ExtractOutputV12, context: ExtractionContext, texts: _Texts, notes: _Notes, *,
+    names_rules: bool = False,
 ) -> _Declarations:
     """Apply the declaration rules to the declarations.
 
@@ -671,7 +736,16 @@ def _declarations(
     transliteration ("Maya" for 마야), a translation or an invention, so it never
     becomes the entity's name, while the facts that anchor the entity are kept.
     Two declarations with one ``name_norm`` stay masked (``name_shared``) even when
-    the name is unlocated.
+    the name is unlocated; under the names rules only when they also share type and
+    descriptor.
+    Under the ``agent`` rules (``names_rules``) a declaration of a type that is no subject's
+    is masked ``not_a_subject`` (`not_a_subject`), and one left without a name whose
+    descriptor is no label (`unlabelled`) ``descriptor_unusable``. Two that write one person
+    two ways are one subject (`_one_subject`, ``declaration_joined``), labelled by its
+    ``called`` words when its statements do not write its descriptor; one whose statements
+    write none of its names, ``called`` words, descriptor or name words is masked
+    ``name_unheld``: no
+    subject is minted without a name or label, and its facts stay, anchored to the others.
     """
     rules: dict[int, DeclarationRule] = {}
     unlocated: set[int] = set()
@@ -691,8 +765,23 @@ def _declarations(
             rules[index] = "declaration_invalid"
         elif declaration.name is not None and not texts.locates_name(declaration.name):
             unlocated.add(index)
+    if names_rules:
+        for index, declaration in enumerate(reply.new_entities):
+            if index in rules:
+                continue
+            if not_a_subject(declaration.type) or (
+                    declaration.name is None and unowned(declaration.owner, declaration.type)):
+                rules[index] = "not_a_subject"
+            elif (declaration.name is None or index in unlocated) and unlabelled(
+                    declaration.descriptor):
+                rules[index] = "descriptor_unusable"
+    # Under the names rules two declarations sharing a name are one referent declared twice only
+    # when they also share their type and descriptor; a cat and a colleague both named Tom
+    # (mx-007) are two referents, minted apart, never masked into an unresolved Add.
     norms = [
-        (index, norm) for index, declaration in enumerate(reply.new_entities)
+        (index, norm if not names_rules else (norm, fold(declaration.type),
+                                              fold(declaration.descriptor)))
+        for index, declaration in enumerate(reply.new_entities)
         if declaration.name is not None and (norm := name_norm(declaration.name))
     ]
     shared = {norm for norm, count in Counter(norm for _, norm in norms).items() if count > 1}
@@ -716,7 +805,49 @@ def _declarations(
             name=None if index in unlocated else declaration.name,
             descriptor=declaration.descriptor.strip(),
             entity_type=stored_entity_type(declaration.type),
+            distinct_from=_distinct(declaration, context, counts, reply.facts),
         )
+    called: dict[str, tuple[str, ...]] = {}
+    unheld: set[str] = set()
+    if names_rules:
+        index_of = {declaration.handle: index
+                    for index, declaration in enumerate(reply.new_entities)}
+        groups = _one_subject(reply, new)
+        for handle, group in groups.items():
+            raw = [reply.new_entities[index_of[member]] for member in group]
+            words = tuple(dict.fromkeys(word for item in raw for word in (
+                *((new[item.handle].name,) if new[item.handle].name else ()),
+                *((item.called.strip(),) if item.called and is_name(item.called.strip())
+                  else ())) if word))
+            said = [fact for fact in reply.facts if set(fact.anchors) & set(group)]
+            choice = new[handle]
+            holds = [fact.statement for fact in said]
+            if not any(token_contained(choice.descriptor, text) for text in holds):
+                # The words the statements use label it when its descriptor is not written there.
+                label = next((word for word in words if word != choice.name
+                              and not unlabelled(word)
+                              and any(token_contained(word, text) for text in holds)), None)
+                if label is not None:
+                    choice = choice.model_copy(update={"descriptor": label})
+            own = {naming.name for fact in said for naming in fact.naming
+                   if naming.entity in group}
+            if not any(token_contained(word, text) for text in holds for word in (
+                    *words, *own, choice.descriptor, *(choice.name or "").split())
+                       if len(word) > 1):
+                unheld.update(group)
+                for member in group:
+                    notes.declarations.append(DeclarationNoteV1(
+                        list="new", index=index_of[member], rule="name_unheld"))
+                    masked_new.setdefault(member, reply.new_entities[index_of[member]])
+                continue
+            for member in group:
+                new[member] = choice
+                called[member] = words
+                if member != handle:
+                    notes.declarations.append(DeclarationNoteV1(
+                        list="new", index=index_of[member], rule="declaration_joined"))
+        for handle in unheld:
+            new.pop(handle, None)
     unresolved: dict[str, UnresolvedChoiceV1] = {}
     masked_unresolved: dict[str, UnresolvedChoiceV1] = {}
     counts = Counter(referent.handle for referent in reply.unresolved_referents)
@@ -752,7 +883,109 @@ def _declarations(
             masked_unresolved.setdefault(referent.handle, choice.model_copy(update={
                 "reason": "insufficient_context",
             }))
-    return _Declarations(new, masked_new, unresolved, masked_unresolved, raw_new)
+    return _Declarations(new, masked_new, unresolved, masked_unresolved, raw_new, frozenset({
+        *(reply.new_entities[index].handle for index, rule in rules.items()
+          if rule in ("descriptor_unusable", "not_a_subject")), *unheld}), called)
+
+
+def _distinct(declaration: NewEntityV12, context: ExtractionContext, declared: Counter[str],
+              facts: Sequence[FactV12]) -> list[str]:
+    """What a declaration's ``distinct_from`` names (`NewEntityChoiceV1`): another declaration
+    of the reply by its handle (the message writes both bearers), or a listed entity by its id
+    when a fact anchors both or a fresh user quote names a different spelling of that
+    entity's name. In the latter case the explicit distinction vetoes a spelling match.
+    A longer description alone is insufficient (run6's "my mentor Sophia Taylor" beside
+    Sophia). Never return the declaration itself or the user."""
+    other = declaration.distinct_from
+    if other is None or other == declaration.handle:
+        return []
+    if declared[other]:
+        return [other]
+    entry = context.catalog.entry(other)
+    if entry is None or entry.entity_id in (None, USER):
+        return []
+    handle, name = declaration.handle, declaration.name
+    if any({handle, other} <= set(fact.anchors) for fact in facts):
+        return [entry.entity_id]
+    if name and any(
+        handle in fact.anchors and any(n.entity == handle and n.name == name for n in fact.naming)
+        and any((source := context.source(q.source_id)) is not None
+                and source.fresh and source.attribution.authenticated_self
+                and name in q.quote and token_contained(name, q.quote)
+                and any(q.quote in text for text in source.readable_texts())
+                for group in fact.support_groups for q in group.quotes)
+        for fact in facts
+    ):
+        names = [row.name for row in entry.names]
+        if all(fold(name) != fold(old) for old in names) and spelling_variant(name, names):
+            return [entry.entity_id]
+    return []
+
+
+def _relation(descriptor: str, words: Iterable[str]) -> str:
+    """A descriptor without the names and ``called`` words of a pair (`_one_subject`), as
+    folded text: "the user's colleague" of "the user's colleague BrownKaren" and of "the user's
+    colleague Karen", "用户的同事" of "用户的同事王小明"; empty when it only names."""
+    text = fold(descriptor)
+    for word in sorted({fold(word) for word in words if word}, key=len, reverse=True):
+        text = text.replace(word, " ")
+    return " ".join(text.split()).strip(" ,.;:'\"")
+
+
+def _describes(one: NewEntityChoiceV1, other: NewEntityChoiceV1) -> bool:
+    """Whether a declaration's descriptor or name writes another's different name: "the
+    user's neighbor Joseph" of MartinezJoseph writes Joseph's, and so does the name "Karen
+    Brown" Karen's, so the reply describes one person by both (run5: the model gave each its
+    own name as ``called``)."""
+    return (other.name is not None and one.name is not None
+            and name_norm(one.name) != name_norm(other.name)
+            and (token_contained(other.name, one.descriptor)
+                 or token_contained(other.name, one.name)))
+
+
+def _one_subject(reply: ExtractOutputV12, new: Mapping[str, NewEntityChoiceV1],
+                 ) -> dict[str, tuple[str, ...]]:
+    """The kept new declarations as one subject each, by its first handle (the fullest name
+    first): two of one folded type are one person written two ways ("BrownKaren" called
+    "Karen", and "Karen") when one's ``called`` is the other's name or ``called``, or one's
+    descriptor writes the other's name (`_describes`), and their descriptors, without those
+    words, say one relation or one says none (`_relation`). Two the reply says are different ones
+    (``distinct_from``) never join.
+    "My colleague Karen" and "my sister Karen" conflict, so they stay apart as two subjects,
+    as two declarations sharing a name do (mx-007)."""
+    raw = {item.handle: item for item in reply.new_entities if item.handle in new}
+    handles = [handle for handle in raw if new[handle].local_key == handle]
+    root = {handle: handle for handle in handles}
+
+    def find(handle: str) -> str:
+        while root[handle] != handle:
+            handle = root[handle]
+        return handle
+
+    def said(handle: str) -> set[str]:
+        item = raw[handle]
+        return {name_norm(word) for word in (new[handle].name, item.called) if word}
+
+    for left_at, left in enumerate(handles):
+        for right in handles[left_at + 1:]:
+            one, two = raw[left], raw[right]
+            if right in new[left].distinct_from or left in new[right].distinct_from:
+                continue
+            words = {word for word in (one.name, one.called, two.name, two.called) if word}
+            if fold(new[left].entity_type) != fold(new[right].entity_type) or not (
+                    (one.called and name_norm(one.called) in said(right))
+                    or (two.called and name_norm(two.called) in said(left))
+                    or _describes(new[left], new[right]) or _describes(new[right], new[left])):
+                continue
+            relations = {_relation(new[handle].descriptor, words) for handle in (left, right)}
+            if len(relations - {""}) <= 1:
+                root[find(right)] = find(left)
+    groups: dict[str, list[str]] = {}
+    for handle in handles:
+        groups.setdefault(find(handle), []).append(handle)
+    return {members[0]: tuple(members) for members in (
+        sorted(group, key=lambda handle: (-len(new[handle].name or ""), handles.index(handle)))
+        for group in groups.values())}
 
 
 SpanKey = tuple[str, int, int]
@@ -1153,18 +1386,31 @@ def _requests_only(quote: _Quote) -> bool:
 _CUT_LEAD = " \t\n,;:，；：、—–-"
 
 
-def _past_request(quote: _Quote) -> _Quote:
+def _past_request(quote: _Quote, parsed: _Ranges | None = None) -> _Quote:
     """A user quote holding a forget request's words and what the user told after them in its
-    sentence (`_reach`), cut to the latter: "because I moved to Hangzhou" of "Forget that I
-    lived in Shanghai because I moved to Hangzhou." (the move quoted the whole sentence and was
-    forgotten as a record of the request). Any other quote is returned as it is."""
+    sentence, cut to the latter: "because I moved to Hangzhou" of "Forget that I lived in
+    Shanghai because I moved to Hangzhou." (the move quoted the whole sentence and was
+    forgotten as a record of the request). The request ends where the request parse's range
+    ends (``parsed``, at its replacement: "我的偶像现在是沈曼" of "忘掉林晓，我的偶像现在是沈曼");
+    in a message the parse did not read, where the request rules read it to end (`_reach`).
+    Any other quote is returned as it is."""
     text = quote.source.text
     alone = _alone(text)
+    ranges = None if parsed is None else parsed.get(quote.source.source_id)
     for start, end in request_sentences(text):
         if end <= quote.char_start or quote.char_end <= start:
             continue
-        reach = _reach(text[start:end], alone=alone)
-        cut = None if reach is None else start + reach
+        if ranges is not None:
+            for low, high in ranges:
+                if start < low < end <= high and start <= quote.char_start < low < quote.char_end:
+                    spans = quote.source.masked.spans(quote.char_start, low)
+                    if spans is not None:
+                        return _Quote(quote.source, text[quote.char_start:low], spans,
+                                      quote.char_start, low)
+            cut = next((high for low, high in ranges if low < end and start < high), None)
+        else:
+            reach = _reach(text[start:end], alone=alone)
+            cut = None if reach is None else start + reach
         if cut is None or not quote.char_start < cut < quote.char_end:
             continue
         while cut < quote.char_end and text[cut] in _CUT_LEAD:
@@ -1317,7 +1563,11 @@ _ASKED_RUN = re.compile(
 """A name a request gives: a capitalized Latin run, with its title ("Dr. Osei"), or a Han run."""
 
 
-def _asked_names(context: ExtractionContext) -> set[str]:
+def _name_runs(text: str) -> list[str]:
+    return _ASKED_RUN.findall(text)
+
+
+def _asked_names(context: ExtractionContext, parsed: _Ranges) -> set[str]:
     """The names the asks of the unit's fresh user messages give: the capitalized Latin runs
     (each with its title) and the Han runs of the first clause of a request (`_asks`), less
     its asking words ("Ironworks" of "Forget my old gym Ironworks, I train at Peak Fitness
@@ -1328,15 +1578,115 @@ def _asked_names(context: ExtractionContext) -> set[str]:
     for source in context.sources:
         if not (source.fresh and source.attribution.authenticated_self):
             continue
-        for asked, _ in _message_asks(source.text):
+        # A settled request in its own sentence can be invisible to the
+        # lexical reader. Its exact range excludes the following replacement.
+        asks = [asked for asked, _ in _message_asks(source.text)]
+        asks.extend(source.text[start:end] for start, end in parsed.get(source.source_id, ())
+                    if end < len(source.text) and _ASK_LEAD.match(source.text[start:end]))
+        for asked in asks:
             cut = _CLAUSE_END.search(asked)
             body = _ASK_LEAD.sub("", asked if cut is None else asked[:cut.start()], count=1)
-            for run in _ASKED_RUN.findall(body):
+            for run in _name_runs(body):
                 name = _HAN_ASK_TAIL.sub("", run).strip()
                 if (len(name) > 1 and name.casefold() not in _NOT_NAMES
                         and not name.startswith("我")):
                     found.add(name)
     return found
+
+
+def _change_values(text: str, said: str, other: str, keywords: Sequence[str]) -> bool:
+    """A value stated on this side of the change only, with whole digit runs."""
+    if (_numbers(text) & _numbers(said)) - _numbers(other):
+        return True
+    values = [*_name_runs(text), *(word for word in keywords if "@" in word)]
+    return any(token_contained(word, said) and not token_contained(word, other)
+               for word in values if token_contained(word, text))
+
+
+def _contrast(statement: str) -> tuple[str, str] | None:
+    """The remaining assertion and what it contrasts or changed from."""
+    tail = contrast_tail(statement)
+    if tail is not None:
+        return tail
+    ranges = replaced_ranges(statement)
+    if len(ranges) == 1:
+        start, end = ranges[0]
+        if start and statement[end:].startswith(" to "):
+            return statement[:start].rstrip() + statement[end:], statement[start:end]
+    return None
+
+
+def _leading_change(
+    fact: FactV12, groups: list[_Group], context: ExtractionContext,
+) -> FactV12:
+    """Keep the new assignment when its quote separately retires the old one.
+
+    A quote may already be limited to the replacement. Look up a request
+    on either side in that sentence. The judge sees just the assertion and
+    its own support, even for "27390, not the old 527390".
+    """
+    def shortened(statement: str, removed: str = "", told: str = "") -> FactV12:
+        # A secondary catalog anchor can itself identify the old person
+        # even after both the statement and the support have been trimmed.
+        # Keep primaries, explicit namings and anyone still mentioned.
+        drop: set[str] = set()
+        if removed and fact.anchors[:1] == [USER]:
+            for handle in fact.anchors[1:]:
+                entry = context.catalog.entry(handle)
+                if entry is None or _stored_entry(entry, _choice(entry)) is None or any(
+                        item.entity == handle for item in fact.naming):
+                    continue
+                names = [row.name for row in entry.names]
+                if any(token_contained(name, removed) for name in names) and not any(
+                        token_contained(name, text) for name in names
+                        for text in (statement, told)):
+                    drop.add(handle)
+        return fact.model_copy(update={
+            "statement": statement,
+            "anchors": [handle for handle in fact.anchors if handle not in drop],
+            "keywords": [word for word in fact.keywords
+                         if token_contained(word, statement)
+                         or not token_contained(word, fact.statement)],
+        })
+
+    def cut_support(quote: _Quote, end: int) -> None:
+        if len(groups) == len(groups[0].quotes) == 1 and quote.char_start < end < quote.char_end:
+            spans = quote.source.masked.spans(quote.char_start, end)
+            if spans is not None:
+                kept = _Quote(quote.source, quote.source.text[quote.char_start:end], spans,
+                              quote.char_start, end)
+                groups[0] = _Group(groups[0].index, (kept,))
+
+    contrast = _contrast(fact.statement) if context.request_parses else None
+    for quote in (quote for group in groups for quote in group.quotes):
+        source = quote.source
+        if not (source.fresh and source.attribution.authenticated_self):
+            continue
+        retired = retired_assignment(fact.statement, quote.text, revises=bool(fact.revises))
+        if retired is not None:
+            cut_support(quote, quote.char_start + len(change_parts(quote.text)[0]))
+            return shortened(retired)
+        if contrast is None:
+            continue
+        for request in context.request_parses.get(source.source_id, ()):
+            if not (request.refuses or request.hidden):
+                continue
+            low, high = request.start, request.end
+            head, tail = contrast
+            if any(start <= quote.char_start < low < end <= high
+                   for start, end in request_sentences(source.text)):
+                told = source.text[quote.char_start:min(low, quote.char_end)]
+            elif any(start == low < high < quote.char_end <= end
+                     for start, end in request_sentences(source.text)):
+                told = source.text[max(high, quote.char_start):quote.char_end]
+            else:
+                continue
+            asked = source.text[low:high]
+            if (_change_values(head, told, asked, fact.keywords)
+                    and _change_values(tail, asked, told, fact.keywords)):
+                cut_support(quote, low)
+                return shortened(head, tail, told)
+    return fact
 
 
 def _without_asked_values(fact: FactV12, asked: Set[str],
@@ -1397,7 +1747,8 @@ def _request_grounded(
 
     The request parse (``parsed``) drops a group too when every user quote of it lies within
     a sentence it settled as a request, unless the fact gives the user a name; a replayed
-    reply drops the groups its stored record dropped so (``replayed``)."""
+    reply drops the groups its stored record dropped so (``replayed``). In a message the parse
+    read, it alone decides: the request rules read only messages it did not."""
     if not asking:
         return groups
     kept: list[_Group] = []
@@ -1406,8 +1757,8 @@ def _request_grounded(
         # What the user told after a request in its sentence is quoted without the request
         # (`_past_request`), so the memory reads as that fact, never as the request.
         group = _Group(group.index, tuple(
-            _past_request(quote) if quote.source.attribution.authenticated_self else quote
-            for quote in group.quotes))
+            _past_request(quote, parsed) if quote.source.attribution.authenticated_self
+            else quote for quote in group.quotes))
         keys = tuple(sorted(span_key(span) for span in group.spans))
         if keys in seen:
             notes.groups.append(GroupNoteV1(position=position, group=group.index,
@@ -1420,7 +1771,9 @@ def _request_grounded(
             and all(_parse_requested(quote, parsed) for quote in own))
         if not by_parse and not _gives_asked_number(fact, group) and (
                 any(_reported(quote) for quote in group.quotes) or (not own and not requested)
-                or not all(_requests_only(quote) for quote in own)):
+                or not all((_parse_requested(quote, parsed) and not _names_user(fact))
+                           if parsed is not None and quote.source.source_id in parsed
+                           else _requests_only(quote) for quote in own)):
             kept.append(group)
             continue
         notes.groups.append(GroupNoteV1(position=position, group=group.index,
@@ -1567,7 +1920,7 @@ def _referent(handle: str, declarations: _Declarations) -> str | None:
     found = declarations.unresolved.get(handle) or declarations.masked_unresolved.get(handle)
     if found is not None:
         return found.mention
-    declaration = declarations.masked_new.get(handle)
+    declaration = declarations.masked_new.get(handle) or declarations.raw_new.get(handle)
     if declaration is None:
         return None
     return _mention(declaration.name) or _mention(declaration.descriptor)
@@ -1579,7 +1932,7 @@ def _anchors(
 ) -> _Anchors:
     """Resolve the fact's anchors (anchor rows, identity checks).
 
-    Under the names rules (``admit``) and `store_as_written`, an unresolved primary whose
+    Under `store_as_written` (every mode), an unresolved primary whose
     mention writes a name (`written_name`: "Jhon", "Bela", "jhon"; no pronoun, description or
     Han name) that one of its candidates bears, or spells a letter or two off (`_held_apart`),
     is kept as written (reason ``as_written``, anchor note ``as_written``): review stores the
@@ -1595,6 +1948,27 @@ def _anchors(
         else:
             seen.add(handle)
             slots.append((index, handle))
+    # Under the names rules a new entity without a name is anchored only by a fact whose
+    # statement holds its descriptor, the descriptive name the commit gives it
+    # (``review_round.mints``), so no subject is nameless; one masked descriptor_unusable or
+    # left out here is never kept as the primary anchor while the fact has another: it goes
+    # last, where it is dropped as any masked secondary.
+    bare = declarations.unlabelled | {
+        handle for _, handle in slots if names_rules and handle in declarations.new
+        and declarations.new[handle].name is None
+        and not token_contained(declarations.new[handle].descriptor, fact.statement)}
+    if any(handle not in bare for _, handle in slots):
+        slots = [*(slot for slot in slots if slot[1] not in bare),
+                 *(slot for slot in slots if slot[1] in bare)]
+    elif names_rules and slots and _self_proven(groups):
+        # Only things that are no subject ("The user climbed 黄山." anchored to the mountain
+        # alone): the fact is the user's, who told it, and the things stay words in it.
+        referents: list[str] = []
+        for index, handle in slots:
+            notes.note_anchor(position, index, "declaration_invalid")
+            if (referent := _referent(handle, declarations)) is not None:
+                referents.append(referent)
+        return _Anchors((UserChoiceV1(kind="user"),), (USER,), tuple(dict.fromkeys(referents)))
     if not slots:
         # A fact without any anchor degrades like an unknown primary handle.
         notes.note_anchor(position, 0, "handle_unknown")
@@ -1608,15 +1982,22 @@ def _anchors(
         rule: AnchorRule | None = None
         choice: EntityChoiceV1 | None = None
         entry = context.catalog.entry(handle)
-        if handle in declarations.new:
+        if handle in bare and handle in declarations.new:
+            rule = "declaration_invalid"
+        elif handle in declarations.new:
             choice = declarations.new[handle]
         elif handle in declarations.unresolved:
             choice = declarations.unresolved[handle]
             rule = None if primary else "secondary_unresolved"
-            if (primary and names_rules and store_as_written()
-                    and (written := written_name(choice.mention)) is not None
-                    and _held_apart(choice, written, context)):
-                choice = choice.model_copy(update={"reason": "as_written"})
+            if primary and store_as_written() and (
+                    written := _written_apart(choice, context)) is not None:
+                # The mention keeps only the name when its first name word is another
+                # ("meine Katze Maxx": "Maxx", not the noun "Katze"), so every later reading of
+                # it (``written_names.written_name``) finds that name.
+                update: dict[str, object] = {"reason": "as_written"}
+                if written_name(choice.mention) != written:
+                    update["mention"] = written
+                choice = choice.model_copy(update=update)
                 notes.note_anchor(position, index, "as_written")
         elif handle in declarations.masked_new or handle in declarations.masked_unresolved:
             rule = "declaration_invalid"
@@ -1645,6 +2026,18 @@ def _anchors(
         notes.note_anchor(position, slots[0][0], "anchor_conflict")
         choices[0], handles[0] = conflict, None
     return _Anchors(tuple(choices), tuple(handles), tuple(dict.fromkeys(referents)))
+
+
+def _written_apart(choice: UnresolvedChoiceV1, context: ExtractionContext) -> str | None:
+    """The name an unresolved mention writes that keeps it as written (`_held_apart`), or None:
+    the mention's name (``written_name``) when a candidate bears it or spells it a letter or two
+    off, else the first other capitalised name word of the mention that does ("meine Katze
+    Maxx" beside the cat Max: German writes the noun "Katze" capitalised too)."""
+    first = written_name(choice.mention)
+    for word in dict.fromkeys((first, *name_words(choice.mention or ""))):
+        if word is not None and _held_apart(choice, word, context):
+            return word
+    return None
 
 
 def _held_apart(choice: UnresolvedChoiceV1, written: str, context: ExtractionContext) -> bool:
@@ -1706,7 +2099,7 @@ def _degraded(
     if rule == "declaration_invalid" and handle in declarations.masked_unresolved:
         return declarations.masked_unresolved[handle]
     if rule == "declaration_invalid":
-        declaration = declarations.masked_new[handle]
+        declaration = declarations.masked_new.get(handle) or declarations.raw_new[handle]
         return UnresolvedChoiceV1(
             kind="unresolved",
             mention=_mention(declaration.name) or _mention(declaration.descriptor),
@@ -1784,9 +2177,18 @@ def _time(
 def _naming(
     position: int, fact: FactV12, statement: str, anchors: _Anchors, groups: Sequence[_Group],
     context: ExtractionContext, notes: _Notes,
+    proper: Mapping[str, tuple[str, ...]] | None = None,
 ) -> tuple[tuple[tuple[int, AdmittedNaming], ...], bool]:
     """Apply the naming rows; also return whether an annotation was masked. Each kept
-    annotation comes with its index in the reply's ``naming``."""
+    annotation comes with its index in the reply's ``naming``.
+
+    ``proper`` (an ``agent`` release, `admit`) maps each new declaration the reply tags
+    ``name_type`` proper to its names and ``called`` words (`_Declarations.called`): a fact
+    anchoring it that gives it no name of its own gets the first its statement holds and a
+    quote writes, as the reply had annotated it (an index past the reply's ``naming``): the
+    checks a reply's annotation passes. So a proper name the extraction gave only in the
+    declaration ("Karen"), or the "Lisa" its statements call a JacksonLisa, is a given name
+    for review, the name checks, the catalog and forget alike."""
     quoted = [quote.text for group in groups for quote in group.quotes]
     kept: list[tuple[int, AdmittedNaming]] = []
     seen: set[tuple[int, str, str]] = set()
@@ -1818,6 +2220,13 @@ def _naming(
             continue
         seen.add((slot, name_norm(naming.name), naming.name_kind))
         kept.append((index, AdmittedNaming(slot, naming.name, cast(NameKind, naming.name_kind))))
+    named = {admitted.anchor_index for _index, admitted in kept}
+    for slot, handle in enumerate(anchors.handles):
+        name = next((word for word in (() if handle is None or proper is None else proper.get(
+            handle, ())) if is_name(word) and token_contained(word, statement)
+            and name_located(word, quoted)), None)
+        if name is not None and slot not in named:
+            kept.append((len(fact.naming) + slot, AdmittedNaming(slot, name, "name")))
     return tuple(kept), len(kept) < len(fact.naming)
 
 
@@ -1902,10 +2311,14 @@ def _stored_slot(anchors: _Anchors, slot: int, context: ExtractionContext) -> Ca
     """The catalog entity a slot binds: a stored person, animal or thing the extraction chose
     from the catalog, never the user, a participant, a new or an unresolved one."""
     choice, handle = anchors.choices[slot], anchors.handles[slot]
-    if handle is None or not isinstance(choice, ExistingChoiceV1) or choice.via != "catalog":
+    return None if handle is None else _stored_entry(context.catalog.entry(handle), choice)
+
+
+def _stored_entry(entry: CatalogEntry | None, choice: EntityChoiceV1) -> CatalogEntry | None:
+    """The catalog entry when ``choice`` takes it as a stored entity from the catalog."""
+    if entry is None or not isinstance(choice, ExistingChoiceV1) or choice.via != "catalog":
         return None
-    entry = context.catalog.entry(handle)
-    return entry if entry is not None and entry.kind == "entity" else None
+    return entry if entry.kind == "entity" else None
 
 
 def _current(entry: CatalogEntry, context: ExtractionContext, spelling: str,
@@ -1995,7 +2408,8 @@ def _check_items(
     ``written`` check, unless it is one of the entity's names or former names, or the name of
     someone else the fact is about (`_others`: another anchor's name, a new one's name, a name
     the reply gives another anchor). Each spelling of a slot is checked once; an annotation
-    goes first. ``given`` is `_given_names` of the reply."""
+    goes first. A whole variant both quoted and written can supply a final check after the
+    Latin words. ``given`` is `_given_names` of the reply."""
     items: list[CheckItem] = []
     seen: set[tuple[int, str]] = set()
     said: tuple[tuple[str, ...], tuple[str, ...]] | None = None
@@ -2018,13 +2432,12 @@ def _check_items(
         readable, words, told = _known_words(entry, context)
         known = words or told
         new = [fold(word) for word in latin_words(admitted.name)]
-        if (name_norm(admitted.name) in readable or not new
-                or all(word in known for word in new) or (
-                    admitted.name_kind == "former"
-                    and name_norm(admitted.name) in _former(entry)[0])):
+        if (name_norm(admitted.name) in readable or (
+                admitted.name_kind == "former" and name_norm(admitted.name) in _former(entry)[0])):
             continue
-        if any(near_name(word, other) or near_name(other, word)
-               for word in new if word not in known for other in known):
+        if spelling_variant(admitted.name, (row.name for row in entry.names)) or any(
+                near_name(word, other) or near_name(other, word)
+                for word in new if word not in known for other in known):
             add(admitted.anchor_index, "naming", index, entry, admitted.name, known)
     written = list(dict.fromkeys(name_words(statement)))
     for slot in range(len(anchors.choices)):
@@ -2040,13 +2453,93 @@ def _check_items(
                 continue
             if any(near_either(folded, other) for other in known):
                 add(slot, "written", index, entry, word, known)
+        # A catalog binding can bypass new-entity nomination. Offer the quoted spelling
+        # to the same check only when no other named anchor could account for it.
+        if slot == 0 and not anchors.referents and all(
+                handle == USER for handle in anchors.handles[1:]):
+            variant = stated_variant(
+                statement, (row.name for row in entry.names),
+                (q.text for group in groups for q in group.quotes
+                 if q.source.fresh and q.source.attribution.authenticated_self))
+            if variant and len(written) < MAX_REPLY_FACTS and (slot, fold(variant)) not in seen:
+                add(slot, "written", len(written), entry, variant, known)
     return items
+
+
+_REFERS: Final[Answer] = ("mention", "high")
+"""A check certain the user only refers to the stored one by the spelling."""
+
+
+def _offered(statement: str, anchors: _Anchors, groups: Sequence[_Group],
+             context: ExtractionContext) -> _Anchors | None:
+    """The anchors of a fact about the user alone with one stored entity added that the fact
+    may mean by a near spelling of its name, else None.
+
+    The extraction may write a stored one's name a letter or two off and anchor the fact to the
+    user alone ("Mjke lent the user his drill." beside the friend Mike), so no check ever reads
+    the spelling and the fact is tied to no one. With storing as written on, a fact whose
+    anchors are all the user and whose statement writes a capitalised name word
+    (`name_words`) that the user's own quoted sentences write too, that is no word of any name
+    the catalog lists (a stored one's names, the name words its memories write, a speaker's
+    names) and that spells the names of exactly one stored catalog entity a letter or two off
+    (``written_names.near_either``), offers that entity as a further anchor. The name check
+    then reads the spelling as for any anchor (`_check_items`), and `_kept_offer` keeps or drops
+    the offer by its answer. A statement that states nothing but the spelling as a name
+    (`names_only`) offers nothing."""
+    if not store_as_written() or not anchors.handles or any(
+            handle != USER for handle in anchors.handles) or len(anchors.handles) >= MAX_ANCHORS:
+        return None
+    quoted = [quote.text for group in groups for quote in group.quotes
+              if quote.source.fresh and quote.source.attribution.authenticated_self]
+    listed: set[str] = set()
+    stored: list[tuple[CatalogEntry, EntityChoiceV1, set[str]]] = []
+    for entry in context.catalog.entries:
+        _readable, words, told = _known_words(entry, context)
+        listed |= words | told | _former(entry)[1] | {
+            fold(word) for name in entry.speaker_names for word in latin_words(name)}
+        choice = _choice(entry)
+        if _stored_entry(entry, choice) is not None:
+            stored.append((entry, choice, words or told))
+    spellings = [fold(word) for word in dict.fromkeys(name_words(statement))
+                 if fold(word) not in listed and not names_only(statement, word)
+                 and any(token_contained(word, text) for text in quoted)]
+    near = [(entry, choice) for entry, choice, known in stored
+            if any(near_either(spelling, other) for spelling in spellings for other in known)]
+    if len(near) != 1:
+        return None
+    ((entry, choice),) = near
+    return _Anchors((*anchors.choices, choice), (*anchors.handles, entry.handle),
+                    anchors.referents)
+
+
+def _kept_offer(anchors: _Anchors, items: Sequence[CheckItem],
+                checks: Mapping[tuple[int, int, str, int], NameCheckEntryV3],
+                ) -> tuple[_Anchors, list[CheckItem]]:
+    """The anchors and checks of a fact with an offered entity (`_offered`, the last anchor)
+    after its check. The extraction gave the spelling to no one, so the offer stays only when
+    every check of it is certain the spelling means that one: a binding answer
+    (``name_check.binds``), which keeps the fact with them (`_name_checks`), or a certain
+    ``mention``, which keeps it apart from them, as written, linked to them. Any other answer,
+    an unsure one or a failed call included, takes the offer back with its checks: the fact
+    stays the user's alone, as extracted ("The user studied in Lyon." beside a friend Leon)."""
+    slot = len(anchors.handles) - 1
+    offered = [item for item in items if item.slot == slot]
+    rest = [item for item in items if item.slot != slot]
+
+    def means(item: CheckItem) -> bool:
+        entry = checks.get(item.key)
+        answer = entry.answer if entry is not None else UNAVAILABLE
+        return answer == _REFERS or binds(*answer, item.source, alias=False, former=False)
+
+    if offered and all(means(item) for item in offered):
+        return anchors, list(items)
+    return _Anchors(anchors.choices[:slot], anchors.handles[:slot], anchors.referents), rest
 
 
 def _name_checks(
     position: int, fact: FactV12, statement: str, anchors: _Anchors,
     naming: Sequence[tuple[int, AdmittedNaming]], items: Sequence[CheckItem],
-    answers: Mapping[tuple[int, int, str, int], Answer], notes: _Notes,
+    checks: Mapping[tuple[int, int, str, int], NameCheckEntryV3], notes: _Notes,
     context: ExtractionContext, given: Mapping[str, frozenset[str]],
 ) -> tuple[_Anchors, tuple[AdmittedNaming, ...]] | None:
     """Apply a fact's name checks (`_check_items`) by their answers; None refuses the fact.
@@ -2105,7 +2598,8 @@ def _name_checks(
         own = anchors.handles[item.slot]
         rows = [(name_norm(row.name), row.name_kind) for row in fact.naming if row.entity == own]
         stored = {name_norm(name) for name in item.current}
-        return with_annotations(answers.get(item.key, UNAVAILABLE),
+        entry = checks.get(item.key)
+        return with_annotations(entry.answer if entry is not None else UNAVAILABLE,
                                 {kind for name, kind in rows if name == name_norm(item.spelling)},
                                 {kind for name, kind in rows if name in stored})
 
@@ -2165,6 +2659,14 @@ def _name_checks(
                     verdict == "renames"
                     or (verdict == "also_called" and admitted.name_kind == "alias")
                     or (verdict == "past_name" and admitted.name_kind == "former")):
+                if item.source == "naming" and item.index == index and (
+                    entry := checks.get(item.key)
+                ) is not None:
+                    currents: set[Current] = {
+                        vote.current for vote in entry.votes if vote.current is not None
+                    }
+                    current: Current = next(iter(currents)) if len(currents) == 1 else "unsure"
+                    admitted = replace(admitted, check=verdict, check_current=current)
                 kept.append((index, admitted))
             else:
                 notes.note_field(position, "naming", index, "naming_spelling")
@@ -2195,8 +2697,9 @@ def _name_checks(
         spelling = next(item.spelling for item in items if item.slot == slot)
         choices[slot] = UnresolvedChoiceV1(kind="unresolved", mention=spelling, reason="as_written",
                                            candidates=[choice.entity_id])
-        notes.note_anchor(position, fact.anchors.index(cast(str, anchors.handles[slot])),
-                          "as_written")
+        if (handle := cast(str, anchors.handles[slot])) in fact.anchors:
+            # An offered anchor (`_offered`) has no index among the reply's anchors.
+            notes.note_anchor(position, fact.anchors.index(handle), "as_written")
     return _Anchors(tuple(choices), anchors.handles, anchors.referents), tuple(
         admitted for _index, admitted in kept)
 
@@ -2568,10 +3071,14 @@ def admit(
             memories a correction changes, and the judge still relates the fact to every
             head nomination issues.
         names_rules (bool): The owner policy is an ``agent`` release whose names rules hold
-            (``extraction_policy.agent_release``): a fact that gives a stored one a name a
-            letter or two off one of its names, or writes their name that way, needs a name
-            check (`_check_items`, listed in ``check_items``), and the reply's recorded
-            votes (``ExtractOutputV12.name_checks``) decide whether the name is kept,
+            (``extraction_policy.agent_release``): a new entity of a type that is no
+            subject's (`not_a_subject`), or a nameless one whose descriptor is no label
+            (`unlabelled`), is masked: a fact keeps its other anchors, the first of them
+            primary, or the user who told it. The spelling rules hold in every mode: a fact
+            that gives a stored one a name a letter or two off one of its names, or writes
+            their name that way, needs a name check (`_check_items`, listed in
+            ``check_items``), and the reply's recorded votes (``ExtractOutputV12.name_checks``)
+            decide whether the name is kept,
             whether the fact stays with that stored one, is refused, or is kept apart from
             them (`_name_checks`); a check the reply records no answer for is
             ``unavailable``, and records that are not exactly the checks the reply needs set
@@ -2595,7 +3102,11 @@ def admit(
         raise ExtractionRefused("no_fresh_source", "Extraction reply has facts but no fresh source")
     notes = _Notes()
     texts = _Texts.of(context.sources)
-    declarations = _declarations(reply, context, texts, notes)
+    declarations = _declarations(reply, context, texts, notes, names_rules=names_rules)
+    # A declared name the reply tags proper is a given name (`_naming`); agent releases only.
+    proper = {handle: declarations.called[handle] for handle in declarations.new
+              if names_rules and declarations.called.get(handle)
+              and declarations.raw_new[handle].name_type == PROPER}
     evidence = _evidence(context)
     admitted: list[AdmittedFact] = []
     refused: list[RefusedFact] = []
@@ -2608,21 +3119,31 @@ def admit(
         refused.append(RefusedFact(position, rule, REFUSALS[rule]))
 
     items: list[CheckItem] = []
-    answers, recorded = _recorded_answers(reply)
-    given = _given_names(reply) if names_rules else {}
+    checks, recorded = _recorded_checks(reply)
+    given = _given_names(reply)
     requested = question_support_rule and _requested(context)
     asking = requested or (question_support_rule and _asks_to_forget(context))
     parsed = _parse_requests(context)
     parse_asking = question_support_rule and (
         any(parsed.values()) or bool(replayed_requests))
     asked = _asked_numbers(context) if asking else set[str]()
-    asked_names = _asked_names(context) if asking else set[str]()
+    if parse_asking:
+        # A settled request may follow the correction and lack a lexical request cue.
+        for source in context.sources:
+            if source.fresh and source.attribution.authenticated_self:
+                for low, high in parsed.get(source.source_id, ()):
+                    if any(start < low < end <= high
+                           for start, end in request_sentences(source.text)):
+                        asked.update(_numbers(source.text[low:high]))
+    asked_names = _asked_names(context, parsed) if asking or parse_asking else set[str]()
     for position, fact in enumerate(reply.facts):
+        groups = _groups(position, fact, context, notes)
+        if question_support_rule:
+            fact = _leading_change(fact, groups, context)
         fact = _without_asked_values(fact, asked, asked_names)
         if not fact.statement.strip():
             refuse(position, "statement_invalid")
             continue
-        groups = _groups(position, fact, context, notes)
         if question_support_rule:
             grounded = _request_grounded(position, fact, groups, notes,
                                          asking=asking or parse_asking, requested=requested,
@@ -2682,22 +3203,25 @@ def admit(
                            names_rules=names_rules)
         if self_identity:
             anchors = _first_person_self(anchors, groups)
+        offer = _offered(statement, anchors, groups, context)
+        if offer is not None:
+            anchors = offer
         annotated, naming_masked = _naming(position, fact, statement, anchors, groups, context,
-                                           notes)
+                                           notes, proper)
         naming = tuple(admitted for _index, admitted in annotated)
-        if names_rules:
-            # A near spelling of a stored one's name renames, names or binds only by the name
-            # check's answer (`_check_items`, `_name_checks`).
-            found = _check_items(position, statement, anchors, annotated, groups, context,
-                                 given)
-            items.extend(found)
-            checked = _name_checks(position, fact, statement, anchors, annotated, found,
-                                   answers, notes, context, given)
-            if checked is None:
-                refuse(position, "naming_spelling")
-                continue
-            anchors, naming = checked
-            naming_masked = naming_masked or len(naming) < len(annotated)
+        # In every mode a near spelling of a stored one's name renames, names or binds only by
+        # the name check's answer (`_check_items`, `_name_checks`).
+        found = _check_items(position, statement, anchors, annotated, groups, context, given)
+        items.extend(found)
+        if offer is not None:
+            anchors, found = _kept_offer(anchors, found, checks)
+        checked = _name_checks(position, fact, statement, anchors, annotated, found, checks,
+                               notes, context, given)
+        if checked is None:
+            refuse(position, "naming_spelling")
+            continue
+        anchors, naming = checked
+        naming_masked = naming_masked or len(naming) < len(annotated)
         alias = _alias_fact(fact, naming, anchors, groups, context)
         if alias is not None:
             try:
@@ -2727,7 +3251,10 @@ def admit(
             statement_classes = alias_classes
             kind = "state"
             slot = anchors.handles.index(fact.naming[0].entity)
-            naming = (AdmittedNaming(slot, fact.naming[0].name, "alias"),)
+            normalized = AdmittedNaming(slot, fact.naming[0].name, "alias")
+            naming = (next((item for item in naming if item.check is not None
+                            and item.anchor_index == slot and item.name == normalized.name
+                            and item.name_kind == "alias"), normalized),)
         time, time_masked = _time(
             position, fact, kind, groups, texts, notes, pipeline_version,
         )
@@ -2792,21 +3319,31 @@ def admit(
         ]
     refused.sort(key=lambda item: item.position)
     mismatch = bool(items) and recorded != _expected_checks(items)
-    return Admission(tuple(facts), tuple(refused), notes.record(len(reply.facts)),
+    readings = [
+        ReadRequestSourceV1(source_id=source_id, sentences=[
+            ReadRequestSentenceV1(
+                start=reading.start, end=reading.end,
+                refuses=reading.refuses, hidden=reading.hidden,
+            ) for reading in sentences
+        ])
+        for source_id, sentences in sorted(context.request_parses.items())
+    ] if question_support_rule else []
+    return Admission(tuple(facts), tuple(refused), notes.record(len(reply.facts), readings),
                      check_items=tuple(items), check_mismatch=mismatch)
 
 
-def _recorded_answers(reply: ExtractOutputV12) -> tuple[
-        dict[tuple[int, int, str, int], Answer], tuple[tuple[tuple[int, int, str, int], ...], int]
-        | None]:
-    """The answers a reply's recorded name checks give (``ExtractOutputV12.name_checks``) by
-    check, each its votes' (``core/name_check.combine``), and the checks and the count past the
-    bound they record; nothing for checks an earlier prompt recorded (``name-check-v1`` or
-    ``name-check-v2``), so a reply that needs checks sets ``check_mismatch``."""
+def _recorded_checks(reply: ExtractOutputV12) -> tuple[
+        dict[tuple[int, int, str, int], NameCheckEntryV3],
+        tuple[tuple[tuple[int, int, str, int], ...], int] | None]:
+    """Index this reply's checks by key and return their order and overflow count.
+
+    Earlier prompt records supply no checks, so a reply that needs them sets
+    ``check_mismatch``.
+    """
     checks = reply.name_checks
     if not isinstance(checks, NameChecksV3):
         return {}, None
-    return ({entry.key: entry.answer for entry in checks.items},
+    return ({entry.key: entry for entry in checks.items},
             (tuple(entry.key for entry in checks.items), checks.beyond))
 
 
@@ -2929,6 +3466,30 @@ def _bare_naming(
     return found
 
 
+def with_recorded_request_reading(
+    context: ExtractionContext, record: ExtractionAdmissionV2 | None,
+) -> ExtractionContext:
+    """Locate the immutable reading against the reply's frozen source map."""
+    if record is None or not record.request_readings:
+        return context
+    sources = {source.source_id: source for source in context.sources
+               if source.fresh and source.attribution.authenticated_self}
+    requests: dict[str, tuple[SentenceParse, ...]] = {}
+    for source_reading in record.request_readings:
+        source_id = source_reading.source_id
+        source = sources.get(source_id)
+        if source_id in requests or source is None or any(
+            sentence.end > len(source.text) for sentence in source_reading.sentences
+        ):
+            raise QuoteMemError("binding_mismatch", "A request reading names another source")
+        requests[source_id] = tuple(
+            SentenceParse(sentence.start, sentence.end,
+                          refuses=sentence.refuses, hidden=sentence.hidden)
+            for sentence in source_reading.sentences
+        )
+    return replace(context, request_parses=requests)
+
+
 def replay_admission(
     reply: ExtractOutputV12, context: ExtractionContext, profile: Profile,
     stored: ExtractionAdmissionV2 | None, *, pipeline_version: str,
@@ -2938,12 +3499,9 @@ def replay_admission(
 ) -> Admission:
     """Recompute the admission of a stored reply and require its stored record.
 
-    A reply stored before the names rules held keeps the admission it was recorded under:
-    when the record computed with them differs, or the reply's recorded name checks are not
-    exactly the checks it needs (``check_mismatch``: a reply stored before the name check),
-    the one computed without them is accepted if it equals the stored record (every names
-    rule writes a note, so the two records differ exactly when the rules changed the
-    admission). A recorded check is read, never asked again.
+    A recorded check is read, never asked again; a reply whose recorded checks are not
+    exactly the checks it needs (``check_mismatch``, as for checks an earlier prompt
+    recorded) is refused like a record that differs.
 
     Args:
         reply (ExtractOutputV12): The stored verbatim reply.
@@ -2965,18 +3523,14 @@ def replay_admission(
     Raises:
         QuoteMemError: ``binding_mismatch`` when the recomputed record differs.
     """
+    if stored is not None and stored.request_readings:
+        context = with_recorded_request_reading(context, stored)
     admission = admit(
         reply, context, profile, pipeline_version=pipeline_version,
         implied_health_rule=implied_health_rule, self_identity=self_identity,
         question_support_rule=question_support_rule, plain_corrections=plain_corrections,
         names_rules=names_rules,
     )
-    if names_rules and (admission.check_mismatch or admission.record != stored):
-        admission = admit(
-            reply, context, profile, pipeline_version=pipeline_version,
-            implied_health_rule=implied_health_rule, self_identity=self_identity,
-            question_support_rule=question_support_rule, plain_corrections=plain_corrections,
-        )
     if admission.record != stored and stored is not None and question_support_rule:
         # A reply admitted with the request parse dropped some groups as requests; the replay
         # drops the same ones without asking the parse again.
@@ -2990,6 +3544,6 @@ def replay_admission(
                 plain_corrections=plain_corrections, names_rules=names_rules,
                 replayed_requests=replayed,
             )
-    if admission.record != stored:
+    if admission.record != stored or admission.check_mismatch:
         raise QuoteMemError("binding_mismatch", "Admission replay computed a different record")
     return admission

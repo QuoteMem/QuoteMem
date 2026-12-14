@@ -375,6 +375,7 @@ async def _search_body(
                 options=selected.options,
                 time_order=selected.time_order,
                 as_of=selected.as_of,
+                exclude_untrusted=selected.exclude_untrusted,
             ),
             receiver,
         )

@@ -1,22 +1,31 @@
-"""Keeping secrets on request: the switch, the detector and the placeholders.
+"""The privacy-data setting, the secret detector and the placeholders.
 
-``quotemem serve`` replaces the credentials it recognizes in an Add with
-``[redacted credential]`` (``quotemem.agent.ingest``), and the plugins redact before
-they send. ``QUOTEMEM_KEEP_SECRETS=on`` (or ``--keep-secrets on``) turns both off for
-one data folder: passwords, keys, tokens, ID and card numbers are stored as written and
-Search finds them. The setting is saved in the data folder (`KEEP_SECRETS_FILE`); a
-start with the variable or the flag changes it. The file's existence says that the
-folder has kept secrets (a "kept store"), on or off.
+Privacy data is the passwords, keys, tokens, ID and card numbers (secrets) and the email
+addresses and phone numbers (``quotemem.agent.pii``) a user writes. One setting decides what
+the service stores of it (``QUOTEMEM_PRIVACY_DATA=keep|off``, ``--privacy-data keep|off``, or
+the console's switch):
 
-In a kept store, the values never go to a model provider: every chat and embedding
-request has each recognized or registered value replaced by a placeholder such as
-``[secret-1]``, and a chat reply has the placeholders its request issued put back on
-this computer (`SecretScrubbing`). The detector is the union of the service's own
-(``ingestion.boundary``) and a port of the plugins' redaction rules (`plugin_spans`), and
-the values found at Add are registered (``agent.secret_registry``: sealed, with their long
-cuts, `registrations`), so a value the model wrote again without its label is still
-recognized: a long one by its own characters (``agent.exact_values``), a short one as a
-whole word (`SecretMatcher`).
+- ``off`` (the default): ``quotemem serve`` replaces the credentials it recognizes in an Add
+  with ``[redacted credential]`` and its email addresses and phone numbers with their
+  redactions (``quotemem.agent.ingest``), and the plugins redact before they send. Whatever a
+  folder kept earlier is hidden at every read (``quotemem.agent.secret_reads``).
+- ``keep``: both are stored as written and Search finds them.
+
+The setting is saved in the data folder (`KEEP_SECRETS_FILE`); a start with the variable or
+the flag changes it and pins it (the console's switch is then disabled), and the console
+changes it while the service runs (`change_setting`). The file's existence says that the
+folder has kept privacy data (a "kept store"), whatever the setting is now.
+
+Whatever the setting, the values never go to a model provider: every chat and embedding
+request has each email address and phone number replaced by a placeholder
+(``agent.pii.Scrubbing``) and, in a kept store, each recognized or registered secret value
+too, such as ``[secret-1]``; a chat reply has the placeholders its request issued put back
+on this computer (`SecretScrubbing`). The detector is the union of the service's own
+(``ingestion.boundary``) and a port of the plugins' redaction rules (`plugin_spans`), and the
+values found at Add are registered (``agent.secret_registry``: sealed, with their long cuts,
+`registrations`), so a value the model wrote again without its label is still recognized: a
+long one by its own characters (``agent.exact_values``), a short one as a whole word
+(`SecretMatcher`).
 
 Nothing here logs or returns a value outside the text it was given.
 """
@@ -32,7 +41,7 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -40,29 +49,31 @@ from typing import Any, Final, Literal, cast
 from quotemem.agent.exact_values import ExactValues, alias_cuts, is_digit_value
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import open_private_file
-from quotemem.ingestion.boundary import recognized_credential_value_spans
+from quotemem.ingestion.boundary import bare_value_counts, recognized_credential_value_spans
 from quotemem.ingestion.credential_lexicon import has_label
 
-KEEP_SECRETS_ENV: Final = "QUOTEMEM_KEEP_SECRETS"
+PRIVACY_DATA_ENV: Final = "QUOTEMEM_PRIVACY_DATA"
+REPLACED_VARIABLES: Final = ("QUOTEMEM_KEEP_SECRETS", "QUOTEMEM_SCRUB_PII")
+"""Variables the privacy-data setting replaced; a start names the new one when one is set."""
 KEEP_SECRETS_FILE: Final = "kept-secrets.json"
-"""The folder's saved setting; its existence marks a folder that has kept secrets."""
+"""The folder's saved setting; its existence marks a folder that has kept privacy data."""
 SECRETS_HEADER: Final = b"x-quotemem-secrets"
-"""Sent by a service that keeps secrets, and by a client whose content is not redacted."""
+"""Sent by a service that keeps privacy data, and by a client whose content is not redacted."""
 SALT_HEADER: Final = b"x-quotemem-value-salt"
 """A client's key for the digests of forgotten values (`value_digest`)."""
 KEPT: Final = b"kept"
 REDACTION: Final = "[redacted credential]"
 MIN_VALUE_CHARS: Final = 4
 """The shortest token taken as a value of its own (`candidate_tokens`)."""
-_ON: Final = frozenset({"on", "1"})
-_OFF: Final = frozenset({"off", "0"})
+KEEP: Final = "keep"
+OFF: Final = "off"
 
 type Source = Literal["flag", "environment", "data_dir", "default"]
 
 
-# The switch -----------------------------------------------------------------------------
+# The setting ----------------------------------------------------------------------------
 def parse_switch(value: str | None) -> bool | None:
-    """``on``/``1`` is True, ``off``/``0`` False, unset or empty None.
+    """``keep`` is True, ``off`` False, unset or empty None.
 
     Raises:
         QuoteMemError: ``schema_invalid`` for any other value.
@@ -70,21 +81,38 @@ def parse_switch(value: str | None) -> bool | None:
     if value is None or not value.strip():
         return None
     folded = value.strip().lower()
-    if folded in _ON:
+    if folded == KEEP:
         return True
-    if folded in _OFF:
+    if folded == OFF:
         return False
-    raise QuoteMemError("schema_invalid", f"{KEEP_SECRETS_ENV} is on or off")
+    raise QuoteMemError("schema_invalid", f"{PRIVACY_DATA_ENV} is keep or off")
+
+
+def replaced_variables(environment: Mapping[str, str]) -> list[str]:
+    """The replaced variables (`REPLACED_VARIABLES`) ``environment`` sets; they do nothing."""
+    return [name for name in REPLACED_VARIABLES if name in environment]
 
 
 @dataclass(frozen=True)
 class SecretsSetting:
-    """One start's resolved switch.
+    """One resolved privacy-data setting: the single input of what is stored and shown.
+
+    A service holds one (``secret_registry.KeptSecrets.setting``), replaced whole under that
+    object's lock when the console changes it, so a reader takes one consistent snapshot.
 
     Attributes:
-        keep: Whether secrets are kept and shown.
-        source: Where ``keep`` came from.
-        marker: Whether the folder has kept secrets (`KEEP_SECRETS_FILE` exists).
+        keep: Privacy data is kept and shown: secrets, email addresses and phone numbers alike
+            (``keep``). False (``off``): an Add, a Search query and a forget's statement have
+            them redacted before anything is stored, and reads hide what was kept earlier.
+        source: Where ``keep`` came from: the flag, the environment (both pin it), the data
+            folder or the default.
+        marker: The folder has kept privacy data (`KEEP_SECRETS_FILE` exists): its registry
+            of kept secret values exists or may, whatever ``keep`` is now.
+
+    Derived: `kept_store` (``keep or marker``: the secret registry, the store's checks of
+    forgotten values and the secret placeholders toward the providers apply), `hidden`
+    (``marker and not keep``: kept secret values are hidden at read), `pinned`, `name`
+    (``keep`` or ``off``) and `controls` (what ``/agent/status`` reports).
     """
 
     keep: bool = False
@@ -93,13 +121,28 @@ class SecretsSetting:
 
     @property
     def kept_store(self) -> bool:
-        """Whether the folder may hold kept secrets: on, or off with the marker."""
+        """Whether the folder may hold kept secrets: keep, or off with the marker."""
         return self.keep or self.marker
 
     @property
     def hidden(self) -> bool:
-        """Off in a folder that kept secrets: they are hidden at read."""
+        """Off in a folder that kept privacy data: its secrets are hidden at read."""
         return self.marker and not self.keep
+
+    @property
+    def pinned(self) -> bool:
+        """Set by the flag or the variable: the console cannot change it."""
+        return self.source in ("flag", "environment")
+
+    @property
+    def name(self) -> str:
+        """``keep`` or ``off``."""
+        return KEEP if self.keep else OFF
+
+    def controls(self) -> dict[str, object]:
+        """The setting as ``/agent/status`` ``controls`` and ``quotemem check`` report it."""
+        return {"privacy_data": self.name, "privacy_data_source": self.source,
+                "privacy_data_pinned": self.pinned, "privacy_data_hidden": self.hidden}
 
 
 def _read_setting(path: Path) -> dict[str, Any] | None:
@@ -130,13 +173,27 @@ def _write_setting(path: Path, document: Mapping[str, object]) -> None:
     os.replace(staged, path)
 
 
+def _saved(path: Path, saved: dict[str, Any] | None, keep: bool, now: int) -> bool:
+    """Write ``keep`` to the folder's file when it is on, or when the file exists and its
+    ``keep`` changes; a folder that was never on gets no file. Whether the file exists."""
+    if keep or (saved is not None and saved["keep"] != keep):
+        first = saved.get("first_on_ms") if saved is not None else None
+        _write_setting(path, {
+            "version": 1, "keep": keep,
+            "first_on_ms": first if isinstance(first, int) else now,
+            "last_on_ms": now if keep else (saved or {}).get("last_on_ms", now),
+        })
+        return True
+    return saved is not None
+
+
 def resolve_setting(
     flag: bool | None, environment: Mapping[str, str], data_dir: Path, *, write: bool,
     clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
 ) -> SecretsSetting:
-    """The switch of one start: the flag, else the environment, else the folder, else off.
+    """The setting of one start: the flag, else the environment, else the folder, else off.
 
-    With ``write``, the folder's file is written when the result is on, or when the file
+    With ``write``, the folder's file is written when the result is keep, or when the file
     exists and its ``keep`` changes; a folder that was never on gets no file. ``check``
     resolves without writing.
 
@@ -144,7 +201,7 @@ def resolve_setting(
         QuoteMemError: ``schema_invalid`` for an invalid variable or file.
         OSError: When the file cannot be written; the start is refused.
     """
-    from_environment = parse_switch(environment.get(KEEP_SECRETS_ENV))
+    from_environment = parse_switch(environment.get(PRIVACY_DATA_ENV))
     path = data_dir.expanduser() / KEEP_SECRETS_FILE
     saved = _read_setting(path)
     keep: bool
@@ -158,16 +215,41 @@ def resolve_setting(
     else:
         keep, source = False, "default"
     marker = saved is not None
-    if write and (keep or (saved is not None and saved["keep"] != keep)):
-        now = clock_ms()
-        first = saved.get("first_on_ms") if saved is not None else None
-        _write_setting(path, {
-            "version": 1, "keep": keep,
-            "first_on_ms": first if isinstance(first, int) else now,
-            "last_on_ms": now if keep else (saved or {}).get("last_on_ms", now),
-        })
-        marker = True
+    if write:
+        marker = _saved(path, saved, keep, clock_ms())
     return SecretsSetting(keep, source, marker or (keep and not write))
+
+
+def refuse_pinned(setting: SecretsSetting) -> None:
+    """Refuse a change of a setting the flag or the variable pins.
+
+    Raises:
+        QuoteMemError: ``operation_conflict`` when ``setting`` is pinned.
+    """
+    if setting.pinned:
+        raise QuoteMemError(
+            "operation_conflict",
+            f"The privacy-data setting is set by --privacy-data or {PRIVACY_DATA_ENV}; "
+            "change it there and start the service again")
+
+
+def change_setting(
+    current: SecretsSetting, keep: bool, data_dir: Path, *,
+    clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
+) -> SecretsSetting:
+    """The setting after the console changes it to ``keep``, saved in the folder's file as a
+    start with the flag would save it; it then comes from the folder.
+
+    Raises:
+        QuoteMemError: ``operation_conflict`` for a setting the flag or the variable pins;
+            ``schema_invalid`` for an invalid file.
+        OSError: When the file cannot be written; nothing changed.
+    """
+    refuse_pinned(current)
+    path = data_dir.expanduser() / KEEP_SECRETS_FILE
+    saved = _read_setting(path)
+    marker = _saved(path, saved, keep, clock_ms())
+    return SecretsSetting(keep, "data_dir" if marker else "default", marker)
 
 
 # The plugins' rules, ported ---------------------------------------------------------------
@@ -268,7 +350,9 @@ def _plugin_scan(text: str) -> tuple[list[tuple[str, int, int]], list[str]]:
     for match in list(_URL_CREDENTIALS.finditer(work)):
         blank("url_credentials", match.end(1), match.end(3))
     for match in list(_ASSIGNMENT.finditer(work)):
-        if not match.group(3).startswith(_FILL):
+        # A bare value that starts ordinary text is no value (`bare_value_counts`).
+        if not match.group(3).startswith(_FILL) and (
+                match.group(2) or bare_value_counts(work, *match.span(3))):
             blank("credential", match.start(3), match.end(3))
     for match in list(_SSN.finditer(work)):
         blank("id_number", match.start(), match.end())
@@ -630,16 +714,43 @@ class SecretMatcher:
         return span_values(text, self.spans(text))
 
     def mask(self, text: str, replacement: str = REDACTION) -> str:
+        """``text`` with each value found replaced, the `REDACTION` markers it holds left as
+        they are (`_unmarked`)."""
         spans = self.spans(text)
         if not spans:
             return text
-        pieces: list[str] = []
-        cursor = 0
-        for _, start, end in spans:
-            pieces.extend((text[cursor:start], replacement))
-            cursor = end
-        pieces.append(text[cursor:])
-        return "".join(pieces)
+        return _replaced(text, _unmarked(text, spans), replacement)
+
+
+def _unmarked(text: str, spans: Sequence[tuple[str, int, int]]) -> list[tuple[int, int]]:
+    """``spans`` (in order, apart) less the `REDACTION` markers ``text`` already holds: a
+    marker is no value, so masking a masked text changes nothing. A span reaching into a
+    marker keeps its other, non-blank pieces."""
+    held: list[tuple[int, int]] = []
+    found = text.find(REDACTION)
+    while found >= 0:
+        held.append((found, found + len(REDACTION)))
+        found = text.find(REDACTION, found + len(REDACTION))
+    pieces: list[tuple[int, int]] = []
+    for _, start, end in spans:
+        for low, high in held:
+            if start < high and low < end:
+                if start < low and text[start:low].strip():
+                    pieces.append((start, low))
+                start = max(start, high)
+        if start < end and text[start:end].strip():
+            pieces.append((start, end))
+    return pieces
+
+
+def _replaced(text: str, pieces: Sequence[tuple[int, int]], replacement: str) -> str:
+    out: list[str] = []
+    cursor = 0
+    for start, end in pieces:
+        out.extend((text[cursor:start], replacement))
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def mask_across(texts: Sequence[str], matcher: SecretMatcher) -> list[str]:
@@ -649,13 +760,7 @@ def mask_across(texts: Sequence[str], matcher: SecretMatcher) -> list[str]:
     result: list[str] = []
     for text, extra in zip(texts, across, strict=True):
         spans = merge([*matcher.spans(text), *extra])
-        pieces: list[str] = []
-        cursor = 0
-        for _, start, end in spans:
-            pieces.extend((text[cursor:start], REDACTION))
-            cursor = end
-        pieces.append(text[cursor:])
-        result.append("".join(pieces))
+        result.append(_replaced(text, _unmarked(text, spans), REDACTION) if spans else text)
     return result
 
 
@@ -665,7 +770,8 @@ REFUSED_QUOTE: Final = "[secret-binding-refused]"
 """The quote of a fact whose placeholders were swapped: no source holds it."""
 ID_KEYS: Final = frozenset({"id", "handle", "request_id", "digest", "source_id", "entity",
                             "memory_id", "anchors", "revises"})
-"""Keys whose string values are identifiers: never scrubbed."""
+"""Keys whose string values are identifiers: scrubbed of registered values only, never by
+the detector, so a real id or digest stays as it is (`SecretScrubbing.scrub_leaves`)."""
 
 
 def _id_key(key: str) -> bool:
@@ -677,13 +783,14 @@ class SecretScrubbing:
     """The placeholders one provider request issued, for restoring its reply.
 
     Equal values get one placeholder and different values different ones, within this
-    request only.
+    request only, wherever they stand: in a text, an identifier or an object key.
     """
 
     matcher: SecretMatcher
     originals: dict[str, str] = field(default_factory=dict[str, str])
     _assigned: dict[str, str] = field(default_factory=dict[str, str])
     _taken: set[str] = field(default_factory=set[str])
+    _names: SecretMatcher | None = field(default=None, repr=False)
 
     def reserve(self, text: str) -> None:
         """Never issue a placeholder that already occurs in the outgoing text."""
@@ -704,7 +811,17 @@ class SecretScrubbing:
         return token
 
     def scrub(self, text: str) -> str:
-        spans = self.matcher.spans(text)
+        return self._written(text, self.matcher.spans(text))
+
+    def scrub_name(self, text: str) -> str:
+        """``text``, an identifier or an object key, with every registered value (forgotten
+        ones too) replaced and nothing the detector alone recognizes: a real id or digest
+        stays as it is, a kept value copied into one does not."""
+        if self._names is None:
+            self._names = replace(self.matcher, detect=False)
+        return self._written(text, self._names.spans(text))
+
+    def _written(self, text: str, spans: list[tuple[str, int, int]]) -> str:
         if not spans:
             return text
         pieces: list[str] = []
@@ -737,16 +854,18 @@ class SecretScrubbing:
     def replaced(self) -> int:
         return len(self.originals)
 
-    def scrub_leaves(self, value: object) -> tuple[object, bool]:
-        """Scrub every string leaf of a JSON value but identifier keys' values."""
+    def scrub_leaves(self, value: object, *, name: bool = False) -> tuple[object, bool]:
+        """Scrub every string leaf of a JSON value (`scrub`), and every object key and every
+        leaf under an identifier key as a name (`scrub_name`): a model may alias a kept
+        value into either, so neither passes unread."""
         if isinstance(value, str):
-            scrubbed = self.scrub(value)
+            scrubbed = self.scrub_name(value) if name else self.scrub(value)
             return scrubbed, scrubbed != value
         if isinstance(value, list):
             changed = False
             items: list[object] = []
             for item in cast(list[object], value):
-                new, moved = self.scrub_leaves(item)
+                new, moved = self.scrub_leaves(item, name=name)
                 items.append(new)
                 changed = changed or moved
             return items, changed
@@ -754,12 +873,10 @@ class SecretScrubbing:
             changed = False
             fields: dict[str, object] = {}
             for key, item in cast(dict[str, object], value).items():
-                if _id_key(key):
-                    fields[key] = item
-                    continue
-                new, moved = self.scrub_leaves(item)
-                fields[key] = new
-                changed = changed or moved
+                written = self.scrub_name(key)
+                new, moved = self.scrub_leaves(item, name=name or _id_key(key))
+                fields[written] = new
+                changed = changed or moved or written != key
             return fields, changed
         return value, False
 
@@ -775,13 +892,15 @@ class SecretScrubbing:
         return value
 
     def reserve_leaves(self, value: object) -> None:
+        """`reserve` every string leaf and every object key of a JSON value."""
         if isinstance(value, str):
             self.reserve(value)
         elif isinstance(value, list):
             for item in cast(list[object], value):
                 self.reserve_leaves(item)
         elif isinstance(value, dict):
-            for item in cast(dict[str, object], value).values():
+            for key, item in cast(dict[str, object], value).items():
+                self.reserve(key)
                 self.reserve_leaves(item)
 
 

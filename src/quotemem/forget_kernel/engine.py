@@ -26,12 +26,20 @@ from quotemem.forget_kernel.api import (
     NeedleSetV1,
     RemainKind,
     Route,
+    ValueType,
     Verdict,
     public_remain_kind,
 )
-from quotemem.forget_kernel.needles import NeedleBuilder, collect, open_needles
+from quotemem.forget_kernel.needles import (
+    NeedleBuilder,
+    collect,
+    identifier,
+    identifier_spans,
+    open_needles,
+)
 from quotemem.forget_kernel.surfaces import StoreSurfaces
 from quotemem.forget_kernel.verdict import GPolicy, check_plan
+from quotemem.forget_kernel.views import digit_value, is_letter_number
 
 if TYPE_CHECKING:
     from quotemem.service.forget_hooks import (
@@ -57,8 +65,9 @@ _ARMED: Final = frozenset({NeedleKind.VALUE})
 not armed: a later restatement of it goes through the restatement review, not a mask. A secret is
 the kept-secret path's (its marks and sweep): armed here as well, it was withheld twice, from the
 user's own later statement and, when short, from another fact saying the same digits."""
-# The kinds the prepare finds as values in the taken texts: armed or not, never judged.
-_FOUND_KINDS: Final = frozenset({NeedleKind.SECRET, NeedleKind.VALUE})
+# The kind the prepare finds as secrets in the taken texts (armed by the kept-secret path) and
+# the request itself (it names the forget's own Search queries): never judged here.
+_FOUND_KINDS: Final = frozenset({NeedleKind.SECRET, NeedleKind.REQUEST})
 """The sites that answer for a whole plan; a site for one target of it keeps its own answer,
 since the plan's other targets are not applied yet."""
 SCOPE_FAMILY: Final = "scope:"
@@ -79,17 +88,32 @@ class _Plan:
     read_seq: int
     needles: list[Needle]
     store: HookStore | None = None
+    kept: tuple[str, ...] = ()
+    referents: tuple[str, ...] = ()
+
+    def surfaces(self, store: HookStore) -> StoreSurfaces:
+        """The plan's surfaces in ``store``."""
+        return StoreSurfaces(store, early_parts=getattr(store, "early_texts", None),
+                             search_probe=getattr(store, "search_probe", None),
+                             skip_missing=True, kept=self.kept, referents=self.referents)
 
 
 
 def judged(needles: list[Needle]) -> list[Needle]:
-    """The needles a verdict reads: not the armed values (secrets and identifier values the
-    prepare found in the taken texts). They are armed against being said again; whether the
-    text that holds them is still readable is read through its spans and statements. The
-    secrets path removes another memory holding the same value only after the forget's own
-    verdict (``secrets.also_forgotten``), so judging the value there would answer
-    incomplete for a forget that completes."""
-    return [needle for needle in needles if needle.kind not in _FOUND_KINDS]
+    """Check numbers and whole identifiers. The later sweep owns passwords and secret parts."""
+    secrets = [needle.text for needle in needles if needle.kind is NeedleKind.SECRET]
+    return [needle for needle in needles if needle.kind not in _FOUND_KINDS and not (
+        needle.kind is NeedleKind.VALUE and (not _checked_value(needle) or any(
+            needle.text in value for value in secrets)))]
+
+
+def _checked_value(needle: Needle) -> bool:
+    """A number, date or identifier in its entirety, including any attached letters."""
+    text = needle.text
+    return needle.value_type is not ValueType.TEXT or not any(
+        is_letter_number(char) and digit_value(char) is None for char in text
+    ) or any(start == 0 and end == len(text) for _, start, end in identifier_spans(text))
+
 
 @dataclass
 class Kernel:
@@ -114,11 +138,14 @@ class Kernel:
         if store is None:
             return
         builder = NeedleBuilder(facts.plan_ref, facts.scope_id, facts.read_seq)
+        builder.kept = tuple(sorted({item.memory_id for item in facts.kept}))
+        builder.referents = tuple(sorted(set(facts.referent_entity_ids)))
         spans = [(span.evidence_id, span.byte_start, span.byte_end)
                  for span in (*facts.withheld, *(span for take in facts.take
                                                  for span in take.withheld))]
         collect(builder, store, memory_ids=[take.memory_id for take in facts.take if take.whole],
-                spans=spans, name_row_ids=facts.name_row_ids)
+                spans=spans, name_row_ids=facts.name_row_ids, requests=facts.requests,
+                asked_names=facts.asked_names, value_requests=facts.value_requests)
         try:
             store.write_control(needle_key(facts.scope_id, facts.plan_ref),
                                 builder.sealed(store.bind_content))
@@ -126,7 +153,8 @@ class Kernel:
             LOG.warning("forget kernel: the needle set of plan %s was not stored",
                         facts.plan_ref, exc_info=True)
         self._keep(facts.plan_ref, _Plan(facts.scope_kind, facts.scope_id, facts.read_seq,
-                                         builder.needles, store))
+                                         builder.needles, store, builder.kept,
+                                         builder.referents))
 
     def _plan(self, plan_ref: str, scope_id: str, scope_kind: str | None,
               store: HookStore) -> _Plan | None:
@@ -139,7 +167,8 @@ class Kernel:
             return None
         record = NeedleSetV1.model_validate(stored["value"], strict=False)
         plan = _Plan(scope_kind or _scope_kind(store, scope_id), scope_id, record.read_seq,
-                     open_needles(record, store.bind_content))
+                     open_needles(record, store.bind_content), kept=tuple(record.kept),
+                     referents=tuple(record.referents))
         self._keep(plan_ref, plan)
         return plan
 
@@ -158,7 +187,9 @@ class Kernel:
             return None
         return ArmResult(
             needles=tuple(needle.text for needle in plan.needles
-                          if needle.needle_class is NeedleClass.S and needle.kind in _ARMED))
+                          if needle.needle_class is NeedleClass.S and needle.kind in _ARMED
+                          and needle.value_type is not ValueType.CURRENCY_AMOUNT
+                          and identifier(needle.text)))
 
     def check(self, request: VerdictInput) -> Verdict | None:
         """The kernel's verdict for a site's plan; None when the site names no known plan."""
@@ -178,11 +209,11 @@ class Kernel:
         route = _ROUTES.get(request.route or "", Route.STATEMENT)
         context = ConfirmContext(scope=plan.scope_id, plan_ref=request.plan_ref,
                                  read_seq=plan.read_seq, fence_seq=plan.read_seq, route=route)
-        surfaces = StoreSurfaces(store, early_parts=getattr(store, "early_texts", None),
-                                 search_probe=getattr(store, "search_probe", None),
-                                 skip_missing=True)
-        verdict, _ = check_plan(context, judged(plan.needles), surfaces, plan.scope_kind,
-                                g_policy=self.g_policy)
+        surfaces = plan.surfaces(store)
+        surfaces.kept_values = tuple((span.evidence_id, span.byte_start, span.byte_end)
+                                     for span in request.kept_values)
+        verdict, _ = check_plan(context, judged(plan.needles), surfaces,
+                                plan.scope_kind, g_policy=self.g_policy)
         self.last[request.plan_ref] = verdict
         return verdict
 
@@ -196,11 +227,8 @@ class Kernel:
             plan = self._plans.get(ctx.plan_ref)
         if plan is None or plan.store is None:
             raise LookupError("This process holds no needles of the plan")
-        surfaces = StoreSurfaces(plan.store, early_parts=getattr(plan.store, "early_texts", None),
-                                 search_probe=getattr(plan.store, "search_probe", None),
-                                 skip_missing=True)
-        verdict, _ = check_plan(ctx, judged(plan.needles), surfaces, plan.scope_kind,
-                                g_policy=self.g_policy)
+        verdict, _ = check_plan(ctx, judged(plan.needles), plan.surfaces(plan.store),
+                                plan.scope_kind, g_policy=self.g_policy)
         return verdict
 
     def authority(self, request: VerdictInput, old: bool) -> Veto:

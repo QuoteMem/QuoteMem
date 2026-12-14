@@ -11,6 +11,12 @@
 
 /* The faint, distant planets this entity shares memories with. */
 .label-upartner .label-main { font-size: 12px; font-weight: 520; color: rgba(230, 236, 234, 0.82); }
+/* Reserve a gap before revealing the name. A passing gap never flashes a
+   plate or catches the pointer. Release it immediately for the next name. */
+.label-upartner.on-lane:not(.is-strong) {
+  transition: visibility 0s 100ms, opacity 160ms ease-in 100ms;
+}
+.label.label-upartner.is-hidden, .label-unow.is-hidden { visibility: hidden; transition: none; }
 .label-upartner .label-sub { font-size: 10.5px; color: var(--faint); }
 
 /* Time ticks along the trace (quarters; the year is brighter). */
@@ -75,3 +81,17 @@
 @media (max-width: 520px) {
   .u-tele-line { max-width: calc(100vw - 168px); } /* the counts wrap short of the view controls beside them */
 }
+
+/* The Cloud Isles skin: the road's month and year marks as small wooden signs, memory snippets as
+   paper notes with an amber spine, readable over the bright day (the name plates are isles.css's). */
+body.skin-isles .label-utick .label-main, body.skin-isles .label-uyear .label-main {
+  padding: 0 5px 1px; background: #f3e3b8; color: #3b2a1e; border: 1px solid #5e3c33;
+  border-radius: 4px; box-shadow: 1px 1px 0 #5e3c33; text-shadow: none; letter-spacing: 0.04em;
+}
+body.skin-isles .label-uyear .label-main { background: #5e3c33; color: #f6dd8f; font-weight: 700; }
+body.skin-isles .label-utick.u-ahead .label-main { opacity: 0.7; }
+body.skin-isles .label-snippet .label-main {
+  background: #fff7e2; color: #1f1a30; border: 1px solid #1f1a30; border-left: 3px solid #e0a73a;
+  border-radius: 4px; box-shadow: 2px 2px 0 #1f1a30; text-shadow: none;
+}
+body.skin-isles .label-snippet:hover .label-main { background: #f6dd8f; }

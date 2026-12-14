@@ -246,6 +246,7 @@ class SavedAdd:
         received_at: When it was received, on the Writer's clock.
         order: Its place in the scope's source order.
         asks_forget: Whether a user message of it asks to forget something.
+        projected: Whether local screening blanked a known forgotten value.
     """
 
     request: Any
@@ -253,6 +254,7 @@ class SavedAdd:
     received_at: int
     order: tuple[object, ...]
     asks_forget: bool
+    projected: bool = False
 
 
 class EarlyPreparer(Protocol):
@@ -1375,7 +1377,10 @@ class EarlyParts:
             return "order", ""
         if context.over or context.participant:
             return "bounds", ""
-        if context.withheld_recent:
+        # A masked continuation can answer a question in a previously
+        # cleared turn. The provider cannot judge that link after blanking.
+        # Keep the session held until the local review reads both turns.
+        if context.withheld_recent or (saved.projected and (cleared or context.messages)):
             return "withheld", ""
         settings = check.settings
         messages = _messages(saved)

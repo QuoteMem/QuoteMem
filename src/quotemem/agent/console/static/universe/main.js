@@ -4,10 +4,17 @@
 
 import { t, tn, applyLang, getLang, onLang, formatDate, number } from "./i18n.js";
 import { hasWebGL, DAY, PALETTE, PICK_MAX, PLAY_DAYS_PER_SECOND } from "./common.js";
-import { renderCard } from "./card.js";
+import { renderCard, createCardHistory } from "./card.js";
 import { wireSound } from "./sound.js";
-import { loadGraph, readMark, graphDigest, LoadError } from "./data.js";
-import { SKIN, TWOS, COMIC, switchSkin } from "./skin.js";
+import { createFigures } from "./figures.js";
+import { onChoice, dropChoices, syncChoices, retryChoices } from "./figure-choice.js";
+import { countPhotos, readPending, readMark, graphDigest, LoadError } from "./data.js";
+import { graph, changedBefore } from "./early.js";
+import { readyShaders } from "./warm.js";
+import { SKIN, TWOS, COMIC, PIXEL, REAL, switchSkin, adoptSkin } from "./skin.js";
+import { renderGuide } from "./guide.js";
+import { ISLES } from "./skin.js";
+import { attachAssistant, addAssistantButton, assistantLang, assistantSelection, dropAssistant, placeAssistantButton } from "./assist.js";
 
 const VIEW_MODULES = { // in the tabs' order: wide to close
   web: () => import("./web.js"),
@@ -19,6 +26,9 @@ const WEB_MODE_KEY = "quotemem.web.mode"; // this viewer's last Memory web mode 
 const LANG_KEY = "quotemem.universe.lang"; // this viewer's language on this page
 const CONSOLE_LANG_KEY = "quotemem.console.lang"; // the console's language (the same "en" / "zh" values)
 const CHANGED_KEY = "quotemem.console.changed"; // the console writes a time here after an Add, a forget or a user's deletion
+const LIST_ENTRY_KEY = "quotemem.console.list_entry"; // per tab: the history entry of the console list this tab left
+const SEEN_KEY = "quotemem.universe.seen"; // per tab: this page was entered before, so the full intro has played
+const RELOADED_KEY = "quotemem.universe.reloaded"; // per tab: the page files this page reloaded itself for
 const MARK_POLL_MS = 30000; // how often a visible page asks whether a forget happened elsewhere
 const LONG_HIDDEN_MS = 60000; // hidden at least this long: read the graph again and compare
 const $ = (id) => document.getElementById(id);
@@ -170,8 +180,10 @@ function createState(data) {
     moment: null,
     selection: null,
     picks: [],          // planets picked in sequence, oldest first: [{id, slot}] (slot: its colour, PALETTE.pick)
+    figures: null,      // which figure each person is drawn as (figures.js)
+    voiceHints: { get: (id) => (state.figures ? state.figures.hint(id) : null) }, // subject id -> {female, age, species} or null: a voice for that figure (sound-voices.js)
     playing: false,
-    options: { quality: "auto", debug: false, intro: true, grain: true },
+    options: { quality: "auto", debug: false, intro: true, introOff: false, grain: true },
     reducedMotion: Boolean(motion && motion.matches),
     get lang() { return getLang(); },
     i18n: { t, tn, formatDate },
@@ -271,7 +283,7 @@ function createState(data) {
       return false;
     },
     markReady(view) {
-      if (view === state.view) { document.body.dataset.ready = "1"; state.emit("ready", view); }
+      if (view === state.view) { document.body.dataset.ready = "1"; pictureDrawn(); state.emit("ready", view); }
     },
   };
   state.moment = momentOf(state.time, state.granularity, data.now);
@@ -345,13 +357,45 @@ function wireLang(hash) {
     updateTitle();
   });
   $("lang-toggle").addEventListener("click", () => applyLang(getLang() === "zh" ? "en" : "zh"));
-  // the look: cosmos or comic (skin.js); choosing the other one reloads the page. It sits with the
-  // shown view's own controls (showView moves it there), not among the view tabs.
+  // the look: Cloud Isles, Parallel City (real), pixel, cosmos or comic (skin.js); choosing another
+  // one loads the page again, the old picture held meanwhile (preload.js), so the chosen button is
+  // marked at once. It sits with the shown view's own controls (showView moves it there), not
+  // among the view tabs.
+  markLook();
+  document.querySelectorAll("#skin-switch [data-skin]").forEach((btn) => {
+    btn.addEventListener("click", () => switchSkin(btn.dataset.skin));
+    btn.addEventListener("click", () => { if (btn.dataset.skin !== SKIN) { markChoice(btn); } });
+  });
+}
+// the look just chosen: its button is lit while the page loads again
+function markChoice(chosen) {
+  document.querySelectorAll("#skin-switch [data-skin]").forEach((btn) => {
+    btn.setAttribute("aria-checked", String(btn === chosen));
+    btn.classList.toggle("is-on", btn === chosen);
+    btn.classList.toggle("is-busy", btn === chosen);
+  });
+}
+// the look shown, on its button (again after the real skin's easter egg has swapped the Cosmos web in)
+function markLook() {
+  document.body.classList.toggle("skin-real", REAL);
   document.querySelectorAll("#skin-switch [data-skin]").forEach((btn) => {
     btn.setAttribute("aria-checked", String(btn.dataset.skin === SKIN));
     btn.classList.toggle("is-on", btn.dataset.skin === SKIN);
-    btn.addEventListener("click", () => switchSkin(btn.dataset.skin));
   });
+  markLegend();
+}
+// the guide follows the shown view and its look (guide.js); Parallel City draws only the Memory web, so
+// on the Memory universe tab the look's button says so
+function markLegend(view = document.body.dataset.view) {
+  renderGuide($("legend"), view);
+  const btn = document.querySelector('#skin-switch [data-skin="real"]');
+  if (view === "universe") {
+    btn.setAttribute("data-i18n-title", "real.legend.universe");
+    btn.setAttribute("title", t("real.legend.universe"));
+  } else {
+    btn.removeAttribute("data-i18n-title");
+    btn.removeAttribute("title");
+  }
 }
 
 let titleView = "web";
@@ -394,6 +438,25 @@ function showState(kind) {
   screen.hidden = false;
   document.body.dataset.state = kind;
   document.body.dataset.ready = "1";
+  pictureDrawn();
+}
+
+// The animated counters are hidden from assistive technology. Announce the notice once,
+// outside both counters, and show it with the empty state when there is no graph.
+let pending = false;
+let noticeRead = 0;
+function showPending() {
+  const text = pending ? t("notice.pending") : "";
+  const live = $("forget-status");
+  live.className = document.body.dataset.state === "empty" ? "screen-sub" : "sr-only";
+  if (live.textContent !== text) { live.textContent = text; }
+  document.querySelectorAll(".tele-pending").forEach((line) => { line.textContent = text; });
+}
+function checkPending(user) {
+  const read = ++noticeRead;
+  readPending(user).then((value) => {
+    if (read === noticeRead && !reloading) { pending = value; showPending(); }
+  }, () => {}); // a failed read says nothing about settlement
 }
 
 /* Quiet lines under the caption: a truncated graph, and whose memories these are when the
@@ -416,6 +479,8 @@ let reloading = false;
 function clearAndReload() {
   if (reloading) { return; }
   reloading = true;
+  dropAssistant(); // first: the framed panel shows memory text above the loading screen
+  if (window.QMUniverse) { window.QMUniverse.drop(); } // and so may the old picture still held over this page
   const empty = (node) => { while (node.firstChild) { node.removeChild(node.firstChild); } };
   ["view-universe", "view-web", "view-transit"].forEach((id) => { $(id).hidden = true; });
   const panel = $("card-panel");
@@ -426,8 +491,12 @@ function clearAndReload() {
   $("picks").hidden = true;
   empty($("entity-select"));
   document.querySelectorAll(".gesture-hint").forEach((node) => node.remove());
+  showLoading();
+  window.location.reload();
+}
+
+function showLoading() {
   const line = $("screen-line");
-  empty(line);
   line.dataset.i18n = "app.loading";
   line.textContent = t("app.loading");
   $("screen-sub").hidden = true;
@@ -435,15 +504,15 @@ function clearAndReload() {
   $("screen").classList.remove("is-error");
   $("screen").hidden = false;
   document.body.dataset.ready = "0";
-  window.location.reload();
 }
 
 /* Reload when what was loaded may be stale: another console tab changed the store (the storage
    signal), the page comes back from the back/forward cache or into view, a forget happened
-   anywhere (the forget mark, read every 30 s while visible), or, after a long time hidden, the
-   graph itself reads differently. */
+   anywhere (the forget mark, read every 30 s while visible and whenever another view is opened:
+   views are kept as they were built), or, after a long time hidden, the graph itself reads
+   differently. Returns the check. */
 function watchChanges(loaded) {
-  const atLoad = readStore(CHANGED_KEY);
+  const atLoad = changedBefore; // noted before the graph was asked for
   const mark = loaded.data.forget_mark;
   let busy = false;
   let hiddenAt = document.visibilityState === "hidden" ? Date.now() : 0;
@@ -452,8 +521,10 @@ function watchChanges(loaded) {
     busy = true;
     try {
       if (readStore(CHANGED_KEY) !== atLoad) { clearAndReload(); return; }
+      checkPending(loaded.user);
       const now = await readMark(loaded.user);
       if (now !== undefined && now !== mark) { clearAndReload(); return; }
+      if (now !== undefined && !reloading) { retryChoices(loaded.user); }
       if (full) {
         const again = await graphDigest(loaded.user).catch(() => null);
         if (again && again !== loaded.digest) { clearAndReload(); }
@@ -471,27 +542,115 @@ function watchChanges(loaded) {
     check(long);
   });
   window.setInterval(() => { if (document.visibilityState === "visible") { check(false); } }, MARK_POLL_MS);
+  if (readStore(CHANGED_KEY) !== atLoad) { clearAndReload(); } // changed while the page was loading
+  return check;
+}
+
+/* The tab the address names is selected at once, before the views load. */
+function selectTab(view) {
+  for (const v of Object.keys(VIEW_MODULES)) { $("tab-" + v).setAttribute("aria-selected", String(v === view)); }
+}
+
+/* Back to the list: the List tab and the brand go back in history when the entry before this
+   page is the console's list this tab left (the console keeps that entry's key when it leaves;
+   with no referrer the entries carry no address), so the list comes back as it was left and the
+   history does not grow. Any other way here follows the link. */
+function wireBack() {
+  const back = (ev) => {
+    const nav = window.navigation;
+    if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) { return; }
+    if (!nav || !nav.currentEntry || typeof nav.currentEntry.index !== "number") { return; }
+    const previous = nav.entries()[nav.currentEntry.index - 1];
+    let left = null;
+    try { left = window.sessionStorage.getItem(LIST_ENTRY_KEY); } catch (e) { left = null; } // storage may be blocked
+    if (!previous || !left || previous.key !== left) { return; }
+    ev.preventDefault();
+    window.history.back();
+  };
+  $("tab-list").addEventListener("click", back);
+  document.querySelector(".topbar .brand").addEventListener("click", back);
+}
+
+/* A cross-document view transition (app.css) lasts about 250 ms; a first frame that is slow to
+   draw (a weak GPU) cuts it short instead of holding the old picture. */
+const TRANSITION_MAX_MS = 600;
+const lookSwitched = Boolean(window.QMUniverse && window.QMUniverse.switched); // this page is another look of the one before
+function pictureDrawn() { if (window.QMUniverse) { window.QMUniverse.drawn(); } } // preload.js lets the old picture go
+function wireReveal() {
+  window.addEventListener("pagereveal", (ev) => {
+    const transition = ev.viewTransition;
+    if (!transition) { return; }
+    if (lookSwitched) { return; } // preload.js holds the old picture itself
+    const timer = window.setTimeout(() => transition.skipTransition(), TRANSITION_MAX_MS);
+    const done = () => window.clearTimeout(timer);
+    transition.finished.then(done, done);
+  });
 }
 
 async function boot() {
-  // the comic skin's stylesheet before any label is measured (comic.js is already loaded by then)
-  if (COMIC) { (await import("./comic.js")).ensureComicStyles(); }
+  // Before the first paint (index.html loads this module render-blocking): the language, the tab
+  // the address names and the way back, so the switch is right in the first frame.
   const hash = readHash();
   if (Object.hasOwn(VIEW_MODULES, hash.view || "")) { titleView = hash.view; }
+  if (window.location.search) {
+    // Drop the look switch's temporary query (skin.js). The real view reads its site after boot.
+    const query = new URLSearchParams(window.location.search);
+    const keep = new URLSearchParams();
+    const site = query.get("twin");
+    if (REAL && site && /^[a-z0-9-]+$/.test(site)) {
+      keep.set("twin", site);
+      const at = query.get("twinAt");
+      if (at && Number.isFinite(Date.parse(at))) { keep.set("twinAt", at); }
+      if (query.get("twinStats") === "1") { keep.set("twinStats", "1"); }
+    }
+    window.history.replaceState(window.history.state, "", window.location.pathname + (keep.size ? "?" + keep : "") + window.location.hash);
+  }
   wireLang(hash);
+  selectTab(titleView);
+  wireBack();
+  // The web also imports the menu when building the scene. A missing module
+  // goes through buildView's normal retry path.
+  const places = REAL && titleView === "web" ? await import("./real-places.js").catch(() => null) : null;
+  if (places?.beginOpening()) { pictureDrawn(); await painted(); }
+  // the comic skin's stylesheet before any label is measured (comic.js is already loaded by then)
+  if (COMIC) { (await import("./comic.js")).ensureComicStyles(); }
+  // likewise the pixel skin's stylesheet (pixel.js is fetched only when the pixel skin is on)
+  if (PIXEL) { (await import("./pixel.js")).ensurePixelStyles(); }
+  // likewise the Cloud Isles stylesheet (isles-skin.js is fetched only when that skin is on)
+  if (ISLES) { (await import("./isles-skin.js")).ensureIslesStyles(); }
 
   let loaded;
   try {
-    loaded = await loadGraph();
+    loaded = await graph;
   } catch (err) {
     showState(err instanceof LoadError && err.kind === "session" ? "session" : "data");
     return;
   }
-  watchChanges(loaded);
-  if (!loaded.data.memories.length || !loaded.data.range) { showState("empty"); return; }
+  const recheck = watchChanges(loaded);
+  onLang(showPending);
+  checkPending(loaded.user);
+  if (reloading) { return; }
+  // the figures chosen for people no longer listed go too (a cut listing does not say who is gone)
+  const people = loaded.data.entities.filter((e) => e.type === "person").map((e) => e.id);
+  if (!loaded.data.truncated) { dropChoices(loaded.user, people); }
+  if (!loaded.data.memories.length || !loaded.data.range) {
+    $("screen").insertBefore($("forget-status"), $("screen-link"));
+    showState("empty");
+    return;
+  }
   wireNotices(loaded);
   const data = indexData(loaded.data);
   const state = createState(data);
+  state.figures = createFigures({ data, user: loaded.user, look: () => SKIN, drawn: () => state.emit("figures", null) });
+  onChoice((c) => { if (c.user === loaded.user) { state.emit("figures", c.subject); } });
+  const refreshChoices = syncChoices(loaded.user, people, loaded.figures);
+  window.addEventListener("online", refreshChoices);
+  document.addEventListener("visibilitychange", () => {
+    if (!reloading && document.visibilityState === "visible") { refreshChoices(); }
+  });
+  state.photoUser = loaded.user;
+  countPhotos(loaded.user, data.memories).catch(() => { /* Cards can still read their own index. */ });
+  state.prepareLook = (look, build) => prepareLook(state, look, build); // the real skin's easter egg (web.js)
   const debug = hash.debug === "1";
   const bench = debug && hash.bench === "1"; // the smoothness pass runs only under #debug=1
   if (debug) { window.__quotemem_universe = state; } // #debug=1 only: for debugging and the screenshot tool; never data entry
@@ -527,7 +686,15 @@ async function boot() {
   if (["year", "month", "day"].includes(hash.g)) { state.granularity = hash.g; }
   if (["auto", "high", "medium", "low"].includes(hash.q)) { state.options.quality = hash.q; }
   state.options.debug = hash.debug === "1";
-  state.options.intro = hash.intro !== "0";
+  // The full intro (and the gesture hint after it) on the first entry to this page in a tab; a
+  // later entry (from the list and back) arrives with the short fly-in and fade, as switching
+  // views does. #intro=0 (stills, the tour) turns both off and stays in the address.
+  state.options.introOff = hash.intro === "0";
+  let seen = false;
+  try { seen = window.sessionStorage.getItem(SEEN_KEY) === "1"; } catch (e) { seen = false; } // storage may be blocked
+  state.options.intro = !state.options.introOff && !seen;
+  if (seen && !state.options.introOff && !lookSwitched) { shownOnce = true; } // another look of the same view: no fly-in
+  try { window.sessionStorage.setItem(SEEN_KEY, "1"); } catch (e) { /* storage may be blocked */ }
   state.options.grain = hash.grain !== "0";
   const day = parseDay(hash.t);
   if (day !== null) { state.time = Math.max(data.range.from, Math.min(data.range.to, day)); }
@@ -553,6 +720,7 @@ async function boot() {
   wireTopbar(state);
   wireTimebar(state);
   wireCard(state);
+  wireAssistant(state, loaded.user);
   wirePicks(state);
   wireLegend(state, hash.legend === "1");
   wireKeys(state);
@@ -563,8 +731,10 @@ async function boot() {
     state.emit("lang", getLang());
   });
 
+  state.on("view", (v) => { showView(state, v); recheck(false); });
   await showView(state, state.view);
-  $("screen").hidden = true;
+  if (state.view !== "web" || !webContext) { $("screen").hidden = true; }
+  if (!bench) { state.on("ready", () => warmViews(state)); }
   if (bench && webgl) {
     // #debug=1&bench=1: the scripted smoothness pass on this machine's GPU (a private dev module).
     try {
@@ -573,7 +743,6 @@ async function boot() {
         (on) => (on ? startPlay(state) : stopPlay(state))), 1500);
     } catch (err) { /* the bench module ships only with the dev tooling */ }
   }
-  state.on("view", (v) => { showView(state, v); });
 }
 
 /* Views ------------------------------------------------------------------------ */
@@ -582,48 +751,289 @@ let sound = null; // the soundscape's control (M toggles it)
 let svgOnly = false; // no WebGL: the transit map alone
 const views = {};
 let shownOnce = false;
+let webContext = null;
 
-/* Switching views: the entering view fades in from the dark while its camera arrives (a short
-   fly-in, shorter than the first-load intro). The first view of a visit plays the full intro. */
+function watchWebContext(state, view) {
+  const { canvas } = view.stage;
+  canvas.addEventListener("webglcontextlost", (event) => {
+    if (views.web !== view) { return; }
+    event.preventDefault();
+    webContext = "lost";
+    view.hide({ contextLost: true });
+    if (state.view === "web") { showLoading(); }
+  });
+  canvas.addEventListener("webglcontextrestored", () => {
+    if (views.web !== view || webContext !== "lost") { return; }
+    webContext = "restored";
+    // Start with fresh data and scene resources, including the baked lighting.
+    if (state.view === "web") { clearAndReload(); }
+  });
+}
+
+/* The real skin's easter egg ends in the Cosmos look without a reload (real-egg.js). While it rises,
+   the Cosmos web is built for its look in a section of its own under the shown one, hidden:
+   build(section) → the view (web.js create with its look). commit() swaps it in within the frame it
+   is called in: the look becomes the Cosmos one (skin.js adoptSkin), the new section takes the old
+   one's place and controls (the look switch moves with them), and the new view runs; nothing else on
+   the page changes. retire() frees the old view and its section later (a long task: the arrival
+   calls it once it has settled); cancel() drops the new one (the egg glided back down). Null when
+   there is nothing to swap. */
+function prepareLook(state, look, build) {
+  const old = $("view-web");
+  const oldView = views.web;
+  if (look !== "cosmos" || !REAL || !old || !oldView) { return null; }
+  const section = old.cloneNode(false); // the same tab panel, empty
+  section.removeAttribute("id");
+  section.classList.remove("is-entering");
+  section.style.visibility = "hidden";
+  section.inert = true;
+  old.before(section); // under the shown one
+  let view = null;
+  try { view = build(section); } catch (err) { section.remove(); return null; }
+  let phase = "ready";
+  return {
+    view,
+    commit() {
+      if (phase !== "ready") { return false; }
+      phase = "on";
+      adoptSkin(look);
+      old.removeAttribute("id");
+      old.hidden = true;
+      old.inert = true;
+      oldView.hide();
+      section.id = "view-web";
+      section.style.visibility = "";
+      section.inert = false;
+      views.web = view;
+      building.set("web", Promise.resolve(view));
+      markLook();
+      state.emit("figures", null); // the open card: this look draws no people
+      if (state.view !== "web") { section.hidden = true; return true; } // another tab was opened meanwhile: shown when it comes back
+      const controls = section.querySelector(".u-controls");
+      if (controls) { controls.prepend($("skin-switch")); }
+      view.show();
+      return true;
+    },
+    retire() {
+      if (phase !== "on") { return; }
+      phase = "done";
+      oldView.dispose();
+      old.remove();
+    },
+    cancel() {
+      if (phase !== "ready") { return; }
+      phase = "gone";
+      view.dispose();
+      section.remove();
+    },
+  };
+}
+
+/* A view is built once and kept: its module, its scene, then its shaders (warm.js). A hidden one
+   draws nothing and its stage has the size of its empty section, so it holds its scene but none of
+   the screen-sized buffers. The Parallel City web builds and warms itself (real.js). */
+const building = new Map(); // view -> the promise of its scene, ready to draw
+const standing = new Set(); // the views built: showing one takes a frame, not a wait
+const drawn = new Set(); // the views that have shown a picture on this page
+function buildView(state, name) {
+  if (!building.has(name)) {
+    building.set(name, (async () => {
+      let mod;
+      try { mod = await VIEW_MODULES[name](); } catch (err) {
+        building.delete(name); // the next click tries again
+        if (await serviceAnswers()) { reloadForFiles(); }
+        throw err;
+      }
+      const view = mod.create($("view-" + name), state);
+      views[name] = view;
+      if (REAL && name === "web") { watchWebContext(state, view); } else if (view.stage) { await readyShaders(view.stage, state.options.debug); }
+      standing.add(name);
+      return view;
+    })());
+  }
+  return building.get(name);
+}
+
+/* Whether the service is there: a stopped one cannot give this page again either. */
+async function serviceAnswers() {
+  const late = new AbortController();
+  const timer = window.setTimeout(() => late.abort(), 3000);
+  try { return (await window.fetch(window.location.pathname, { cache: "no-store", signal: late.signal })).ok; } catch (e) { return false; } finally { window.clearTimeout(timer); }
+}
+
+/* A module that does not load though the service answers: the service was updated while this page
+   stood open, and its files have new addresses. The page loads itself again, once per set of files. */
+function reloadForFiles() {
+  let before = null;
+  try { before = window.sessionStorage.getItem(RELOADED_KEY); } catch (e) { before = import.meta.url; } // storage may be blocked: no loop
+  if (before === import.meta.url) { showState("data"); return; }
+  try { window.sessionStorage.setItem(RELOADED_KEY, import.meta.url); } catch (e) { showState("data"); return; }
+  clearAndReload();
+}
+
+/* The next frame has been painted (or a page that shows none has waited a little). */
+function painted() {
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(resolve, 120);
+    window.requestAnimationFrame(() => window.setTimeout(() => { window.clearTimeout(timer); resolve(); }, 0));
+  });
+}
+
+/* The view left stays as it was, still and out of reach, until the one entered has its first
+   picture, and fades into it. */
+const FADE_MS = 160; // app.css: .view.is-gone
+let onScreen = null; // the view whose picture is on screen
+function releaseLeft(state, name) {
+  onScreen = name;
+  for (const other of Object.keys(VIEW_MODULES)) {
+    const section = $("view-" + other);
+    if (other === name || !section.classList.contains("is-leaving") || section.classList.contains("is-gone")) { continue; }
+    const hide = () => {
+      if (!section.classList.contains("is-gone")) { return; } // entered again meanwhile
+      section.classList.remove("is-leaving", "is-gone");
+      section.hidden = true;
+    };
+    section.classList.add("is-gone");
+    if (state.reducedMotion) { hide(); } else { window.setTimeout(hide, FADE_MS); }
+  }
+}
+
+/* The view asked for could not be built (the service is stopped): the one on screen stays, its tab lit. */
+let staying = false;
+function stayHere(state) {
+  if (reloading || document.body.dataset.state === "data") { return; }
+  if (!onScreen) { showState("data"); return; }
+  staying = true;
+  state.setView(onScreen);
+  staying = false;
+}
+
+/* Switching views. The tab lights up at once; a view opened for the first time is then built while
+   the picture before stays (warmViews has usually built it already). Its camera arrives with a
+   short fly-in, shorter than the first-load intro, which the first view of a visit plays. */
 async function showView(state, name) {
   // a look button with focus (keys 1/2/3 pressed there) keeps it when the switch moves below;
   // noted now, before hiding the old view blurs it
   const lookFocus = $("skin-switch").contains(document.activeElement) ? document.activeElement : null;
   document.body.dataset.view = name;
-  fitTopbar(); // a view's stylesheet may change the bar
+  markLegend(name);
   updateTitle(name);
   document.body.dataset.ready = "0";
-  const arriving = shownOnce;
+  if (name !== "web" && webContext && !reloading) { $("screen").hidden = true; }
+  const arriving = shownOnce && !staying;
   shownOnce = true;
+  const left = onScreen !== name && !$("view-" + (onScreen || name)).hidden ? onScreen : null;
   for (const other of Object.keys(VIEW_MODULES)) {
     const section = $("view-" + other);
     const active = other === name;
-    section.hidden = !active;
+    const leaving = other === left;
+    section.hidden = !active && !leaving;
+    section.inert = leaving;
+    section.classList.toggle("is-leaving", leaving);
+    section.classList.remove("is-gone", "is-entering");
+    section.classList.toggle("is-building", active && !drawn.has(name)); // no empty stage over the picture before
     $("tab-" + other).setAttribute("aria-selected", String(active));
     if (!active && views[other]) { views[other].hide(); }
   }
   updateCaption(state);
-  const first = !views[name];
-  if (first) {
-    const mod = await VIEW_MODULES[name]();
-    views[name] = mod.create($("view-" + name), state);
-  }
+  if (left && !standing.has(name)) { await painted(); }
   if (state.view !== name) { return; }
+  let view;
+  try { view = await buildView(state, name); } catch (err) {
+    console.error(err);
+    building.delete(name);
+    if (state.view === name) { stayHere(state); }
+    return;
+  }
+  if (state.view !== name || reloading) { return; }
   const section = $("view-" + name);
+  if (name === "web" && webContext) {
+    section.classList.remove("is-building");
+    releaseLeft(state, name);
+    if (webContext === "restored") { clearAndReload(); }
+    else { showLoading(); }
+    return;
+  }
   // the look switch sits at the head of the shown view's own controls (the transit map has none)
   const controls = section.querySelector(".u-controls");
   if (controls) {
     controls.prepend($("skin-switch"));
     if (lookFocus) { lookFocus.focus({ preventScroll: true }); }
   }
-  section.classList.remove("is-entering");
-  if (arriving && !state.reducedMotion) {
+  if (arriving && !left && !state.reducedMotion && !section.querySelector(".place-opening")) {
     void section.offsetWidth; // restart the fade
     section.classList.add("is-entering");
   }
+  const counter = section.querySelector(".web-tele, .u-telemetry");
+  if (counter && !counter.querySelector(".tele-pending")) {
+    const line = document.createElement("div");
+    line.className = "tele-pending";
+    counter.appendChild(line);
+    showPending();
+  }
   views[name].show({ arrive: arriving });
   views[name].resize();
+  const first = !drawn.has(name);
+  const show = () => {
+    drawn.add(name);
+    section.classList.remove("is-building");
+    if (state.view === name) { releaseLeft(state, name); }
+  };
+  if (first && view.stage) { view.stage.onFirstFrame(show); } else { show(); }
   if (!first) { state.markReady(name); } // a view shown again is ready at once (its first frame is long past)
+}
+
+/* The views not opened yet, built while the page is idle, so a first switch finds them standing:
+   one after another, once the shown one has arrived and the viewer has let go. Only their files
+   are fetched where memory is short (a phone, a small machine), and the Parallel City town is
+   never built unasked. */
+const WARM_AFTER_MS = 1200; // the fly-in is over
+const WARM_AFTER_INTRO_MS = 3600; // the first visit's intro is
+const WARM_AFTER_TOWN_MS = 8000; // the Parallel City scene has most of its parts
+const WARM_QUIET_MS = 600;
+let warming = false;
+function warmViews(state) {
+  if (warming || svgOnly) { return; }
+  warming = true;
+  let touched = performance.now();
+  const touch = () => { touched = performance.now(); };
+  ["pointerdown", "pointermove", "wheel", "keydown"].forEach((ev) => document.addEventListener(ev, touch, { capture: true, passive: true }));
+  state.on("time", touch); // the shown date moves: the view in front has the page to itself
+  const small = (navigator.deviceMemory || 8) < 4 || window.innerWidth <= 760;
+  const idle = () => new Promise((resolve) => {
+    const ask = () => {
+      const busy = state.playing || document.hidden || performance.now() - touched < WARM_QUIET_MS;
+      if (busy) { window.setTimeout(ask, WARM_QUIET_MS); } else if (window.requestIdleCallback) { window.requestIdleCallback(resolve, { timeout: 1000 }); } else { resolve(); }
+    };
+    ask();
+  });
+  const run = async () => {
+    for (const name of Object.keys(VIEW_MODULES)) {
+      if (building.has(name)) { continue; }
+      await idle();
+      if (reloading) { return; }
+      if (building.has(name) || state.view === name) { continue; }
+      try {
+        if (small || (REAL && name !== "transit")) { await VIEW_MODULES[name](); continue; }
+        // in its place and at its size, but not to be seen, so what is made ready is what will be
+        // shown; after one frame, which brings its textures and geometry to the graphics card, it is
+        // put away and lets go of its buffers
+        const section = $("view-" + name);
+        section.classList.add("is-building");
+        section.inert = true;
+        section.hidden = false;
+        const view = await buildView(state, name);
+        await idle();
+        if (state.view === name || reloading) { continue; } // opened meanwhile (showView has it)
+        if (view.stage && !section.hidden) {
+          view.stage.render();
+          view.stage.renderer.getContext().flush(); // now, not with the frame that shows it
+        }
+        section.hidden = true;
+      } catch (err) { console.error(err); $("view-" + name).hidden = state.view !== name; return; }
+    }
+  };
+  window.setTimeout(run, REAL ? WARM_AFTER_TOWN_MS : state.options.intro ? WARM_AFTER_INTRO_MS : WARM_AFTER_MS);
 }
 
 /* First-load hint: how to move around, shown once the intro has landed; gone on the first
@@ -734,27 +1144,10 @@ function wireTopbar(state) {
   fill();
   select.addEventListener("change", () => state.setEntity(select.value));
   state.on("entity", (id) => { select.value = id; });
-  state.on("lang", () => { fill(); updateCaption(state); fitTopbar(); });
+  state.on("lang", () => { fill(); updateCaption(state); });
   state.on("view", () => updateCaption(state));
-  window.addEventListener("resize", fitTopbar);
-  // a view's own stylesheet (linked when it is first shown) may hide or show parts of the bar
-  document.addEventListener("load", (ev) => { if (ev.target && ev.target.tagName === "LINK") { fitTopbar(); } }, true);
-  fitTopbar();
-  if (document.fonts && document.fonts.ready) { document.fonts.ready.then(fitTopbar); }
   state.on("umode", () => updateCaption(state));
   state.on("wmode", () => updateCaption(state));
-}
-
-/* The tabs take their short labels wherever a long one would be cut: the bar's width, the language,
-   the entity names and a view's own stylesheet all change the room they have.
-   Measured with the long labels in place and settled before the next paint. */
-function fitTopbar() {
-  const bar = document.querySelector(".topbar");
-  if (!bar) { return; }
-  bar.classList.remove("is-compact");
-  const cut = Array.from(bar.querySelectorAll(".view-switch .seg > span:not(.seg-short)"))
-    .some((s) => s.getClientRects().length > 0 && s.scrollWidth > s.clientWidth + 1);
-  bar.classList.toggle("is-compact", cut || bar.scrollWidth > bar.clientWidth + 1);
 }
 
 /* Time bar --------------------------------------------------------------------- */
@@ -808,6 +1201,27 @@ function wireTimebar(state) {
         g.fillStyle = inMoment ? "#ff3d97" : past ? "#18a9c9" : "rgba(24,169,201,0.22)";
         g.fillRect(x0 + dpr, canvas.height - h, bw, h);
         if (h >= 1) { g.lineWidth = dpr; g.strokeStyle = "#0a0616"; g.strokeRect(x0 + dpr + dpr / 2, canvas.height - h + dpr / 2, Math.max(0, bw - dpr), Math.max(0, h - dpr)); }
+        continue;
+      }
+      if (PIXEL) { // the pixel skin: flat palette blocks in whole art pixels (2 CSS px), a lighter cap row, no alpha
+        const art = 2 * dpr;
+        const bw = Math.max(dpr, Math.floor((x1 - x0) / dpr) * dpr - dpr);
+        const bh = h > 0 ? Math.max(art, Math.round(h / art) * art) : 0;
+        if (bh <= 0) { continue; }
+        const x = Math.round(x0 / dpr) * dpr;
+        g.fillStyle = inMoment ? "#e0a73a" : past ? "#56b947" : "#cfd3dc"; // pixel.js PX: amber, grass, stoneLight
+        g.fillRect(x, canvas.height - bh, bw, bh);
+        g.fillStyle = inMoment ? "#ffd35a" : past ? "#9cd45a" : "#fff7e2"; // gold, grassLight, paper
+        g.fillRect(x, canvas.height - bh, bw, Math.min(bh, dpr * 2));
+        continue;
+      }
+      if (ISLES) { // the Cloud Isles skin: flat soft bars in the islands' colours (grass, amber), a lighter cap, no alpha
+        if (h < 1) { continue; }
+        const bw = Math.max(dpr, x1 - x0 - 2 * dpr);
+        g.fillStyle = inMoment ? "#e0a73a" : past ? "#56b947" : "#cfd3dc";
+        g.fillRect(x0 + dpr, canvas.height - h, bw, h);
+        g.fillStyle = inMoment ? "#ffd35a" : past ? "#9cd45a" : "#fff7e2";
+        g.fillRect(x0 + dpr, canvas.height - h, bw, Math.min(h, dpr * 2));
         continue;
       }
       g.fillStyle = inMoment ? "rgba(224,167,58,0.75)" : past ? "rgba(127,182,196,0.55)" : "rgba(127,182,196,0.18)";
@@ -888,10 +1302,37 @@ function stopPlay(state) {
   state.emit("play", false);
 }
 
+/* The assistant: opened in place from a memory's card (assist.js); a memory an answer cites is
+   shown here, in the view the viewer is in. */
+function wireAssistant(state, user) {
+  attachAssistant({
+    user: () => user,
+    lang: () => getLang(),
+    where: () => ({ page: state.view === "web" ? "web" : "universe", view: SKIN }),
+    select: (id) => { if (state.data.memory(id)) { state.select({ kind: "memory", id }); } },
+    // what a question is about: the open memory, else the picked subjects, else the open card's
+    selection: () => {
+      const open = state.selection;
+      const memory = open && open.kind === "memory" ? state.data.memory(open.id) : null;
+      if (memory) { return { memoryId: memory.id, label: memory.statement, saidMs: memory.created_at_ms }; }
+      const ids = state.picks.length ? state.picks.map((p) => p.id) : open && open.kind === "entity" ? [open.id] : [];
+      return ids.length ? { subjects: ids.map((id) => ({ id, name: state.data.displayName(id, 60).replace(/[\u2066-\u2069]/g, "") })) } : null;
+    },
+  });
+  // after the card has drawn itself, whose place the panel keeps clear of
+  ["select", "picks"].forEach((ev) => state.on(ev, () => window.setTimeout(assistantSelection, 0)));
+  ["ready", "view"].forEach((ev) => state.on(ev, () => window.setTimeout(placeAssistantButton, 0)));
+  addAssistantButton(() => ({ name: t("assist.name"), hint: t("assist.hint") }));
+  onLang(() => assistantLang(getLang()));
+}
+
 /* Card panel ------------------------------------------------------------------- */
 
 function wireCard(state) {
   const panel = $("card-panel");
+  // The back stack listens to "select" before the card does, so the card it renders shows the
+  // arrow for the stack as it now stands.
+  const history = createCardHistory(state);
   function render() {
     document.body.classList.toggle("has-card", Boolean(state.selection));
     if (!state.selection) { panel.hidden = true; renderCard(panel, state, null); return; }
@@ -904,8 +1345,19 @@ function wireCard(state) {
   state.on("time", () => { if (state.selection) { render(); } });
   state.on("moment", () => { if (state.selection) { render(); } });
   state.on("view", () => { if (state.selection) { render(); } });
+  state.on("figures", () => { if (state.selection) { render(); } }); // people were drawn, or one was given another figure
   state.on("lang", render);
   render();
+  // Back: Alt+Left anywhere, or Backspace while the focus is in the card (not in a text field).
+  document.addEventListener("keydown", (ev) => {
+    if (!state.selection || !history.depth || ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.shiftKey) { return; }
+    const target = ev.target;
+    const tag = (target && target.tagName) || "";
+    const typing = ["INPUT", "SELECT", "TEXTAREA"].includes(tag) || Boolean(target && target.isContentEditable);
+    const altLeft = ev.altKey && ev.key === "ArrowLeft";
+    const backspace = !ev.altKey && ev.key === "Backspace" && panel.contains(target) && !typing;
+    if ((altLeft && !typing) || backspace) { ev.preventDefault(); history.back(); }
+  });
 }
 
 function wireLegend(state, open) {
@@ -998,30 +1450,36 @@ function wireKeys(state) {
 
 function wireHash(state) {
   let timer = 0;
+  function put() {
+    window.clearTimeout(timer);
+    const params = new URLSearchParams();
+    params.set("view", state.view);
+    params.set("entity", state.entityId);
+    params.set("mode", state.universeMode);
+    params.set("wmode", state.webMode);
+    params.set("t", isoDay(state.time));
+    if (state.view === "web") { params.set("g", state.granularity); }
+    if (state.selection) { params.set("sel", (state.selection.kind === "entity" ? "e:" : "m:") + state.selection.id); }
+    if (state.picks.length) { params.set("picks", state.picks.map((p) => p.id).join(",")); }
+    params.set("lang", getLang());
+    if (!$("legend").hidden) { params.set("legend", "1"); }
+    if (state.options.quality !== "auto") { params.set("q", state.options.quality); }
+    if (state.options.debug) { params.set("debug", "1"); }
+    if (state.options.introOff) { params.set("intro", "0"); }
+    if (!state.options.grain) { params.set("grain", "0"); }
+    if (COMIC || PIXEL) { params.set("skin", SKIN); if (!TWOS) { params.set("twos", "0"); } }
+    if (REAL) { params.set("skin", SKIN); }
+    if (ISLES) { params.set("skin", SKIN); }
+    window.history.replaceState(null, "", "#" + params.toString());
+  }
   function write() {
     window.clearTimeout(timer);
-    timer = window.setTimeout(() => {
-      const params = new URLSearchParams();
-      params.set("view", state.view);
-      params.set("entity", state.entityId);
-      params.set("mode", state.universeMode);
-      params.set("wmode", state.webMode);
-      params.set("t", isoDay(state.time));
-      if (state.view === "web") { params.set("g", state.granularity); }
-      if (state.selection) { params.set("sel", (state.selection.kind === "entity" ? "e:" : "m:") + state.selection.id); }
-      if (state.picks.length) { params.set("picks", state.picks.map((p) => p.id).join(",")); }
-      params.set("lang", getLang());
-      if (!$("legend").hidden) { params.set("legend", "1"); }
-      if (state.options.quality !== "auto") { params.set("q", state.options.quality); }
-      if (state.options.debug) { params.set("debug", "1"); }
-      if (!state.options.intro) { params.set("intro", "0"); }
-      if (!state.options.grain) { params.set("grain", "0"); }
-      if (COMIC) { params.set("skin", SKIN); if (!TWOS) { params.set("twos", "0"); } }
-      window.history.replaceState(null, "", "#" + params.toString());
-    }, state.playing ? 400 : 120);
+    timer = window.setTimeout(put, state.playing ? 400 : 120);
   }
-  ["view", "umode", "wmode", "entity", "time", "moment", "select", "picks", "lang", "legend"].forEach((ev) => state.on(ev, write));
+  state.on("view", put); // at once: the page may load itself again right after (a forget made meanwhile)
+  ["umode", "wmode", "entity", "time", "moment", "select", "picks", "lang", "legend"].forEach((ev) => state.on(ev, write));
   $("legend-toggle").addEventListener("click", write);
 }
 
+wireReveal();
 boot();

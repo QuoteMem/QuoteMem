@@ -11,16 +11,20 @@ from __future__ import annotations
 
 import math
 import re
+import string
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence, Set
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
+from quotemem.core import privacy_epoch
 from quotemem.core.entities import LinkType, MemorySnapshotV2, QuoteSpanV1, SupersedeRelation
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget import MAX_FORGET_SOURCES, MAX_FORGET_TOMBSTONES
-from quotemem.core.forget_match import TIES
+from quotemem.core.forget_match import TIES, clauses, probe, tied_name
+from quotemem.core.forget_reword import asked_values
 from quotemem.core.forget_state import MAX_FORGET_CHAIN
+from quotemem.core.forgotten_names import names_of, occurrences
 from quotemem.core.judge_structure import (
     FORMAL_KINSHIP,
     content_words,
@@ -132,7 +136,20 @@ _HAN_GENERIC: Final = re.compile(r"工作|上班|生活|居住|住")
 """Chinese verbs that name no value of their own, the place or employer is ("在腾讯工作")."""
 
 
+def after_action(prefix: str) -> bool:
+    """Whether the prefix ends in a transitive Chinese verb."""
+    return prefix.endswith(_HAN_ACTIONS)
+
+
 def names_replaced(statement: str, target: str, *, unsure: bool = True) -> bool:
+    """Whether a statement names a value a target states as one it replaced, ended or denied
+    (`_names_replaced`, kept per pair: a forget's plan asks it of every head of the scope for
+    each target, in each round of a preview)."""
+    return _names_replaced(statement, target, unsure)
+
+
+@privacy_epoch.memo(maxsize=65_536)
+def _names_replaced(statement: str, target: str, unsure: bool) -> bool:
     """Whether a statement names a value a target states as one it replaced, ended or denied.
 
     A complete forget of the target reads it (``ForgetOwner``'s replacers): "The user goes
@@ -163,12 +180,11 @@ def names_replaced(statement: str, target: str, *, unsure: bool = True) -> bool:
     Returns:
         bool: Whether the statement names a value of the target.
     """
-    if _own_script(statement) != _own_script(target):
+    script, text, parts = _statement_reading(statement)
+    target_script, held, terms, value, core = _target_reading(target)
+    if script != target_script:
         return unsure
-    text = unicodedata.normalize("NFKC", statement)
-    held, terms = content_words(target), _own_terms(target)
-    value, core = _value_words(target), value_terms(target)
-    for part in ended_parts(statement):
+    for part in parts:
         if distinctive_words(part) & value or shown_terms(part) & terms:
             if _party(text, part, target) != "other" and not _beyond(part, held):
                 return True
@@ -183,6 +199,236 @@ def names_replaced(statement: str, target: str, *, unsure: bool = True) -> bool:
         for clause in _CLAUSE_CUT.split(text))
 
 
+DENSE_FLOOR = 0.6
+"""The cosine to the statement's vector (or to a tombstone's) at which a memory or an
+Evidence part is a candidate in another language than the request (complete forgets): the
+judge still decides; the floor only bounds what it reads. A member read beside a tombstone in
+another script carries its value at it too (``judge_batch.ForgottenReads.close``)."""
+FORGOTTEN_VALUE: Final = "[value]"
+"""What a forgotten statement sent to a provider after its forget shows of its value
+(`masked_forgotten`)."""
+
+
+def masked_forgotten(statement: str, shown: Sequence[str] = (),
+                     others: Iterable[str] = ()) -> str:
+    """A forgotten statement as a judge may read it after its forget, beside the texts of the
+    request (``shown``): every word it states after its verb, digits too
+    (`_forgotten_words`; in Han, Kana or Hangul, the terms of `value_terms`), and every word
+    of a name it gives (`forgotten_names.names_of`: "Katherine" of "Katherine is the user's
+    best friend.") or one of the scope's other forgotten statements gives (``others``:
+    "Max" of "The user's cat Max shares a name with the user's grandfather." beside a
+    forgotten "The user's cat is named Max."), that none of those texts shows, as
+    ``FORGOTTEN_VALUE``. A word the request shows is sent with it anyway, so nothing
+    forgotten leaves the process after the forget answers; the judge reads the rest of the
+    fact, and the process decides what the hidden words stand for (`carries_forgotten`)."""
+    text = unicodedata.normalize("NFKC", statement)
+    told = unicodedata.normalize("NFKC", " ".join(shown))
+    named = _given(text).union(*(_given(other) for other in others))
+    if _own_script(text):
+        for term in sorted(value_terms(text), key=len, reverse=True):
+            if term not in told:
+                text = text.replace(term, FORGOTTEN_VALUE)
+        for name in sorted(named, key=len, reverse=True):
+            if not occurrences(name, told):
+                for start, end in reversed(occurrences(name, text)):
+                    text = text[:start] + FORGOTTEN_VALUE + text[end:]
+        return text
+    hidden = (_forgotten_words(text) | {
+        stem for name in named for stem in distinctive_words(name)}) - distinctive_words(told)
+    return " ".join(FORGOTTEN_VALUE if distinctive_words(word) & hidden else word
+                    for word in text.split(" "))
+
+
+@privacy_epoch.memo(maxsize=8_192)
+def _given(statement: str) -> frozenset[str]:
+    """The names a forgotten statement gives (`forgotten_names.names_of`), read once each:
+    a request masks each tombstone beside every other of its scope (`masked_forgotten`)."""
+    return names_of(statement)
+
+
+def carries_forgotten(statement: str, shown: Sequence[str], text: str, *, close: bool,
+                      near: Callable[[str], bool] | None = None) -> bool:
+    """Whether a judge's finding that ``text``, one of the request's texts (``shown``), states a
+    forgotten statement it read beside them (`masked_forgotten`) stands.
+
+    In the statement's own script it stands when the judge read the whole value: one of its
+    facts (`forget_match.clauses`) has its value (`_valued`) shown by the request (in Han,
+    Kana or Hangul, every one of that fact's value terms, `_whole_value`: "我对海鲜过敏" shows
+    "敏" of a forgotten "用户对花生过敏" but not 花生, and is another fact); when ``text`` says
+    nothing the statement does not (its topic words are the statement's: "The user has a
+    cat." of a forgotten "The user has a tabby cat."); by ``close`` when the value words it
+    does not show are in another script than Latin (`_unspellable`); or when what it says instead
+    (`beyond_forgotten`: "The user is a cellist." of a forgotten "The user plays the cello.")
+    is ``near`` one of the values its tombstone keeps (the caller's `value_near`). "allergic to
+    shellfish" stands for none beside a forgotten "allergic to peanuts": the judge read no
+    value, "shellfish" is not forgotten, and it lies far from "allergic to peanuts".
+    A request in another script is read by ``close``: its vector within the relearn floor of
+    the statement's stored one (the caller's), as the forget never sends the value to be
+    embedded.
+    """
+    told = unicodedata.normalize("NFKC", " ".join(shown))
+    if _own_script(told) != _own_script(statement):
+        return close
+    if _own_script(statement):
+        return any(all(term in told for term in _whole_value(clause))
+                   for clause in clauses(statement))
+    stems = distinctive_words(told)
+    return any(_valued(clause) <= stems or close and _unspellable(clause, stems)
+               for clause in clauses(statement)) or (
+        distinctive_words(text) <= distinctive_words(statement)) or (
+        near is not None and near(beyond_forgotten(statement, text)))
+
+
+def _unspellable(clause: str, shown: Set[str]) -> bool:
+    """Whether every value word of a forgotten fact that the request does not show is written
+    in another script than Latin ("Майя" of "Майя lives in Lisbon." beside "Maya is based in
+    Lisbon.", "罗文" of "The user is married to 罗文." beside "The user is married to Rowan."):
+    no Latin word of the request can show it, so the fact is read as a fact in another script
+    is, by ``close``. A Latin value word it does not show either ("Lisbon" beside "Maya lives in
+    Berlin.", "married" beside "Rowan is the user's spouse.") keeps it unread."""
+    hidden = _valued(clause) - shown
+    latin = {stem for word in clause.split(" ") if _latin(word) for stem in distinctive_words(word)}
+    return bool(hidden) and not hidden & latin
+
+
+def _latin(word: str) -> bool:
+    """Whether a word has a Latin letter, accents aside ("Montréal" has, "Майя" has not)."""
+    return any(c.isascii() and c.isalpha() for c in unicodedata.normalize("NFKD", word))
+
+
+VALUE_COSINE: Final = 0.565
+"""The cosine at which what a text says instead of a forgotten value (`beyond_forgotten`) says
+that value (`value_phrases`, stored by its forget). Measured on qwen3.7-text-embedding over
+the paraphrase and near-miss sets at 1024 and 2048 dimensions: no near miss reached 0.554 ("If
+I were afraid of flying, I'd take the train everywhere." of "scared of flying"), the
+paraphrases it reads reached 0.574 or more ("can't hear a thing." of "deaf", "I'm a cellist."
+of "cello"). On 40 separate pairs, no near miss reached 0.49."""
+EMBED_FAILURES: Final = frozenset({
+    "provider_unavailable", "schema_invalid", "embedding_space_mismatch", "rate_limited",
+    "deadline_exceeded", "budget_exceeded",
+})
+"""Embedding failures a forget's embedding outlives: a remainder or a value it could not
+embed is not kept (``ForgetOwner._prefill``), and a text it could not embed is near no stored
+value (`value_near`)."""
+type Embed = Callable[[Sequence[str]], tuple[str, Sequence[Sequence[float]]]]
+"""Embeds texts in the workspace's space: that space and one vector per text."""
+
+
+def value_phrases(statement: str) -> tuple[str, ...]:
+    """What a forgotten statement states as its values, for its forget to embed before it
+    answers: for each of its facts (`forget_match.clauses`), its words from the first word of
+    its value (`_valued`) to the last, as said but for the stop after it ("allergic to
+    peanuts" of "The user is allergic to peanuts.", "cello" of "The user plays the cello.").
+    None in Han, Kana or Hangul, whose value terms a text shows as said
+    (`carries_forgotten`)."""
+    if _own_script(statement):
+        return ()
+    phrases: list[str] = []
+    for clause in clauses(statement):
+        valued, words = _valued(clause), clause.split(" ")
+        at = [index for index, word in enumerate(words) if distinctive_words(word) & valued]
+        if at:
+            phrases.append(" ".join(words[at[0]:at[-1] + 1]).rstrip(string.punctuation))
+    return tuple(dict.fromkeys(phrase for phrase in phrases if phrase))
+
+
+def beyond_forgotten(statement: str, text: str) -> str:
+    """What ``text`` says that a forgotten statement does not: its words but those whose topic
+    words (`distinctive_words`) the statement uses, with the words that have none ("The user
+    does not eat any meat." of a forgotten "The user is vegetarian."; "Luna can't hear a
+    thing." of "The user's cat Luna is deaf." is "can't hear a thing."). Empty when nothing
+    is left with a topic of its own. The user's own words: embedding them sends nothing
+    forgotten (`value_near`)."""
+    used = distinctive_words(statement)
+    kept = [word for word in text.split(" ")
+            if not (stems := distinctive_words(word)) or not stems <= used]
+    return " ".join(kept) if any(distinctive_words(word) for word in kept) else ""
+
+
+def value_near(embed: Embed | None,
+               values: Callable[[], tuple[str, Sequence[Sequence[float]]] | None],
+               ) -> Callable[[str], bool] | None:
+    """Whether what a text says instead of a forgotten value (`beyond_forgotten`) lies within
+    ``VALUE_COSINE`` of one of the values its tombstone keeps, by one call of the workspace's
+    ``embed``: ``carries_forgotten``'s ``near``. ``values`` opens the tombstone's sealed
+    vectors and their space (``store.forget_values.stored_values``), once and only when a text
+    is asked about. None without an embedder; a tombstone without values, an empty text, a
+    vector of another space or a failed call (``EMBED_FAILURES``) is near none."""
+    if embed is None:
+        return None
+    opened: list[tuple[str, Sequence[Sequence[float]]] | None] = []
+
+    def near(text: str) -> bool:
+        if not opened:
+            opened.append(values())
+        kept = opened[0]
+        if not text or kept is None:
+            return False
+        try:
+            found, (vector,) = embed([text])
+        except QuoteMemError as error:
+            if error.code not in EMBED_FAILURES:
+                raise
+            return False
+        space, stored = kept
+        return found == space and any(vector) and any(
+            len(value) == len(vector) and _cosine(vector, value) >= VALUE_COSINE
+            for value in stored)
+
+    return near
+
+
+def _whole_value(clause: str) -> frozenset[str]:
+    """The Han, Kana or Hangul terms a judge must read of a forgotten fact to have read its
+    value: its value terms (`value_terms`) of the words that claim it (`forget_match.probe`:
+    "我在学日语" of "我在学日语这件事"), those of two characters or more ("对花" and "花生" of
+    "用户对花生过敏"), every one but the first of a run that goes on (the verb or preposition
+    before the value: "喝咖" of "喝咖啡", "对花" of "对花生"); its single characters only when it
+    has no longer term ("养", "猫" of "用户养了猫"). A term it shares with its predicate never
+    stands for the value alone: "我对海鲜过敏" shows "敏" but not 花生, "我喜欢喝咖啡" shows
+    "喜欢" and "欢喝" but not "喝绿" or 绿茶 of "用户喜欢喝绿茶"."""
+    words = probe(clause)
+    terms = value_terms(words)
+    longer = frozenset(term for term in terms if len(term) > 1)
+    first = {term for term in longer
+             if any(other[0] == term[-1] and term + other[1:] in words for other in longer)
+             and not any(other[-1] == term[0] and other + term[1:] in words for other in longer)}
+    return longer - first or longer or terms
+
+
+def _valued(clause: str) -> set[str]:
+    """The words a judge must read of a forgotten fact to have read its value: the name it gives
+    when it gives one (`forgotten_names.names_of`: "Pixel" of "The user's cat is named Pixel.",
+    whatever naming verb a restatement uses), else every word it states after its verb."""
+    named = {stem for name in names_of(clause) for stem in distinctive_words(name)}
+    return named or _forgotten_words(clause)
+
+
+def _forgotten_words(statement: str) -> set[str]:
+    """The topic stems a forgotten statement states after its verb (`_value_words`'
+    ``whole``), with those of the words its English reader skips (digits: "3" of "March 3")."""
+    return _value_words(statement, whole=True) | (
+        distinctive_words(statement) - distinctive_words(" ".join(_tokens_of(statement))))
+
+
+@privacy_epoch.memo(maxsize=8_192)
+def _statement_reading(statement: str) -> tuple[bool, str, tuple[str, ...]]:
+    """What `_names_replaced` reads of a statement, whatever the target: its script, its NFKC
+    text and its replaced, ended or denied parts. A forget's plan reads every head of the scope
+    against each of its targets' statements, so each is read once, not once per pair."""
+    return (_own_script(statement), unicodedata.normalize("NFKC", statement),
+            tuple(ended_parts(statement)))
+
+
+@privacy_epoch.memo(maxsize=8_192)
+def _target_reading(target: str) -> tuple[
+        bool, frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+    """What `_names_replaced` reads of a target, whatever the statement: its script, its
+    content words, its Han, Kana or Hangul terms, and the words and terms naming its value."""
+    return (_own_script(target), frozenset(content_words(target)), _own_terms(target),
+            frozenset(_value_words(target)), value_terms(target))
+
+
 def value_terms(target: str) -> frozenset[str]:
     """The Han, Kana or Hangul terms naming a target's value (``privacy.fact_terms``): those of
     its predicate, never of the time or place it holds at ("每周六早上", "在徐汇的俱乐部" of
@@ -195,12 +441,13 @@ def value_terms(target: str) -> frozenset[str]:
     return found or _own_terms(text)
 
 
-def _value_words(target: str) -> set[str]:
+def _value_words(target: str, *, whole: bool = False) -> set[str]:
     """The words naming a target's value (``distinctive_words``): those of its predicate, the
     verb's object or, without one, its first complement ("badminton" of "I play badminton
     every Saturday morning at a club in Xuhui.", "Shanghai" of "I live in Shanghai."), never
     the adjuncts after it (the time, the club, the district): a replaced or ended part names
-    the target's value only by these, so "works in Pudong now, not Xuhui" names none."""
+    the target's value only by these, so "works in Pudong now, not Xuhui" names none. With
+    ``whole``, every word after the verb, adjuncts too ("allergic to peanuts")."""
     tokens = _tokens_of(target)
     at = 0
     # The subject: "I", "the user", a possessive and its noun, or a name.
@@ -213,7 +460,7 @@ def _value_words(target: str) -> set[str]:
     kept: list[str] = []
     found = False
     for token in tokens[at + 1:]:  # the verb, tokens[at], names no value of its own
-        if found and token in _ADJUNCTS:
+        if found and not whole and token in _ADJUNCTS:
             break
         kept.append(token)
         found = found or bool(distinctive_words(token))
@@ -1710,10 +1957,11 @@ def forgotten_keywords(
 ) -> tuple[str, ...]:
     """The keywords a version drops for forgotten statements.
 
-    A keyword is Search's and nomination's term for the memory, never shown to a reader,
-    but a query for the forgotten word would still find the memory through it. A keyword
-    is dropped when it carries a word of what a forgotten statement says about the
-    version's subject (``predicate_words``) that nothing returned for the version shows:
+    A keyword is Search's and nomination's term for the memory, listed with it
+    (``quotemem.api.memory_list``), and a query for the forgotten word would still find the
+    memory through it. A keyword is dropped when it carries a word of what a forgotten
+    statement says about the version's subject (``predicate_words``) that nothing returned
+    for the version shows:
     neither its statement nor one of its readable ``quotes``. A keyword whose word the
     version's own content already shows reveals nothing new and stays. "Maya" leaves the
     keywords of "The user has a sister." after "A person is named Maya." is forgotten
@@ -1764,6 +2012,16 @@ def names_another(forgotten: str, survivor: str) -> bool:
     """
     name = naming_value(forgotten)
     return name is not None and not token_contained(name, survivor)
+
+
+def names_apart(forgotten: str, survivor: str) -> bool:
+    """Whether two statements each only give a name, to anyone or to a tie of the user's, and
+    the names are two people's ("The user's colleague is named Xiao Wang." and "Xiao Li is the
+    user's colleague."): neither restates the other, in any script, whatever tie they share."""
+    names = [naming_value(text) or (tied_name(text) or ("", ""))[1]
+             for text in (forgotten, survivor)]
+    return all(names) and not token_contained(names[0], survivor) and not token_contained(
+        names[1], forgotten)
 
 
 def said_terms(forgotten: str, survivor: str, *, modifier: bool = False) -> frozenset[str]:
@@ -1840,7 +2098,8 @@ def clause_spans(
       words ("never married" for "single") keeps nothing; but over a quote in another
       script, a version that only names someone the survivor does not name restates nothing
       of it (``names_another``: "A person is named 小王." beside a forgotten "A person is
-      named 小李.");
+      named 小李."), and two names two people bear restate nothing of each other
+      (``names_apart``);
     * the quote meets a span the version cites, and is ASCII: a quote in another script
       is never cut, unless ``any_script``;
     * the part is a run of the quote's tokens each of which is a word of the survivor's
@@ -1898,6 +2157,7 @@ def clause_spans(
             or not keeper.stated or len(keeper.quoted) != len(keeper.spans)
             or not keeper.space or keeper.space != version.space
             or (_cosine(keeper.vector, version.vector) >= CLAUSE_COSINE
+                and not names_apart(version.statement, keeper.statement)
                 and not (any_script and not all(text.isascii() for text in keeper.quoted)
                          and names_another(version.statement, keeper.statement)))):
         return ()
@@ -2039,6 +2299,56 @@ def _reference_detail_names(
     return detail_names(version, replace(keeper, names=frozenset({reference})))
 
 
+def _school_kinship_spans(
+    version: ForgottenCitation, keeper: KeeperGroup, withdrawn: Set[tuple[str, str]],
+    quoted: Callable[[QuoteSpanV1], str | None] | None,
+) -> tuple[QuoteSpanV1, ...]:
+    """Keep the admitted kinship quote at the start of a longer school citation.
+
+    The appositive and the surviving head must give the same kinship and readable
+    name. A withdrawn school name must be anchored by the version and occur in
+    the remainder of the same source span. That remainder stays withheld.
+    """
+    if (quoted is None or keeper.sensitive or len(keeper.spans) != 1
+            or len(keeper.quoted) != 1 or version.entity_id in ("", "user")
+            or keeper.anchors != (version.entity_id, "user") or "user" not in version.about):
+        return ()
+    withdrawn_anchors = {name for entity, name in version.names & withdrawn
+                         if entity in version.about}
+    if not withdrawn_anchors:
+        return ()
+    apposed = _named_thing(version.statement, keeper.statement)
+    tied = _TIED_OWNER.fullmatch(keeper.statement)
+    if apposed is None or tied is None or tied["owner"] not in TIES:
+        return ()
+    name = name_norm(apposed["name"])
+    if (_lead_name(keeper.statement) != name
+            or (version.entity_id, name) not in keeper.reference_names
+            or _formal(token_seq(tied["owner"])) != _formal(token_seq(apposed["description"]))):
+        return ()
+    span, text = keeper.spans[0], keeper.quoted[0]
+    lead = ["my", *token_seq(apposed["description"]), *token_seq(apposed["name"])]
+    if (token_seq(text) != lead or classify([text])
+            or any(token_contained(value, text) for _, value in withdrawn)):
+        return ()
+    schools = [value for value in asked_values(apposed["rest"], "school")
+               if name_norm(value) in withdrawn_anchors]
+    if not schools:
+        return ()
+    for group in version.groups:
+        for citation in group:
+            if (citation.evidence_id != span.evidence_id
+                    or citation.byte_start != span.byte_start
+                    or citation.byte_end <= span.byte_end):
+                continue
+            source = quoted(citation)
+            if (source is not None and source.startswith(text)
+                    and token_seq(source)[:len(lead)] == lead
+                    and any(token_contained(value, source[len(text):]) for value in schools)):
+                return keeper.spans
+    return ()
+
+
 def _own_names(version: ForgottenCitation, keeper: KeeperGroup,
                sensitive_forget: bool) -> set[tuple[str, str]]:
     """The names under which ``keeper`` keeps its quotes for ``version``.
@@ -2081,13 +2391,16 @@ Ben"), with a naming word right before it."""
 
 def _named_alone(version: ForgottenCitation, others: Set[str],
                  quoted: Callable[[QuoteSpanV1], str | None] | None) -> ForgottenCitation:
-    """A forgotten naming (``bare_naming``: "A person is named 小李.") cut to its own name in
-    each quote that lists another name too (``others``, the ``name_norm`` of the survivors'
-    names): "、小李" of "同事小王、小李", its list mark and naming word with it, never the other
-    listed name or their shared description ("同事"). A quote naming no other name, or in
-    which the name is not found, is cited whole, as is every quote of a sensitive version."""
-    found = bare_naming(version.statement)
-    if found is None or quoted is None or version.sensitive or not version.names:
+    """A forgotten naming (``bare_naming``: "A person is named 小李.", or a name a tie of
+    the user's bears alone, ``tied_name``: "The user's colleague is named 小李.") cut to its
+    own name in each quote that lists another name too (``others``, the ``name_norm`` of the
+    survivors' names): "、小李" of "同事小王、小李", its list mark and naming word with it,
+    never the other listed name or their shared description ("同事"). A quote naming no other
+    name, or in which the name is not found, is cited whole, as is every quote of a sensitive
+    version."""
+    found = bare_naming(version.statement) or tied_name(version.statement)
+    if found is None or quoted is None or version.sensitive or name_norm(found[1]) not in {
+            name for _, name in version.names}:
         return version
     name = found[1]
     own = name_norm(name)
@@ -2113,7 +2426,16 @@ def _named_alone(version: ForgottenCitation, others: Set[str],
                     byte_start=span.byte_start + len(text[:start].encode("utf-8")),
                     byte_end=span.byte_start + len(text[:match.end()].encode("utf-8"))))
         groups.append(tuple(cut))
-    return replace(version, groups=tuple(groups))
+    return version if tuple(groups) == version.groups else replace(version, groups=tuple(groups))
+
+
+def _outside(spans: Iterable[QuoteSpanV1], version: ForgottenCitation) -> list[QuoteSpanV1]:
+    """The pieces of ``spans`` outside every span ``version`` cites."""
+    cited = [span for group in version.groups for span in group]
+    return [QuoteSpanV1(evidence_id=span.evidence_id, byte_start=start, byte_end=end)
+            for span in spans for start, end in _subtract((span.byte_start, span.byte_end), [
+                (other.byte_start, other.byte_end) for other in cited
+                if other.evidence_id == span.evidence_id])]
 
 
 def plan_stating(
@@ -2148,8 +2470,10 @@ def plan_stating(
       tortoise, every morning." keeps "a tortoise named Pip" for "The user's
       tortoise is named Pip."), never when the version could restate it ("The
       user has a tortoise."); a non-naming head of the exact form "<known primary
-      name> is|was <descriptor>." uses only that same detail guard, with reference
-      names given by surviving naming memories that pass ``p_name``;
+      name> is|was <descriptor>." uses that same detail guard, with reference
+      names given by surviving naming memories that pass ``p_name``. A kinship
+      survivor can also keep its exact prefix quote of a school citation whose
+      school name the forget withdraws (``_school_kinship_spans``);
     * any other surviving memory keeps only its referent quote (path d,
       ``referent_spans``): "My brother" in "My brother is allergic to peanuts." stays
       readable for "The user's brother loves chess." (group "My brother", "He loves
@@ -2206,7 +2530,11 @@ def plan_stating(
     """
     # A naming forgotten over a quote listing several names withholds its own name alone.
     others = {name for keeper in keepers for _, name in keeper.names}
-    cited = [_named_alone(version, others, quoted) for version in cited]
+    named = [_named_alone(version, others, quoted) for version in cited]
+    # One cut to its own name loses that whole: a survivor keeps nothing of it, even a word its
+    # own name shares ("Xiao" of "Xiao Li and Xiao Wang").
+    alone = {id(cut) for cut, version in zip(named, cited, strict=True) if cut is not version}
+    cited = named
     forgotten_names = {pair for version in cited for pair in version.names}
     sensitive_forget = any(version.sensitive for version in cited)
     cited_spans = [span for version in cited for group in version.groups for span in group]
@@ -2225,6 +2553,8 @@ def plan_stating(
                     # clauses only (`clause_spans`).
                     spans = () if sensitive_forget or keeper.uncut else clause_spans(
                         version, keeper, forgotten_names, any_script=any_script, quoted=quoted)
+                    if id(version) in alone:
+                        spans = _outside(spans, version)
                     parts.setdefault(index, []).extend(spans)
                 elif keeper.reworded:
                     spans: Sequence[QuoteSpanV1] = keeper.spans if (
@@ -2240,11 +2570,15 @@ def plan_stating(
                     else:
                         spans = (keeper.spans if own and own.isdisjoint(forgotten_names)
                                  else referent_spans(version, keeper, forgotten_names))
+                        if not spans and any_script and not sensitive_forget:
+                            spans = _school_kinship_spans(version, keeper, withdrawn, quoted)
                         if spans:
                             whole_keepers.add(index)
                         elif not sensitive_forget:
                             spans = clause_spans(version, keeper, forgotten_names,
                                                  any_script=any_script, quoted=quoted)
+                            if id(version) in alone:
+                                spans = _outside(spans, version)
                             parts.setdefault(index, []).extend(spans)
                 for span in spans:
                     kept.setdefault(span.evidence_id, []).append(
@@ -2255,7 +2589,7 @@ def plan_stating(
                 for span in group:
                     withheld.setdefault(span.evidence_id, set()).update(_subtract(
                         (span.byte_start, span.byte_end),
-                        () if whole else kept.get(span.evidence_id, ()),
+                        () if whole or id(version) in alone else kept.get(span.evidence_id, ()),
                     ))
 
         # A clause keeper needs its parts and its quotes outside every cited span; any

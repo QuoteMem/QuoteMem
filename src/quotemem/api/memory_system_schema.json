@@ -1,0 +1,207 @@
+{
+  "schema_version": 1,
+  "treatments": ["AS-IS", "MASKED", "META", "NEVER"],
+  "reasons": {
+    "digest": "A digest can confirm a guessed statement.",
+    "vector": "A vector still encodes the text it was made from, forgotten words included.",
+    "forgotten_text": "It can hold the words of something you have forgotten.",
+    "hidden": "It can show that a hidden or forgotten memory existed, and when.",
+    "refs": "It leads to pipeline records that can hold forgotten text.",
+    "raw": "Earlier sealed versions come back opened from raw reads.",
+    "keys": "It is a key derived from content.",
+    "forgotten_fact": "Each row is a forgotten fact; even its time or subject reveals something.",
+    "secrets": "It holds sealed values and their digests."
+  },
+  "stores": {
+    "memories": {
+      "table": "item",
+      "columns": [
+        {"field": "memory_id", "type": "id", "treatment": "AS-IS", "stat": "none", "description": "The memory's id; a click opens it."},
+        {"field": "status", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "Current, past or possibly outdated, computed when read."},
+        {"field": "lifecycle", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "The stored lifecycle state."},
+        {"field": "kind", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "A state or an event."},
+        {"field": "created_at_ms", "type": "time", "treatment": "AS-IS", "stat": "time", "description": "When the memory was saved."},
+        {"field": "updated_at_ms", "type": "time", "treatment": "AS-IS", "stat": "time", "description": "When it last changed."},
+        {"field": "attachments", "type": "count", "treatment": "META", "stat": "none", "description": "Number of photos attached to this memory."},
+        {"field": "count_by_lifecycle", "type": "count", "treatment": "META", "stat": "none", "description": "How many memories are in each lifecycle state."},
+        {"field": "statement_digest", "type": "digest", "treatment": "NEVER", "stat": "none", "description": "A digest of the statement.", "reason": "digest"},
+        {"field": "hidden_rows", "type": "row", "treatment": "NEVER", "stat": "none", "description": "Rows that the memory list does not show.", "reason": "hidden"}
+      ]
+    },
+    "original_text": {
+      "table": "evidence",
+      "columns": [
+        {"field": "kind", "type": "category", "treatment": "AS-IS", "stat": "none", "description": "The kind of message part."},
+        {"field": "role", "type": "category", "treatment": "AS-IS", "stat": "none", "description": "Who said it."},
+        {"field": "session_id", "type": "text", "treatment": "AS-IS", "stat": "none", "description": "The conversation the message belongs to."},
+        {"field": "request_id", "type": "text", "treatment": "AS-IS", "stat": "none", "description": "The request that brought it."},
+        {"field": "ordinal", "type": "number", "treatment": "AS-IS", "stat": "none", "description": "The message's place in its request."},
+        {"field": "part_no", "type": "number", "treatment": "AS-IS", "stat": "none", "description": "The part of a long message."},
+        {"field": "said_at_ms", "type": "time", "treatment": "AS-IS", "stat": "none", "description": "When it was said."},
+        {"field": "ingested_at_ms", "type": "time", "treatment": "AS-IS", "stat": "none", "description": "When the service received it."},
+        {"field": "time_granularity", "type": "category", "treatment": "AS-IS", "stat": "none", "description": "How precise its time is."},
+        {"field": "trust_tier", "type": "category", "treatment": "AS-IS", "stat": "none", "description": "How far the source is trusted."},
+        {"field": "state", "type": "category", "treatment": "AS-IS", "stat": "none", "description": "Active, expired or erased."},
+        {"field": "route_state", "type": "category", "treatment": "AS-IS", "stat": "none", "description": "Pending or indexed."},
+        {"field": "withheld_spans", "type": "count", "treatment": "AS-IS", "stat": "none", "description": "How many ranges a forget withholds."},
+        {"field": "text", "type": "text", "treatment": "MASKED", "stat": "none", "description": "The message text, with every unreadable run shown as [withheld]."},
+        {"field": "text_length", "type": "count", "treatment": "META", "stat": "none", "description": "The text's length."},
+        {"field": "parts", "type": "count", "treatment": "META", "stat": "none", "description": "Parts per message."},
+        {"field": "embedding", "type": "vector", "treatment": "NEVER", "stat": "none", "description": "The text's vector.", "reason": "vector"},
+        {"field": "content_hash", "type": "digest", "treatment": "NEVER", "stat": "none", "description": "A digest of the stored text.", "reason": "digest"},
+        {"field": "withheld_span_contents", "type": "json", "treatment": "NEVER", "stat": "none", "description": "The sealed bytes and vectors of withheld ranges.", "reason": "forgotten_text"},
+        {"field": "source_uri", "type": "text", "treatment": "NEVER", "stat": "none", "description": "The source's address and document id.", "reason": "forgotten_text"},
+        {"field": "checksum", "type": "digest", "treatment": "NEVER", "stat": "none", "description": "The source's checksum.", "reason": "digest"},
+        {"field": "entity_bindings", "type": "json", "treatment": "NEVER", "stat": "none", "description": "Where subjects are named in the text.", "reason": "forgotten_text"}
+      ]
+    },
+    "quotes": {
+      "table": "revision",
+      "columns": [
+        {"field": "memory_id", "type": "id", "treatment": "AS-IS", "stat": "none", "description": "The memory that quotes it."},
+        {"field": "session_id", "type": "text", "treatment": "AS-IS", "stat": "category", "description": "The conversation of the quoted message."},
+        {"field": "ordinal", "type": "number", "treatment": "AS-IS", "stat": "number", "description": "The quoted message's place in its request."},
+        {"field": "role", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "Who said the quoted words."},
+        {"field": "speaker", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "The speaker, when the source names one."},
+        {"field": "said_at_ms", "type": "time", "treatment": "AS-IS", "stat": "time", "description": "When the quoted message was said."},
+        {"field": "span_start", "type": "number", "treatment": "AS-IS", "stat": "number", "description": "Where the quote starts in its message (bytes)."},
+        {"field": "span_end", "type": "number", "treatment": "AS-IS", "stat": "number", "description": "Where the quote ends in its message (bytes)."},
+        {"field": "text", "type": "text", "treatment": "MASKED", "stat": "length", "description": "The quoted words as the memory list shows them."},
+        {"field": "text_length", "type": "count", "treatment": "META", "stat": "number", "description": "The quote's length in characters."},
+        {"field": "embedding", "type": "vector", "treatment": "NEVER", "stat": "none", "description": "The memory's vector.", "reason": "vector"},
+        {"field": "statement_digest", "type": "digest", "treatment": "NEVER", "stat": "none", "description": "Digests of the statement and its embedding input.", "reason": "digest"},
+        {"field": "raw_snapshot", "type": "json", "treatment": "NEVER", "stat": "none", "description": "The stored version read raw.", "reason": "raw"}
+      ]
+    },
+    "links": {
+      "table": "link",
+      "columns": [
+        {"field": "from_id", "type": "id", "treatment": "AS-IS", "stat": "none", "description": "The memory the link starts from."},
+        {"field": "link_type", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "Supersedes, contradicts, corrects history or about a subject."},
+        {"field": "relation", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "For supersedes: update, correction or retraction."},
+        {"field": "effective_at_ms", "type": "time", "treatment": "AS-IS", "stat": "time", "description": "When an update took effect."},
+        {"field": "to_id", "type": "id", "treatment": "AS-IS", "stat": "none", "description": "The memory or subject the link points to."},
+        {"field": "to_kind", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "Whether it points to a memory or a subject."},
+        {"field": "count_by_type", "type": "count", "treatment": "META", "stat": "none", "description": "How many links of each type."},
+        {"field": "verdict_ref", "type": "id", "treatment": "NEVER", "stat": "none", "description": "The pipeline record that decided the link.", "reason": "refs"},
+        {"field": "hidden_links", "type": "row", "treatment": "NEVER", "stat": "none", "description": "Links that touch a hidden memory.", "reason": "hidden"}
+      ]
+    },
+    "subjects": {
+      "table": "entity",
+      "columns": [
+        {"field": "subject_id", "type": "id", "treatment": "AS-IS", "stat": "none", "description": "The subject's id."},
+        {"field": "type", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "The subject's type, mapped to a fixed list."},
+        {"field": "state", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "Whether the subject is active."},
+        {"field": "memories", "type": "count", "treatment": "AS-IS", "stat": "number", "description": "How many listed memories are about it."},
+        {"field": "name", "type": "text", "treatment": "MASKED", "stat": "length", "description": "Its display name, from the memories that name it."},
+        {"field": "attachments", "type": "count", "treatment": "META", "stat": "none", "description": "Number of photos tagged with this subject."},
+        {"field": "count_by_type", "type": "count", "treatment": "META", "stat": "none", "description": "How many subjects of each type."},
+        {"field": "entity_type", "type": "text", "treatment": "NEVER", "stat": "none", "description": "The stored type, free text.", "reason": "forgotten_text"},
+        {"field": "participant_key", "type": "digest", "treatment": "NEVER", "stat": "none", "description": "Keys derived from names.", "reason": "keys"},
+        {"field": "identity", "type": "json", "treatment": "NEVER", "stat": "none", "description": "Where the subject is written in messages.", "reason": "forgotten_text"},
+        {"field": "photo", "type": "photo", "treatment": "META", "stat": "none", "description": "A photo you attached; encrypted on this computer."}
+      ]
+    },
+    "names": {
+      "table": "entity_name",
+      "columns": [
+        {"field": "name", "type": "text", "treatment": "MASKED", "stat": "length", "description": "A name, shown only while a listed memory states it."},
+        {"field": "name_kind", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "Name, alias, former name or description."},
+        {"field": "subject_id", "type": "id", "treatment": "AS-IS", "stat": "none", "description": "The subject it names."},
+        {"field": "memory_id", "type": "id", "treatment": "AS-IS", "stat": "none", "description": "The memory that gives the name."},
+        {"field": "names_per_subject", "type": "count", "treatment": "META", "stat": "none", "description": "How many names each subject has."},
+        {"field": "name_norm", "type": "text", "treatment": "NEVER", "stat": "none", "description": "The name's normal form.", "reason": "forgotten_text"},
+        {"field": "identity", "type": "json", "treatment": "NEVER", "stat": "none", "description": "Where the name is written in messages.", "reason": "forgotten_text"},
+        {"field": "hidden_names", "type": "row", "treatment": "NEVER", "stat": "none", "description": "Names given by hidden memories.", "reason": "hidden"}
+      ]
+    },
+    "versions": {
+      "table": "revision",
+      "columns": [
+        {"field": "memory_id", "type": "id", "treatment": "AS-IS", "stat": "none", "description": "The memory the version belongs to."},
+        {"field": "version", "type": "number", "treatment": "AS-IS", "stat": "number", "description": "The version number."},
+        {"field": "op", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "What made the version."},
+        {"field": "reason_code", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "Why it was made."},
+        {"field": "recorded_at_ms", "type": "time", "treatment": "AS-IS", "stat": "time", "description": "When it was recorded."},
+        {"field": "current", "type": "category", "treatment": "AS-IS", "stat": "category", "description": "Whether it is the memory's current version."},
+        {"field": "statement", "type": "text", "treatment": "MASKED", "stat": "length", "description": "The current version's statement as the list shows it; earlier wordings are in the memory's history."},
+        {"field": "versions_per_memory", "type": "count", "treatment": "META", "stat": "none", "description": "How many versions each memory has."},
+        {"field": "embedding", "type": "vector", "treatment": "NEVER", "stat": "none", "description": "The version's vector.", "reason": "vector"},
+        {"field": "digests", "type": "digest", "treatment": "NEVER", "stat": "none", "description": "Every digest of the version.", "reason": "digest"},
+        {"field": "verdict_ref", "type": "id", "treatment": "NEVER", "stat": "none", "description": "The pipeline record that decided it.", "reason": "refs"},
+        {"field": "raw_snapshot", "type": "json", "treatment": "NEVER", "stat": "none", "description": "The stored version read raw.", "reason": "raw"}
+      ]
+    },
+    "candidates": {
+      "table": "candidate",
+      "columns": [
+        {"field": "status", "type": "category", "treatment": "META", "stat": "none", "description": "Counts by status."},
+        {"field": "reason_code", "type": "category", "treatment": "META", "stat": "none", "description": "Counts by reason."},
+        {"field": "created_at", "type": "time", "treatment": "META", "stat": "none", "description": "The first and last creation time."},
+        {"field": "statement_digest", "type": "digest", "treatment": "NEVER", "stat": "none", "description": "A digest of the proposed statement.", "reason": "digest"},
+        {"field": "artifact_refs", "type": "id", "treatment": "NEVER", "stat": "none", "description": "The extraction, proposal and judge records.", "reason": "refs"},
+        {"field": "evidence_ids", "type": "id", "treatment": "NEVER", "stat": "none", "description": "The messages it cites.", "reason": "hidden"},
+        {"field": "target_ids", "type": "id", "treatment": "NEVER", "stat": "none", "description": "The memories it targets.", "reason": "hidden"}
+      ]
+    },
+    "runs": {
+      "table": "run",
+      "columns": [
+        {"field": "run_kind", "type": "category", "treatment": "META", "stat": "none", "description": "Counts by kind."},
+        {"field": "status", "type": "category", "treatment": "META", "stat": "none", "description": "Counts by status."},
+        {"field": "failure_code", "type": "category", "treatment": "META", "stat": "none", "description": "Counts by failure."},
+        {"field": "duration_ms", "type": "number", "treatment": "META", "stat": "none", "description": "Median and 90th percentile duration."},
+        {"field": "created_at", "type": "time", "treatment": "META", "stat": "none", "description": "The first and last creation time."},
+        {"field": "target_id", "type": "id", "treatment": "NEVER", "stat": "none", "description": "What the run acted on.", "reason": "hidden"},
+        {"field": "refs", "type": "id", "treatment": "NEVER", "stat": "none", "description": "Its input, result and authority records.", "reason": "refs"},
+        {"field": "idempotency_key", "type": "digest", "treatment": "NEVER", "stat": "none", "description": "Keys and digests of its request.", "reason": "keys"},
+        {"field": "principal_id", "type": "id", "treatment": "NEVER", "stat": "none", "description": "Who asked for it.", "reason": "hidden"}
+      ]
+    },
+    "records": {
+      "table": "artifact",
+      "columns": [
+        {"field": "artifact_kind", "type": "category", "treatment": "META", "stat": "none", "description": "Counts by kind."},
+        {"field": "body_bytes", "type": "number", "treatment": "META", "stat": "none", "description": "Total and largest stored body size."},
+        {"field": "created_at", "type": "time", "treatment": "META", "stat": "none", "description": "The first and last creation time."},
+        {"field": "body", "type": "json", "treatment": "NEVER", "stat": "none", "description": "Model replies, proposals and other pipeline records.", "reason": "forgotten_text"},
+        {"field": "refs", "type": "id", "treatment": "NEVER", "stat": "none", "description": "The records it refers to.", "reason": "refs"}
+      ]
+    },
+    "controls": {
+      "table": "control",
+      "columns": [
+        {"field": "family", "type": "category", "treatment": "META", "stat": "none", "description": "Counts by key family."},
+        {"field": "updated_at", "type": "time", "treatment": "META", "stat": "none", "description": "The last update per family."},
+        {"field": "value", "type": "json", "treatment": "NEVER", "stat": "none", "description": "Every value, including a running forget's words.", "reason": "forgotten_text"},
+        {"field": "key", "type": "text", "treatment": "NEVER", "stat": "none", "description": "The full key.", "reason": "keys"}
+      ]
+    },
+    "searches": {
+      "table": "recall",
+      "columns": [
+        {"field": "trigger", "type": "category", "treatment": "META", "stat": "none", "description": "Counts by trigger."},
+        {"field": "delivered_kind", "type": "category", "treatment": "META", "stat": "none", "description": "Counts by what was delivered."},
+        {"field": "latency_ms", "type": "number", "treatment": "META", "stat": "none", "description": "Median latency."},
+        {"field": "injected_tokens", "type": "number", "treatment": "META", "stat": "none", "description": "Median injected tokens."},
+        {"field": "returned", "type": "number", "treatment": "META", "stat": "none", "description": "Median hits returned."},
+        {"field": "created_at", "type": "time", "treatment": "META", "stat": "none", "description": "The first and last search time."},
+        {"field": "query_bundle", "type": "json", "treatment": "NEVER", "stat": "none", "description": "The query text and its options.", "reason": "forgotten_text"},
+        {"field": "query_digest", "type": "digest", "treatment": "NEVER", "stat": "none", "description": "A digest of the query.", "reason": "digest"},
+        {"field": "returned_ids", "type": "id", "treatment": "NEVER", "stat": "none", "description": "What it returned, with scores.", "reason": "hidden"}
+      ]
+    },
+    "tombstones": {
+      "table": "tombstone",
+      "columns": [
+        {"field": "total", "type": "count", "treatment": "META", "stat": "none", "description": "How many facts were forgotten, as one number."},
+        {"field": "statement", "type": "text", "treatment": "NEVER", "stat": "none", "description": "The forgotten statement, sealed.", "reason": "forgotten_fact"},
+        {"field": "statement_digest", "type": "digest", "treatment": "NEVER", "stat": "none", "description": "Its digest.", "reason": "forgotten_fact"},
+        {"field": "embedding", "type": "vector", "treatment": "NEVER", "stat": "none", "description": "Its vector.", "reason": "forgotten_fact"},
+        {"field": "times", "type": "time", "treatment": "NEVER", "stat": "none", "description": "Its validity and creation times.", "reason": "forgotten_fact"},
+        {"field": "subjects", "type": "id", "treatment": "NEVER", "stat": "none", "description": "The subjects and sources it was about.", "reason": "forgotten_fact"}
+      ]
+    }
+  }
+}

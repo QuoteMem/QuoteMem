@@ -5,20 +5,23 @@
 
 from __future__ import annotations
 
-import functools
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import replace
+from functools import partial
 from typing import Any, Final, cast
 
+from quotemem.api.bench_search import add_parsed
 from quotemem.api.memory_forget import (
+    SPELLING_HELP,
     ForgetStatementAffectedV1,
     ForgetStatementOutcomeV1,
     ForgetStatementTargetV1,
     MemoryForgetStatementRequestV1,
 )
-from quotemem.core.controls import STONE_PURPOSE
-from quotemem.core.entities import MemorySnapshotV2, QuoteSpanV1
+from quotemem.core import privacy_epoch
+from quotemem.core.controls import STONE_PURPOSE, ForgetRewordPlanV1
+from quotemem.core.entities import NAME, MemorySnapshotV2, QuoteSpanV1, given_naming
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget import ForgetReceiptV3
 from quotemem.core.forget_left import (
@@ -37,12 +40,14 @@ from quotemem.core.forget_left import (
 from quotemem.core.forget_match import (
     asked_by,
     clauses,
+    given_request,
     name_forms,
     nickname_request,
     quote_tie_conflict,
     tied_name,
     told_tie,
 )
+from quotemem.core.forget_pick import MAX_FORGET_CANDIDATES, MAX_FORGET_STATEMENT_CHARS, tells_once
 from quotemem.core.forget_receipts import ErasureReceiptResultIndexV1
 from quotemem.core.forget_reword import (
     code_forms,
@@ -54,21 +59,50 @@ from quotemem.core.forget_reword import (
     replaced_values,
     shows,
 )
-from quotemem.core.forget_state import INTENT_TTL_MS, ForgetIntentV1, ForgetSeedV1
-from quotemem.core.identity import ContentBindingDigest
+from quotemem.core.forget_state import INTENT_TTL_MS, ForgetIntentV1, ForgetRewordV1, ForgetSeedV1
+from quotemem.core.forgotten_names import occurrences
+from quotemem.core.identity import ContentBindingDigest, IntegrityDigest, integrity_digest
 from quotemem.core.query import ScopeV1
-from quotemem.core.recall_agent import content_terms, may_request, request_ranges, request_sentences
+from quotemem.core.recall_agent import (
+    ParsedRange,
+    content_terms,
+    may_request,
+    parsed_ranges,
+    request_ranges,
+    request_sentences,
+)
+from quotemem.core.relearn import relearned
 from quotemem.core.statement import canonical_statement, name_norm
 from quotemem.core.vector_score import cosine
+from quotemem.core.written_names import latin_words, name_words, near_either, near_spelling
+from quotemem.forget.substitute import deletes_span
 from quotemem.forget_kernel import parity
+from quotemem.forget_kernel.api import PublicRemainKind, Surface
+from quotemem.forget_kernel.matcher import MIN_DIGITS
+from quotemem.forget_kernel.needles import text_values
 from quotemem.forget_kernel.parity import Reader
-from quotemem.ingestion.forget_requests import asked_part, request_reach, requested
+from quotemem.forget_kernel.views import SEPARATOR, View, digits_text
+from quotemem.forget_kernel.views import apply as value_views
+from quotemem.ingestion.forget_requests import (
+    asked_part,
+    old_value,
+    request_reach,
+    requested,
+    whole_referent,
+)
 from quotemem.providers.auth import PrincipalGrant
 from quotemem.service.forget_base import StatementForgetBase
+from quotemem.service.forget_evidence import original_evidence, readable_pieces
+from quotemem.service.forget_evidence import unheld_pieces as _unheld_pieces
 from quotemem.service.forget_hooks import HOOKS as HOOKS
 from quotemem.service.forget_hooks import (
+    RemainRef,
+    SpanRef,
     VerdictInput,
+    applied,
+    applied_remains,
     facts_of,
+    lost_memories,
     plan_for,
     verdict,
     verdict_wanted,
@@ -76,7 +110,16 @@ from quotemem.service.forget_hooks import (
 from quotemem.service.forget_sequence import WriterStore, apply_plan, arm_in_turn
 from quotemem.store.entity_ops import TxnRows
 from quotemem.store.erasure_gate import gate_for
-from quotemem.store.forget_run import ForgetOutcome, admitted_worker
+from quotemem.store.forget_admission import DENSE_FLOOR, masked_forgotten
+from quotemem.store.forget_ledger import (
+    PlanReceiptV1,
+    StatementAffectedReceiptV1,
+    StatementOutcomeReceiptV1,
+    StatementPlanReceiptV1,
+    StatementRemainReceiptV1,
+    ledger_of,
+)
+from quotemem.store.forget_run import ForgetOutcome, admitted_worker, untrimmed
 from quotemem.store.indexed import (
     MAX_PAGE_SIZE,
     EvidenceRows,
@@ -90,21 +133,204 @@ from quotemem.store.memory_commit import readability
 from quotemem.store.withheld_bytes import opened_tombstones
 
 
+def _kept_lost(ties: Set[str], report: StatementConfirmed,
+               partial: Set[str] = frozenset()) -> StatementConfirmed:
+    """Name every lost neighbour, even when another check already vetoed the plan."""
+    lost = _unavailable(report.affected) & ties
+    taken = {row.memory_id for row in report.outcomes if row.memory_id is not None
+             and row.memory_id in partial and row.outcome == "verified"}
+    reported = {row.row_ref for row in (*report.remains, *applied_remains())
+                if row.surface == Surface.MEMORY_HEAD.value}
+    applied(lost_memories((report.lost | taken) - reported))
+    if not lost and not applied_remains():
+        return report
+    remains = tuple(dict.fromkeys((*report.remains, *applied_remains())))
+    named = {row.row_ref for row in remains if row.surface == Surface.MEMORY_HEAD.value}
+    missing = tuple(RemainRef(Surface.MEMORY_HEAD.value, memory_id, PublicRemainKind.BUNDLED.value)
+                    for memory_id in sorted(lost - named))
+    outcomes = report.outcomes
+    if _verified_outcomes(outcomes):
+        outcomes = (*outcomes, _LEFT)
+    return replace(report, outcomes=outcomes, remains=(*remains, *missing))
+
+
+def _entities(snapshot: MemorySnapshotV2) -> frozenset[str]:
+    """The entities a head is about, the user's own left out."""
+    return frozenset({snapshot.entity_id, *snapshot.about_entity_ids}) - {"", "user"}
+
+
+def _verified_outcomes(outcomes: Sequence[ForgetStatementOutcomeV1]) -> bool:
+    """Whether every outcome clears the confirmation."""
+    return all(row.outcome in ("verified", "forgotten_earlier") for row in outcomes)
+
+
+def _sentences(spans: Iterable[QuoteSpanV1]) -> int:
+    """How many sentences ``spans`` are, each counted once: spans of one message whose byte
+    ranges overlap are one sentence (two targets quoting one sentence, or a quote inside a
+    sentence the plan lists), so a sentence several forgets withhold is counted once."""
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    for span in spans:
+        ranges.setdefault(span.evidence_id, []).append((span.byte_start, span.byte_end))
+    count = 0
+    for found in ranges.values():
+        end: int | None = None
+        for low, high in sorted(found):
+            if end is None or low >= end:
+                count, end = count + 1, high
+            else:
+                end = max(end, high)
+    return count
+
+
 class StatementConfirm(StatementForgetBase):
     """The confirmation of a forget by statement and its report."""
+
+    def _written_match(self, entity: str) -> list[str]:
+        """Only the still readable spelling of a surviving independently held fact."""
+        from quotemem.core.written_names import written_name
+        from quotemem.identity.records import IdentityFieldsV1
+
+        row = self._writer.get_row("entity", entity)
+        if row is None or not row.get("identity"):
+            return []
+        record = IdentityFieldsV1.model_validate(row["identity"])
+        for span in record.as_written:
+            quote = QuoteSpanV1(evidence_id=span.evidence_id, byte_start=span.byte_start,
+                                byte_end=span.byte_end)
+            if not self._unheld(quote, whole=True):
+                continue
+            (word,) = self._quote_texts([quote])
+            if word and (name := written_name(word)):
+                return [name]
+        return []
+
+    def match_key(self, scope: ScopeV1, session: str, plan: str, memory: str,
+                  ) -> ContentBindingDigest:
+        """Bind the question to one scope, session and immutable surviving head."""
+        item = self._writer.get_row("item", memory)
+        if item is None or (item["scope_kind"], item["scope_id"]) != (
+                scope.scope_kind, scope.scope_id):
+            raise QuoteMemError("operation_conflict", "The possible match is unavailable")
+        return self._writer.bind_content("identity-match", [
+            scope.scope_kind, scope.scope_id, session, plan, memory, item["current_revision_id"]])
+
+    def _possible_people(
+        self, scope: ScopeV1, bound: Set[str], targets: set[str], *, naming: bool,
+    ) -> dict[str, str]:
+        """Other bearers that may still need a separate decision after this forget."""
+        from quotemem.core.entities import USER
+        from quotemem.identity.records import IdentityFieldsV1
+
+        heads = self._current_heads(scope)
+        anchors = {entity for head in heads.values() for entity in head.anchors} - {USER}
+        matched: dict[str, set[str]] = {}
+        for entity in anchors:
+            row = self._writer.get_row("entity", entity)
+            if row is None or not row.get("identity"):
+                continue
+            record = IdentityFieldsV1.model_validate(row["identity"])
+            for other in record.possible_links() & anchors:
+                matched.setdefault(entity, set()).add(other)
+                matched.setdefault(other, set()).add(entity)
+        if not matched:
+            return {}
+        people, _ = self._people(heads)
+        asked = set(bound) | {entity for entity, ids in people.items()
+                              if ids and (set(ids) <= targets or naming and ids & targets)}
+        others = {other for who in asked for other in matched.get(who, ())} - set(asked)
+        # A single reply may authorize only one unambiguous bearer. Ask once per bearer.
+        questions: dict[str, str] = {}
+        for key, head in sorted(heads.items()):
+            for entity in others.intersection(head.anchors):
+                if set(head.anchors) - {USER} == {entity}:
+                    questions[entity] = key
+                else:
+                    questions.setdefault(entity, key)
+        return {key: entity for entity, key in questions.items()}
+
+    @staticmethod
+    def _asked_spellings(statement: str) -> set[str]:
+        """What the request names directly, even for an evidence-only target."""
+        given = given_request(statement)
+        if given and given.given:
+            return {given.given}
+        whole = whole_referent(statement)
+        return {whole[1]} if whole and whole[0] == NAME else set()
+
+    def _spelling_evidence(
+        self, scope: ScopeV1, names: Set[str], corrections: Set[str], *, unmatched: bool = False,
+    ) -> dict[str, list[str]]:
+        """Read spellings Search still exposes, even when an Add admitted no fact.
+
+        A name with its own bearer has an identity decision. Only the recorded
+        possible links can reopen that decision. A word in unassigned evidence
+        is a question only and never an input to a plan.
+        """
+        if not names:
+            return {}
+        owned = {name_norm(name) for group in _readable_names(
+            self._current_heads(scope)).values() for name in group}
+        names = {name for name in names if name_norm(name) not in owned}
+        if not names and not corrections:
+            return {}
+        latin = {word for name in names for word in latin_words(name)}
+        # A request for a spelling itself may get no target even though
+        # the source says it and a nearby name owns the memory.
+        if unmatched:
+            corrections = corrections | {word for word in latin
+                                         if any(near_spelling(word, name) for name in owned)}
+        han = {name for name in names if 2 <= len(name) <= 4 and _han(name)}
+        parsed = add_parsed(self._writer, scope, self._writer.bind_content)
+        found: dict[str, list[str]] = {}
+        for part in self._scope_evidence(scope, lambda _: True):
+            ranges = parsed(str(part["request_id"])).get(cast(int, part["ordinal"]))
+            matches: set[str] = set()
+            for piece in _search_pieces(part, ranges):
+                matches.update(word for word in name_words(piece)
+                               if any(near_spelling(word, name) for name in latin))
+                # Han names can abut the next word. Keep the family name and
+                # width fixed and allow one differing character in the given name.
+                for name in han:
+                    for run in _HAN_RUN.findall(piece):
+                        for start, char in enumerate(run):
+                            if char != name[0]:
+                                continue
+                            word = run[start:start + len(name)]
+                            if len(word) == len(name) and sum(
+                                    a != b for a, b in zip(name, word, strict=True)) == 1:
+                                matches.add(word)
+                matches.update(name for name in corrections if occurrences(name, piece))
+            if unclaimed := sorted(word for word in matches
+                                   if word in corrections or name_norm(word) not in owned):
+                found[str(part["object_id"])] = unclaimed
+        return found
+
+    def readable_spellings(
+        self, scope: ScopeV1, statement: str, *, unmatched: bool = False,
+    ) -> list[str]:
+        """Rebuild a chat question from visible text without retaining names in a receipt."""
+        asked = self._asked_spellings(statement) or set(name_words(statement))
+        alternatives = self._open_renames(scope, asked)
+        if not unmatched:
+            # The surviving end of a possible link may have an ordinary
+            # naming row. Re-read it only for an already incomplete result.
+            for group in _readable_names(self._current_heads(scope)).values():
+                alternatives.update(name for name in group
+                                    if any(near_either(name, word) for word in asked))
+        evidence = self._spelling_evidence(scope, asked, alternatives, unmatched=unmatched)
+        return sorted({word for row in evidence.values() for word in row})
 
     def _held_left(self, scope: ScopeV1,
                    before: Mapping[str, MemorySnapshotV2]) -> list[_Candidate]:
         """The current memories an ``agent`` Add held apart from someone or something a forget
-        took as a whole or took the name of (`_held_with`): ``before`` holds the current
-        memories' heads before the forget, and every memory about that one, or every memory
-        giving them a name, is gone since. A confirmation that leaves one answers
-        ``incomplete``, never ``verified``; the in-chat forget takes them after its cascade."""
+        took as a whole (`_held_with`): ``before`` holds the current memories' heads before the
+        forget, and every memory about that one is gone since. A confirmation that leaves one
+        answers ``incomplete``, never ``verified``; the in-chat forget takes them after its
+        cascade. A name request reads none: the spelling goes as the name does."""
         heads = self._current_heads(scope)
-        people, named = self._people(heads)
-        people_before, named_before = self._people(before)
+        people, _named = self._people(heads)
+        people_before, _named_before = self._people(before)
         gone = {entity for entity, ids in people_before.items() if ids and not people.get(entity)}
-        gone |= {entity for entity, ids in named_before.items() if ids and not named.get(entity)}
         if not gone:
             return []
         written = self._apart_from(self._held_apart(scope, people), gone)
@@ -115,7 +341,7 @@ class StatementConfirm(StatementForgetBase):
     def memory_swept(
         self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, user_id: str,
         session_id: str, intent_key: str, outcome: ForgetOutcome,
-    ) -> None:
+    ) -> tuple[SpanRef, ...]:
         """Check, after a complete forget by memory id, what was stored after its prepare read
         the scope against the tombstones it enforces, as an Add's own check judges what it
         stored (`_swept`), and forget what restates one; the forget's receipt is returned
@@ -125,7 +351,8 @@ class StatementConfirm(StatementForgetBase):
         the digest of, each from the forget's admission. A repeated confirmation checks
         again: the finished forget names no tombstone then, so it also takes those the
         forget's run created (`_earlier_stones`), which a plan kept without digests (an
-        entry evicted or cut short) still finds.
+        entry evicted or cut short) still finds. Return only the short numbers the
+        receipt check found belonged to other facts, for the kernel's kept reads.
 
         Raises:
             QuoteMemError: ``provider_unavailable`` when the judge cannot answer; the forget's
@@ -156,9 +383,58 @@ class StatementConfirm(StatementForgetBase):
         elif intent is not None:
             since = _Since(None, intent.issued_at, intent.erase_epoch)
         else:
-            return
-        self._swept(scope, authorize, user_id=user_id, session_id=session_id, since=since,
-                    stones=self._stones(scope, times))
+            return ()
+        stones = self._stones(scope, times)
+        _, _, entries = self._swept(scope, authorize, user_id=user_id, session_id=session_id,
+                                    since=since, stones=stones)
+        if not stones:
+            return ()
+        # Either scan can miss a bare name or number. Check readable sentences
+        # once more, including those stored before prepare. Never send a request
+        # or a withheld range, or reopen a sentence already judged and kept.
+        kept = {_key(span) for plan in self._kept_plan(scope, self._memory_plan(intent_key))
+                for span in plan.spans}
+        matches = _value_test([stone.statement for stone in stones])
+        parsed = add_parsed(writer, scope, writer.bind_content)
+        sentences: list[tuple[QuoteSpanV1, str]] = []
+        for part in self._scope_evidence(scope, matches):
+            ranges = parsed(str(part["request_id"])).get(cast(int, part["ordinal"]))
+            for base, piece in readable_pieces(part, _request_cuts(part, ranges)):
+                for start, end in request_sentences(piece):
+                    text = piece[start:end]
+                    if matches(text):
+                        first = base + len(piece[:start].encode())
+                        span = QuoteSpanV1(evidence_id=str(part["object_id"]), byte_start=first,
+                                           byte_end=first + len(text.encode()))
+                        if _key(span) not in kept:
+                            sentences.append((span, text))
+        cleared: list[SpanRef] = []
+        asked = False
+        for stone in stones:
+            statement = stone.statement
+            terms = content_terms(statement)
+            judged = {_key(entry[0]) for entry, text, unit, space, when in entries
+                      if not isinstance(entry, _Candidate) and (
+                          _restates(text, [terms, *stone.facts]) or _close(stone, unit, space)
+                          or relearned(when, stone.forgotten()))}
+            mentions = _value_test([statement])
+            pending = [(span, text) for span, text in sentences
+                       if _key(span) not in judged and mentions(text)]
+            if not pending:
+                continue
+            answers = None
+            texts = [text for _, text in pending[:MAX_FORGET_CANDIDATES]]
+            if not asked and all(len(text) <= MAX_FORGET_STATEMENT_CHARS for text in texts):
+                masked = masked_forgotten(statement, texts, (other.statement for other in stones))
+                answers = tells_once(masked, texts, self._pick_sender(once=True))
+                asked = True
+            for i, (span, text) in enumerate(pending):
+                if answers is None or i >= len(answers) or answers[i]:
+                    applied([RemainRef(Surface.EVIDENCE.value, span.evidence_id,
+                                       PublicRemainKind.UNCHECKED.value)])
+                elif len(stones) == 1:
+                    cleared.extend(_kept_numbers(statement, span, text))
+        return tuple(cleared)
 
     def _request_tags(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
                       ) -> tuple[ContentBindingDigest, ...]:
@@ -329,7 +605,7 @@ class StatementConfirm(StatementForgetBase):
 
         Its read point is the commit its prepare read before it read the scope's memories
         (``ForgetHandledEntryV1.statement_seq``) while that prepare is the request's latest;
-        otherwise its clock and ``erase_epoch`` (`_Since`). Its tombstones are those its
+        otherwise its clock and ``erase_epoch`` (``_Since``). Its tombstones are those its
         forgets enforce, each from the time its forget was admitted, and those its own
         earlier forgets created (`_own_intents`): its targets', its sentences' and its
         cascade's, and those of an in-chat forget of its request, never another request's.
@@ -449,7 +725,7 @@ class StatementConfirm(StatementForgetBase):
 
             def here(evidence_ids: Iterable[str]) -> list[str]:
                 return [evidence_id for evidence_id in dict.fromkeys(evidence_ids)
-                        if (row := _evidence(writer, evidence_id)) is not None
+                        if (row := original_evidence(writer, evidence_id)) is not None
                         and (row["scope_kind"], row["scope_id"]) == (
                             scope.scope_kind, scope.scope_id)]
 
@@ -527,12 +803,15 @@ class StatementConfirm(StatementForgetBase):
 
     def confirm_report(
         self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetStatementRequestV1,
+        *, recheck: bool = False,
     ) -> StatementConfirmed:
-        """Forget every target of the confirmed plan in order; resume on repeat.
+        """Forget every target in order and replay its settled verdict for 24 hours.
 
         A complete forget (``agent`` mode) reports everything it changed: every
         memory readable before the confirmation and not after it, a candidate the plan kept in
         ``affected`` (the prepare listed it beforehand) and any other in ``forgotten``.
+
+        The kept-value sweep can request a single recheck of its completed work.
 
         Raises:
             QuoteMemError: ``operation_conflict`` for a plan this workspace did not prepare or a
@@ -547,6 +826,54 @@ class StatementConfirm(StatementForgetBase):
                          span_intent=request.span_intent, bundled=request.bundled,
                          statement=request.statement) != request.plan_binding:
             raise QuoteMemError("operation_conflict", "The statement plan was not prepared here")
+        ledger = ledger_of(self._writer, self._clock)
+
+        def replay() -> StatementConfirmed | None:
+            receipt = ledger.statement_receipt(scope.scope_id, request.plan_binding)
+            if receipt is None or (statement := receipt.statement) is None:
+                return None
+            if recheck and statement.recheck_verified is None:
+                return None
+            swept = statement.recheck_verified is True
+            return StatementConfirmed(
+                tuple(ForgetStatementOutcomeV1(
+                    memory_id=row.memory_id, outcome=row.outcome, withheld_spans=row.withheld_spans,
+                    controller_run_id=row.controller_run_id, receipt_ref=row.receipt_ref,
+                ) for row in statement.outcomes if not swept or row.outcome != _LEFT.outcome),
+                receipt.taken if statement.reports_counts else None,
+                receipt.withheld if statement.reports_counts else None,
+                tuple(ForgetStatementAffectedV1(memory_id=row.memory_id, effect=row.effect)
+                      for row in statement.affected),
+                () if swept else tuple(RemainRef(row.surface, row.row_ref, row.kind, row.count)
+                                       for row in statement.remains),
+            )
+
+        def keep_receipt(report: StatementConfirmed) -> StatementConfirmed:
+            if not recheck:
+                self._keep_confirm_receipt(scope, request, report)
+                return report
+            previous = ledger.statement_receipt(scope.scope_id, request.plan_binding)
+            if previous is not None and previous.statement is not None:
+                lost = tuple(RemainRef(row.surface, row.row_ref, row.kind, row.count)
+                             for row in previous.statement.remains
+                             if row.kind == PublicRemainKind.BUNDLED.value)
+                if lost:
+                    report = replace(report, outcomes=(*report.outcomes, _LEFT)
+                                     if _verified_outcomes(report.outcomes) else report.outcomes,
+                                     remains=tuple(dict.fromkeys((*report.remains, *lost))))
+            verified = _verified_outcomes(report.outcomes)
+            if verified and (HOOKS.verdict_veto or HOOKS.verdict_authority):
+                checked = verdict(
+                    VerdictInput("agent_rechecked", "statement", None, None, ()), True)
+                if not checked.clear:
+                    report = replace(report, outcomes=(*report.outcomes, _LEFT),
+                                     remains=checked.remains)
+                    verified = False
+            ledger.record_statement_recheck(scope.scope_id, request.plan_binding, verified=verified)
+            return report
+
+        if (previous := replay()) is not None:
+            return previous
         # The plan is the one this workspace prepared: reads hide what its forgets take (each
         # target still as the plan read it, with the chain its erasure takes) from now until
         # the confirmation ends, also while it waits for the scope's erasure turn, in which
@@ -574,18 +901,38 @@ class StatementConfirm(StatementForgetBase):
                 self._owner.erasure_turn(scope), \
                 arm_in_turn(self._writer, scope, route="statement",
                             plan_ref=request.plan_binding, clock=self._clock), \
-                _ran_here() as ran, _requesting(self._request_tags(scope, request)):
+                _ran_here() as ran, _requesting(self._request_tags(scope, request)), \
+                untrimmed() as left_untrimmed:
+            if (previous := replay()) is not None:
+                return previous
             if HOOKS.plan_executor and (plan := plan_for(
                     scope.scope_id, f"{request.client_session_id}:{request.request_id}")):
                 from quotemem.service.forget_statement import StatementForget
 
-                return StatementConfirmed(apply_plan(
+                report = StatementConfirmed(apply_plan(
                     cast(StatementForget, self), scope, lambda: grant,
                     request.client_session_id, plan))
+                return keep_receipt(report)
+            pending_matches = self._possible_people(
+                scope, record.bound_people | record.held_due, set(record.listed),
+                naming=record.name_asked
+            ) if record is not None else {}
+            if pending_matches:
+                # The explicit statement route also supports stores without the optional
+                # arm hook. Keep the same one-shot receipt for their follow-up answers.
+                pending_plan = ledger.plan(scope.scope_id, request.plan_binding)
+                if (pending_plan is not None and pending_plan.arm_seq is None
+                        and pending_plan.ended_at is None):
+                    ledger.arm(scope.scope_id, request.plan_binding, seq=self._commit_seq(),
+                               epoch=self._epoch(scope))
+            ties = self._kept_ties(scope, request, record) if (
+                record is not None and record.held) else frozenset[str]()
             with _read_once():
                 report = self._confirm_report(scope, grant, request, ran)
-            if verdict_wanted("statement_confirm") and all(
-                    row.outcome in ("verified", "forgotten_earlier") for row in report.outcomes):
+            if record is not None and record.held and _verified_outcomes(report.outcomes):
+                report = self._take_unseen(scope, grant, request, record, report, keep=ties)
+            done = _verified_outcomes(report.outcomes)
+            if verdict_wanted("statement_confirm") and done:
                 veto = verdict(VerdictInput(
                     "statement_confirm", "statement", scope.scope_id, request.plan_binding,
                     tuple(row.memory_id for row in report.outcomes if row.memory_id is not None),
@@ -596,8 +943,72 @@ class StatementConfirm(StatementForgetBase):
                     # complete, and says what remains.
                     report = replace(report, outcomes=(*report.outcomes, _LEFT),
                                      remains=veto.remains)
+                    done = False
+            if done and left_untrimmed:
+                # A refused dependents batch left these unreadable: not what the prepare listed.
+                report = replace(report, outcomes=(*report.outcomes, _LEFT),
+                                 remains=(*(report.remains or ()), *left_untrimmed))
+                done = False
+            if done and record is not None and record.held:
+                affected = {row.memory_id for row in report.affected}
+                hidden = (*(self._hidden_untaken(scope, record, affected)
+                            if not request.targets else ()),
+                          *self._withheld_untaken(scope, request.spans, record.listed | affected),
+                          *self._missing_reword_support(scope, record.rewordings))
+                if hidden:
+                    report = replace(report, outcomes=(*report.outcomes, _LEFT),
+                                     remains=(*(report.remains or ()), *hidden))
+            if pending_matches:
+                survivors = self._current_heads(scope)
+                for memory_id, entity in pending_matches.items():
+                    if memory_id in survivors and entity in survivors[memory_id].anchors:
+                        names = sorted({entry.name for head in survivors.values()
+                                        for entry in head.naming if entry.entity_id == entity})
+                        names = self._written_match(entity) or names
+                        match = ForgetStatementOutcomeV1(
+                            memory_id=memory_id, outcome="left_readable", possible_matches=names,
+                            message=SPELLING_HELP,
+                            match_key=self.match_key(scope, request.client_session_id,
+                                                     request.plan_binding, memory_id))
+                        report = replace(report, outcomes=(*report.outcomes, match))
+            if record is not None and record.held:
+                report = _kept_lost(ties, report, record.part_marked)
             self._record_confirmed(scope, request, report)
-            return report
+            return keep_receipt(report)
+
+    def _keep_confirm_receipt(
+        self, scope: ScopeV1, request: MemoryForgetStatementRequestV1, report: StatementConfirmed,
+    ) -> None:
+        """Keep the verdict and its dispositions with the armed statement plan."""
+        from quotemem.service.forget import _answer_remains
+
+        ledger = ledger_of(self._writer, self._clock)
+        plan = ledger.plan(scope.scope_id, request.plan_binding)
+        if plan is None or plan.arm_seq is None:
+            return
+        verified = _verified_outcomes(report.outcomes)
+        remains = [] if verified else _answer_remains(report.remains or applied_remains())
+        ledger.finish(
+            scope.scope_id, request.plan_binding, verified=verified,
+            incomplete=None if verified else "restated", receipt=PlanReceiptV1(
+                taken=report.forgotten or 0, withheld=report.withheld or 0, remains=len(remains),
+                statement=StatementPlanReceiptV1(
+                    outcomes=[StatementOutcomeReceiptV1(
+                        memory_id=row.memory_id, outcome=row.outcome,
+                        withheld_spans=row.withheld_spans, controller_run_id=row.controller_run_id,
+                        receipt_ref=row.receipt_ref,
+                    ) for row in report.outcomes],
+                    affected=[StatementAffectedReceiptV1(memory_id=row.memory_id, effect=row.effect)
+                              for row in report.affected],
+                    remains=[StatementRemainReceiptV1(
+                        surface=row.surface, row_ref=row.row_ref, kind=row.kind, count=row.count,
+                    ) for row in remains],
+                    reports_counts=report.forgotten is not None,
+                    request_digest=integrity_digest(request.model_dump(mode="json"))
+                    if plan.request_key is not None else None,
+                ),
+            ),
+        )
 
     def _record_confirmed(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
                           report: StatementConfirmed) -> None:
@@ -614,11 +1025,10 @@ class StatementConfirm(StatementForgetBase):
         entry = self._entry(scope, asked=_asked_of(request))
         if entry is None:
             return
-        verified = all(row.outcome in ("verified", "forgotten_earlier")
-                       for row in report.outcomes)
+        verified = _verified_outcomes(report.outcomes)
         self._record_handled(
             scope, entry.request, statement="forgotten" if verified else None,
-            forgotten=report.forgotten or 0, withheld=report.withheld or 0)
+            forgotten=report.forgotten or 0, withheld=report.restated or 0)
 
     def _confirm_report(
         self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetStatementRequestV1,
@@ -627,23 +1037,29 @@ class StatementConfirm(StatementForgetBase):
         """`confirm_report` in the scope's erasure turn, its plan's binding checked; ``ran``
         collects the forgets it runs."""
         states = [self._state(scope, target)[0] for target in request.targets]
+        has_pending = "pending" in states
+        all_pending = bool(states) and all(state == "pending" for state in states)
         writer = self._writer
         with writer.write_scope():
             carry = [span for span in request.spans if not self._forget_withheld(span)]
-        if ("pending" in states or carry) and self._clock() >= request.expires_at:
+        if (has_pending or carry) and self._clock() >= request.expires_at:
             if request.span_intent is not None:
                 # The prepared forget of the sentences keeps only its binding now.
                 self._owner.expire_intent(request.span_intent)
             raise QuoteMemError("intent_expired", "The statement plan expired")
         complete = self._complete()
         record = self._planned(scope, request.plan_binding) if complete else None
-        if record is not None and not record.held and ("pending" in states or carry):
+        if record is not None and not record.held and (has_pending or carry):
             # A complete plan's record (what it named and what the judge confirmed) is gone,
             # evicted by newer plans: without it the confirmation would take less than the
             # prepare named, so it refuses and the user prepares again.
             raise QuoteMemError("intent_expired", "The statement plan is no longer held")
-        if request.targets and all(state == "pending" for state in states):
+        if all_pending:
             self._check_unchanged(scope, request)
+        if (record is not None and record.held and record.read_seq is not None and all_pending and
+                self._epoch(scope) == request.erase_epoch):
+            carry.extend(span for span in self._prepared_claim_spans(scope, request, record)
+                         if span not in carry)
         started = self._clock()
         # The shadow's names as earlier forgets left them (`_hidden`).
         prior = self.shadow_times(scope) if complete else {}
@@ -658,7 +1074,7 @@ class StatementConfirm(StatementForgetBase):
         # The memories the plan rewords instead of taking; the sentences it
         # withholds of one known only from them are the forgotten memories' quotes too.
         wordings = self._wordings(scope, request.plan_binding, record) \
-            if record is not None and record.held and ("pending" in states or carry) else ()
+            if record is not None and record.held and (has_pending or carry) else ()
         if wordings:
             quoted = [span for row in self._rows(scope, [
                 wording.memory_id for wording in wordings]) for span in row.quotes]
@@ -666,32 +1082,77 @@ class StatementConfirm(StatementForgetBase):
                 span.evidence_id == quote.evidence_id and span.byte_start < quote.byte_end
                 and quote.byte_start < span.byte_end for quote in quoted)]
         # The tie names too: the cascade takes only what the prepare named (``allowed``). A
-        # memory the plan rewords still gives the names it gave (as `_affected` reads them).
+        # memory the plan rewords still gives the names it gave (as `_affected` reads them),
+        # but for the others' of one about someone else too.
         namers = [*(memory_id for memory_id in planned if memory_id not in request.bundled),
-                  *(wording.memory_id for wording in wordings)]
+                  *self._wording_namers(scope, wordings)]
         # A request for a nickname forgets the nickname alone, never the name (`_names`): the
         # request's words say so when the confirmation carries them (a bundle's), else what
         # its prepare recorded; neither saying, it is read as a request for the name, which
         # forgets more, never less.
         nick = nickname_request(request.statement) if request.statement is not None else (
             record is not None and record.held and record.nickname)
-        found_names = self._names(scope, namers, ties=not nick, aliases=nick,
-                                  every=not nick) if complete \
+        found_names = self._names(
+            scope, namers, ties=not nick, aliases=nick, every=not nick,
+            person=self._asked_person(record)) if complete \
             else frozenset[tuple[str, str]]()
         # The name of an entity two people share goes only where the plan's targets about it
-        # are told (``within``, as its prepare scoped it).
+        # and the memories it rewords (which gave the name) are told (``within``, as its
+        # prepare scoped it from the memories naming the asked tie, `_referent_namers`).
         planned_rows = self._rows(scope, sorted(planned)) if complete else []
-        planned_heads = self._heads(scope, sorted(planned)) if complete else {}
+        scoped = sorted({*planned, *(wording.memory_id for wording in wordings)})
+        planned_heads = self._heads(scope, scoped) if complete else {}
         within: Within = {entity: self._sentence_scope(scope, [
-            row for row in planned_rows if (head := planned_heads.get(row.memory_id))
+            row for row in self._rows(scope, scoped) if (head := planned_heads.get(row.memory_id))
             is not None and entity in {head.entity_id, *head.about_entity_ids,
-                                       *(entry.entity_id for entry in head.naming)}])
+                                       *(entry.entity_id for entry in given_naming(head.naming))}])
             for entity in {entity for entity, _ in found_names} & self._ambiguous(scope)
         } if complete else {}
         names = self._forgotten_names(scope, frozenset(), found_names, uncertain=False,
                                       within=within) if complete \
             else frozenset[tuple[str, str]]()
         name_ties = self._tie_words(scope, namers) if names else {}
+        # What the store records of the people the plan takes, read before they go.
+        bound = record.bound_people if record is not None and record.held else frozenset[str]()
+        whole_people = self._people_taken(bound, planned_heads)
+        named_people = frozenset(entity for entity, _ in names) if (
+            record is not None and record.held and record.name_asked and not nick
+        ) else frozenset[str]()
+        people = self._person_records(scope) if whole_people | named_people else {}
+        # A name request can pick a project by its old name. Do not
+        # expand it to the new name independently given in this same Add.
+        # Keep checking every other name and the original requested values.
+        plan = ledger_of(self._writer, self._clock).plan(scope.scope_id, request.plan_binding)
+        if named_people and record and plan and plan.from_add:
+            asked_name = self._plan_text(scope, request, record)
+            for wording in wordings:
+                mid = wording.memory_id
+                if mid not in record.part_marked or mid not in planned_heads or not asked_name:
+                    continue
+                head = planned_heads[mid]
+                for naming_entry in given_naming(head.naming):
+                    entity, name = naming_entry.entity_id, naming_entry.name
+                    if (entity in named_people and entity in people
+                            and self._kind(entity) in ("project", "other")
+                            and shows(wording.statement, name) and not shows(asked_name, name)
+                            and any(owner == entity and shows(asked_name, old)
+                                    for owner, old in names)
+                            and any(shows(text, name) for text in self._quote_texts(
+                                list(head.quote_spans)) if text)):
+                        names = names - {(entity, name)}
+                        people[entity] = replace(
+                            people[entity], names=people[entity].names - {name})
+        named_people = self._people_named(scope, people, named_people, request.spans)
+        raw = None if request.targets or not complete else self._plan_text(scope, request, record)
+        # A correction may lose its support in this very operation. Retain the
+        # two ends in memory for the read-back only, never in a stored receipt.
+        asked_spellings = {name for _, name in names}
+        if raw:
+            asked_spellings.update(self._asked_spellings(raw))
+        corrections = self._open_renames(scope, asked_spellings) if not nick else set[str]()
+        told_sentences = self._told_sentences(
+            scope, people, whole_people, None if raw is None or (
+                record is not None and record.name_asked) else self._unrecorded_name(scope, raw))
         kept = {row.memory_id for row in request.candidates} - planned
         # Every memory readable before, with its quotes: what the confirmation makes
         # unreadable must leave none of its sentences wholly readable (`_left_shown`).
@@ -699,9 +1160,8 @@ class StatementConfirm(StatementForgetBase):
         before = {row.memory_id for row in before_rows}
         current_before = {row.memory_id for row in self._memories(scope)} if complete \
             else set[str]()
-        # The current memories before: a confirmation that takes someone as a whole, or their
-        # name, leaves nothing an Add held apart from them readable (`_held_left`).
-        heads_before = self._current_heads(scope) if complete else {}
+        # Only a complete confirmation without a kept record compares heads for held links.
+        heads_before = self._current_heads(scope) if record is not None and not record.held else {}
         # The past memories the list shows for the later ones that replaced them (`_witnesses`
         # of the past ones read above).
         witnessed = set(self._witnesses(scope, before - current_before)) if complete \
@@ -710,13 +1170,29 @@ class StatementConfirm(StatementForgetBase):
         # keeps them, embedded at most once for every check of this attempt when it keeps no
         # vector (`_plan_words`). Without their vector a bundled target's own statement is
         # tombstoned: safe, though its unrelated fact is then checked as forgotten too.
-        words = functools.cache(functools.partial(self._plan_words, scope, request, record))
-        seed = words() if request.bundled and "pending" in states else None
+        words = privacy_epoch.memo(maxsize=1)(partial(self._plan_words, scope, request, record))
+        seed = words() if request.bundled and has_pending else None
+        # A request for all of who or what a name names tombstones the name too, when what
+        # the plan takes or rewords shows it (`_naming_seed`), with the vector of the words.
+        naming = self._naming_seed(None if record is None or not record.whole
+                                   else self._plan_text(scope, request, record), [
+            *told, *(head.statement for head in self._heads(
+                scope, [wording.memory_id for wording in wordings]).values())], words) \
+            if complete else None
         outcomes: list[ForgetStatementOutcomeV1] = []
-        withheld = 0
+        # The plan's sentences alone, never the targets' quotes: what the request's record keeps,
+        # as an in-chat forget counts (`StatementConfirmed.restated`).
+        restated = 0
         # What the forgets tombstone, read before they do: the shadow they add (`_hidden_by`).
         planned_heads = self._heads(scope, [target.memory_id for target in request.targets])
         reworded_heads = self._heads(scope, [wording.memory_id for wording in wordings])
+        # What the forgets may withhold, read before they run: the targets' quotes, the plan's
+        # sentences and the prepared claim's late ones (``carry``) that no forget has withheld
+        # yet (`_unwithheld`); the answer counts those withheld after, each sentence once
+        # (`_sentences`).
+        unwithheld = self._unwithheld([
+            *(quote for head in planned_heads.values() for quote in head.quote_spans),
+            *request.spans, *carry])
         for target in request.targets:
             outcome = self._forget(
                 scope, grant, request.client_session_id, target, restating=carry,
@@ -725,10 +1201,11 @@ class StatementConfirm(StatementForgetBase):
                 listed=None if record is None or not record.held else record.listed | planned,
                 modifier=modifier, rewordings=wordings,
                 asked=frozenset() if record is None else record.asked,
-                name_asked=record is not None and record.name_asked)
+                name_asked=record is not None and record.name_asked, naming=naming)
             if outcome.outcome == "verified":
-                # The first forgotten memory withholds the plan's sentences with its quotes.
-                withheld += len(carry)
+                # The first forgotten memory withholds the plan's sentences with its quotes; its
+                # receipt counts them.
+                restated += len(carry)
                 carry = []
             outcomes.append(outcome)
         if carry:
@@ -736,12 +1213,11 @@ class StatementConfirm(StatementForgetBase):
             outcomes.append(self._forget_spans(
                 scope, grant, request.client_session_id, carry, intent=request.span_intent,
                 seed=None if request.span_intent is not None else self._planned_seed(
-                    request.targets), rewordings=wordings))
+                    request.targets), rewordings=wordings, naming=naming))
         elif request.spans and not request.targets:
             outcomes.append(ForgetStatementOutcomeV1(memory_id=None,
                                                      outcome="forgotten_earlier"))
-        withheld += sum(row.withheld_spans or 0 for row in outcomes
-                        if row.outcome == "verified")
+        restated += sum(row.withheld_spans or 0 for row in outcomes if row.outcome == "verified")
         if not complete:
             checked = self._checked(scope, outcomes, request.spans, ())
             if checked[-1:] != [_LEFT] and self._left_verbatim(scope, request, ran):
@@ -770,18 +1246,20 @@ class StatementConfirm(StatementForgetBase):
         # what restates them goes too, before anything is recorded or answered.
         swept_spans, unnamed, seeded = self._confirm_swept(scope, grant, request, list(ran),
                                                            outcomes, words)
-        withheld += len(self._withheld_now(swept_spans))
-        held_left = bool(self._held_left(scope, heads_before)) if complete else False
-        if complete and not held_left and record is not None and record.held:
-            # What the prepare took by the link an Add recorded (`_held_due`), and what is held
-            # apart from it since, must be gone; a plan recorded without those ids is read
-            # again from its words.
-            due = record.held_due
-            if not due and request.statement is not None:
-                due = self._held_due(scope, [request.statement], self._whole_of(
-                    scope, [request.statement])[1])[0]
-            held_left = bool(due) and bool(self._held_due(scope, (), frozenset(),
-                                                          recorded=due)[1])
+        swept = self._withheld_now(swept_spans)
+        restated += len(swept)
+        # Each sentence once, however many forgets withheld it: a receipt counts its own
+        # forget's spans, so two targets quoting one sentence both count it.
+        withheld = _sentences([*self._withheld_now(unwithheld), *swept])
+        if record is not None and record.held:
+            # Follow current links from the plan's pinned IDs, even when the sets are empty.
+            apart = self._held_due(scope, (), record.bound_people, recorded=record.held_due)[
+                1] if record.bound_people or record.held_due else []
+        else:
+            apart = self._held_left(scope, heads_before) if heads_before else []
+        # One the plan reworded without that person is what it keeps of the others.
+        stated = {(wording.memory_id, wording.statement) for wording in wordings}
+        held_left = any((row.memory_id, row.statement) not in stated for row in apart)
         # What the prepare judged and kept stays found under the names this confirmation
         # stamped; a memory they hide all the same is reported (`_hidden`).
         stamped, recorded = self._record_kept(scope, started, plan=request.plan_binding,
@@ -810,8 +1288,7 @@ class StatementConfirm(StatementForgetBase):
                      if memory_id in before and memory_id not in reported | removed | planned]
         # What it made unreadable: the memories gone and those it reports hidden.
         now = {row.memory_id: row for row in self._memories(scope, past=True)}
-        unseen = {*(before - set(now)), *(row.memory_id for row in affected
-                                           if row.effect != "reworded")}
+        unseen = (before - set(now)) | _unavailable(affected)
         gone = [row for row in before_rows if row.memory_id in unseen]
         # The facts the plan forgot of its own: a bundle's own value is not one. An older
         # value it removed or hid is one too: a past memory a later one replaced ("The user's
@@ -834,6 +1311,9 @@ class StatementConfirm(StatementForgetBase):
             record.listed - unseen - planned - set(plans))
         listed = [row for memory_id, row in now.items() if memory_id in shown or (
             memory_id in plans and memory_id not in unseen and row.statement != plans[memory_id])]
+        if names and name_ties:
+            listed = [row for row in listed if row.memory_id not in shown or not _kept_namesake(
+                self._writer, row.revision_id, names, name_ties)]
         # A memory reworded without what names a value as replaced leaves that value nowhere
         # readable: neither in what the plan withholds from nor in what the reworded memories
         # quote.
@@ -855,6 +1335,8 @@ class StatementConfirm(StatementForgetBase):
         digests = record.named if record is not None and record.held \
             else frozenset[ContentBindingDigest]()
         writer = self._writer
+        if len(planned_rows) == 1 and (mailbox := self._bound_mailbox(digests, planned_rows[0])):
+            digests = frozenset({writer.bind_content(ASKED_VALUE_PURPOSE, value_key(mailbox))})
         values = [*(value for text in (*own, *bundles, *sentences, *others, *older)
                     for value in value_candidates(text)
                     if digests and writer.bind_content(
@@ -877,6 +1359,16 @@ class StatementConfirm(StatementForgetBase):
             named=self._tied_left(scope, told, names, request.statement) if (
                 not nick and record is not None and record.held and record.name_asked)
             else False, held=held_left)
+        told_left = self._told_left(scope, people, whole_people | named_people, told_sentences)
+        if checked[-1:] != [_LEFT] and (told_left or
+                people and self._person_left(scope, people, whole_people, named_people)
+                or raw is not None and self._unrecorded_spans(scope, raw)):
+            # A name the store itself ties to the person is still readable somewhere.
+            checked.append(_LEFT)
+        if record is not None and record.cut and checked[-1:] != [_LEFT]:
+            # Its bound cut the plan: what it left out of the asked values' occurrences is
+            # still readable, for the request's next round.
+            checked.append(_LEFT)
         if unnamed and checked[-1:] != [_LEFT]:
             # A repeated confirmation that cannot name a tombstone its earlier attempt may
             # have reused leaves what restates one to the next plan of the request.
@@ -886,7 +1378,131 @@ class StatementConfirm(StatementForgetBase):
             # confirmation's own tombstone, last, so an attempt that fails before reads the
             # same tombstones again (`_seed_words`).
             self._seed_words(scope, grant, request.client_session_id, *seeded)
-        return StatementConfirmed(tuple(checked), len(removed), withheld, tuple(affected))
+        # A message still telling, or possibly telling, of someone it took is named as left.
+        # The unkeyed parse retains the words but may lose the name kind.
+        # Check names actually removed, including names on shared targets.
+        if record is not None and record.held and not nick:
+            evidence = self._spelling_evidence(scope, asked_spellings, corrections)
+            if evidence:
+                told_left = sorted(set(told_left) | evidence.keys())
+                checked.append(ForgetStatementOutcomeV1(
+                    memory_id=None, outcome="left_readable", message=SPELLING_HELP,
+                    possible_matches=sorted({word for row in evidence.values() for word in row})))
+        remains = tuple(RemainRef(Surface.EVIDENCE.value, message, PublicRemainKind.READABLE.value)
+                        for message in told_left)
+        if record is not None and record.name_asked and not nick:
+            contrasts = self._namesake_left(scope, names, name_ties)
+            if contrasts:
+                remains = (*remains, *contrasts)
+                if checked[-1:] != [_LEFT]:
+                    checked.append(_LEFT)
+        if record is not None and record.unchecked_sentences:
+            if checked[-1:] != [_LEFT]:
+                checked.append(_LEFT)
+            surface = Surface.EVIDENCE.value
+            remains = (*remains, RemainRef(surface, surface, PublicRemainKind.UNCHECKED.value,
+                                           record.unchecked_sentences))
+        # Only an Add puts the request itself into the listing's shadow.
+        # A direct confirmation can keep a head with the very same name.
+        if plan is not None and plan.from_add and (
+                statement := self._plan_text(scope, request, record)):
+            obscured = self._hidden_by_words(scope, [statement]) & before
+            reported = {row.memory_id for row in affected}
+            affected.extend(ForgetStatementAffectedV1(memory_id=mid, effect="unreadable")
+                            for mid in sorted(obscured - reported - planned))
+        if (not planned and not removed and not reworded and request.spans
+                and _verified_outcomes(checked)):
+            # A span receipt proves that the write ran. Check the result before settling
+            # the request, including for a later Add replaying this same confirmation.
+            # A kept statement may now quote only the bytes its keeper saved.
+            # Compare the span with its original support, before that trimming.
+            kept_rows = [row for row in before_rows if row.memory_id in now
+                         and now[row.memory_id].statement == row.statement]
+            left = self._span_remains(scope, raw, request.spans, kept_rows)
+            if left is not None:
+                remains = (*remains, *left)
+                # The worker verified its byte edits only. Keep its run ID, but
+                # do not attach that success to this answer or hydrate it on replay.
+                checked = [row.model_copy(update={
+                    "outcome": "left_readable", "receipt": None, "receipt_ref": None,
+                }) for row in checked]
+        losses = _other_losses(before_rows, affected, planned, whole=bool(
+            record and record.whole and not record.name_asked))
+        # A span-only forget can erase the head it was meant to reword.
+        # There is no per-memory outcome for that loss.
+        if record is not None:
+            missed = {mid for mid, text in plans.items()
+                      if mid not in now or now[mid].statement != text}
+            losses |= record.part_marked & (unseen | missed)
+        return StatementConfirmed(tuple(checked), len(removed), withheld, tuple(affected), remains,
+                                  restated=restated, lost=losses)
+
+    def _span_remains(
+        self, scope: ScopeV1, asked: str | None, spans: Sequence[QuoteSpanV1],
+        rows: Sequence[_Candidate],
+    ) -> tuple[RemainRef, ...] | None:
+        """Read back a forget that only withheld original text.
+
+        A protected quote can leave the middle of a planned sentence readable. Also,
+        cutting a property label in a correction can leave the old value beside it.
+        Check that sentence alone and link the surviving value to its own memory.
+        None clears the request. Hiding just the request clears nothing.
+        """
+        plain = old_value(asked) if asked else None
+        label = _words(_old_label(plain)) if plain else None
+        evidence: set[str] = set()
+        memories: set[str] = set()
+        independent = False
+        parsed = add_parsed(self._writer, scope, self._writer.bind_content)
+        with self._writer.write_scope():
+            parts = {key: original_evidence(self._writer, key)
+                     for key in {span.evidence_id for span in spans}}
+        for span, text in zip(spans, self._quote_texts(spans), strict=True):
+            part = parts[span.evidence_id]
+            if part is None or part["state"] != "active" or not text:
+                continue
+            # Even a clipped noun inside a request belongs to that request.
+            base = part["byte_start"]
+            ranges = parsed(part["request_id"]).get(part["ordinal"])
+            if _covered(span.byte_start - base, span.byte_end - base, _request_cuts(part, ranges)):
+                continue
+            independent = True
+            # A surviving name or a separate clause supports only its own fact.
+            # Look for the same single assertion, quoted in full by a readable
+            # memory, with a substantive part of that assertion still showing.
+            pieces = self._quote_pieces([span])
+            if pieces and len(clauses(text)) == 1 and any(clauses(piece) for piece in pieces):
+                linked = {row.memory_id for row in rows if _overlaps(span, row.quotes)
+                          and any(_words(quote) == _words(text)
+                                  for quote in self._quote_texts(row.quotes))}
+                if linked:
+                    evidence.add(span.evidence_id)
+                    memories.update(linked)
+            if not label or _words(text) != label:
+                continue
+            # Find the sentence with its original boundaries, then read only visible bytes.
+            for sentence, original in self._readable({**part, "withheld_spans": []}):
+                if not _overlaps(span, [sentence]):
+                    continue
+                # Even when the correction was masked in full, the earlier memory
+                # may still state its old code. Never count the replacement as old.
+                codes = taken_codes([(original, _old_parts(original), "bundle")])
+                memories.update(row.memory_id for row in rows
+                                if any(shows(row.statement, code) for code in codes))
+                for piece in self._quote_pieces([sentence]):
+                    old = _old_parts(piece)
+                    if not old:
+                        continue
+                    linked = {row.memory_id for row in rows if _shares_taken(row.statement, old)}
+                    if linked or taken_codes([(piece, old, "bundle")]):
+                        evidence.add(span.evidence_id)
+                        memories.update(linked)
+        if independent and not evidence and not memories:
+            return None
+        return tuple(RemainRef(surface.value, key, PublicRemainKind.READABLE.value)
+                     for surface, keys in ((Surface.MEMORY_HEAD, memories),
+                                           (Surface.EVIDENCE, evidence))
+                     for key in sorted(keys))
 
     def _tied_left(self, scope: ScopeV1, told: Sequence[str], names: Set[tuple[str, str]],
                    words: str | None) -> bool:
@@ -927,12 +1543,48 @@ class StatementConfirm(StatementForgetBase):
                 return True
         return False
 
+    def _wording_namers(self, scope: ScopeV1, wordings: Sequence[ForgetRewordV1]) -> list[str]:
+        """A namesake losing only a trailing aside keeps the name it gives."""
+        ids = [row.memory_id for row in wordings if row.substitution]
+        heads = self._heads(scope, ids) if ids else {}
+        return [row.memory_id for row in wordings
+                if row.memory_id not in heads or not deletes_span(
+                    heads[row.memory_id].statement, row.statement, row.substitution)]
+
+    def _namesake_left(
+        self, scope: ScopeV1, names: Set[tuple[str, str]], ties: Mapping[str, frozenset[str]],
+    ) -> tuple[RemainRef, ...]:
+        """Read back both the kept statements and what Search can still quote.
+
+        An anchor on a namesake protects their own facts. It does not clear an
+        explicit pairing of the forgotten role and spelling elsewhere in the text.
+        """
+        pairs = [(name, ties[entity]) for entity, name in names if ties.get(entity)]
+        if not pairs:
+            return ()
+
+        def shows_pair(text: str) -> bool:
+            return any(_names_bearer(text, name, words) for name, words in pairs)
+
+        memories = {mid for mid, _ in self._history_statements(
+            scope, lambda _, text: shows_pair(text))}
+        parsed = add_parsed(self._writer, scope, self._writer.bind_content)
+        evidence = set[str]()
+        for part in self._scope_evidence(scope, shows_pair):
+            ranges = parsed(str(part["request_id"])).get(cast(int, part["ordinal"]))
+            if any(shows_pair(piece) for piece in _search_pieces(part, ranges)):
+                evidence.add(str(part["object_id"]))
+        return tuple(RemainRef(surface.value, key, PublicRemainKind.READABLE.value)
+                     for surface, keys in ((Surface.MEMORY_HEAD, memories),
+                                           (Surface.EVIDENCE, evidence))
+                     for key in sorted(keys))
+
     def _part_folds(self, quotes: Sequence[QuoteSpanV1]) -> dict[str, str]:
         """The casefolded text of each active Evidence part the quotes are cut from, as it was
-        received (`_evidence`), by id."""
+        received (`original_evidence`), by id."""
         writer = self._writer
         with writer.write_scope():
-            rows = {evidence_id: _evidence(writer, evidence_id)
+            rows = {evidence_id: original_evidence(writer, evidence_id)
                     for evidence_id in dict.fromkeys(span.evidence_id for span in quotes)}
         return {evidence_id: cast(str, row["text"]).casefold()
                 for evidence_id, row in rows.items()
@@ -976,6 +1628,20 @@ class StatementConfirm(StatementForgetBase):
                 scope, values, digests, fact=fact, hidden=hidden, near=near):
             return list(outcomes)
         return [*outcomes, ForgetStatementOutcomeV1(memory_id=None, outcome="left_readable")]
+
+    def _bound_mailbox(self, digests: Set[ContentBindingDigest], target: _Candidate) -> str | None:
+        """Ground a mailbox handle only when the target supplies its unique full address."""
+        if not digests:
+            return None
+        writer = self._writer
+        matches = {
+            value.casefold() for _, value in text_values(target.statement)
+            if digests <= {
+                writer.bind_content(ASKED_VALUE_PURPOSE, value_key(form))
+                for form in (value, value.partition("@")[0])
+            } and "@" in value
+        }
+        return next(iter(matches)) if len(matches) == 1 else None
 
     def _left_named(self, scope: ScopeV1, values: Sequence[str],
                     digests: Set[ContentBindingDigest], *,
@@ -1080,7 +1746,13 @@ class StatementConfirm(StatementForgetBase):
                 return True
         evidence = self._scope_evidence(scope, lambda text: bool(unknown) or (
             bool(fact) and not named_facts) or read(text))
-        return any(shown(piece[start:end]) for part in evidence for piece in _search_pieces(part)
+        parsed = add_parsed(self._writer, scope, self._writer.bind_content)
+
+        def read_ranges(part: Mapping[str, object]) -> tuple[ParsedRange, ...] | None:
+            return parsed(str(part["request_id"])).get(cast(int, part["ordinal"]))
+
+        return any(shown(piece[start:end]) for part in evidence
+                   for piece in _search_pieces(part, read_ranges(part))
                    for start, end in request_sentences(piece))
 
     def _scope_evidence(self, scope: ScopeV1,
@@ -1108,10 +1780,173 @@ class StatementConfirm(StatementForgetBase):
                 rows: Iterable[Mapping[str, object] | None] = _evidence_pages(txn, EvidenceRows(
                     scope_kind=scope.scope_kind, scope_id=scope.scope_id))
             else:
-                rows = (_evidence(writer, object_id) for object_id in ids)
+                rows = (original_evidence(writer, object_id) for object_id in ids)
             return [row for row in rows if row is not None and row["state"] == "active"
                     and (row["scope_kind"], row["scope_id"]) == (scope.scope_kind, scope.scope_id)
                     and wanted(cast(str, row["text"]))]
+
+    def _missing_reword_support(
+        self, scope: ScopeV1, rewordings: Sequence[ForgetRewordPlanV1],
+    ) -> tuple[RemainRef, ...]:
+        """Check the prepared rewrites against the support the Writer actually left."""
+        planned = [plan for plan in rewordings if plan.support]
+        if not planned:
+            return ()
+        missing: list[RemainRef] = []
+        writer = self._writer
+        with writer.write_scope():
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            read = readability(txn)
+            for plan in planned:
+                item = txn.get("item", plan.memory_id)
+                head = None if item is None else txn.get("revision", item["current_revision_id"])
+                if item is not None and head is not None:
+                    snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+                    promised = {frozenset(group) for group in plan.support}
+                    if (snapshot.statement == plan.statement
+                            and read.p_mem(item["lifecycle_state"], snapshot)
+                            and any(
+                                frozenset(snapshot.quote_spans[index] for index in group)
+                                in promised and read.p_group(snapshot.quote_spans, group)
+                                for group in snapshot.support_groups)):
+                        continue
+                missing.append(RemainRef(Surface.MEMORY_HEAD.value, plan.memory_id,
+                                         PublicRemainKind.PROTECTED.value))
+        return tuple(missing)
+
+    def _hidden_untaken(self, scope: ScopeV1, record: _PlanRecord,
+                        affected: Set[str]) -> tuple[RemainRef, ...]:
+        """A plan that takes no memory: each memory the confirmation reports ``affected`` (hidden
+        from view by the forget, never reworded) that History still shows, as a ``readable``
+        remain. The forget hid it without taking it (rv-en-old-flatmate), so the confirmation is
+        not complete."""
+        hidden = set(affected) - {plan.memory_id for plan in record.rewordings}
+        if not hidden:
+            return ()
+        shown = {memory_id for memory_id, _ in self._history_statements(
+            scope, lambda memory_id, _statement: memory_id in hidden)}
+        return tuple(RemainRef(surface=Surface.MEMORY_HEAD.value, row_ref=memory_id,
+                               kind=PublicRemainKind.READABLE.value)
+                     for memory_id in sorted(shown))
+
+    def _asked_person(self, record: _PlanRecord | None) -> _AskedPerson:
+        """Whom the plan's request asked for by name, as its prepare recorded it."""
+        return _AskedPerson() if record is None or not record.held else _AskedPerson(
+            bearers=record.bound_people, digests=record.named)
+
+    def _kept_ties(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
+                   record: _PlanRecord) -> frozenset[str]:
+        """The memories the prepare judged and kept (a candidate, or one it listed, neither a
+        target nor reworded) that tie a bearer of a target to someone else, or are about
+        someone else than the person asked too (`_shared`): read before the forgets run, as
+        the targets go."""
+        targets = [target.memory_id for target in request.targets]
+        planned = {*targets, *(wording.memory_id for wording in record.rewordings)}
+        kept = sorted({*(row.memory_id for row in request.candidates), *record.listed} - planned)
+        if not kept:
+            return frozenset()
+        heads = self._heads(scope, [*targets, *kept])
+        shared = self._shared(scope, kept, self._asked_person(record))
+        bearers = frozenset[str]().union(*(_entities(heads[memory_id]) for memory_id in targets
+                                      if memory_id in heads))
+        return frozenset(memory_id for memory_id in kept if memory_id in heads and (
+            memory_id in shared or (
+                found := _entities(heads[memory_id])) & bearers and found - bearers))
+
+    def _take_unseen(self, scope: ScopeV1, grant: PrincipalGrant,
+                     request: MemoryForgetStatementRequestV1, record: _PlanRecord,
+                     report: StatementConfirmed, *, keep: Set[str]) -> StatementConfirmed:
+        """``report``, of a confirmation whose forgets all verified, with each memory it leaves
+        stored and unseen taken whole: current or past, every quote byte in the sentences it
+        withheld and no version readable (`_unseen`), whatever the prepare named or a pick
+        judged. No read shows such a memory, so the forget takes it rather
+        than leave it stored unreadable, but for one of ``keep`` (`_kept_ties`), about someone
+        else too: it stays stored, hidden. The counts stand: one readable before is already
+        counted ``forgotten`` (``removed``), and one the prepare listed ``unreadable`` is now
+        listed ``forgotten``. ``withheld`` adds the sentences of their quotes no forget had
+        withheld before and that are withheld now (normally none: every quote byte was
+        withheld already). A take that does not verify leaves the memory as it was, named as
+        left."""
+        if not (unseen := [memory_id for memory_id in self._unseen(scope, request.spans)
+                           if memory_id not in keep]):
+            return report
+        outcomes = list(report.outcomes)
+        affected = {row.memory_id: row for row in report.affected}
+        left: list[RemainRef] = []
+        # The user's words tombstone each, as a bundled target's (`_plan_words`): its own
+        # statement may hold a fact the user never asked to forget, which a later Add may
+        # store again. Taken for its support alone, it takes no memory that replaced it.
+        seed = self._plan_words(scope, request, record)
+        rows = self._rows(scope, unseen)
+        unwithheld = self._unwithheld([span for row in rows for span in row.quotes])
+        for row in rows:
+            outcome = self._forget(scope, grant, request.client_session_id,
+                                   ForgetStatementTargetV1(
+                                       memory_id=row.memory_id,
+                                       expected_revision_id=row.revision_id,
+                                       expected_content_hash=IntegrityDigest(row.content_hash)),
+                                   seed=seed, support_only=True)
+            outcomes.append(outcome)
+            if not _verified_outcomes([outcome]):
+                # Not taken: named as left, whatever the prepare listed it as.
+                left.append(RemainRef(surface=Surface.MEMORY_HEAD.value, row_ref=row.memory_id,
+                                      kind=PublicRemainKind.READABLE.value))
+            elif row.memory_id in affected:
+                affected[row.memory_id] = ForgetStatementAffectedV1(memory_id=row.memory_id,
+                                                                    effect="forgotten")
+        if left:
+            outcomes.append(_LEFT)
+        taken = _sentences(self._withheld_now(unwithheld))
+        return replace(report, outcomes=tuple(outcomes), affected=tuple(affected.values()),
+                       withheld=None if report.withheld is None else report.withheld + taken,
+                       remains=(*(report.remains or ()), *left) if left else report.remains)
+
+    def _unseen(self, scope: ScopeV1, spans: Sequence[QuoteSpanV1]) -> list[str]:
+        """Each memory stored, current or past, no version of which is readable (``p_ver``) and
+        every byte of whose every quote ``spans`` withhold: what no read shows, and whose take
+        withholds no byte the forget leaves readable. One with a quote partly readable ("now
+        teaches at Ironworks" beside a withheld name) stays as the prepare listed it."""
+        if not spans:
+            return []
+        found: list[str] = []
+        with self._writer.write_scope():
+            txn = TxnRows(self._writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            read = readability(txn)
+            for listed, head in _unerased(self._writer, txn, scope):
+                snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+                if snapshot.quote_spans and not read.p_ver(snapshot) and all(
+                        _covered(quote.byte_start, quote.byte_end,
+                                 [(span.byte_start, span.byte_end) for span in spans
+                                  if span.evidence_id == quote.evidence_id])
+                        for quote in snapshot.quote_spans):
+                    found.append(cast(str, listed["object_id"]))
+        return sorted(found)
+
+    def _withheld_untaken(self, scope: ScopeV1, spans: Sequence[QuoteSpanV1],
+                          named: Set[str]) -> tuple[RemainRef, ...]:
+        """Each memory the plan leaves stored, current or past, whose every quote lies in the
+        sentences it withholds, and that neither its prepare nor this confirmation names
+        (``named``: what a plan leaves unreadable on purpose it lists as ``unreadable``): no read
+        shows it, yet the forget never took it and never said so, so each is a ``readable``
+        remain naming the memory. A memory with a quote the plan leaves readable (a successor
+        keeping its own words) is no remain."""
+        if not spans:
+            return ()
+        writer = self._writer
+        left: list[str] = []
+        with writer.write_scope():
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            read = readability(txn)
+            for listed, head in _unerased(writer, txn, scope):
+                if listed["object_id"] in named:
+                    continue
+                snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+                if snapshot.quote_spans and not read.p_ver(snapshot) and all(
+                        _overlaps(quote, spans) for quote in snapshot.quote_spans):
+                    left.append(cast(str, listed["object_id"]))
+        return tuple(RemainRef(surface=Surface.MEMORY_HEAD.value, row_ref=memory_id,
+                               kind=PublicRemainKind.READABLE.value)
+                     for memory_id in sorted(left))
 
     def _history_statements(
         self, scope: ScopeV1, wanted: Callable[[str, str], bool] | None = None,
@@ -1127,13 +1962,7 @@ class StatementConfirm(StatementForgetBase):
         with writer.write_scope():
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
             read = readability(txn)
-            for listed in txn.pages(MemoryTableRows(scope_kind=scope.scope_kind,
-                                                    scope_id=scope.scope_id)):
-                if listed["lifecycle_state"] == "erased":
-                    continue
-                head = writer.get_row("revision", listed["current_revision_id"])
-                if head is None:
-                    continue
+            for listed, head in _unerased(writer, txn, scope):
                 memory_id = cast(str, listed["object_id"])
                 chain = [head] if head["version"] <= 1 else list(
                     txn.pages(RevisionRows(memory_id=memory_id)))
@@ -1183,7 +2012,7 @@ class StatementConfirm(StatementForgetBase):
         writer = self._writer
         with writer.write_scope():
             evidence = [row for evidence_id in sorted(read)
-                        if (row := _evidence(writer, evidence_id)) is not None
+                        if (row := original_evidence(writer, evidence_id)) is not None
                         and (row["scope_kind"], row["scope_id"]) == (
                             scope.scope_kind, scope.scope_id) and row["state"] == "active"]
         return any(shown(sentence) for part in evidence for piece in _unheld_pieces(part)
@@ -1312,11 +2141,17 @@ class StatementConfirm(StatementForgetBase):
             if _ASK_VERB.match(text) is None and not requested(text, complete=True)
             for fact in facts)
 
+    def _unwithheld(self, spans: Sequence[QuoteSpanV1]) -> list[QuoteSpanV1]:
+        """The spans no forget has withheld yet (`_withheld_now` reads the others): what a
+        forget about to run may withhold anew."""
+        with self._writer.write_scope():
+            return [span for span in spans if not self._forget_withheld(span)]
+
     def _unheld(self, span: QuoteSpanV1, *, whole: bool = False) -> bool:
         """Whether a byte of a span is readable: its Evidence is active and no withheld range
         covers it whole; with ``whole``, whether every byte is: no withheld range meets it
         (under the Writer scope)."""
-        row = _evidence(self._writer, span.evidence_id)
+        row = original_evidence(self._writer, span.evidence_id)
         if row is None or row["state"] != "active":
             return False
         held = [(cast(int, part["byte_start"]), cast(int, part["byte_end"]))
@@ -1363,41 +2198,62 @@ from quotemem.service.forget_statement import (
     _PLACE_TITLE,
     _REQUESTS,
     _WHEN,
-    DENSE_FLOOR,
     StatementConfirmed,
     Within,
     _asked_of,
+    _AskedPerson,
     _Candidate,
+    _close,
     _contrast_spans,
     _covered,
     _Entry,
-    _evidence,
     _evidence_pages,
+    _han,
     _head_tie,
+    _kept_namesake,
+    _key,
     _named_at,
     _named_values,
+    _names_bearer,
     _names_forgotten,
     _note_ran,
+    _old_label,
     _old_parts,
+    _other_losses,
     _overlaps,
     _own_values,
+    _PlanRecord,
     _Ran,
     _ran_here,
     _read_once,
+    _readable_names,
     _requesting,
     _restates,
     _shows,
     _Since,
     _Stone,
-    _unheld_pieces,
+    _unavailable,
     _untitled,
     _value_shown,
+    _value_test,
     _vocabulary,
     _words,
 )
 
 _LEFT: Final = ForgetStatementOutcomeV1(memory_id=None, outcome="left_readable")
 """The last outcome of a confirmation that left readable something it forgot (`_checked`)."""
+
+
+def _unerased(writer: Any, txn: TxnRows, scope: ScopeV1,
+              ) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any]]]:
+    """Each memory of the scope not erased, with its current head."""
+    for listed in txn.pages(MemoryTableRows(scope_kind=scope.scope_kind,
+                                            scope_id=scope.scope_id)):
+        if listed["lifecycle_state"] == "erased":
+            continue
+        head = writer.get_row("revision", listed["current_revision_id"])
+        if head is not None:
+            yield listed, head
 
 
 def _search_asked(text: str) -> tuple[str, ...]:
@@ -1412,16 +2268,42 @@ def _search_reach(sentence: str) -> int | None:
     return request_reach(sentence, complete=True)
 
 
-def _search_pieces(part: Mapping[str, object]) -> list[str]:
+def _search_pieces(part: Mapping[str, object],
+                   parsed: Sequence[ParsedRange] | None) -> list[str]:
     """The pieces of an Evidence part's text that Search delivers: its readable pieces
     (`_unheld_pieces`), less the words of a forget request a user's part makes, which an agent
-    read withholds as Search reads them (``core/recall_agent.request_ranges``, gated by
-    ``may_request``): a forget request no finder reads stays delivered, and read."""
+    read withholds as Search reads them: where the request parse read them (``parsed``, the
+    Add's recorded ranges), else by the request rules (``core/recall_agent.request_ranges``,
+    gated by ``may_request``): a forget request neither reads stays delivered, and read."""
+    return _unheld_pieces(part, _request_cuts(part, parsed))
+
+
+def _request_cuts(part: Mapping[str, object],
+                  parsed: Sequence[ParsedRange] | None) -> Sequence[tuple[int, int]]:
+    """The request bytes Search excludes, relative to this part."""
     text = cast(str, part["text"])
+    if part["role"] != "assistant" and parsed is not None:
+        low = cast(int, part["byte_start"])
+        ranges, _, _ = parsed_ranges(text, low, parsed)
+        return [(start - low, end - low) for start, end in ranges]
     if part["role"] == "assistant" or not may_request(text):
-        return _unheld_pieces(part)
+        return ()
     ranges, _ = request_ranges(text, _search_asked, _search_reach)
-    return _unheld_pieces(part, ranges)
+    return ranges
+
+
+def _kept_numbers(statement: str, span: QuoteSpanV1, text: str) -> Iterator[SpanRef]:
+    """Keep only a shared four-digit run, never the sentence or a longer identifier."""
+    codes = {run for run in digits_text(statement).split(SEPARATOR) if len(run) == MIN_DIGITS}
+    if codes:
+        view, = value_views(text, [View.DIGITS])
+        at = 0
+        for run in view.text.split(SEPARATOR):
+            if run in codes:
+                low, high = view.raw_span(at, at + len(run))
+                yield SpanRef(span.evidence_id, span.byte_start + len(text[:low].encode()),
+                              span.byte_start + len(text[:high].encode()))
+            at += len(run) + 1
 
 
 _SQUEEZE: Final = re.compile("[\\s\\-·•.]")

@@ -71,6 +71,9 @@ every concurrent consumer is bounded separately (``_ROW_MEMO_ENTRIES``).
 MISSING: Any = object()
 """Sentinel distinguishing an absent memoized row from a memoized absence."""
 
+_ITEM_KIND = "item"
+_REVISION_KIND = "revision"
+
 _EVERY_KEY: tuple[str, str] = ("", "")
 """Retirement ledger entry standing for every key after a full retirement."""
 
@@ -195,7 +198,7 @@ this budget is not retained, and its caller keeps the uncached verification.
 
 
 EVIDENCE_JOURNAL_CAPACITY = 1 << 16
-"""Evidence row retirements the journal names before its oldest half is forgotten.
+"""Evidence and Run row retirements the journal names before its oldest half is forgotten.
 
 A per-scope header index (``quotemem.store.scope_evidence``) asks which Evidence
 rows were retired after the token its snapshot was read at. An Add retires a
@@ -508,6 +511,15 @@ class BorrowWatch:
             self._valid = False
 
 
+class _RevisionReads:
+    """Packed physical rows for one synchronous forget, under the RowCache lock."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.remaining = ROW_BINDING_BYTES
+        self.heads = object()
+
+
 class RowCache:
     """Memoize rows between this owner's raw storage mutations.
 
@@ -528,6 +540,7 @@ class RowCache:
 
     __slots__ = (
         "_bytes", "_floor", "_lock", "_retired", "_rows", "_seq", "_token", "budget", "capacity",
+        "_revision_reads",
         "_borrows", "_extensions", "_watches", "_journal_ids", "_journal_tokens", "_journal_floor",
     )
 
@@ -547,15 +560,43 @@ class RowCache:
         self._seq = 0
         self.capacity = capacity
         self.budget = budget
+        self._revision_reads: dict[int, _RevisionReads] = {}
         self._extensions: set[ScanExtension] = set()
         # Held weakly: a watch whose opener is gone observes nothing for anyone.
         self._watches: weakref.WeakSet[RetirementWatch] = weakref.WeakSet()
         # Only borrows still valid; one ends for good on its first observed change.
         self._borrows: weakref.WeakSet[BorrowWatch] = weakref.WeakSet()
-        # Every retired Evidence row key in token order, for ``evidence_retired_since``.
+        # Every retired Evidence and Run row key in token order (``retired_since``).
         self._journal_tokens: list[int] = []
-        self._journal_ids: list[str] = []
+        self._journal_ids: list[tuple[str, str]] = []
         self._journal_floor = 0
+
+    @contextmanager
+    def reading_revisions(self) -> Iterator[None]:
+        """Keep one forget's physical revisions across its several walks of the scope.
+
+        The shared interactive LRU fits only a fraction of a large scope. Keep the same
+        packed rows in the calling thread until it returns. Admission, retirement and
+        reads share the ordinary cache lock and ledger. The caller still opens any sealed
+        image and receives a private copy on every read.
+        """
+        thread = threading.get_ident()
+        with self._lock:
+            nested = thread in self._revision_reads
+            if not nested:
+                self._revision_reads[thread] = _RevisionReads()
+        try:
+            yield
+        finally:
+            if not nested:
+                with self._lock:
+                    del self._revision_reads[thread]
+
+    def head_token(self) -> object | None:
+        """One forget's identity for a view of items and revisions, until either changes."""
+        with self._lock:
+            reads = self._revision_reads.get(threading.get_ident())
+            return None if reads is None else reads.heads
 
     def evidence_retired_since(self, token: int) -> tuple[str, ...] | None:
         """Name every Evidence row retired after ``token``, or None when that is unknowable.
@@ -575,11 +616,18 @@ class RowCache:
             The distinct object ids retired after ``token``, oldest first, or
             None when a full retirement or the journal floor covers ``token``.
         """
+        return self.retired_since("evidence", token)
+
+    def retired_since(self, kind: str, token: int) -> tuple[str, ...] | None:
+        """Name every row of ``kind`` retired after ``token``, or None when that is
+        unknowable (`evidence_retired_since`, which Run and Control rows share: the
+        per-scope indexes of ``quotemem.store.scope_runs`` and ``scope_ledgers``)."""
         with self._lock:
             if token < self._journal_floor or token < self._retired.get(_EVERY_KEY, 0):
                 return None
             start = bisect_right(self._journal_tokens, token)
-            return tuple(dict.fromkeys(self._journal_ids[start:]))
+            return tuple(dict.fromkeys(
+                identity for named, identity in self._journal_ids[start:] if named == kind))
 
     def watch_retirements(self, allowed: Iterable[tuple[str, str]]) -> RetirementWatch:
         """Open a watch over every later retirement, until ``end_watch`` or its collection."""
@@ -691,6 +739,11 @@ class RowCache:
         for record in _READS.get():
             record.keys.add(key)
         with self._lock:
+            if key[0] == _REVISION_KIND and self._revision_reads:
+                reads = self._revision_reads.get(threading.get_ident())
+                if reads is not None and key[1] in reads.rows:
+                    cost_count("cache.row_hit")
+                    return self._token, reads.rows[key[1]]
             entry = self._rows.get(key)
             if entry is None:
                 cost_count("cache.row_absent")
@@ -718,6 +771,11 @@ class RowCache:
             retired = max(self._retired.get(key, 0), self._retired.get(_EVERY_KEY, 0))
             if token < max(retired, self._floor) or size > self.budget // 8:
                 return False
+            if key[0] == _REVISION_KIND and self._revision_reads and row is not None:
+                reads = self._revision_reads.get(threading.get_ident())
+                if reads is not None and size <= reads.remaining:
+                    reads.rows[key[1]] = row
+                    reads.remaining -= size
             previous = self._rows.pop(key, None)
             if previous is not None:
                 self._bytes -= previous[1]
@@ -744,6 +802,9 @@ class RowCache:
             self._token += 1
             self._bytes = 0
             self._rows.clear()
+            for reads in self._revision_reads.values():
+                reads.rows.clear()
+                reads.heads = object()
             # Published in place: the entry carries the newest full-retirement
             # token at every instant; the bracketing _seq refuses a prober
             # that overlaps the write.
@@ -767,9 +828,14 @@ class RowCache:
                 for key in keys:
                     if observed is not None:
                         observed.append(key)
-                    if key[0] == "evidence":
+                    if key[0] in ("evidence", "run", "control"):
                         self._journal_tokens.append(self._token)
-                        self._journal_ids.append(key[1])
+                        self._journal_ids.append(key)
+                    if self._revision_reads and key[0] in (_ITEM_KIND, _REVISION_KIND):
+                        for reads in self._revision_reads.values():
+                            reads.heads = object()
+                            if key[0] == _REVISION_KIND:
+                                reads.rows.pop(key[1], None)
                     previous = self._rows.pop(key, None)
                     if previous is not None:
                         self._bytes -= previous[1]

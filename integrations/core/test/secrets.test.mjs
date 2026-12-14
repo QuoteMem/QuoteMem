@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A service that keeps secrets (QUOTEMEM_KEEP_SECRETS on) says so on its
+// A service that keeps secrets (QUOTEMEM_PRIVACY_DATA=keep) says so on its
 // answers; the plugins then stop redacting for that owner, say so on what they
 // send, and mask a forgotten value in their own files. Without that answer
 // they redact exactly as before. Fake secrets only.

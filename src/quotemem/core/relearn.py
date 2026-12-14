@@ -300,6 +300,9 @@ class ToldPart(Protocol):
     @property
     def embedding_space(self) -> str: ...
 
+    @property
+    def clock_ahead_ms(self) -> int: ...
+
 
 type Asserts = Callable[[str], bool]
 """Whether one sentence of the user's states something (``ingestion/relearn.asserts``)."""
@@ -312,7 +315,10 @@ class Told:
     Attributes:
         text: The user sentences the quotes meet, in order.
         received: When the server received the earliest of their parts.
-        dated: The earliest of their parts' own dates (the client's clock).
+        dated: The earliest of their parts' own dates (the client's clock), each read
+            ``clock_ahead_ms`` earlier: as far as its Add's latest date ran ahead of the
+            server's receipt, so a fast clock does not date words said before a forget
+            after it.
         vectors: Each part's vector and its embedding space.
     """
 
@@ -355,7 +361,8 @@ def told(part: ToldPart, byte_start: int, byte_end: int, asserts: Asserts) -> To
     if not met or not all(asserts(sentence) for sentence in met):
         return None
     vectors = ((tuple(part.embedding), part.embedding_space),) if any(part.embedding) else ()
-    return Told(" ".join(met), part.ingested_at, part.source_observed_at, vectors)
+    return Told(" ".join(met), part.ingested_at, part.source_observed_at - part.clock_ahead_ms,
+                vectors)
 
 
 def part_told(part: ToldPart, asserts: Asserts) -> Told | None:

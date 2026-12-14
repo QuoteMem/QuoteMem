@@ -11,9 +11,10 @@
 // the queue and exits, and leaves idle chats to the next hook.
 import path from 'node:path';
 
-import { capLog } from './autostart.mjs';
+import { bundledRuntime, capLog } from './autostart.mjs';
 import { DiskQueue, runFlusher } from './diskqueue.mjs';
 import { runIdleWaiter } from './hooks.mjs';
+import { lifecycleDir, watchWorker, workerProgram } from './lifecycle.mjs';
 import { adoptLock, releaseLock } from './lock.mjs';
 import { fileSink, makeLog } from './log.mjs';
 import { STARTED_DIRECTLY_VAR } from './proc.mjs';
@@ -30,8 +31,6 @@ if (!settings || typeof settings.stateDir !== 'string' || typeof settings.url !=
 
 const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
 Object.defineProperty(settings, 'autostartLog', { value: log, enumerable: false });
-// A service started on demand appends to its log for as long as it runs.
-if (settings.localService?.dir) capLog(path.join(settings.localService.dir, 'service.log'));
 const stop = new AbortController();
 for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   try { process.on(name, () => stop.abort()); } catch { /* not on this platform */ }
@@ -43,12 +42,23 @@ if (direct && settings.idleWait === true) {
   releaseLock(adoptLock(new DiskQueue(settings, log).idleLockFile, process.env.QUOTEMEM_IDLE_LOCK));
   log.debug('started directly: sends the queue only, no wait for idle chats');
 }
+let done;
 try {
-  const outcome = settings.idleWait === true && !direct
-    ? await runIdleWaiter(settings, log, { signal: stop.signal, env: process.env })
-    : await runFlusher(settings, log, { signal: stop.signal });
-  log.debug(`flusher exit: ${outcome}`);
+  done = watchWorker(lifecycleDir(), {
+    id: process.env.QUOTEMEM_WORKER_ID, epoch: process.env.QUOTEMEM_WORKER_EPOCH,
+    program: workerProgram(import.meta.url), stateDir: settings.stateDir, runtime: bundledRuntime()?.python,
+  }, () => stop.abort());
+  if (!stop.signal.aborted) {
+    // A service started on demand appends to its log for as long as it runs.
+    if (settings.localService?.dir) capLog(path.join(settings.localService.dir, 'service.log'));
+    const outcome = settings.idleWait === true && !direct
+      ? await runIdleWaiter(settings, log, { signal: stop.signal, env: process.env })
+      : await runFlusher(settings, log, { signal: stop.signal });
+    log.debug(`flusher exit: ${outcome}`);
+  }
 } catch (error) {
   log.warnOnce('flusher', `background flusher error (${error?.code ?? error?.name ?? 'error'})`);
+} finally {
+  done?.();
 }
 process.exit(0);

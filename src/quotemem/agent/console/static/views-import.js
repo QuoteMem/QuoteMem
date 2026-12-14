@@ -5,7 +5,7 @@
    an import would take; nothing is sent until its import is confirmed. Then the row shows the
    progress, pause, resume and cancel, and the end report. The service runs the import in the
    background, so leaving the page does not stop it. QM.importCard(slot) gives the card of one
-   page; every card shows the same state. */
+   page and QM.importRows(slot) its rows alone; all show the same state. */
 (function () {
   "use strict";
   var QM = window.QM;
@@ -144,105 +144,91 @@
     });
   }
 
-  function control(host, job, action) {
+  function controlJob(host, job, action) {
     return act(host, function () { return QM.api.importControl(job.job_id, action); });
   }
 
   function button(label, onClick, primary, disabled) {
-    return el(primary ? "button.btn.btn-primary.btn-sm" : "button.btn.btn-sm", { type: "button", disabled: disabled,
+    return el(primary ? "button.btn.btn-primary.btn-sm" : "button.btn.btn-secondary.btn-sm", { type: "button", disabled: disabled,
       on: { click: onClick } }, el("span", { text: label }));
   }
 
   function rangePicker(source) {
     var host = source.host;
-    var current = rangeOf(source);
     var options = lastImport(source) ? ["new"].concat(RANGES) : RANGES;
     var select = el("select.select", { "aria-label": t("import.range") });
     options.forEach(function (range) { select.appendChild(el("option", { value: range, text: t("import.range." + range) })); });
-    select.value = current;
+    select.value = rangeOf(source);
     select.addEventListener("change", function () { state.ranges[host] = select.value; delete state.previews[host]; draw(); });
-    var parts = [el("label.field", el("span.field-label", { text: t("import.range") }), select)];
-    if (current === "dates") {
-      var dates = state.dates[host] = state.dates[host] || {};
-      ["since", "until"].forEach(function (name) {
-        var input = el("input.input", { type: "date", value: dates[name] || "", "aria-label": t("import.date_" + name) });
-        input.addEventListener("change", function () { dates[name] = input.value; });
-        parts.push(el("label.field", el("span.field-label", { text: t("import.date_" + name) }), input));
-      });
-    }
-    return el("div.role-fields", parts);
+    return select;
   }
 
+  function datePickers(source) {
+    if (rangeOf(source) !== "dates") { return null; }
+    var dates = state.dates[source.host] = state.dates[source.host] || {};
+    return el("div.role-fields", ["since", "until"].map(function (name) {
+      var input = el("input.input", { type: "date", value: dates[name] || "", "aria-label": t("import.date_" + name) });
+      input.addEventListener("change", function () { dates[name] = input.value; });
+      return el("label.field", el("span.field-label", { text: t("import.date_" + name) }), input);
+    }));
+  }
+
+  /* One tool: its name and what was imported last, the range and the button at the right; what a
+     preview found, a running import or its end report stands under them. */
   function row(source) {
     var host = source.host;
     var busy = Boolean(state.busy[host]);
-    var children = [el("legend", { text: NAMES[host] })];
     var mark = lastImport(source);
-    if (mark) {
-      children.push(el("p.small", { text: t("import.last", { date: QM.absTime(mark.until_ms, false),
-        turns: QM.number(mark.turns), memories: QM.number(mark.memories) }) }));
-    }
+    var doc = state.previews[host];
     var job = jobOf(source, ["running", "paused"]);
+    var about = mark ? t("import.last", { date: QM.absTime(mark.until_ms, false), turns: QM.number(mark.turns), memories: QM.number(mark.memories) }) : null;
+    var lines = [], under = [], control;
     if (job) {
       var wait = job.wait ? " · " + (QM.i18n.has("import.wait." + job.wait) ? t("import.wait." + job.wait) : t("import.wait.other")) : "";
-      children.push(el("p.small", { text: t("import.job.state." + job.state) + wait }));
-      jobLines(job).forEach(function (line) { children.push(el("p.small.muted", { text: line })); });
-      children.push(el("div.form-actions",
-        job.state === "running" ? button(t("import.pause"), function () { control(host, job, "pause"); }, false, busy)
-          : button(t("import.resume"), function () { control(host, job, "resume"); }, true, busy),
-        button(t("import.cancel"), function () { control(host, job, "cancel"); }, false, busy)));
-      return el("fieldset.role-form", { "data-host": host }, children);
-    }
-    var ended = jobOf(source, ["done", "cancelled", "failed"]);
-    if (ended) {
-      children.push(el("p.small", { text: t("import.job.state." + ended.state) }));
-      jobLines(ended).forEach(function (line) { children.push(el("p.small.muted", { text: line })); });
-    }
-    children.push(rangePicker(source));
-    var doc = state.previews[host];
-    if (doc) {
-      previewLines(doc).forEach(function (line) { children.push(el("p.small", { text: line })); });
-      children.push(el("p.tiny.muted", { text: t("import.preview.nothing_sent") }));
-      children.push(el("div.form-actions",
-        doc.turns ? button(t("import.confirm", { n: QM.number(doc.turns) }), function () { start(host); }, true, busy)
-          : el("span.small.muted", { text: t("import.nothing") }),
-        button(t("import.back"), function () { delete state.previews[host]; draw(); }, false, busy)));
+      lines = [t("import.job.state." + job.state) + wait].concat(jobLines(job));
+      control = [job.state === "running" ? button(t("import.pause"), function () { controlJob(host, job, "pause"); }, false, busy)
+        : button(t("import.resume"), function () { controlJob(host, job, "resume"); }, true, busy),
+        button(t("import.cancel"), function () { controlJob(host, job, "cancel"); }, false, busy)];
     } else {
-      children.push(el("div.form-actions", button(t(mark ? "import.preview_new" : "import.preview"),
-        function () { preview(source); }, true, busy)));
+      var ended = jobOf(source, ["done", "cancelled", "failed"]);
+      if (ended) { lines = [t("import.job.state." + ended.state)].concat(jobLines(ended)); }
+      control = [rangePicker(source), doc ? null : button(t(mark ? "import.preview_new" : "import.preview"), function () { preview(source); }, false, busy)];
+      under.push(datePickers(source));
     }
-    return el("fieldset.role-form", { "data-host": host }, children);
+    if (doc && !job) {
+      lines = previewLines(doc);
+      under.push(el("p.tiny.muted", { text: t("import.preview.nothing_sent") }));
+      under.push(el("div.form-actions", button(t("import.back"), function () { delete state.previews[host]; draw(); }, false, busy),
+        doc.turns ? button(t("import.confirm", { n: QM.number(doc.turns) }), function () { start(host); }, true, busy)
+          : el("span.small.muted", { text: t("import.nothing") })));
+    }
+    lines.forEach(function (line, i) { under.splice(i, 0, el(i ? "p.small.muted" : "p.small", { text: line })); });
+    under = under.filter(Boolean);
+    return el("div.import-row", { "data-host": host, role: "group", "aria-label": NAMES[host] },
+      el("div.setting-row", el("div.setting-text", el("div.setting-name", { text: NAMES[host] }), about ? el("div.setting-desc", { text: about }) : null),
+        el("div.set-controls", control)),
+      under.length ? el("div.set-form", under) : null);
   }
 
   function drawInto(body) {
     QM.clear(body);
-    if (state.error) { body.appendChild(el("p.small.muted", { text: t("import.unavailable") })); return; }
-    if (!state.status) { body.appendChild(QM.skeletonLines(3)); return; }
+    if (state.error) { body.appendChild(el("p.set-pad.small.muted", { text: t("import.unavailable") })); return; }
+    if (!state.status) { body.appendChild(el("div.set-pad", QM.skeletonLines(3))); return; }
     var found = sources().filter(function (source) { return source.found; });
-    if (!found.length) { body.appendChild(el("p.small.muted", { text: t("import.none_found") })); return; }
-    body.appendChild(el("p.small.muted", { text: t("import.intro") }));
+    if (!found.length) { body.appendChild(el("p.set-pad.small.muted", { text: t("import.none_found") })); return; }
     found.forEach(function (source) { body.appendChild(row(source)); });
   }
 
   function draw() {
     Object.keys(slots).forEach(function (name) {
       var slot = slots[name];
-      slot.title.textContent = t("import.title");
+      if (slot.title) { slot.title.textContent = t("import.title"); slot.line.textContent = t("import.intro"); }
       drawInto(slot.body);
     });
   }
 
   var hooked = false;
-
-  /* The card of one page (`slot`): the same node each time, refreshed from the service. */
-  QM.importCard = function (slot) {
-    var name = slot || "settings";
-    if (!slots[name]) {
-      var title = el("span", { text: t("import.title") });
-      var body = el("div.import-body");
-      slots[name] = { title: title, body: body,
-        node: el("section.card", el("div.card-head", el("h2.card-title", QM.icon("database"), title)), body) };
-    }
+  function refresh() {
     if (!hooked) {
       hooked = true;
       QM.on("lang", draw);
@@ -250,6 +236,24 @@
     }
     draw();
     load();
-    return slots[name].node;
+  }
+
+  /* The card of one page (`slot`): the same node each time, refreshed from the service. */
+  QM.importCard = function (slot) {
+    if (!slots[slot]) {
+      var title = el("span", { text: t("import.title") });
+      var line = el("p.small.muted", { text: t("import.intro") });
+      var body = el("div.import-body");
+      slots[slot] = { title: title, line: line, body: body,
+        node: el("section.card", el("div.card-head", el("h2.card-title", QM.icon("download"), title)), line, body) };
+    }
+    refresh();
+    return slots[slot].node;
+  };
+  /* The rows alone, for a page that gives them their own heading (Settings). */
+  QM.importRows = function (slot) {
+    if (!slots[slot]) { slots[slot] = { body: el("div.import-body") }; }
+    refresh();
+    return slots[slot].body;
   };
 })();

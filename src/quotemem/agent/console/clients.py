@@ -8,9 +8,12 @@ Every request a plugin, an MCP server or a command sends names its tool in the h
 ``console`` from outside: only the console's own requests, which the service makes
 itself (`CONSOLE_SCOPE`), are ``console``.
 
-``ClientTracker`` keeps one record per client id: its latest version, when it was first
-and last seen, the requests in flight, the users it named, counts by kind (in all and
-today, reset at local midnight) and its latest route and status. Its state is:
+``ClientTracker`` keeps one record per client id as it is shown
+(`quotemem.core.tool_names.shown_tool`: a label that is no known agent's is kept as
+``other``, without its version, since a label may hold words a forget takes): its latest
+version, when it was first and last seen, the requests in flight, the users it named, counts
+by kind (in all and today, reset at local midnight) and its latest route and status. Its
+state is:
 
 - ``active`` while a request of it is in flight or ended in the last minute;
 - ``connected`` when it was seen in the last 15 minutes;
@@ -42,9 +45,10 @@ from typing import Final, Literal, cast
 
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import ensure_private_directory, open_private_file
+from quotemem.core.tool_names import DIARY_CLIENT, OTHER_TOOL, shown_tool
 
-type Kind = Literal["add", "search", "forget", "history", "provenance", "list", "graph", "admin",
-                     "other"]
+type Kind = Literal["add", "search", "forget", "history", "provenance", "list", "graph", "source",
+                     "admin", "assist", "other"]
 type State = Literal["active", "connected", "idle"]
 
 CLIENT_HEADER: Final = b"x-quotemem-client"
@@ -71,8 +75,9 @@ ROUTE_KINDS: Final[dict[str, Kind]] = {
     "/memory/add": "add", "/memory/search": "search",
     "/memory/forget/prepare": "forget", "/memory/forget/confirm": "forget",
     "/memory/history": "history", "/memory/provenance": "provenance", "/memory/list": "list",
-    "/memory/graph": "graph",
+    "/memory/graph": "graph", "/memory/sessions": "source", "/memory/messages": "source",
     "/agent/admin/delete-user": "admin", "/agent/admin/repair": "admin",
+    "/console/assist": "assist",
 }
 """The kind of each tracked route; any other is ``other``. ``/memory/graph/mark``, which an
 open memory universe page asks every 30 seconds, is left out, so it never fills `events`."""
@@ -80,7 +85,7 @@ TRACKED_ROUTES: Final = frozenset({*ROUTE_KINDS, "/agent/status", "/memory/add-r
 """The routes whose authenticated requests are tracked."""
 _COUNTED: Final[dict[Kind, str]] = {
     "add": "add", "search": "search", "forget": "forget",
-    "history": "read", "provenance": "read", "list": "read", "graph": "read",
+    "history": "read", "provenance": "read", "list": "read", "graph": "read", "source": "read",
 }
 
 
@@ -91,11 +96,11 @@ def parse_client(headers: Sequence[tuple[bytes, bytes]], *, internal: bool = Fal
     Args:
         headers: The request's ASGI headers.
         internal: Whether the console made the request itself (`CONSOLE_SCOPE`); only then
-            does ``console`` count as such.
+            do ``console`` and ``quotemem-diary`` count as such.
 
     Returns:
         ``(id, version)``; ``("unknown", None)`` for no header, more than one, a
-        malformed one, or ``console`` from outside.
+        malformed one, or a console client from outside.
     """
     values = [value for name, value in headers if name.lower() == CLIENT_HEADER]
     if len(values) != 1:
@@ -104,7 +109,7 @@ def parse_client(headers: Sequence[tuple[bytes, bytes]], *, internal: bool = Fal
     if match is None:
         return UNKNOWN_CLIENT, None
     tool = match.group(1)
-    if (tool == CONSOLE_CLIENT) != internal:
+    if (tool in (CONSOLE_CLIENT, DIARY_CLIENT)) != internal:
         return UNKNOWN_CLIENT, None
     return tool, match.group(2)
 
@@ -186,7 +191,12 @@ class ClientTracker:
     # Requests ---------------------------------------------------------------------
     def begin(self, client_id: str, version: str | None, route: str,
               user_id: str | None = None, session_id: str | None = None) -> TrackedCall:
-        """Start tracking one request of ``client_id`` to the public ``route``."""
+        """Start tracking one request of ``client_id`` to the public ``route``. A client is
+        kept and shown by `shown_tool`: any label but a known agent's is ``other``, without
+        its version (a label may hold words a forget takes)."""
+        client_id = shown_tool(client_id)
+        if client_id == OTHER_TOOL:
+            version = None
         now = self._clock_ms()
         with self._lock:
             self._roll(now)
@@ -293,7 +303,8 @@ class ClientTracker:
 
         The console itself is left out: it is how the owner looks, not a tool using memory.
         """
-        states = [entry["state"] for entry in self.clients() if entry["id"] != CONSOLE_CLIENT]
+        states = [entry["state"] for entry in self.clients()
+                  if entry["id"] not in (CONSOLE_CLIENT, DIARY_CLIENT)]
         return {"active": states.count("active"),
                 "connected": sum(1 for state in states if state != "idle"),
                 "known": len(states)}
@@ -386,6 +397,8 @@ class ClientTracker:
         for key, value in cast(dict[object, object], stored).items():
             if not isinstance(key, str) or not isinstance(value, dict) or not _known_id(key):
                 continue
+            if shown_tool(key) != key:
+                continue  # kept under a label it is no longer shown by (`begin`)
             record = _restored(key, cast(dict[str, object], value), same_day=same_day)
             if record is not None:
                 self._clients[key] = record

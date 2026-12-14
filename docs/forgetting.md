@@ -7,6 +7,38 @@ A forget removes matching memories from Search, History, Provenance and the memo
 It also withholds the words that supported them. When a memory can keep its other facts
 with a valid quote, QuoteMem can reword it or withhold only the relevant part of the quote.
 
+Your chat tool keeps its own transcript. OpenCode, DSH, Gemini CLI and
+OpenClaw can mask matching text on the way to the model when the
+[required hooks and permissions](agents.md#resuming-a-chat-after-a-forget)
+are available and the local service answers in time. An MCP-only connection
+leaves the tool's history in place. Start a new chat to leave it behind.
+
+## Before you confirm
+
+Read the preview, especially when a sentence contains several facts or
+names several people. QuoteMem can keep a companion's part of a shared
+memory. If other facts have to go too, the answer identifies the affected
+memories. Check that a replacement value is still there. If several old
+values fit, specify which one you mean.
+
+The preview lists [photos](service.md#photos-on-memories) to delete and
+photos needing review separately. Forgetting a person deletes the whole
+photo from QuoteMem when that person is tagged. Other tags do not keep it.
+Separate copies of the picture remain where you saved them.
+
+## Forget one memory by ID
+
+Send `memory_id` and `expected_revision_id` to `POST /memory/forget/prepare`.
+With `"local_only": true`, QuoteMem uses stored text and vectors without asking a
+model. Review the affected memories and send the returned `confirmation` unchanged
+to `POST /memory/forget/confirm`. The selected memory and its supporting words are
+removed from view. The tombstone remains in force for later Adds.
+
+Read `status` even when there is a receipt. If a possible repetition needs review,
+`incomplete` lists the surfaces and row IDs in `remains`. Use a forget by statement
+to check the fact across other messages. For the full check from the outset, omit
+`local_only` or set it to `false`. This can call the model to judge related facts.
+
 ## How QuoteMem reads a request
 
 When a sentence looks like a forget request, QuoteMem asks a model whether it is a request
@@ -43,6 +75,11 @@ Repeating a completed confirmation for the same request gives the same verdict.
 
 See [Run the memory service](service.md) for the HTTP routes and response versions.
 
+A request covering several hundred memories can stop partway through.
+If the console says **Not finished yet**, choose **Continue**. It prepares
+a new plan. Read it and confirm again. This differs from an `incomplete`
+receipt, which tells you what the finished check found.
+
 ## What a forget keeps
 
 QuoteMem protects your own name when you ask to forget other facts. A plan that would
@@ -53,11 +90,24 @@ When a memory holds the requested fact together with another fact, QuoteMem may 
 remove the whole memory. The result is then `incomplete` with a `bundled` entry. The
 entry tells you the memory was removed with its other facts.
 
-In the `agent` Add mode, QuoteMem can store facts under a separate spelling when it cannot
-confirm that the spelling names the same person. The person record tracks whom that entry
-was kept apart from. A forget of everything about that person, or a forget that takes their
-name, can also take the facts linked by that record. A request that uses the separate
-spelling can find the linked facts too.
+A name request follows confirmed links to the same person. QuoteMem tries to keep
+other people’s facts. It flags unresolved name corrections and similar
+spellings in Search, even in messages that produced no memory. If a
+spelling might name the same person,
+the result is `incomplete`. Check the spellings in `possible_matches`.
+To include one, ask again using that spelling, for example “Forget
+Maxx's name.” Review the proposed changes before confirming.
+
+When one message asks for several forgets, Add reports each result in
+`agent.forgets`. The combined `agent.forget_status` is `verified` only when
+every request succeeded. A request that matched nothing leaves the
+combined result `incomplete`. The Add's own status describes storage.
+
+When you ask to forget a person, QuoteMem also withholds the other words of each sentence that
+names them, even if no memory was made from those words. Words that another memory quotes stay.
+A sentence that names someone else as well loses only the forgotten person's name. If the rest
+may still be about that person, the result is `incomplete` and names the message. Asking to forget
+only the name can leave the other words readable.
 
 ## What verification checks
 
@@ -77,13 +127,21 @@ words can belong to other facts. QuoteMem uses the request's name and fact check
 ## When something is said again
 
 Later Adds still go through QuoteMem's rules for forgotten facts. A close restatement can
-go to review. A full sentence follows those same rules. After a name forget, QuoteMem can
+go to review. The model that reviews an Add can receive the forgotten
+statement for comparison, with recognised private values masked. After a name forget, QuoteMem can
 withhold the name and keep the rest of a new fact, or leave the fact out if it needs the name.
 
 In the `agent` Add mode, review can treat your own later statement as a new fact. The
 service must have received the message after the forget, and the message's timestamp must
 also be after it. It must state the fact directly. The same rule applies when your own
-words give a name again. Older messages stay withheld.
+words give a name again. A reviewed repetition in an assistant reply or
+tool result can be hidden without hiding the other sentences.
+
+When you [import old chats](service.md#import-past-conversations) or a message
+arrives late, QuoteMem removes forgotten details it recognises before sending
+the text to a model or saving it. A fact can still come back in other words,
+especially in another language. Check Search after import. A fresh folder
+has no record of what you forgot in the old one.
 
 During prepare, QuoteMem records the secrets it recognizes and the identifiers it finds in
 the text the forget will remove. Identifiers are tokens or groups of digits. A token or group
@@ -162,6 +220,11 @@ reviews need can stay until those reviews settle.
 
 The store keeps Search records for its own checks. When a user's forget waits or runs, or
 they have a forget on record, later Search records omit query and answer-choice text.
+
+Chat plugins use your request's wording for up to a week to cover late messages,
+but the words can stay longer in files private to your account in
+`~/.quotemem/forgotten` and, if set, `$QUOTEMEM_STATE_DIR/forgotten` until
+another forget updates those files or you delete them.
 
 `quotemem delete-user` removes the user's data. A separate backup or export, a host agent's
 transcript and a provider's records can still contain copies. Use an encrypted disk when

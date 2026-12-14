@@ -20,6 +20,7 @@
   function lastAction(route) {
     var map = { "/memory/add": "add", "/memory/search": "search", "/memory/history": "history",
       "/memory/provenance": "provenance", "/memory/list": "list", "/memory/graph": "graph",
+      "/memory/sessions": "source", "/memory/messages": "source",
       "/memory/forget/prepare": "forget", "/memory/forget/confirm": "forget",
       "/memory/add-results": "read", "/agent/status": "status",
       "/agent/admin/delete-user": "admin", "/agent/admin/repair": "admin", "/health": "status" };
@@ -75,12 +76,13 @@
       return;
     }
     var clients = (Array.isArray(data.clients) ? data.clients : []).filter(function (c) { return c && typeof c.id === "string"; });
+    function manual(c) { return c.id === "console" || c.id === "quotemem-diary"; }
     clients.sort(function (a, b) {
-      var oa = a.id === "console" ? 3 : ORDER[a.state] === undefined ? 2 : ORDER[a.state];
-      var ob = b.id === "console" ? 3 : ORDER[b.state] === undefined ? 2 : ORDER[b.state];
+      var oa = manual(a) ? 3 : ORDER[a.state] === undefined ? 2 : ORDER[a.state];
+      var ob = manual(b) ? 3 : ORDER[b.state] === undefined ? 2 : ORDER[b.state];
       return oa - ob || (b.last_seen_ms || 0) - (a.last_seen_ms || 0);
     });
-    var outside = clients.filter(function (c) { return c.id !== "console"; });
+    var outside = clients.filter(function (c) { return !manual(c); });
     if (!outside.length) {
       root.appendChild(el("div.card", QM.emptyState("agents", t("agents.empty"), t("agents.empty_line"))));
     } else {

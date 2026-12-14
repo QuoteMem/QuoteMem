@@ -28,6 +28,7 @@
 // URL, user id, auth mode and token are read only from the environment, so the
 // MCP tools in the same bundle always use the same values; the token is never
 // logged.
+import { requestHistory } from '../core/history.mjs';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -114,6 +115,30 @@ const FORGET_TOOL = /(^|[^a-z0-9])quotemem_forget_(prepare|confirm)$/i;
 // stored. Then prepare is refused: run now, it could miss them for good,
 // since the service's in-chat check may not read the user's words.
 let forgetToolWaitMs = FORGET_TOOL_WAIT_MS;
+/**
+ * Whether a job of `files` still queued was refused a connection lately
+ * (its retry recorded ECONNREFUSED within REFUSED_FRESH_MS, the diskqueue's
+ * lastFailure): nothing listens on the service's port, so none of them can
+ * be stored until it runs again (the jobs behind the first wait for it and
+ * are not tried meanwhile). A later try that reaches the service clears it.
+ */
+function unreachable(files) {
+  const now = Date.now();
+  for (const file of files) {
+    let job;
+    try {
+      job = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      continue; // sent meanwhile (or unreadable)
+    }
+    if (job?.lastFailure === 'ECONNREFUSED' && now - Number(job.lastFailureAt) <= REFUSED_FRESH_MS) return true;
+  }
+  return false;
+}
+// How recent a refused connection must be to count (the flusher tries a
+// refused job again within about a minute).
+const REFUSED_FRESH_MS = 90_000;
+
 const PENDING_CAPTURE = 'The latest conversation is still being saved to memory, so a forget now could miss it. '
   + 'Tell the user it will be possible in a minute, or try again shortly.';
 
@@ -165,16 +190,21 @@ function makeLog(settings) {
   });
 }
 
-async function loadHost() {
+async function loadHost(profileDir) {
   if (hostOverride) return hostOverride;
+  // A global npm install can supply the bundle even when DSH installed
+  // one in the profile. DSH makes its peers visible from the profile.
+  const load = profileDir && path.isAbsolute(profileDir)
+    ? createRequire(path.join(profileDir, 'package.json'))
+    : requireHost;
   const host = { createUserMessage: null, isAppendSurfaceEvent: null };
   try {
-    host.createUserMessage = (await import('@deepseek-ai/dsh-llm')).createUserMessage ?? null;
+    host.createUserMessage = load('@deepseek-ai/dsh-llm').createUserMessage ?? null;
   } catch {
     host.createUserMessage = null;
   }
   try {
-    host.isAppendSurfaceEvent = (await import('@deepseek-ai/dsh-session')).isAppendSurfaceEvent ?? null;
+    host.isAppendSurfaceEvent = load('@deepseek-ai/dsh-session').isAppendSurfaceEvent ?? null;
   } catch {
     host.isAppendSurfaceEvent = null;
   }
@@ -217,7 +247,9 @@ function bounded(promise, ms, signals, fallback) {
 }
 
 export function apply(ctx, config) {
-  const settings = resolveSettings(config ?? {}, process.env, { profileDir: profileDirOf(ctx) });
+  const profileDir = profileDirOf(ctx);
+  const env = { ...process.env };
+  const settings = resolveSettings(config ?? {}, env, { profileDir });
   const log = makeLog(settings);
   if (settings.problem) {
     log.warnOnce('off', `automatic memory is off: ${settings.problem}`);
@@ -227,10 +259,10 @@ export function apply(ctx, config) {
   if (settings.recall === 'off' && settings.captureEvery === 0 && settings.forget === 'off') return;
 
   const life = new AbortController();
-  const hostReady = loadHost();
+  const hostReady = loadHost(profileDir);
   let host = null;
   hostReady.then((h) => { host = h; }, () => {});
-  const memory = new HookMemory({ settings, log, host: HOST, label: LABEL, listFolder: true });
+  const memory = new HookMemory({ settings, log, host: HOST, label: LABEL, listFolder: true, keepsTranscript: true, env });
   // session key -> {chain, used, reply}
   const live = new Map();
   let idleTimer = null;
@@ -322,6 +354,19 @@ export function apply(ctx, config) {
     }
   }, { prepend: true });
 
+  // DSH freezes the loop request. Its waterfall can supply a stream, but
+  // next() always uses the original. Route a changed copy through the same
+  // runtime once, retaining controls, tools, session and cancellation.
+  const projected = new WeakSet();
+  ctx.on('llm/stream', async function* (options, next) {
+    if (closed || !live.get(options?.sessionId)?.used || projected.has(options)) return yield* next();
+    const messages = await requestHistory(settings, options.messages);
+    if (messages === options.messages) return yield* next();
+    const request = { ...options, messages };
+    projected.add(request);
+    yield* (this?.stream ? this : ctx.llm).stream(request);
+  });
+
   // After compaction or /clear the earlier recall text is gone. DSH declares
   // these sources but does not emit them yet; the turn limit of
   // QUOTEMEM_RECALL_REPEAT_TURNS covers compaction until it does.
@@ -409,6 +454,13 @@ export function apply(ctx, config) {
         const started = Date.now();
         const end = started + forgetToolWaitMs;
         while (Date.now() < end && !exec?.signal?.aborted && !closed && waitFor.some((file) => fs.existsSync(file))) {
+          // Nothing listens on the service's port: those jobs cannot be stored
+          // now, so the tool runs at once (and answers that memory is off)
+          // instead of the turn waiting for them.
+          if (unreachable(waitFor)) {
+            log.debug('forget tool: the memory service refuses connections; not waiting for the queued jobs');
+            return decision;
+          }
           await sleep(100);
         }
         log.debug(`forget tool waited ${Date.now() - started} ms for ${waitFor.length} queued job(s)`);

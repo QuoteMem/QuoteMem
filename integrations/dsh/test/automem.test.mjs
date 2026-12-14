@@ -18,7 +18,9 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { IN_TURN_FORGET_MS, forgetTargetRefusal, listenerCheck } from '../../core/test/helpers.mjs';
+import { IN_TURN_FORGET_MS, forgetTargetRefusal, listenerCheck, serviceRead } from '../../core/test/helpers.mjs';
+import { SERVICE_RELEASE } from '../../core/autostart.mjs';
+import { lifecycleDir, shutdownLifecycle } from '../../core/lifecycle.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const TOKEN = 'qm-test-token-7c1e9a';
@@ -43,10 +45,11 @@ const { apply, _testing, isMemoryRelated, isTrivial, redactText, formatRecall, R
 const logs = [];
 _testing.setLogSink((line) => logs.push(line));
 let messageSeq = 0;
-_testing.setHost({
+const fakeHost = {
   createUserMessage: (input) => ({ id: `m${(messageSeq += 1)}`, role: 'user', ...input }),
   isAppendSurfaceEvent: () => true,
-});
+};
+_testing.setHost(fakeHost);
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qm-automem-'));
 // A detached background flusher may still be writing its log there; a
@@ -110,6 +113,13 @@ async function stubServer(handlers, port = 0) {
     req.on('data', (c) => chunks.push(c));
     req.on('end', async () => {
       if (listenerCheck(req, res, handlers, TOKEN)) return;
+      // A read of forget requests without a handler of the test's own: answered as the
+      // service's parse would, not recorded (core/test/helpers.mjs stubServer does the same).
+      if (req.url === '/memory/forget/read' && !handlers[req.url]) {
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+        res.end(JSON.stringify(serviceRead(JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null')).body));
+        return;
+      }
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null');
       const entry = { route: req.url, headers: req.headers, body, at: Date.now() };
       requests.push(entry);
@@ -193,6 +203,20 @@ function userMsg(text, kind = 'user') {
 function preStepPayload(sess, turnNo = 1, step = 1) {
   return { agent: { id: sess.id, session: sess }, messages: [], turn: turnNo, step, signal: new AbortController().signal };
 }
+
+test('DSH reports the pause through plugin context once per conversation', async () => {
+  const home = newState();
+  const env = { HOME: home, USERPROFILE: home };
+  await shutdownLifecycle(lifecycleDir(env), { release: SERVICE_RELEASE, env }, (error) => assert.equal(error, null));
+  const ctx = fakeCtx();
+  start(ctx, 'http://127.0.0.1:29939', { stateDir: newState(), recall: 'off', forget: 'off' }, env);
+  const sess = session('stopped');
+  const ask = (n) => ctx.preStep(preStepPayload(sess, n), { kind: 'enter', messages: [userMsg('Hello')] });
+  const first = await ask(1);
+  assert.match(first.messages[0].content[0].text, /Tell the user once, in their language.*quotemem start/);
+  assert.equal((await ask(2)).messages.length, 1);
+  ctx.dispose();
+});
 
 let clock = 1_763_500_000_000;
 /**
@@ -317,6 +341,30 @@ test('gating: questions about the past or the user, in English and Chinese', () 
   // Only pure acknowledgements are trivial; short answers carry facts.
   for (const text of ['ok', 'Thanks!', 'got it', '好的', '谢谢', '收到']) assert.ok(isTrivial(text), text);
   for (const text of ['no', 'yes', 'y', '对', '不是', '没有', '可以']) assert.ok(!isTrivial(text), text);
+});
+
+test('recall: a global bundle loads DSH messages from the active profile', async () => {
+  const profile = newState();
+  const peer = path.join(profile, 'node_modules', '@deepseek-ai', 'dsh-llm');
+  fs.mkdirSync(peer, { recursive: true });
+  fs.writeFileSync(path.join(peer, 'index.js'),
+    "exports.createUserMessage = input => ({ ...input, role: 'user', id: 'profile-message' });\n");
+  const server = await stubServer({
+    '/memory/search': () => ({ body: { data: [HIT(ID1, 'User lives in Lisbon', { score: 0.9 })] } }),
+  });
+  const ctx = fakeCtx(profile);
+  _testing.setHost(null);
+  try {
+    start(ctx, server.url, { captureEvery: 0, stateDir: newState() });
+    const question = userMsg('Where do I live?');
+    const result = await ctx.preStep(preStepPayload(session('S-profile')), { kind: 'enter', messages: [question] });
+    assert.equal(result.messages[0].id, 'profile-message');
+    assert.match(result.messages[0].content[0].text, /Lisbon/);
+    assert.equal(result.messages[1], question);
+  } finally {
+    _testing.setHost(fakeHost);
+    ctx.dispose();
+  }
 });
 
 test('recall: gated mode skips statements and ordinary messages, injects for memory questions', async () => {
@@ -635,6 +683,41 @@ test('capture: short answers, failed turns and the explicit forget tools', async
   }
   ctx2.dispose();
   await busy.close();
+
+  // Nothing listens on the service's port (the service is down): the queued
+  // batch cannot be stored, so the tool runs at once instead of the turn
+  // waiting the whole wait for it (the real-CLI check: 20 s per tool call,
+  // a 50 s turn with the service down).
+  const gone = await stubServer({});
+  const goneUrl = gone.url;
+  await gone.close();
+  const ctx3 = fakeCtx(root);
+  const s3State = newState();
+  start(ctx3, goneUrl, { recall: 'off', stateDir: s3State, captureEvery: 1 });
+  const s3 = session('S-down');
+  // Two batches: the second waits behind the first and is not tried while
+  // the first is refused, so one refused job is enough to stop waiting.
+  await turn(ctx3, s3, 1, 'My gym is on Elm Street.', 'Noted.');
+  await turn(ctx3, s3, 2, 'My dentist is Dr. Lane.', 'Noted.');
+  const refusedJob = () => queueFiles(s3State).some((name) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(s3State, 'queue', name), 'utf8')).lastFailure === 'ECONNREFUSED';
+    } catch {
+      return false;
+    }
+  });
+  await waitFor(refusedJob, 8000, 'the first batch was refused once');
+  assert.ok(queueFiles(s3State).length >= 2, 'both batches are still queued');
+  _testing.setForgetToolWaitMs(4000);
+  try {
+    const downStarted = Date.now();
+    const down = await ctx3.preExecute({ ...exec, agent: { id: s3.id, session: s3 } });
+    assert.deepEqual(down, { kind: 'allow' }, 'the tool runs (and answers that memory is off)');
+    assert.ok(Date.now() - downStarted < 1500, `no wait for a service that refuses connections (${Date.now() - downStarted} ms)`);
+  } finally {
+    _testing.setForgetToolWaitMs();
+  }
+  ctx3.dispose();
 });
 
 test('capture: a huge message is cut before redaction', async () => {
@@ -702,8 +785,13 @@ test('capture: secrets are redacted and secret-only messages are skipped', async
 // ------------------------------------------------------------- forget
 
 test('silent forget: earlier turns stored first, then prepare and confirm, then one note', async () => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
   const server = await stubServer({
-    '/memory/add': () => ({ delay: 200, body: { success: true } }),
+    '/memory/add': async (body) => {
+      if (body.messages.some((message) => message.content === 'I drive a blue car.')) await held;
+      return { body: { success: true } };
+    },
     '/memory/search': () => ({ body: { data: [HIT(ID1, 'User lives in Lisbon', { score: 0.9 })] } }),
     '/memory/forget/prepare': (body) => ({ body: plan(body) }),
     '/memory/forget/confirm': () => VERIFIED,
@@ -720,16 +808,24 @@ test('silent forget: earlier turns stored first, then prepare and confirm, then 
   assert.equal(server.searches().length, 0, 'statements do not search');
 
   // English: the note comes back in the same pre-step, before the model runs.
-  const decision = await turn(ctx, sess, 5, 'Please forget that I live in Lisbon.', 'Done, I forgot it.');
+  const forgetting = turn(ctx, sess, 5, 'Please forget that I live in Lisbon.', 'Done, I forgot it.');
+  try {
+    await waitFor(() => server.adds().length === 2, 5000, 'the early batch to reach the service');
+    assert.equal(server.of('/memory/forget/prepare').length, 0);
+  } finally {
+    release();
+  }
+  const decision = await forgetting;
   assert.equal(decision.messages.length, 2);
   const note = decision.messages[0];
   assert.deepEqual(note.source, { kind: 'plugin:quotemem', form: 'recall' });
   const text = note.content[0].text;
   assert.match(text, /^\[QuoteMem: automatic forget\]/);
-  assert.match(text, /"I live in Lisbon"/);
+  assert.doesNotMatch(text, /Lisbon/);
   assert.match(text, /Done: 1 stored memory was forgotten/);
+  assert.ok(text.endsWith("Start a new chat so that this tool's own history doesn't bring it back."));
   assert.match(text, /Nothing more needs to be done for this request\./);
-  assert.doesNotMatch(text, /\btools?\b/i, 'the note does not mention tools');
+  assert.doesNotMatch(text, /tool call/i);
   assert.ok(!/quotemem_|request_id|dsh:|[0-9a-f]{16}/.test(text), 'the note names no tool and no id');
   assert.equal(server.searches().length, 0, 'no recall on a forget turn');
 
@@ -746,7 +842,8 @@ test('silent forget: earlier turns stored first, then prepare and confirm, then 
 
   // Chinese, with the explicit tools never called.
   const zh = await turn(ctx, sess, 6, '请忘掉我对花生过敏这件事。', '好的。');
-  assert.match(zh.messages[0].content[0].text, /"我对花生过敏这件事"/);
+  assert.doesNotMatch(zh.messages[0].content[0].text, /花生/);
+  assert.ok(zh.messages[0].content[0].text.includes('请新开一个对话，以免这个工具从聊天记录中再次带出已忘记的内容。'));
   const prepares = server.of('/memory/forget/prepare');
   assert.equal(prepares.length, 2);
   assert.equal(prepares[1].body.statement, '我对花生过敏这件事');
@@ -984,4 +1081,28 @@ test('MCP server hides quotemem_add when the DSH bundle captures automatically',
   assert.ok((await list({ QUOTEMEM_AUTO: '1', QUOTEMEM_CAPTURE_EVERY: 'off' })).includes('quotemem_add'));
   const standalone = await list({});
   assert.ok(standalone.includes('quotemem_add') && standalone.includes('quotemem_forget_prepare'));
+});
+
+test('DSH routes a copy of the frozen loop request exactly once, keeping the original on remote URLs', async () => {
+  const server = await stubServer({ '/agent/history': ({ texts }) => ({
+    body: { ranges: texts.map(() => [[0, 6]]) },
+  }) });
+  const ctx = fakeCtx(newState());
+  const memory = start(ctx, server.url, { captureEvery: 0 });
+  memory.live.set('history', { used: true, chain: Promise.resolve() });
+  const [wrap] = ctx.handlers.get('llm/stream');
+  ctx.llm = { stream: (request) => wrap(request, () => [request]) };
+  const original = Object.freeze({ sessionId: 'history', messages: Object.freeze([
+    Object.freeze(userMsg('Nimbus recall', 'context')),
+    Object.freeze({ role: 'tool', content: [{ text: 'Nimbus result' }] }),
+    userMsg('continue'),
+  ]) });
+  const [projected] = await ctx.llm.stream(original).next().then((step) => [step.value]);
+  assert.equal(projected.messages[0].content[0].text, '██████ recall');
+  assert.equal(projected.messages[1].content[0].text, '██████ result');
+  assert.equal(original.messages[0].content[0].text, 'Nimbus recall');
+  memory.settings.url = 'https://example.invalid';
+  const [unavailable] = await ctx.llm.stream(original).next().then((step) => [step.value]);
+  assert.equal(unavailable, original);
+  assert.equal(server.requests.length, 1);
 });

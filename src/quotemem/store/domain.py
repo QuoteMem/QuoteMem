@@ -8,9 +8,9 @@ links, lifecycle transitions) are the single Writer's checks.
 from __future__ import annotations
 
 import hashlib
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, get_args
 
-from pydantic import Field, TypeAdapter, model_validator
+from pydantic import Field, TypeAdapter, ValidationInfo, model_validator
 
 from quotemem.core.entities import (
     MAX_SEALED_STATEMENT_CHARS,
@@ -25,10 +25,10 @@ from quotemem.core.entities import (
     MemoryKind,
     MemoryLifecycle,
     MemorySnapshotV2,
-    NameKind,
     ReasonCode,
     RevisionOp,
     RevisionReason,
+    StoredNameKind,
     SupersedeRelation,
     WithheldSpanV1,
     is_sealed_statement,
@@ -57,6 +57,7 @@ from quotemem.core.semantic import (
     TrustTier,
     UtcOffsetMinutes,
 )
+from quotemem.core.snapshot_memo import ProjectionSnapshots
 from quotemem.core.source_participants import SourceParticipantV1
 from quotemem.core.statement import (
     ERASED_DIGEST,
@@ -114,8 +115,11 @@ class SourceDescriptorV1(StrictModel):
     """Closed external source metadata; these are never QuoteMem foreign keys.
 
     Only the fields that are set are stored. ``utc_offset_minutes`` is a message's
-    stated sender offset (the Add message's field of that name); a message without
-    one has no descriptor.
+    stated sender offset (the Add message's field of that name). ``clock_ahead_ms`` is
+    how far the latest date of the part's Add was ahead of the server's receipt of that
+    Add, set by the Writer when it orders the Add (never by a client): the sender's clock
+    ran at least that far ahead, so `quotemem.core.relearn.told` reads the part's date
+    that much earlier. A message with neither has no descriptor.
     """
 
     uri: Annotated[ShortText, OpaqueIdSpec("external")] | None = _absent()
@@ -127,6 +131,9 @@ class SourceDescriptorV1(StrictModel):
     tool_call_id: Annotated[ShortText, OpaqueIdSpec("external")] | None = _absent()
     byte_range: ByteRangeV1 | None = _absent()
     utc_offset_minutes: UtcOffsetMinutes | None = _absent()
+    clock_ahead_ms: Annotated[int, Field(gt=0)] | None = _absent()
+    forget_turn_binding: Annotated[ContentBindingDigest, OpaqueIdSpec("digest")] | None = _absent()
+    """Workspace-keyed turn and source binding for matching an existing read."""
 
 
 def _utf8_boundary(encoded: bytes, offset: int) -> bool:
@@ -371,7 +378,7 @@ class RevisionRowV2(StrictModel):
     recorded_at: SystemTimestamp
 
     @model_validator(mode="after")
-    def check_version(self) -> Self:
+    def check_version(self, info: ValidationInfo) -> Self:
         """Apply the op, version, snapshot and support rules to this row."""
         if self.reason_code not in REVISION_REASONS[self.op]:
             raise ValueError("A revision op carries only its own reasons")
@@ -390,7 +397,9 @@ class RevisionRowV2(StrictModel):
                 "Every revision but a requote, an erase or a rewording names its candidate")
         if self.reason_code == "rewording" and self.source_candidate_id is not None:
             raise ValueError("A rewording names no candidate")
-        if self.content_hash != integrity_digest(self.snapshot):
+        if isinstance(info.context, ProjectionSnapshots):
+            info.context.record(self.snapshot, self.content_hash)
+        elif self.content_hash != integrity_digest(self.snapshot):
             raise ValueError("content_hash is the integrity digest of the snapshot")
         if self.evidence_ids != sorted({span.evidence_id for span in self.snapshot.quote_spans}):
             raise ValueError("evidence_ids are the sorted unique Evidence of the quote spans")
@@ -655,7 +664,7 @@ class EntityNameRowV1(StrictModel):
     ]
     name: Annotated[str, Field(min_length=1, max_length=MAX_NAME_CHARS)]
     name_norm: Annotated[str, Field(min_length=1, max_length=MAX_NAME_NORM_CHARS)]
-    name_kind: NameKind
+    name_kind: StoredNameKind
     naming_memory_id: Annotated[ULID, RefSpec("item", scope_rule="same_scope")]
     naming_revision_id: Annotated[ULID, RefSpec("revision", scope_rule="same_scope")]
     annotation_index: Annotated[int, Field(ge=0, lt=MAX_NAMING)]
@@ -827,13 +836,20 @@ GLOBAL_RUN_KINDS = frozenset({"policy_release", "embedding_switch", "erasure_con
 
 
 
+RunStatus = Literal["queued", "running", "succeeded", "failed", "manual_attention"]
+TERMINAL_RUN_STATUSES = frozenset({"succeeded", "failed"})
+PENDING_RUN_STATUSES = tuple(
+    status for status in get_args(RunStatus) if status not in TERMINAL_RUN_STATUSES
+)
+
+
 class _EvolutionRunRowV1(StrictModel):
     """One attempt's lifecycle and authoritative scope; no workflow execution here."""
 
     object_id: Annotated[ULID, OpaqueIdSpec("local")]
     run_kind: RunKind
     commit_mode: Literal["single_compensatable", "orchestrator", "destructive_scan", "cas_only"]
-    status: Literal["queued", "running", "succeeded", "failed", "manual_attention"]
+    status: RunStatus
     stage: ShortText
     attempt: Nonnegative
     idempotency_key: Annotated[
@@ -941,7 +957,7 @@ class _EvolutionRunRowV1(StrictModel):
             raise ValueError("Queued Runs await input and have no execution timestamps")
         if self.status == "running" and (self.started_at is None or self.finished_at is not None):
             raise ValueError("Running Runs require started_at and forbid finished_at")
-        if self.status in {"succeeded", "failed"} and self.finished_at is None:
+        if self.status in TERMINAL_RUN_STATUSES and self.finished_at is None:
             raise ValueError("Terminal Runs require finished_at")
         if self.status == "succeeded" and self.started_at is None:
             raise ValueError("Succeeded Runs require started_at")

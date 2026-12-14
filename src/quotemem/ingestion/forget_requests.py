@@ -76,12 +76,13 @@ one where they differ:
 
 from __future__ import annotations
 
-import functools
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from itertools import groupby
 from typing import Final, Literal
 
+from quotemem.core import privacy_epoch
 from quotemem.core.forget_match import TIES
 from quotemem.core.forget_pick import MAX_FORGET_STATEMENT_CHARS
 from quotemem.core.forget_reword import title_before
@@ -634,7 +635,8 @@ def _separate(kept: str, rest: str, *, zh: bool) -> bool:
                 and _NOW_CLAUSE.match(rest))
 
 
-def _english(sentence: str, *, assistant: bool, complete: bool = False) -> _Found | None:
+def _english(sentence: str, *, assistant: bool, complete: bool = False,
+             explicit: bool = False) -> _Found | None:
     """The object of an English request sentence, else None (``complete``: the ``agent``
     mode's forms and limits too).
 
@@ -664,6 +666,8 @@ def _english(sentence: str, *, assistant: bool, complete: bool = False) -> _Foun
             polite or names_memory):
         return None
     target = _object(match.group("object"))
+    if explicit and verb == "forget" and whole_referent(target) is not None:
+        return _Found(target, target)
     if complete:
         target = _TRAILING_AGENT.sub("", target)
     if complete and verb == "remember" and not _ASKS_THAT.match(match.group("object").strip()) and (
@@ -828,10 +832,12 @@ def _contentful(sentence: str) -> bool:
     return any(term not in _FILLER for term in _terms(_ZH_FILLER.sub("", sentence)))
 
 
-@functools.lru_cache(maxsize=128)
+@privacy_epoch.memo(maxsize=128)
 def _request(sentence: str, *, assistant: bool, complete: bool) -> _Found | None:
     """The request a sentence makes (`_english`, `_chinese`), read once for each sentence: a
     turn's admission and its forget read the same sentences' requests several times."""
+    if len(sentence) > _MAX_REACH_WHITESPACE:
+        sentence, _ = _reach_whitespace(sentence)
     return (_english(sentence, assistant=assistant, complete=complete)
             or _chinese(sentence, assistant=assistant, complete=complete))
 
@@ -947,7 +953,13 @@ def _said_object(statement: str) -> str:
     return text if found is None or found.back or not found.target else found.target
 
 
-def old_value(statement: str) -> str | None:
+def asks_email(statement: str) -> bool:
+    """Whether the requested property is an email address, including a mailbox."""
+    words = _said_object(statement).lower().split()
+    return bool(words and (words[-1].startswith(_KINDS[1]) or set(words) & set(_KINDS[1])))
+
+
+def old_value(statement: str, *, roles: bool = False) -> str | None:
     """The plain words of a request for an old value of the user's: "my old address" gives
     "my address" and "我以前那辆车" "我的车" (`StatementForget`'s old-value rule takes the
     memories of that kind a later one replaced); None for any other request, for where the user
@@ -956,13 +968,13 @@ def old_value(statement: str) -> str | None:
     text = _said_object(statement)
     text = _kept(text, zh=not text.isascii())  # "my old address since I moved to ..."
     if (found := _OLD_EN.match(text)) is not None:
-        if found["noun"].split()[-1].lower() in TIES:
+        if not roles and found["noun"].split()[-1].lower() in TIES:
             return None
         return f"{found['owner']} {found['noun']}"
     if lived_value(text) is not None:
         return None  # Where the user lived: `lived_value`, read for past values only.
     if (found := _OLD_ZH.match(text)) is not None:
-        if any(found["noun"].endswith(word) for word in TIES if not word.isascii()):
+        if not roles and any(found["noun"].endswith(word) for word in TIES if not word.isascii()):
             return None
         return f"我{found['plural'] or ''}的{found['noun']}"
     return None
@@ -997,6 +1009,16 @@ def tells_new(statement: str) -> bool:
     return asked_part(statement) != statement.strip()
 
 
+def whole_statement(statement: str) -> str:
+    """The explicit statement route already has the user's instruction to forget.
+
+    A bare imperative can be a dismissal in conversation. Here accept its object only
+    when it is itself a complete whole-person request under the existing grammar.
+    """
+    found = _english(statement, assistant=True, explicit=True)
+    return found.target if found and whole_referent(found.target) else statement
+
+
 def whole_referent(statement: str) -> tuple[Literal["name", "tie"], str] | None:
     """Whom a request to forget a person as a whole names: "everything about my ex" a tie
     ("my ex"), "everything about Jordan" and "忘掉阿杰" a name, "我前男友的一切" a tie; None
@@ -1007,6 +1029,14 @@ def whole_referent(statement: str) -> tuple[Literal["name", "tie"], str] | None:
     (`person_only`)."""
     found = _whole(statement)
     return None if found is None else (found[0], found[1])
+
+
+def whole_words(words: str, whole: bool) -> str:
+    """The words `whole_referent` reads of a request: its own, or, where the parse read it as
+    ``whole`` and left only the one it names ("我表姐沈知微", "my flatmate Ignatius"), the form
+    that asks for everything about them."""
+    forms = (words, f"everything about {words}", f"关于{words}的一切") if whole else ()
+    return next((form for form in forms if whole_referent(form) is not None), words)
 
 
 def person_only(statement: str) -> bool:
@@ -1117,6 +1147,25 @@ def is_request(text: str, *, complete: bool = False) -> bool:
     return bool(forget_requests([InputMessageV1(role="user", content=text)], complete=complete))
 
 
+_MAX_REACH_WHITESPACE = 64
+
+
+def _reach_whitespace(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Cap whitespace runs and keep their original offsets for the end of the ask."""
+    pieces: list[str] = []
+    shifts: list[tuple[int, int]] = []
+    kept = removed = 0
+    for whitespace, characters in groupby(text, str.isspace):
+        piece = "".join(characters)
+        if whitespace and len(piece) > _MAX_REACH_WHITESPACE:
+            removed += len(piece) - _MAX_REACH_WHITESPACE
+            piece = piece[:_MAX_REACH_WHITESPACE]
+            shifts.append((kept + len(piece), removed))
+        pieces.append(piece)
+        kept += len(piece)
+    return ("".join(pieces), shifts) if shifts else (text, shifts)
+
+
 def request_reach(sentence: str, *, complete: bool = True) -> int | None:
     """Where the request of a sentence ends, read as one user message of a conversation with
     the memory: after the words it asks to forget (`_kept`), so a clear replacement after them
@@ -1139,8 +1188,13 @@ def request_reach(sentence: str, *, complete: bool = True) -> int | None:
     reached = found.reach or found.kept
     if found.back or reached == found.target:
         return len(sentence)
+    body, shifts = _reach_whitespace(body) if len(body) > _MAX_REACH_WHITESPACE else (body, [])
     at = _fold(body).find(found.target)
-    return len(sentence) if at < 0 else offset + at + len(reached)
+    if at < 0:
+        return len(sentence)
+    end = at + len(reached)
+    removed = next((width for point, width in reversed(shifts) if point <= end), 0)
+    return offset + end + removed
 
 
 def requested(text: str, *, complete: bool = False) -> tuple[str, ...]:

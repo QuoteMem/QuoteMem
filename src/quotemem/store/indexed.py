@@ -14,6 +14,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
 
 from pydantic import Field, TypeAdapter, ValidationError, model_validator
+from pydantic_core import from_json
 from sqlalchemy import LargeBinary, Select, Table, and_, case, func, literal, or_, select
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.sql.elements import ColumnElement
@@ -44,7 +45,13 @@ from quotemem.core.technical_types import (
 )
 from quotemem.core.work import FinalizeSourceHeaderV1
 from quotemem.service.cost_attribution import attribute_cost, cost_count, cost_span
-from quotemem.store.domain import EvidenceRowV1, RecallObservationId, RunKind, TenantId
+from quotemem.store.domain import (
+    PENDING_RUN_STATUSES,
+    EvidenceRowV1,
+    RecallObservationId,
+    RunKind,
+    TenantId,
+)
 from quotemem.store.entities import ENUMS
 from quotemem.store.hb_runtime import hb
 from quotemem.store.metadata import StrictModel
@@ -250,6 +257,12 @@ class FinalizeEvidenceCursor(StrictModel):
         )
 
 
+def _support_position(row: EvidenceRowV1) -> tuple[int, int, str]:
+    """A row's place in the support order (`FinalizeEvidenceCursor`), as a sort key."""
+    position = FinalizeEvidenceCursor.at(row)
+    return -position.rank, -position.observed_at, position.evidence_id
+
+
 def _check_finalize_evidence(
     rows: Sequence[EvidenceRowV1 | FinalizeSourceHeaderV1], selected: FinalizeEvidenceQuery,
     cursor: FinalizeEvidenceCursor | None, limit: int, session_id: str | None,
@@ -370,6 +383,14 @@ class RunRevisionRows(StrictModel):
     origin_run_id: ULID
 
 
+class SupersedingRows(StrictModel):
+    """Page all supersession links of one scope by the prefix of ix_link_target."""
+
+    scope_kind: ScopeKind
+    scope_id: ScopeId
+    link_type: Literal["supersedes"] = "supersedes"
+
+
 class LinkTargetRows(StrictModel):
     """Page the links of one type that target one key in one scope (``ix_link_target``).
 
@@ -479,7 +500,7 @@ class ForgetTombstoneRows(StrictModel):
 IndexedQuery = (
     RunRows | ScopedRunRows | ArtifactRows | EvidenceRows | LabeledRecallRows | RecallDeliveries
     | RecallChildren | RevisionLinks | MemoryTableRows | RevisionRows | RunRevisionRows
-    | LinkTargetRows | CandidateRows | EntityRows | EntityNameRows | TombstoneRows
+    | SupersedingRows | LinkTargetRows | CandidateRows | EntityRows | EntityNameRows | TombstoneRows
     | ForgetTombstoneRows
 )
 _QUERY_KINDS: dict[type[StrictModel], str] = {
@@ -494,6 +515,7 @@ _QUERY_KINDS: dict[type[StrictModel], str] = {
     MemoryTableRows: "item",
     RevisionRows: "revision",
     RunRevisionRows: "revision",
+    SupersedingRows: "link",
     LinkTargetRows: "link",
     CandidateRows: "candidate",
     EntityRows: "entity",
@@ -596,6 +618,37 @@ class _RequestLedgerHeader(StrictModel):
     version: NonNegativeInt
 
 
+def _ledger_session(value: _RequestLedgerHeader, prefix: str) -> str:
+    """The session hash of a request ledger of the ``prefix`` namespace; refuses another
+    namespace or a Control id that is not its key's."""
+    from quotemem.core.identity import control_id
+
+    if not value.key.startswith(prefix + ":") or value.object_id != control_id(value.key):
+        raise ValueError("Reception directory changed its namespace identity")
+    return _SESSION_HASH.validate_python(value.key[len(prefix) + 1:], strict=True)
+
+
+def request_ledger_header(raw: Mapping[str, Any] | None, scope: ScopeV1,
+                          ) -> dict[str, Any] | None:
+    """The reception-directory header ``scoped_request_ledger_headers`` lists for one
+    stored Control row, or None when the row is absent or is no request ledger of
+    ``scope`` (`quotemem.store.scope_ledgers`).
+
+    Raises:
+        QuoteMemError: ``schema_invalid`` for a malformed ledger of ``scope``.
+    """
+    prefix = f"request_ledger:{scope.scope_id}"
+    if raw is None or not str(raw.get("key", "")).startswith(prefix + ":"):
+        return None
+    try:
+        value = _RequestLedgerHeader.model_validate(
+            {name: raw[name] for name in _RequestLedgerHeader.model_fields})
+        _ledger_session(value, prefix)
+    except (KeyError, ValidationError, ValueError) as error:
+        raise QuoteMemError("schema_invalid", "Invalid stored reception directory") from error
+    return value.model_dump(mode="json")
+
+
 class BenchScopeActivity(StrictModel):
     """Durable notification chronology, without source content or eligibility."""
 
@@ -623,6 +676,59 @@ class _TargetCount(StrictModel):
     """A count of distinct Run targets."""
 
     targets: NonNegativeInt
+
+
+SYSTEM_GROUPS: Mapping[str, frozenset[str]] = {
+    "candidate": frozenset({"status", "reason_code"}),
+    "run": frozenset({"run_kind", "status", "failure_code"}),
+    "artifact": frozenset({"artifact_kind"}),
+    "recall": frozenset({"trigger", "delivered_kind"}),
+}
+"""The closed code columns the system data view may count rows by, per table."""
+SYSTEM_EXTENTS: frozenset[str] = frozenset({"candidate", "run", "artifact", "recall"})
+"""The tables whose row count and creation-time range the view may read."""
+SYSTEM_MEASURES: Mapping[str, frozenset[str]] = {
+    "run": frozenset({"duration_ms"}),
+    "recall": frozenset({"latency_ms", "injected_tokens", "returned"}),
+}
+"""The content-free numbers whose quantiles the view may read, per table."""
+_CODE_WORD = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$")]
+
+
+class _GroupCount(StrictModel):
+    """One group of a content-free count: a closed code word (or null) and its rows."""
+
+    group_value: _CODE_WORD | None
+    group_count: NonNegativeInt
+
+
+class _FamilyCount(StrictModel):
+    """One Control key family's count and last update."""
+
+    group_value: _CODE_WORD
+    group_count: NonNegativeInt
+    last: int | None
+
+
+class _Extent(StrictModel):
+    """A row count and the first and last creation time."""
+
+    rows: NonNegativeInt
+    first: int | None
+    last: int | None
+
+
+class _MeasureCount(StrictModel):
+    rows: NonNegativeInt
+
+
+class _Measure(StrictModel):
+    measure: int | None
+
+
+class _Sizes(StrictModel):
+    total: NonNegativeInt
+    largest: NonNegativeInt
 
 
 class _SourceCoordinate(StrictModel):
@@ -851,6 +957,51 @@ class IndexedReader:
             raise QuoteMemError("schema_invalid",
                                 "Invalid stored finalize Evidence page") from error
         return rows
+
+    def finalize_evidence_rows(
+        self, query: FinalizeEvidenceQuery, object_ids: Sequence[str],
+    ) -> dict[str, EvidenceRowV1 | None]:
+        """Read eligible full Evidence rows by locator, ``MAX_IN_VALUES`` per statement.
+
+        Each row returned is one ``finalize_evidence_page`` returns under the same query:
+        the statement applies the same eligibility predicate (tenant, exact scope, state,
+        commit cutoff, expiry and expired peers) and the page's checks. A page ordered by
+        computed support positions sorts every row of the scope, with the expired-peer
+        test on each, to return a few: a freeze reading the few rows its memo lacks read
+        the whole scope (a second a call at 1k memories).
+
+        Returns:
+            Each distinct locator's row, or None when it is absent or not eligible.
+
+        Raises:
+            QuoteMemError: Invalid request, or a malformed or substituted stored row.
+        """
+        selected, _ = self._finalize_evidence_bounds(query, None, 1, None)
+        identifiers = list(dict.fromkeys(self._run_id(value) for value in object_ids))
+        result: dict[str, EvidenceRowV1 | None] = dict.fromkeys(identifiers)
+        for offset in range(0, len(identifiers), MAX_IN_VALUES):
+            chunk = identifiers[offset:offset + MAX_IN_VALUES]
+
+            def statement(table: Table, chunk: list[str] = chunk) -> Select[Any]:
+                return select(table).where(
+                    table.c.object_id.in_(chunk), _finalize_evidence_predicate(
+                        table, selected, self._column("evidence", table, "tenant_id"),
+                    ))
+
+            try:
+                rows = sorted(
+                    (EvidenceRowV1.model_validate(row)
+                     for row in self._select("evidence", statement, membership=())),
+                    key=_support_position)
+                _check_finalize_evidence(rows, selected, None, len(chunk), None)
+                for row in rows:
+                    if row.object_id not in chunk or result[row.object_id] is not None:
+                        raise ValueError("Finalize Evidence changed its exact locators")
+                    result[row.object_id] = row
+            except (ValidationError, ValueError) as error:
+                raise QuoteMemError("schema_invalid",
+                                    "Invalid stored finalize Evidence rows") from error
+        return result
 
     def _finalize_evidence_bounds(
         self, query: FinalizeEvidenceQuery, after: FinalizeEvidenceCursor | None, limit: int,
@@ -1097,6 +1248,36 @@ class IndexedReader:
 
         return self._select("control", statement)
 
+    def scope_family_controls(
+        self, family: str, scope_id: str, *, after: str | None = None, limit: int = 128,
+    ) -> list[dict[str, Any]]:
+        """Page one family's Controls of one scope (``{family}:{scope_id}:...``) in key order.
+
+        Args:
+            family: The Control family, without its separator.
+            scope_id: The exact scope id.
+            after: The exclusive last key of the previous page.
+            limit: The page bound, 1 through MAX_PAGE_SIZE.
+
+        Returns:
+            Complete decoded Control rows; a short page exhausts the family. No snapshot is
+            promised.
+
+        Raises:
+            QuoteMemError: If the cursor, page bound or physical routing is invalid.
+        """
+        self._check_page(after, limit, _CONTROL_KEY)
+        prefix = f"{family}:{scope_id}:"
+
+        def statement(table: Table) -> Select[Any]:
+            key = table.c.key.collate("BINARY")
+            selected = select(table).where(key >= prefix, key < f"{family}:{scope_id};")
+            if after is not None:
+                selected = selected.where(key > after)
+            return selected.order_by(key).limit(limit)
+
+        return self._select("control", statement)
+
     def forget_intents(
         self, *, after: str | None = None, limit: int = 128,
     ) -> list[dict[str, Any]]:
@@ -1152,6 +1333,200 @@ class IndexedReader:
             return _TargetCount.model_validate(rows[0]).targets
         except (ValidationError, ValueError) as error:
             raise QuoteMemError("schema_invalid", "Invalid stored forgotten count") from error
+
+    # Content-free aggregates of the system data view (``api.memory_system``) ---------------
+
+    def system_groups(self, kind: str, scope: ScopeV1, column: str) -> list[tuple[str | None, int]]:
+        """Count the exact scope's rows of ``kind`` by one closed code column.
+
+        Only the columns `SYSTEM_GROUPS` names are grouped: statuses, kinds and reason or
+        failure codes, never text, ids or digests. One GROUP BY over the scope's index; no
+        row is decoded and no row leaves this method.
+
+        Raises:
+            QuoteMemError: ``invalid_request`` for a column not in `SYSTEM_GROUPS`;
+                ``schema_invalid`` for an invalid stored aggregate.
+        """
+        if column not in SYSTEM_GROUPS.get(kind, frozenset()):
+            raise QuoteMemError("invalid_request", "The column is not a system data group")
+        query = ScopeV1.model_validate(scope.model_dump(mode="python"))
+
+        def statement(table: Table) -> Select[Any]:
+            value = table.c[column]
+            return select(value.label("group_value"), func.count().label("group_count")).where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id,
+            ).group_by(value)
+
+        try:
+            rows = self._select(kind, statement, complete=False)
+            found = [_GroupCount.model_validate(row) for row in rows]
+        except (ValidationError, ValueError) as error:
+            raise QuoteMemError("schema_invalid", "Invalid stored system group") from error
+        return sorted(((row.group_value, row.group_count) for row in found),
+                      key=lambda pair: (-pair[1], pair[0] or ""))
+
+    def system_extent(self, kind: str, scope: ScopeV1) -> tuple[int, int | None, int | None]:
+        """The exact scope's row count of ``kind`` and its first and last ``created_at``.
+
+        Raises:
+            QuoteMemError: ``invalid_request`` for a kind the view does not count;
+                ``schema_invalid`` for an invalid stored aggregate.
+        """
+        if kind not in SYSTEM_EXTENTS:
+            raise QuoteMemError("invalid_request", "The table is not a system data table")
+        query = ScopeV1.model_validate(scope.model_dump(mode="python"))
+
+        def statement(table: Table) -> Select[Any]:
+            created = table.c.created_at
+            return select(func.count().label("rows"), func.min(created).label("first"),
+                          func.max(created).label("last")).where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id)
+
+        try:
+            rows = self._select(kind, statement, complete=False)
+            if len(rows) != 1:
+                raise ValueError("A system extent is exactly one row")
+            extent = _Extent.model_validate(rows[0])
+        except (ValidationError, ValueError) as error:
+            raise QuoteMemError("schema_invalid", "Invalid stored system extent") from error
+        return extent.rows, extent.first, extent.last
+
+    def system_tombstones(self, scope: ScopeV1) -> int:
+        """How many tombstones the exact scope holds: one number, read by one COUNT over
+        ``ix_tomb_seq``; no column of any tombstone (time, subject or digest) is read.
+
+        Raises:
+            QuoteMemError: ``schema_invalid`` for an invalid stored aggregate.
+        """
+        query = ScopeV1.model_validate(scope.model_dump(mode="python"))
+
+        def statement(table: Table) -> Select[Any]:
+            return select(func.count().label("rows")).where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id)
+
+        try:
+            rows = self._select("tombstone", statement, complete=False)
+            if len(rows) != 1:
+                raise ValueError("A tombstone count is exactly one row")
+            return _MeasureCount.model_validate(rows[0]).rows
+        except (ValidationError, ValueError) as error:
+            raise QuoteMemError("schema_invalid", "Invalid stored tombstone count") from error
+
+    def system_quantiles(self, kind: str, scope: ScopeV1, measure: str,
+                         quantiles: Sequence[float]) -> dict[float, int | None]:
+        """The nearest-rank quantiles of one content-free measure of the scope's rows.
+
+        ``measure`` is one of `SYSTEM_MEASURES`: a Run's duration, a Search's latency,
+        injected tokens or number of returned items. Each quantile is one indexed
+        ``ORDER BY ... LIMIT 1 OFFSET k`` after a count; null without a value.
+
+        Raises:
+            QuoteMemError: ``invalid_request`` for a measure not in `SYSTEM_MEASURES`;
+                ``schema_invalid`` for an invalid stored aggregate.
+        """
+        if measure not in SYSTEM_MEASURES.get(kind, frozenset()):
+            raise QuoteMemError("invalid_request", "The measure is not a system data measure")
+        query = ScopeV1.model_validate(scope.model_dump(mode="python"))
+
+        def value_of(table: Table) -> Any:
+            if measure == "duration_ms":
+                return table.c.finished_at - table.c.started_at
+            if measure == "returned":
+                return func.json_array_length(table.c.returned)
+            return table.c[measure]
+
+        def counted(table: Table) -> Select[Any]:
+            value = value_of(table)
+            return select(func.count(value).label("rows")).where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id,
+                value.is_not(None))
+
+        try:
+            rows = self._select(kind, counted, complete=False)
+            if len(rows) != 1:
+                raise ValueError("A system measure count is exactly one row")
+            total = _MeasureCount.model_validate(rows[0]).rows
+            found: dict[float, int | None] = {}
+            for quantile in quantiles:
+                if total == 0:
+                    found[quantile] = None
+                    continue
+                offset = min(total - 1, max(0, int(quantile * total + 0.999999) - 1))
+
+                def ranked(table: Table, offset: int = offset) -> Select[Any]:
+                    value = value_of(table)
+                    return select(value.label("measure")).where(
+                        table.c.scope_kind == query.scope_kind,
+                        table.c.scope_id == query.scope_id, value.is_not(None),
+                    ).order_by(value).limit(1).offset(offset)
+
+                picked = self._select(kind, ranked, complete=False)
+                found[quantile] = (_Measure.model_validate(picked[0]).measure
+                                   if picked else None)
+        except (ValidationError, ValueError) as error:
+            raise QuoteMemError("schema_invalid", "Invalid stored system measure") from error
+        return found
+
+    def system_record_sizes(self, scope: ScopeV1) -> tuple[int, int]:
+        """The total and largest stored body size in bytes of the scope's Artifacts; the
+        bodies themselves never leave the engine.
+
+        Raises:
+            QuoteMemError: ``schema_invalid`` for an invalid stored aggregate.
+        """
+        query = ScopeV1.model_validate(scope.model_dump(mode="python"))
+
+        def statement(table: Table) -> Select[Any]:
+            size = func.length(sql_cast(table.c.body, LargeBinary))
+            return select(func.coalesce(func.sum(size), 0).label("total"),
+                          func.coalesce(func.max(size), 0).label("largest")).where(
+                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id)
+
+        try:
+            rows = self._select("artifact", statement, complete=False)
+            if len(rows) != 1:
+                raise ValueError("A record size is exactly one row")
+            sizes = _Sizes.model_validate(rows[0])
+        except (ValidationError, ValueError) as error:
+            raise QuoteMemError("schema_invalid", "Invalid stored record size") from error
+        return sizes.total, sizes.largest
+
+    def system_control_families(self, scope_id: str) -> list[tuple[str, int, int | None]]:
+        """Count one exact scope's Controls by key family, with each family's last update.
+
+        A Control key names its scope as its second ``:`` field (``family:scope:...``);
+        only the family word, the count and the latest ``updated_at`` leave, never a key
+        or a value. The table has no scope column, so this is one bounded scan of the
+        Control keys (tens per scope).
+
+        Raises:
+            QuoteMemError: ``invalid_request`` for a scope that is not canonical;
+                ``schema_invalid`` for an invalid stored aggregate.
+        """
+        try:
+            canonical = _SCOPE_ID.validate_python(scope_id, strict=True)
+        except ValidationError:
+            raise QuoteMemError("invalid_request",
+                                "Control counts require a canonical scope") from None
+
+        def statement(table: Table) -> Select[Any]:
+            key = table.c.key.collate("BINARY")
+            colon = func.instr(key, ":")
+            family = func.substr(key, 1, colon - 1)
+            rest = func.substr(key, colon + 1)
+            named = or_(rest == canonical, func.substr(rest, 1, len(canonical) + 1)
+                        == canonical + ":")
+            return select(family.label("group_value"), func.count().label("group_count"),
+                          func.max(table.c.updated_at).label("last")).where(
+                colon > 1, named).group_by(family)
+
+        try:
+            rows = self._select("control", statement, complete=False)
+            found = [_FamilyCount.model_validate(row) for row in rows]
+        except (ValidationError, ValueError) as error:
+            raise QuoteMemError("schema_invalid", "Invalid stored control count") from error
+        return sorted(((row.group_value, row.group_count, row.last) for row in found),
+                      key=lambda item: (-item[1], item[0]))
 
     def scope_fences(self, scope_id: str) -> list[dict[str, Any]]:
         """Read at most three fence owners in one exact canonical scope.
@@ -1550,8 +1925,6 @@ class IndexedReader:
         self, scope: ScopeV1, *, after: str | None = None, limit: int = 128,
     ) -> tuple[dict[str, Any], ...]:
         """Enumerate every exact-scope reception ledger, including retired sessions."""
-        from quotemem.core.identity import control_id
-
         self._check_page(after, limit, _SESSION_HASH)
         selected = ScopeV1.model_validate(scope.model_dump(mode="json"))
         prefix = f"request_ledger:{selected.scope_id}"
@@ -1573,16 +1946,46 @@ class IndexedReader:
             if len(values) > limit or keys != sorted(set(keys)):
                 raise ValueError("Reception directory changed its exact page")
             for value in values:
-                if not value.key.startswith(prefix + ":") or value.object_id != control_id(
-                    value.key,
-                ):
-                    raise ValueError("Reception directory changed its namespace identity")
-                session = _SESSION_HASH.validate_python(value.key[len(prefix) + 1:], strict=True)
+                session = _ledger_session(value, prefix)
                 if after is not None and session <= after:
                     raise ValueError("Reception directory precedes its page boundary")
         except (ValidationError, ValueError) as error:
             raise QuoteMemError("schema_invalid", "Invalid stored reception directory") from error
         return tuple(value.model_dump(mode="json") for value in values)
+
+    def cold_revisions(self) -> Iterable[dict[str, Any]]:
+        """Scan every revision through the same bounded, authenticated row reader.
+
+        The snapshot column is JSON text inside a JSON column. Decode its
+        strict JSON with the same parser as MemorySnapshotV2. All other fields
+        keep their HB codec, and sealed snapshots still pass through open_row.
+        """
+        after = ""
+
+        def statement(table: Table) -> Select[Any]:
+            return select(*(
+                column.label("_aml_snapshot") if column is table.c.snapshot else column
+                for column in table.c
+            )).where(table.c.object_id > after).order_by(table.c.object_id).limit(MAX_PAGE_SIZE)
+
+        while page := self._select("revision", statement, complete=False):
+            yield from page
+            after = page[-1]["object_id"]
+
+    def pending_runs(self, kind: str) -> Iterable[dict[str, Any]]:
+        """Page unfinished bootstrap runs through the status and kind index."""
+        for status in PENDING_RUN_STATUSES:
+            after = ""
+            while True:
+                page = self._select("run", lambda table, status=status, after=after:
+                    select(table).where(
+                        table.c.status == status, table.c.run_kind == kind,
+                        table.c.object_id > after,
+                    ).order_by(table.c.object_id).limit(MAX_PAGE_SIZE))
+                yield from page
+                if len(page) < MAX_PAGE_SIZE:
+                    break
+                after = page[-1]["object_id"]
 
     def inputless_adds(self, *, after: str | None = None, limit: int = 128) -> list[dict[str, Any]]:
         """Page the exact inputless ordinary Add startup header.
@@ -2943,7 +3346,10 @@ class IndexedReader:
                     if "_aml_encoding" in row and row.pop("_aml_encoding") != "UTF-8":
                         raise QuoteMemError("schema_mismatch",
                                             "Byte projection requires UTF-8 storage")
+                    encoded = row.pop("_aml_snapshot", None)
                     value = workspace._row_codec.decode_schema_row(schema, row)
+                    if encoded is not None:
+                        value["snapshot"] = from_json(encoded, cache_strings=False)
                     if kind in SEALED_KINDS:
                         value = open_row(lambda: registered_seal(workspace), kind, value)
                     if complete:

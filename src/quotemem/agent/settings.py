@@ -348,6 +348,17 @@ def _visible_ascii(value: str) -> bool:
     return bool(value) and all(0x21 <= ord(character) <= 0x7E for character in value)
 
 
+MIN_TOKEN_LENGTH = 24
+
+
+def _validate_listener_token(token: str, source: str) -> None:
+    if len(token) < MIN_TOKEN_LENGTH or not _visible_ascii(token):
+        raise QuoteMemError(
+            "schema_invalid", f"{source} must be at least {MIN_TOKEN_LENGTH} visible ASCII "
+            "characters. Use a randomly generated token",
+        )
+
+
 def load_token(data_dir: Path, environment: Mapping[str, str]) -> tuple[str, str]:
     """The HTTP bearer token and its source, creating one when none is configured.
 
@@ -358,12 +369,11 @@ def load_token(data_dir: Path, environment: Mapping[str, str]) -> tuple[str, str
         (token, source), the source being the variable name or ``file``.
 
     Raises:
-        QuoteMemError: ``schema_invalid`` when a token is not visible ASCII.
+        QuoteMemError: ``schema_invalid`` when a token is too short or is not visible ASCII.
     """
     configured = _value(environment, "QUOTEMEM_TOKEN", "QUOTEMEM_HTTP_AUTH_SECRET")
     if configured is not None:
-        if not _visible_ascii(configured[1]):
-            raise QuoteMemError("schema_invalid", f"{configured[0]} must be visible ASCII")
+        _validate_listener_token(configured[1], configured[0])
         return configured[1], configured[0]
     path = data_dir / "token"
     if not (path.exists() or path.is_symlink()):
@@ -373,8 +383,7 @@ def load_token(data_dir: Path, environment: Mapping[str, str]) -> tuple[str, str
     descriptor = open_private_file(path, os.O_RDONLY)
     with os.fdopen(descriptor, "r", encoding="ascii") as stream:
         token = stream.read().strip()
-    if not _visible_ascii(token):
-        raise QuoteMemError("schema_invalid", "The token file must hold one visible ASCII token")
+    _validate_listener_token(token, "The token file's token")
     return token, "file"
 
 
@@ -386,21 +395,18 @@ def token_source(data_dir: Path, environment: Mapping[str, str]) -> str:
         when the first ``quotemem serve`` would create it.
 
     Raises:
-        QuoteMemError: ``schema_invalid`` for a token that is not visible ASCII.
+        QuoteMemError: ``schema_invalid`` when a token is too short or is not visible ASCII.
     """
     configured = _value(environment, "QUOTEMEM_TOKEN", "QUOTEMEM_HTTP_AUTH_SECRET")
     if configured is not None:
-        if not _visible_ascii(configured[1]):
-            raise QuoteMemError("schema_invalid", f"{configured[0]} must be visible ASCII")
+        _validate_listener_token(configured[1], configured[0])
         return configured[0]
     path = data_dir / "token"
     if not (path.exists() or path.is_symlink()):
         return "generate"
     descriptor = open_private_file(path, os.O_RDONLY)
     with os.fdopen(descriptor, "r", encoding="ascii") as stream:
-        if not _visible_ascii(stream.read().strip()):
-            raise QuoteMemError("schema_invalid",
-                                "The token file must hold one visible ASCII token")
+        _validate_listener_token(stream.read().strip(), "The token file's token")
     return "file"
 
 

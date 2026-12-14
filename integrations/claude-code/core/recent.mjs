@@ -38,8 +38,8 @@
 //   words than the request's, and the service may refuse to store it;
 // - while a forget waits in the queue of one of these folders;
 // - while one of them holds a message with a word of forgetting, deleting
-//   or not keeping, or a request the plugins read as one (mayAskToForget):
-//   the service may read it as a request that the plugin does not. Nor when
+//   or not keeping (mayAskToForget):
+//   the service may read it as a request. Nor when
 //   the message being asked has one.
 // Nor is a message given from a chat in which a message of the user or a
 // line of the assistant ("Paste your API key:") states or announces a
@@ -54,11 +54,11 @@ import path from 'node:path';
 
 import { ownerKey, sha16 } from './capture.mjs';
 import { JOB_FILE } from './diskqueue.mjs';
-import { FORGOTTEN_KEEP_MS, detectForgetRequests, forgottenFiles } from './forget.mjs';
+import { FORGOTTEN_KEEP_MS, forgottenFiles } from './forget.mjs';
+import { namesIn, stateFolders } from './folders.mjs';
 import { sentences } from './gate.mjs';
 import { pinnedUrl } from './listener.mjs';
 import { readJson, writeFileAtomic } from './lock.mjs';
-import { homeDir } from './proc.mjs';
 import { keepsSecrets, redactFor } from './secrets.mjs';
 
 /** How long ago a message may have been said to be given. */
@@ -70,8 +70,7 @@ export const RECENT_CHARS = 400;
 /** The longest the reading may take; a longer one gives nothing. */
 export const RECENT_READ_MS = 300;
 
-// Words of forgetting, deleting or not keeping; mayAskToForget also counts every
-// request detectForgetRequests reads.
+// Words of forgetting, deleting or not keeping.
 const NOT = String.raw`(?:(?:do|did|does|wo|ca|should|would|could|must|need|is|are|was|were)`
   + String.raw`n['’]?t|do not|did not|does not|cannot|can not|never|no longer|not|stop|quit`
   + String.raw`|cease|without)`;
@@ -92,13 +91,12 @@ const ERASE_FROM = new RegExp(String.raw`\b(?:memor(?:y|ies)|records?|notes|hist
   + String.raw`|told you|i (?:said|mentioned|shared|wrote))\b`, 'i');
 
 /**
- * Whether a message may ask to forget something: a word of forgetting, deleting or not keeping,
- * or a request the plugin's own reading finds (detectForgetRequests).
+ * Whether a message may ask to forget something: a word of forgetting, deleting or not keeping.
  */
 export function mayAskToForget(text) {
   const t = String(text ?? '');
   return FORGET_WORDS.some((re) => re.test(t)) || (ERASE.test(t) && ERASE_FROM.test(t))
-    || LONG_STOPS.test(t) || detectForgetRequests(t).length > 0;
+    || LONG_STOPS.test(t);
 }
 
 // What states or announces a password, a key, a token or a code. In English a
@@ -119,10 +117,12 @@ const LONG = String.raw`pass(?:word|wd|code|phrase)s?`
 const SHORT = String.raw`pins?(?:[ _-]?(?:code|number))?|cvv|otp`;
 const PLAIN = String.raw`tokens?|secrets?|pass`;
 const CODE = String.raw`pins?(?:[ _-]?(?:code|number))?|cvv|otp`
-  + String.raw`|(?:verification|security|confirmation|one[ _-]?time)[ _-]?(?:codes?|passwords?)`;
-const OPEN = String.raw`(?<![\p{L}\p{N}_])`;
-const KEY_OPEN = String.raw`(?<![\p{L}\p{N}])`;
-const CLOSE = String.raw`(?![\p{L}\p{N}_])`;
+  + String.raw`|(?:verification|security|confirmation|one[ _-]?time)[ _-]?(?:codes?|passwords?)|(?:door|gate|entry|alarm|garage|lock|access)[ _-]?codes?`;
+// Where a label (in Latin letters) starts and ends: beside a Latin letter or a digit it is
+// part of a longer word. A letter of another script is not: "我的PIN是4821" has no space.
+const OPEN = String.raw`(?<![\p{Script=Latin}\p{N}_])`;
+const KEY_OPEN = String.raw`(?<![\p{Script=Latin}\p{N}])`;
+const CLOSE = String.raw`(?![\p{Script=Latin}\p{N}_])`;
 const QUOTE = String.raw`["'“”‘’]?`;
 const SETS = String.raw`(?:[:=：＝]|=>|->)`;
 const IS = String.raw`(?<!\p{L})is(?!\p{L})`;
@@ -172,7 +172,7 @@ const SECRET_LABELS = [
   '비밀번호|비밀 번호|비번|패스워드|암호|인증번호|인증 번호|인증코드|인증 코드|확인코드|확인 코드',
   'パスワード|ﾊﾟｽﾜｰﾄﾞ|暗証番号|パスコード|認証コード|確認コード|認証番号|確認番号',
   'ワンタイムパスワード|ワンタイムコード',
-  '密码|密碼|口令|验证码|驗證碼|校验码|校驗碼|动态码|動態碼|密钥|密鑰|令牌',
+  '密码|密碼|口令|验证码|驗證碼|校验码|校驗碼|动态码|動態碼|密钥|密鑰|令牌|门禁码|門禁碼',
   'şifre|şifrem|şifren|şifresi|şifremiz|şifreniz|parola|parolam|parolan|parolası|parolamız',
   'parolanız|sifre|sifrem|sifresi|sifreniz|doğrulama kodu|dogrulama kodu|doğrulama kodunuz',
   'onay kodu|onay kodunuz',
@@ -228,45 +228,40 @@ const LONG_MARKS = /[\p{M}\uff9e\uff9f]{65}/u;
  * Whether a message states or announces a password, a key, a token or a code
  * (a label with a separator and a value, or a label that ends the message),
  * or holds a key or token of a known form; a text with a run of more than 64
- * combining or halfwidth voiced marks counts as one that does.
+ * combining or halfwidth voiced marks counts as one that does. A text is read
+ * once per process: the answers of the last SECRET_MEMO texts are kept (by a
+ * hash, never the text), as a prompt, its reply and the recent messages ask
+ * about the same words.
  */
 export function namesSecret(text) {
   const t = String(text ?? '');
+  const key = sha16(['names-secret', t]);
+  const known = secretMemo.get(key);
+  if (known !== undefined) return known;
+  const answer = readsSecret(t);
+  secretMemo.set(key, answer);
+  if (secretMemo.size > SECRET_MEMO) secretMemo.delete(secretMemo.keys().next().value);
+  secretReads += 1;
+  return answer;
+}
+
+/** How many texts namesSecret has read in this process (each text once). */
+export function secretReadCount() {
+  return secretReads;
+}
+
+const SECRET_MEMO = 64;
+const secretMemo = new Map();
+let secretReads = 0;
+
+function readsSecret(t) {
   if (SECRET_FORMS.some((re) => re.test(t)) || LONG_MARKS.test(t)) return true;
   const folded = t.normalize('NFKC').toLowerCase().replace(LONG_SPACE, '$1');
   return NAMED_EN.some((re) => re.test(folded)) || NAMED_LATIN.some((re) => re.test(folded))
     || ANYWHERE.some((label) => folded.includes(label));
 }
 
-const FOLDER_PARTS = ['queue', 'sessions', 'owners'];
-const holdsState = (dir) => FOLDER_PARTS.some((part) => fs.existsSync(path.join(dir, part)));
-const namesIn = (dir) => {
-  try {
-    return fs.readdirSync(dir);
-  } catch {
-    return [];
-  }
-};
-
-/**
- * List a state folder outside ~/.quotemem in ~/.quotemem/folders (one file
- * per folder, 0600), so the other plugins of this computer read its forgets
- * (stateFolders). Never throws.
- * @param {object} env - whose home holds the list.
- * @param {string} dir - the state folder.
- */
-export function listStateFolder(env, dir) {
-  try {
-    const resolved = path.resolve(dir);
-    const root = path.join(homeDir(env ?? {}), '.quotemem');
-    if (path.dirname(resolved) === root) return;
-    const file = path.join(root, 'folders', `${sha16(resolved)}.json`);
-    if (fs.existsSync(file)) return;
-    writeFileAtomic(file, JSON.stringify({ version: 1, dir: resolved }));
-  } catch {
-    // the other plugins do not read this folder's forgets
-  }
-}
+export { listStateFolder } from './folders.mjs';
 
 // The file of a forget's time next to an owner's kept forgets: `<owner>.json`
 // there keeps their words (forget.mjs forgottenFiles), `<owner>.time.json`
@@ -291,37 +286,6 @@ export function noteForgetTime(env, owner, at = Date.now()) {
       // the other forgets still hold the recent messages back
     }
   }
-}
-
-// The plugin's state folders of this computer that hold a queue, chats or
-// owners: this one, QUOTEMEM_STATE_DIR's, each one in ~/.quotemem (one per
-// host), the Codex plugin's (<CODEX_HOME or ~/.codex>/quotemem), the Claude
-// Code plugin's (state in each plugin data folder of ~/.claude and of
-// CLAUDE_CONFIG_DIR) and each one listed in ~/.quotemem/folders.
-function stateFolders(own, env) {
-  const dirs = new Set([own]);
-  const add = (dir) => {
-    if (holdsState(dir)) dirs.add(path.resolve(dir));
-  };
-  const named = String(env?.QUOTEMEM_STATE_DIR ?? '').trim();
-  if (named) dirs.add(path.resolve(named));
-  const home = homeDir(env ?? {});
-  const root = path.join(home, '.quotemem');
-  for (const name of namesIn(root)) add(path.join(root, name));
-  const codex = String(env?.CODEX_HOME ?? '').trim();
-  add(path.join(codex ? path.resolve(codex) : path.join(home, '.codex'), 'quotemem'));
-  const claude = String(env?.CLAUDE_CONFIG_DIR ?? '').trim();
-  const bases = new Set([path.join(home, '.claude'), ...(claude ? [path.resolve(claude)] : [])]);
-  for (const base of bases) {
-    const data = path.join(base, 'plugins', 'data');
-    for (const name of namesIn(data)) add(path.join(data, name, 'state'));
-  }
-  const listed = path.join(root, 'folders');
-  for (const name of namesIn(listed).filter((n) => /^[0-9a-f]{16}\.json$/.test(n))) {
-    const dir = readJson(path.join(listed, name))?.dir;
-    if (typeof dir === 'string' && path.isAbsolute(dir)) add(dir);
-  }
-  return [...dirs];
 }
 
 // The turns of a batch's request id (capture.mjs buildJobs): `:t<first>-<last>:`,
@@ -565,17 +529,22 @@ function readMessages({ settings, env = process.env, session = null, asked = '',
     const since = clock - RECENT_MAX_AGE_MS;
     const own = path.resolve(settings.stateDir);
     const folders = stateFolders(own, env);
+    const user = { url: settings.url, userId: settings.userId };
+    const forgotSince = () => {
+      let latest = keptForgets(env, user, folders, owners);
+      for (const dir of folders) latest = Math.max(latest, forgetsIn(dir, owners));
+      return latest;
+    };
+    // A forget these folders know of holds every message back: none is read.
+    if (forgotSince() > clock - FORGOTTEN_KEEP_MS) return [];
     const messages = [];
     for (const dir of folders) {
       const found = [];
       if (!readFolder(dir, owner, owners, session, since, deadline, found)) return [];
       for (const m of found) messages.push({ ...m, own: dir === own });
     }
-    // Read after the queues: a forget that ended meanwhile left its outcome.
-    const user = { url: settings.url, userId: settings.userId };
-    let forgot = keptForgets(env, user, folders, owners);
-    for (const dir of folders) forgot = Math.max(forgot, forgetsIn(dir, owners));
-    if (forgot > clock - FORGOTTEN_KEEP_MS) return [];
+    // Read again after the queues: a forget that ended meanwhile left its outcome.
+    if (forgotSince() > clock - FORGOTTEN_KEEP_MS) return [];
     const blocked = new Set();
     const kept = keepsSecrets(settings);
     for (const m of messages) {

@@ -10,17 +10,22 @@ Which needles a view reads:
 - ``hanfold``: needles whose folded text changes under ``hanfold``.
 - ``numeric``: needles of type amount or date, as canonical values.
 
-A ``digits`` hit counts as the needle's class only when it equals a whole joined run; a partial
-run is general. A ``numeric`` hit must equal a whole value; the month-day of a dated needle is
-general.
+A ``digits`` hit counts as the needle's class on a whole joined run. A partial run gives
+a general hit. Short codes use only ``digits`` and skip partial runs and hits touching
+cased letters. A ``numeric`` hit must equal a whole value; the month-day of a dated needle
+is general.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Final
 
+from quotemem.core.forget_reword import is_code
+from quotemem.forget.targets import short_value_spans
+from quotemem.forget.written_amount import written_amount, written_amount_spans
 from quotemem.forget_kernel.api import Hit, Needle, NeedleClass, NeedleKind, ValueType
 from quotemem.forget_kernel.automaton import Automaton, build
 from quotemem.forget_kernel.surfaces import Row
@@ -33,6 +38,7 @@ from quotemem.forget_kernel.views import (
     digit_value,
     fold,
     hanfold_text,
+    is_cased_letter,
     is_letter_number,
     numeric_values,
     skeleton_text,
@@ -55,6 +61,10 @@ class _Entry:
     needle_class: NeedleClass
     numeric_only: bool
     span: bool
+    name: bool = False
+    short_code: bool = False
+    currency_span: bool = False
+    code: bool = False
 
 
 def _digits_needle(text: str) -> str | None:
@@ -66,14 +76,20 @@ def _digits_needle(text: str) -> str | None:
 
 def view_needles(needle: Needle) -> dict[View, list[tuple[str, NeedleClass]]]:
     """The texts one needle is looked for under in each view, with the class of a hit."""
-    folded = fold(needle.text).strip(" ")
     own = needle.needle_class
+    if needle.value_type is ValueType.CURRENCY_AMOUNT:
+        return {}  # The numeric matcher compares full, currency-anchored keys.
+    if needle.value_type is ValueType.SHORT_CODE:
+        return {View.DIGITS: [(needle.text, own)]}
+    folded = fold(needle.text).strip(" ")
     found: dict[View, list[tuple[str, NeedleClass]]] = {
         View.RAW: [(needle.text, own)],
         View.FOLD: [(folded, own)],
         View.DECODED: [(folded, own)],
         View.B64: [(folded, own)],
     }
+    if needle.kind is NeedleKind.SPAN and any(written_amount_spans(needle.text)):
+        return found
     digits = _digits_needle(folded)
     if digits is not None:
         found[View.DIGITS] = [(digits, own)]
@@ -102,15 +118,29 @@ class Matcher:
         self.needles = {needle.id: needle for needle in needles}
         pairs: dict[View, list[tuple[str, str]]] = {name: [] for name in VIEW_NAMES}
         self._entries: dict[str, _Entry] = {}
+        self._currency: dict[tuple[str, Decimal], list[Needle]] = {}
         for needle in needles:
-            numeric_only = _digits_needle(fold(needle.text)) is not None
+            if needle.value_type is ValueType.CURRENCY_AMOUNT:
+                amount = written_amount(needle.text, canonical_grouping=True)
+                if amount is not None:
+                    self._currency.setdefault(amount, []).append(needle)
+                continue
+            folded = fold(needle.text)
+            numeric_only = _digits_needle(folded) is not None
+            code = not numeric_only and needle.kind in (
+                NeedleKind.SPAN, NeedleKind.VALUE) and is_code(folded)
+            currency_span = needle.kind is NeedleKind.SPAN and any(
+                written_amount_spans(needle.text))
             for view, texts in view_needles(needle).items():
                 for index, (text, needle_class) in enumerate(texts):
                     if not text:
                         continue
                     key = f"{needle.id}#{view}#{index}"
                     self._entries[key] = _Entry(needle.id, needle_class, numeric_only,
-                                                needle.kind is NeedleKind.SPAN)
+                                                needle.kind is NeedleKind.SPAN,
+                                                needle.kind is NeedleKind.NAME,
+                                                needle.value_type is ValueType.SHORT_CODE,
+                                                currency_span, code)
                     pairs[view].append((key, text))
         self.pairs: dict[View, list[tuple[str, str]]] = {
             view: items for view, items in pairs.items() if items}
@@ -135,33 +165,61 @@ class Matcher:
         """Every hit on ``row``, one per needle and raw span (the strongest class kept). A
         general hit of a needle that is not a span is located only when ``map_g``; otherwise
         it is one hit per needle and row, at offset 0."""
-        if not self.pairs or not row.text:
+        if not row.text:
             return []
         best: dict[tuple[str, int, int], Hit] = {}
+        amount_spans = list(written_amount_spans(row.text)) if self._currency else None
+        for start, end in amount_spans or ():
+            amount = written_amount(row.text[start:end], canonical_grouping=True)
+            matches = self._currency.get(amount) if amount is not None else None
+            for needle in matches or ():
+                best[needle.id, start, end] = Hit.model_construct(
+                    needle_id=needle.id, needle_class=needle.needle_class, surface=row.surface,
+                    row_ref=row.ref_at(start), row_seq=row.row_seq, view=View.NUMERIC.value,
+                    start=start, end=end, whole_run=True)
         for name in self.pairs:
             text = view_text(name, row.text)
             found = self._find(name, text)
             if not found:
                 continue
             mapped: ViewText | None = None
+            short_spans: set[tuple[int, int]] | None = None
             for start, end, key in found:
                 entry = self._entries[key]
                 needle_class = entry.needle_class
                 whole = True
                 if name in ALIGNED:
                     whole = _aligned(text, start, end)
-                    if not whole and name is View.NUMERIC:
+                    if not whole and (name is View.NUMERIC or entry.short_code):
                         continue
                 elif entry.numeric_only:
                     whole = not _digit_beside(text, start, end)
+                elif entry.code:
+                    whole = not any(digit_value(char) is not None or is_cased_letter(char)
+                                    for char in text[max(0, start - 1):start] + text[end:end + 1])
+                elif entry.name:
+                    whole = not _cased_beside(text, start, end)
                 if not whole:
                     needle_class = _G
-                if needle_class is _G and not entry.span and not self.map_g:
+                if needle_class is _G and not (entry.span or entry.short_code or self.map_g):
                     raw_start = raw_end = 0
                 else:
                     if mapped is None:
                         (mapped,) = apply(row.text, {name})
                     raw_start, raw_end = mapped.raw_span(start, end)
+                    if entry.currency_span:
+                        if amount_spans is None:
+                            amount_spans = list(written_amount_spans(row.text))
+                        if any(low < raw_start < high or low < raw_end < high
+                               for low, high in amount_spans):
+                            continue
+                    if entry.short_code:
+                        if short_spans is None:
+                            short_spans = {
+                                (low, high) for _, low, high in short_value_spans(row.text)
+                            }
+                        if (raw_start, raw_end) not in short_spans:
+                            continue
                 hit = Hit.model_construct(
                     needle_id=entry.needle_id, needle_class=needle_class, surface=row.surface,
                     row_ref=row.ref_at(raw_start), row_seq=row.row_seq, view=name.value,
@@ -181,6 +239,14 @@ def _digit_beside(text: str, start: int, end: int) -> bool:
     """Whether a digit touches the hit: it is then part of a longer number."""
     return (start > 0 and digit_value(text[start - 1]) is not None) or (
         end < len(text) and digit_value(text[end]) is not None)
+
+
+def _cased_beside(text: str, start: int, end: int) -> bool:
+    """Whether a cased letter (a script written with spaces between words) touches a name hit
+    on a cased letter of its own: the name is then part of a longer word ("Iris" in "Irish").
+    A name beside an uncased script (Han, Kana) is whole, as such text runs without spaces."""
+    return (start > 0 and is_cased_letter(text[start]) and is_cased_letter(text[start - 1])) or (
+        end < len(text) and is_cased_letter(text[end - 1]) and is_cased_letter(text[end]))
 
 
 def _aligned(text: str, start: int, end: int) -> bool:

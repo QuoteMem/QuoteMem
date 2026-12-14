@@ -44,9 +44,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from functools import lru_cache
 from typing import Final
 
+from quotemem.core import privacy_epoch
 from quotemem.core.statement import token_seq
 
 MIN_INFLECTED_LETTERS: Final = 4
@@ -147,7 +147,7 @@ def _greek_forms(token: str) -> set[str]:
     return set()
 
 
-@lru_cache(maxsize=4096)
+@privacy_epoch.memo(maxsize=4096)
 def forms(token: str) -> frozenset[str]:
     """Return the forms under which a `token_seq` token of a name is located.
 
@@ -199,7 +199,7 @@ def name_pattern(name: str) -> re.Pattern[str] | None:
     return re.compile("\0" + "\0".join(token_patterns) + "\0")
 
 
-@lru_cache(maxsize=4096)
+@privacy_epoch.memo(maxsize=4096)
 def _russian_context_patterns(first: str) -> tuple[re.Pattern[str], ...]:
     paradigm = _RUSSIAN_CONTEXT_FORMS.get(first)
     if paradigm is None:

@@ -238,10 +238,18 @@ if (process.argv.includes('--install') && problems.length === 0) {
       expect(`quotemem install ${tool}`, result, /\S/);
       ok(!(result.stdout + (result.stderr ?? '')).includes(canary), `quotemem install ${tool} printed the token`);
       // A path may be printed as it is or inside JSON (with each backslash doubled on Windows).
-      const named = (dir) => result.stdout.includes(dir)
-        || result.stdout.includes(JSON.stringify(dir).slice(1, -1));
-      ok(!named(root), `quotemem install ${tool} points at the source tree, not the installed package`);
-      if (/[\\/]integrations[\\/]/.test(result.stdout)) ok(named(installedDir), `quotemem install ${tool} does not point at the installed package`);
+      const quoted = (dir) => JSON.stringify(dir).slice(1, -1);
+      const named = (text, prefix) => text.includes(prefix) || text.includes(quoted(prefix));
+      // The temporary HOME and the installed package can both live under root.
+      const scratchPrefix = tmp + path.sep;
+      const outsideScratch = result.stdout.replaceAll(quoted(scratchPrefix), '').replaceAll(scratchPrefix, '');
+      const sourcePrefix = root + path.sep;
+      ok(!named(outsideScratch, sourcePrefix),
+        `quotemem install ${tool} points at the source tree, not the installed package`);
+      if (/[\\/]integrations[\\/]/.test(result.stdout)) {
+        ok(named(result.stdout, installedDir + path.sep),
+          `quotemem install ${tool} does not point at the installed package`);
+      }
     }
     ok(fs.readdirSync(home).length === 0, `a dry run wrote into HOME: ${fs.readdirSync(home).join(', ')}`);
     // Connecting a tool for real loads what --write needs (the history-import offer too).

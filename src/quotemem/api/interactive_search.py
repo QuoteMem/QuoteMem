@@ -73,7 +73,13 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from quotemem.api.bench import SearchDelivery, SearchHit, SearchResult
 from quotemem.api.bench_interval import delivered_interval
-from quotemem.api.bench_render import delivered_said, forget_marks, render_created_at
+from quotemem.api.bench_render import (
+    TOOL_WARNING,
+    delivered_said,
+    forget_marks,
+    render_created_at,
+    untrusted_tool,
+)
 from quotemem.api.bench_rules import Stated, standing_note
 from quotemem.api.bench_temporal import temporal_note
 from quotemem.core.delivery import DeliveryProjection, format_date, said_time
@@ -82,6 +88,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.query import ScopeV1
 from quotemem.core.recall_agent import Status
 from quotemem.core.recall_snapshot import SourceRowV2
+from quotemem.core.semantic import UNTRUSTED
 
 if TYPE_CHECKING:
     from quotemem.core.recall import EarlyHit
@@ -205,11 +212,18 @@ def _memory_body(projection: DeliveryProjection, status: Status | None) -> str:
     head = memory.statement if memory.as_of is None else (
         f"{memory.statement} (said on {memory.as_of})")
     lines = [head] if status is None else [head, f"Status: {status}"]
-    for line in memory.quotes.lines[:MAX_QUOTES]:
-        if line.quote == memory.statement:
-            continue
-        who = line.speaker or line.role or "unknown"
-        lines.append(f'- {who}: "{line.quote}"')
+    passages: list[tuple[str, list[str]]] = []
+    for line in memory.quotes.lines:
+        if line.continues:
+            passages[-1][1].append(line.quote)
+        elif len(passages) < MAX_QUOTES:
+            passages.append((line.speaker or line.role or "unknown", [line.quote]))
+        else:
+            break
+    for who, pieces in passages:
+        quote = "".join(pieces)
+        if quote != memory.statement:
+            lines.append(f'- {who}: "{quote}"')
     return "\n".join(lines)
 
 
@@ -226,7 +240,8 @@ def _part_body(source: SourceRowV2, scope: ScopeV1) -> str:
     when = "" if source.source_observed_at is None else f", {said}"
     # A part delivered by its remainder shows blanks where its withheld bytes were.
     text = " ".join(source.text.split()) if source.withheld_spans else source.text
-    return f"{source.role or 'unknown'}{when}: {_clip(text)}"
+    warning = TOOL_WARNING if untrusted_tool(source) else ""
+    return f"{warning}{source.role or 'unknown'}{when}: {_clip(text)}"
 
 
 def render_compact(
@@ -238,6 +253,7 @@ def render_compact(
     lexical_only: bool = False,
     statuses: Mapping[str, Status] | None = None,
     early: Sequence[EarlyHit] = (),
+    possible: frozenset[str] = frozenset(),
 ) -> SearchResult:
     """Render the interactive profile's compact hits from mode-checked projections.
 
@@ -312,6 +328,8 @@ def render_compact(
         if projection.memory is not None and target.kind == "memory":
             body = _memory_body(projection, None if statuses is None else statuses.get(
                 target.object_id, "current"))
+            if target.object_id in possible:
+                body = "Possible match. This may be a different person or pet.\n" + body
             timestamp = projection.memory.created_at
         elif projection.source is not None and target.kind == "evidence":
             body = _evidence_body(projection, scope)
@@ -325,5 +343,6 @@ def render_compact(
             target.object_id,
             f"{OPEN}\n{escape(chr(10).join(lines), quote=False)}\n{CLOSE}",
             scope.scope_id, target.score, render_created_at(timestamp),
+            trust_tier=UNTRUSTED if untrusted_tool(projection.source) else None,
         ))
     return SearchResult(tuple(hits))

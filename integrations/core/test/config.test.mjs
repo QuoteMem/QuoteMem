@@ -37,7 +37,7 @@ test('token: QUOTEMEM_TOKEN first, then QUOTEMEM_HTTP_AUTH_SECRET; nothing else'
   const noHome = tempDir('qm-core-nohome-');
   const none = resolveSettings({}, { ...ADDR, HOME: noHome, USERPROFILE: noHome });
   assert.equal(none.token, '');
-  assert.match(none.problem, /^no token and no memory service set up; run `npx quotemem setup` once/);
+  assert.match(none.problem, /^no token and no memory service set up\. Open QuoteMem Settings.*`npx quotemem setup`/);
   assert.doesNotMatch(none.problem, /set QUOTEMEM_TOKEN\b|export/, 'never asks for the token in the environment');
   const remote = resolveSettings({}, { ...ADDR, QUOTEMEM_URL: 'https://memory.example.com' });
   assert.match(remote.problem, /^no token; for a service on another computer, copy its token \(`quotemem serve` keeps it in <data-dir>\/token\) into a private file and set QUOTEMEM_TOKEN_FILE to that file$/);
@@ -213,10 +213,10 @@ test('homeDir: the one home every part uses, as Python\'s Path.home() finds it',
   assert.equal(auto.homeOf({ HOME: '/c/msys/home/q', HOMEDRIVE: 'D:', HOMEPATH: '\\Users\\q' }, 'win32'), 'D:\\Users\\q');
 });
 
-test('a URL that names this computer by a host name gets a warning to use 127.0.0.1', () => {
+test('a URL that names this computer by a host name explains that it uses loopback', () => {
   const warn = (url) => resolveSettings({}, { QUOTEMEM_URL: url, QUOTEMEM_TOKEN: 'x'.repeat(43), HOME: '/nonexistent', USERPROFILE: '/nonexistent' }).warnings.join('\n');
   for (const url of [`http://${os.hostname()}:8765`, 'http://localhost.localdomain:8765', 'http://ip6-localhost:8765']) {
-    assert.match(warn(url), /names this computer by the host name [^;]*; use http:\/\/127\.0\.0\.1:8765 instead, so the plugins check/, url);
+    assert.match(warn(url), /names this computer by the host name [^;]*; the plugins use its loopback/, url);
   }
   for (const url of ['http://localhost:8765', 'http://127.0.0.1:8765', 'http://localhost.:8765', 'http://app.localhost:8765']) {
     assert.doesNotMatch(warn(url), /names this computer|unencrypted/, url);
@@ -250,4 +250,20 @@ test('user: the name setup saved in the plugins\' settings file wins over the OS
   assert.equal(resolveUser({ ...env, QUOTEMEM_ENV_FILE: moved }).userId, 'cy');
   const empty = tempDir('qm-no-user-');
   assert.equal(resolveUser({ HOME: empty, USERPROFILE: empty }).source, osUser() ? 'os' : 'default');
+});
+
+test('recall floor: a relevance from 0 to below 1 is used; any other value is reported and the default applies', () => {
+  // REVISION 10.3: 1 or more kept every hit out, and a negative or non-number value went unreported.
+  const at = (value, extra = {}) => resolveSettings({}, { QUOTEMEM_URL: 'http://127.0.0.1:9', QUOTEMEM_TOKEN: 'x'.repeat(43), HOME: '/nonexistent', USERPROFILE: '/nonexistent', QUOTEMEM_RECALL_MIN_SCORE: value, ...extra });
+  assert.equal(at('0.35').recallMinScore, 0.35);
+  assert.equal(at('0').recallMinScore, 0);
+  assert.deepEqual(at('0.35').warnings.filter((w) => /MIN_SCORE/.test(w)), []);
+  for (const value of ['1', '1.5', '-0.2', 'high', 'NaN']) {
+    const settings = at(value);
+    assert.equal(settings.recallMinScore, null, value);
+    assert.match(settings.warnings.join('\n'), /QUOTEMEM_RECALL_MIN_SCORE must be a relevance from 0 to below 1; .* is ignored/, value);
+  }
+  assert.equal(at('2', { QUOTEMEM_RECALL: 'always' }).recallMinScore, 0.3, 'always mode keeps its own floor');
+  assert.equal(at('').recallMinScore, null, 'unset: no floor of its own');
+  assert.deepEqual(at('').warnings.filter((w) => /MIN_SCORE/.test(w)), []);
 });

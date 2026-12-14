@@ -284,8 +284,17 @@ test('forget: pending turns are stored first, then prepare and confirm; the mode
   assert.deepEqual(server.of('/memory/forget/confirm')[0].body, prepared.confirmation);
   assert.ok(note.startsWith(FORGET_HEADER));
   assert.match(note, /Done: 1 stored memory was forgotten/);
+  assert.ok(note.endsWith("Start a new chat so that this tool's own history doesn't bring it back."));
+  assert.doesNotMatch(note, /Lisbon/);
   assert.ok(!/quotemem_|request_id|01JX/.test(note), 'no tool names or ids');
   assert.ok(result.ms < 9000);
+
+  silent(await c.hook(P.stop(SID(5), TID(3), 'Done.')));
+  silent(await c.hook(P.prompt(SID(55), TID(4), 'Continue.')));
+  const next = await c.hook(P.prompt(SID(5), TID(4), 'Continue.'));
+  const warning = JSON.parse(next.out).systemMessage;
+  assert.ok(warning.includes('/new') && !warning.includes('Lisbon'));
+  silent(await c.hook(P.prompt(SID(5), TID(5), 'Continue again.')));
 
   // Chinese, and a forget slower than the hook budget.
   const slow = await serve({
@@ -316,7 +325,7 @@ test('degradation: service down, no token, bad input, unknown event: exit 0, sil
   silent(await c.hook(P.end(SID(7))));
   const forget = await c.hook(P.prompt(SID(8), TID(1), 'Please forget my address.'));
   assert.equal(forget.code, 0);
-  assert.match(contextOf(forget), /background|could not/);
+  assert.equal(contextOf(forget), null, 'the service cannot read the request now: nothing is claimed');
 
   const server = await serve({ '/memory/search': () => ({ body: { data: [] } }) });
   const noToken = setup(server, { QUOTEMEM_TOKEN: '' });
@@ -432,6 +441,14 @@ test('install.mjs: on Windows a hook command keeps each backslash of a path as i
 test('plugin files are consistent (check_plugin.mjs)', () => {
   const out = execFileSync(process.execPath, [path.join(PLUGIN, 'check_plugin.mjs')], { encoding: 'utf8' });
   assert.match(out, /^ok: Codex plugin quotemem@/);
+});
+
+test('the published Windows hooks pass the plugin path and event to Node in PowerShell', () => {
+  const { hooks } = JSON.parse(fs.readFileSync(path.join(PLUGIN, 'hooks', 'hooks.json'), 'utf8'));
+  for (const event of Object.keys(installer.EVENTS)) {
+    const [hook] = hooks[event][0].hooks;
+    assert.equal(hook.commandWindows, `node (Join-Path $env:PLUGIN_ROOT 'hook.mjs') ${event}; exit $LASTEXITCODE`);
+  }
 });
 
 test('MCP server starts with the minimal environment Codex gives a stdio server', async () => {

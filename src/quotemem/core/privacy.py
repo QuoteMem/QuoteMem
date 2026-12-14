@@ -26,6 +26,7 @@ from quotemem.core.entities import MemorySnapshotV2, QuoteSpanV1, RevisionReason
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ULID, ContentBindingDigest
 from quotemem.core.readability import ByteRange, Readability
+from quotemem.core.recall_agent import request_sentences
 from quotemem.core.statement import own_token, token_contained, token_seq, token_spans
 from quotemem.store.domain import ERASED_CONTENT_HASH, CandidateRowV2, EvidenceRowV1
 from quotemem.store.metadata import OpaqueIdSpec, RefSpec, StrictModel
@@ -875,7 +876,7 @@ def clause_pieces(text: str, start: int = 0, end: int | None = None) -> list[tup
     return pieces
 
 
-def _pieces(span: QuoteSpanV1, withheld: Sequence[ByteRange]) -> tuple[
+def quote_pieces(span: QuoteSpanV1, withheld: Sequence[ByteRange]) -> tuple[
         tuple[QuoteSpanV1, ...], tuple[QuoteSpanV1, ...]]:
     """The parts of ``span`` outside and inside its Evidence's withheld ranges."""
     readable = [(span.byte_start, span.byte_end)]
@@ -895,6 +896,32 @@ def _pieces(span: QuoteSpanV1, withheld: Sequence[ByteRange]) -> tuple[
                                  byte_end=end) for start, end in sorted(set(parts)))
 
     return spans(readable), spans(hidden)
+
+
+def reached(span: QuoteSpanV1, text: str, base: int,
+            withheld: Sequence[ByteRange]) -> tuple[QuoteSpanV1, ...]:
+    """The readable bytes of the Evidence sentence holding ``span`` (`request_sentences` of the
+    Evidence ``text``, whose first byte is ``base``) that go on from either end of it, each to
+    the sentence's bound or the first ``withheld`` byte: none past an end that is itself
+    withheld, and none outside that one sentence."""
+    held = [(row.byte_start, row.byte_end) for row in withheld]
+    sentence = next(((low, high) for low, high in (
+        (base + len(text[:start].encode("utf-8")), base + len(text[:end].encode("utf-8")))
+        for start, end in request_sentences(text))
+        if low <= span.byte_start and span.byte_end <= high), None)
+    if sentence is None:
+        return ()
+    found: list[QuoteSpanV1] = []
+    if not any(low < span.byte_end <= high for low, high in held):
+        end = min([sentence[1], *(low for low, _ in held if low >= span.byte_end)])
+        if end > span.byte_end:
+            found.append(span.model_copy(update={"byte_start": span.byte_end, "byte_end": end}))
+    if not any(low <= span.byte_start < high for low, high in held):
+        start = max([sentence[0], *(high for _, high in held if high <= span.byte_start)])
+        if start < span.byte_start:
+            found.append(span.model_copy(update={"byte_start": start,
+                                                 "byte_end": span.byte_start}))
+    return tuple(found)
 
 
 @dataclass(frozen=True, slots=True)
@@ -921,6 +948,7 @@ def trimmed_support(
     any_script: bool = False,
     given: str = "",
     shared: frozenset[str] = frozenset(),
+    reach: Callable[[QuoteSpanV1], Sequence[QuoteSpanV1]] | None = None,
 ) -> TrimmedSupport | None:
     """The groups a forget's dependent keeps on the readable parts of its quotes.
 
@@ -988,6 +1016,11 @@ def trimmed_support(
         shared: The words the statement may share with the group's withheld bytes: the word a
             new value's name ends with that the forgotten name ends with too ("幼儿园" of a
             kept 蓝湾幼儿园 beside a withheld 启明幼儿园), which names neither.
+        reach: The readable bytes a quote reaches in its Evidence sentence (`reached`), which
+            a group whose kept parts miss what the statement says may keep too: a
+            rewording "The user's friend is a chef in Lisbon." of "Marcus is a chef in
+            Lisbon." over the quote "Marcus is a chef" keeps "in Lisbon" of "My friend Marcus
+            is a chef in Lisbon.". Only a forget's rewording reaches (``ForgetOwner``).
 
     Returns:
         The qualifying groups and the keywords the requoted head keeps; None when no
@@ -1037,7 +1070,7 @@ def trimmed_support(
             if evidence is None or not read.p_src(evidence):
                 usable = False
                 break
-            readable, withheld = _pieces(span, evidence.withheld_spans)
+            readable, withheld = quote_pieces(span, evidence.withheld_spans)
             hidden.extend(withheld)
             for piece in readable:
                 text = quoted(piece)
@@ -1062,13 +1095,27 @@ def trimmed_support(
         if not usable or not hidden or not kept:
             continue
         kept_words = words(kept)
+        told = given if given and _given_safe(given, [
+            text for part in hidden if (text := quoted(part)) is not None]) else ""
+        if reach is not None and kept_words is not None and (
+                not needed <= kept_words or crossed and unshown_names(snapshot.statement, [
+                    *(text for part in kept if (text := quoted(part)) is not None), told])):
+            # What it misses may stand in the rest of the sentence its quotes cut: it keeps
+            # the runs of the statement's words there, up to a withheld byte.
+            for index in group:
+                for piece in reach(snapshot.quote_spans[index]):
+                    text = quoted(piece)
+                    if text is not None and text.isascii():
+                        kept.extend(QuoteSpanV1(evidence_id=piece.evidence_id,
+                                                byte_start=piece.byte_start + start,
+                                                byte_end=piece.byte_start + end)
+                                    for start, end in word_runs(text, stated))
+            kept_words = words(kept)
         hidden_words = words(hidden, fact_terms if any_script else read_words)
         if kept_words is not None and speakers is not None:
             kept_words = kept_words.union(*(speakers(part) for part in kept))
         if crossed and unshown_names(snapshot.statement, [
-                *(text for part in kept if (text := quoted(part)) is not None),
-                given if given and _given_safe(given, [
-                    text for part in hidden if (text := quoted(part)) is not None]) else ""]):
+                *(text for part in kept if (text := quoted(part)) is not None), told]):
             continue
         if (kept_words is not None and hidden_words is not None
                 and needed <= kept_words and not shows & hidden_words - shared):

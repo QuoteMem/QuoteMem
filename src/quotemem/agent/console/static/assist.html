@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <title>QuoteMem · Memory assistant</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="i18n.js" defer></script>
+  <script src="util.js" defer></script>
+  <script src="api.js" defer></script>
+  <script src="views-assist.js" defer></script>
+  <script src="assist-frame.js" defer></script>
+</head>
+<!-- The memory assistant on its own, framed by the memory universe page (universe/assist.js)
+     so it opens beside the 3D view instead of leaving it: the same panel, signed in through the
+     same tab's page key, the same transcripts. It is served to be framed by this origin only. -->
+<body class="assist-frame">
+  <svg id="icon-sprite" class="sprite" aria-hidden="true" focusable="false"></svg>
+  <div id="overlays"></div>
+  <div id="toasts" class="toasts" aria-live="polite" aria-relevant="additions"></div>
+</body>
+</html>

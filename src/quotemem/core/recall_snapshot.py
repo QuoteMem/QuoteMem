@@ -55,6 +55,7 @@ from quotemem.core.add_read_view import (
     span_sigma,
 )
 from quotemem.core.entities import (
+    DESCRIPTIVE,
     REVISION_REASONS,
     USER,
     ActivationMode,
@@ -66,11 +67,11 @@ from quotemem.core.entities import (
     LinkType,
     MemoryLifecycle,
     MemorySnapshotV2,
-    NameKind,
     RevisionOp,
     RevisionReason,
     RouteState,
     SourceRole,
+    StoredNameKind,
     SupersedeRelation,
     WithheldSpanV1,
 )
@@ -97,7 +98,7 @@ from quotemem.core.semantic import (
     TrustTier,
     UtcOffsetMinutes,
 )
-from quotemem.core.snapshot_memo import decoded_snapshot, remember_snapshot
+from quotemem.core.snapshot_memo import ProjectionSnapshots, decoded_snapshot, remember_snapshot
 from quotemem.core.source_participants import (
     SourceMetadataVersion,
     SourceParticipantId,
@@ -143,12 +144,16 @@ _LIFECYCLE_ENDS: Final[Mapping[str, EndedBy]] = MappingProxyType({
 """How an ended memory's lifecycle names the relation that ended it."""
 
 _NAME_KIND_ORDER: Final[Mapping[str, int]] = MappingProxyType(
-    {"name": 0, "alias": 1, "former": 2},
+    {"name": 0, "alias": 1, "former": 2, "descriptive": 3},
 )
 
 
 def _parsed_snapshot(snapshot_json: str, content_hash: str) -> MemorySnapshotV2:
     """Decode a stored snapshot and prove its canonical bytes and digest (parity)."""
+    proved = ProjectionSnapshots.proved(snapshot_json, content_hash)
+    if proved is not None:
+        remember_snapshot(snapshot_json, proved)
+        return proved
     try:
         snapshot = MemorySnapshotV2.model_validate_json(snapshot_json)
     except ValidationError as error:
@@ -160,8 +165,12 @@ def _parsed_snapshot(snapshot_json: str, content_hash: str) -> MemorySnapshotV2:
     return snapshot
 
 
-def _snapshot_json(snapshot: Mapping[str, Any]) -> str:
+def _snapshot_json(snapshot: Mapping[str, Any] | str) -> str:
     """Return the canonical bytes of a stored revision's snapshot."""
+    if isinstance(snapshot, str):
+        # Cold revisions carry canonical text. The projection constructor checks
+        # it against the corresponding digest, just as for a mapping.
+        return snapshot
     return canonical_json(MemorySnapshotV2.model_validate(snapshot))
 
 
@@ -299,7 +308,9 @@ class SourceRowV2:
     ``withheld_spans`` and ``entity_bindings``. Offsets are
     message coordinates. An erased part keeps its placeholders, with no
     withheld span and no binding. ``utc_offset_minutes`` is the message's
-    stated sender offset, from the Evidence ``source_descriptor``.
+    stated sender offset, from the Evidence ``source_descriptor``, and ``clock_ahead_ms``
+    how far its Add's sender clock ran ahead of the receipt
+    (`SourceDescriptorV1.clock_ahead_ms`), 0 when it did not.
     """
 
     object_id: ULID
@@ -331,6 +342,8 @@ class SourceRowV2:
     speaker_entity: ShortText | None = None
     source_participant: SourceParticipantProjection | None = None
     utc_offset_minutes: UtcOffsetMinutes | None = None
+    clock_ahead_ms: _Nonnegative = 0
+    forget_turn_binding: str | None = None
 
     def __post_init__(self) -> None:
         """Keep the vector dimension, the part range and its spans and bindings coherent."""
@@ -367,11 +380,14 @@ class SourceRowV2:
             for field in fields(cls)
             if field.name not in {
                 "source_participant", "withheld_spans", "entity_bindings", "utc_offset_minutes",
+                "clock_ahead_ms", "forget_turn_binding",
             }
         }
         descriptor = cast(Mapping[str, Any] | None, row.get("source_descriptor"))
         if descriptor is not None:
             values["utc_offset_minutes"] = descriptor.get("utc_offset_minutes")
+            values["clock_ahead_ms"] = descriptor.get("clock_ahead_ms") or 0
+            values["forget_turn_binding"] = descriptor.get("forget_turn_binding")
         participant = row.get("source_participant")
         if participant is not None:
             validated = SourceParticipantV1.model_validate(
@@ -696,6 +712,8 @@ class EntityRowV1:
     participant_key: HexDigest | None
     mint_key: HexDigest | None
     commit_seq: _Nonnegative
+    possible_from: tuple[ULID, ...] = ()
+    written_spans: tuple[tuple[ULID, int, int], ...] = ()
 
     def __post_init__(self) -> None:
         """A participant has no mint key and an extraction entity no participant key."""
@@ -718,7 +736,15 @@ class EntityRowV1:
         """
         if row["state"] != "active":
             raise QuoteMemError("parity_mismatch", "Only an active entity has a projection")
-        return cls(**{field.name: row[field.name] for field in fields(cls)})
+        record = row.get("identity")
+        # Incomplete identity records carry no links (IdentityFieldsV1).
+        possible = () if not record else tuple(record["held_apart_from"])
+        return cls(object_id=row["object_id"], scope_kind=row["scope_kind"],
+                   scope_id=row["scope_id"], entity_type=row["entity_type"],
+                   participant_key=row["participant_key"], mint_key=row["mint_key"],
+                   commit_seq=row["commit_seq"], possible_from=possible,
+                   written_spans=tuple((s["evidence_id"], s["byte_start"], s["byte_end"])
+                                       for s in record["as_written"]) if record else ())
 
 
 @validated_dataclass(frozen=True, slots=True, config=_STRICT)
@@ -775,7 +801,7 @@ class EntityNameRowV1:
     entity_id: EntityRef
     name: Annotated[str, Field(min_length=1, max_length=128)]
     name_norm: Annotated[str, Field(min_length=1, max_length=256)]
-    name_kind: NameKind
+    name_kind: StoredNameKind
     naming_memory_id: ULID
     naming_revision_id: ULID
     annotation_index: Annotated[int, Field(ge=0, le=3)]
@@ -1044,6 +1070,7 @@ class _ScopeMembers:
     """The identities of every projection of one scope."""
 
     sources: frozenset[str] = frozenset()
+    replies: frozenset[str] = frozenset()
     memories: frozenset[str] = frozenset()
     entities: frozenset[str] = frozenset()
     names: frozenset[str] = frozenset()
@@ -1521,6 +1548,11 @@ class RecallSnapshot:
                 raise QuoteMemError("parity_mismatch", "Source delta contains duplicate identities")
             old = self.get_source(change.object_id)
             row = change if isinstance(change, SourceRowV2) else None
+            if old is not None and old.withheld_spans:
+                delta.member(old.scope_id, "replies").discard(old.object_id)
+            if row is not None and row.withheld_spans and all(
+                    span.echoes for span in row.withheld_spans):
+                delta.member(row.scope_id, "replies").add(row.object_id)
             if row is not None:
                 require_scope(row.scope_kind, row.scope_id, "Source")
                 if row.ingested_commit_seq > generation or row.embedding_space != embedding_space:
@@ -1785,6 +1817,11 @@ class RecallSnapshot:
         """Read one candidate's hold, or None when it holds nothing."""
         return self._held.get(candidate_id)
 
+    def reviewed_replies(self, scope_id: str) -> tuple[SourceRowV2, ...]:
+        """Parts withheld solely for reviewed reply sentences, in this generation."""
+        return tuple(row for key in sorted(self._members_of(scope_id).replies)
+                     if (row := self.get_source(key)) is not None)
+
     def scope_sources(self, scope_id: str) -> tuple[SourceRowV2, ...]:
         """Return every Evidence part of a registered scope in any state, by id."""
         rows = (self.get_source(object_id) for object_id in self._members_of(scope_id).sources)
@@ -1802,6 +1839,24 @@ class RecallSnapshot:
         return tuple(sorted(
             (row for row in rows if row is not None), key=lambda row: row.object_id,
         ))
+
+    def possible_matches(self, scope_id: str, visible: Iterable[str]) -> dict[str, list[str]]:
+        """Both directions of direct matches whose two endpoints survived this read."""
+        allowed = set(visible)
+        joined: dict[str, set[str]] = {}
+        for entity in allowed:
+            row = self.get_entity(entity)
+            if row is None or row.scope_id != scope_id:
+                continue
+            for other in row.possible_from:
+                if other not in allowed or other == entity:
+                    continue
+                target = self.get_entity(other)
+                if target is not None and (target.scope_kind, target.scope_id) == (
+                        row.scope_kind, scope_id):
+                    joined.setdefault(entity, set()).add(other)
+                    joined.setdefault(other, set()).add(entity)
+        return {entity: sorted(others) for entity, others in joined.items()}
 
     def entity_rows(self, scope_id: str) -> tuple[EntityRowV1, ...]:
         """Return every active entity of a registered scope, by id."""
@@ -2538,7 +2593,9 @@ class SnapshotAddView:
         return _newest_first(unique.values())
 
     def _name_index(self) -> dict[str, tuple[EntityNameRecord, ...]]:
-        """Group the scope's ``p_name`` rows by entity, in catalog order."""
+        """Group the scope's ``p_name`` rows by entity, in catalog order, ``descriptive`` ones
+        last. A ``descriptive`` name is no proper name (``StoredNameKind``): an entity record
+        of the Add carries it only as a label (`_entity`)."""
         if self._names is None:
             found: dict[str, list[EntityNameRecord]] = {}
             for row in self._root.entity_name_rows(self._scope_id):
@@ -2576,10 +2633,13 @@ class SnapshotAddView:
         )
 
     def _entity(self, row: EntityRowV1) -> EntityRecord:
+        rows = self._name_index().get(row.object_id, ())
         return EntityRecord(
             entity_id=row.object_id, entity_type=row.entity_type,
             participant_key=row.participant_key, mint_key=row.mint_key,
-            commit_seq=row.commit_seq, names=self._name_index().get(row.object_id, ()),
+            commit_seq=row.commit_seq, names=tuple(
+                name for name in rows if name.name_kind != DESCRIPTIVE),
+            labels=tuple(name for name in rows if name.name_kind == DESCRIPTIVE),
         )
 
     def _active(self, row: EntityRowV1 | None) -> EntityRecord | None:
@@ -2597,6 +2657,7 @@ class SnapshotAddView:
                 the scope or is erased.
         """
         if entity_id == USER:
+            # The user never has a descriptive name (``store/component_commit.given_names``).
             return EntityRecord(USER, "user", None, None, 0, self._name_index().get(USER, ()))
         return self._active(self._root.get_entity(entity_id))
 
@@ -2848,5 +2909,6 @@ def evidence_record(row: SourceRowV2) -> EvidenceRecord:
         route_state=row.route_state, expires_at=row.expires_at, text=row.text,
         embedding=row.embedding, embedding_space=row.embedding_space,
         withheld_spans=row.withheld_spans, entity_bindings=row.entity_bindings,
-        utc_offset_minutes=row.utc_offset_minutes,
+        utc_offset_minutes=row.utc_offset_minutes, clock_ahead_ms=row.clock_ahead_ms,
+        forget_turn_binding=row.forget_turn_binding,
     )

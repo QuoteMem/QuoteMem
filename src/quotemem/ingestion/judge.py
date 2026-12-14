@@ -77,6 +77,7 @@ from quotemem.core.written_names import spelled_apart, store_as_written
 from quotemem.ingestion.judge_batch import (
     BATCHED_OUTPUT_TOKENS,
     Followup,
+    ForgottenReads,
     JudgeCarrier,
     OutputBound,
     VoteFailure,
@@ -140,7 +141,7 @@ class ReviewMemberV1:
 
 
 def may_be_written(member: ReviewMemberV1) -> bool:
-    """Whether an ``agent`` Add may store a member's fact as written when the judge is unsure
+    """Whether an Add may store a member's fact as written when the judge is unsure
     whom a slot means (``review_round``'s ``written``), under
     ``written_names.store_as_written``: a member of the owner's own Add (not re-entered) with a
     referent kept as written, or whose primary slot nominates a stored entity it gives no name,
@@ -319,16 +320,18 @@ class JudgeStage:
                  binding: InferenceBindingV1, bind: ContentBinder, owner_run_id: str,
                  packing: PackingRuleV1 = FULL_PACKING,
                  output_bound: OutputBound = BATCHED_OUTPUT_TOKENS,
-                 written: bool = False) -> None:
+                 written: bool = False, forgotten: ForgottenReads | None = None) -> None:
         """Bind the owner's records, provider, frozen judge binding and keyed binder.
 
         ``packing`` is the full mode's rule, or the batched packing's
         (``judge_input.BATCHED_PACKING``): one Add's members in as few requests as the
         bounds allow, their unaccepted members and confirmation votes kept together.
         ``output_bound`` bounds the batched packing's replies (``judge_batch``'s
-        ``AGENT_OUTPUT_TOKENS`` for an ``agent`` release). ``written``: the owner is an
-        ``agent`` release, whose members `may_be_written` keep a last reply with entity
-        slips as unsure.
+        ``AGENT_OUTPUT_TOKENS`` for an ``agent`` release). ``written``: the model judge of
+        every mode, whose members `may_be_written` keep a last reply with entity slips as
+        unsure. In every mode a member keeps a last reply with an ``external_only`` slip as
+        claiming no external-only repair. ``forgotten``: what the acceptance reads of a
+        nominated tombstone beside a member (``judge_batch.ForgottenReads``).
         """
         if binding.purpose != "judge" or binding.concurrency is None:
             raise QuoteMemError("binding_mismatch",
@@ -338,6 +341,7 @@ class JudgeStage:
         self._batched = packing != FULL_PACKING
         self._output_bound = output_bound
         self._written = written
+        self._forgotten = forgotten
         self._ballots: dict[int, JudgeRecords] = {}
         self._ballots_lock = threading.Lock()
         self.requests: tuple[tuple[PositionKey, ...], ...] = ()
@@ -412,7 +416,9 @@ class JudgeStage:
                       after=None if ahead is None else ahead.release, halving=self._batched,
                       output_bound=self._output_bound, fallback=frozenset(
                           member.position_key for member in pending
-                          if self._written and may_be_written(member)))
+                          if self._written and may_be_written(member)),
+                      slips=frozenset(member.position_key for member in pending),
+                      forgotten=self._forgotten)
         for plan in packing.requests:
             for item in plan.members:
                 member = by_position[item.position_key]
@@ -435,7 +441,7 @@ class JudgeStage:
         records.admit(member)
         with _sending_vote(number):
             send_alone(member.input, self._provider, records, binding=self._binding,
-                       bind=self._bind, owner=self._owner, vote=number)
+                       bind=self._bind, owner=self._owner, vote=number, forgotten=self._forgotten)
         return True
 
     def _vote_plans(self, missing: Sequence[ReviewMemberV1]) -> list[JudgeRequestPlanV1]:
@@ -500,7 +506,7 @@ class JudgeStage:
         result = execute_votes(rounds, self._provider, binding=self._binding, bind=self._bind,
                                owner=self._owner, halving=self._batched,
                                output_bound=self._output_bound, needed=needed, start=start,
-                               pack=self._input_plans)
+                               pack=self._input_plans, forgotten=self._forgotten)
         return started, result
 
     def _still_open(self, member: ReviewMemberV1, ballots: Sequence[JudgmentV1],
@@ -589,7 +595,8 @@ class JudgeStage:
                     execute_round(self._vote_plans(missing), self._provider, records,
                                   binding=self._binding, bind=self._bind, owner=self._owner,
                                   halving=self._batched,
-                                  output_bound=self._output_bound, vote=number)
+                                  output_bound=self._output_bound, vote=number,
+                                  forgotten=self._forgotten)
                 sent.extend((member.position_key, number) for member in missing)
             for member in asked:
                 key = member.position_key

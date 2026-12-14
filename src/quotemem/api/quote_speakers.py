@@ -44,6 +44,7 @@ def evidence_record(row: EvidenceRowV1) -> EvidenceRecord:
     Returns:
         EvidenceRecord: The same part in message coordinates.
     """
+    descriptor = row.source_descriptor
     return EvidenceRecord(
         object_id=row.object_id, scope_kind=row.scope_kind, scope_id=row.scope_id,
         session_id=row.session_id, request_id=row.request_id, ordinal=row.ordinal,
@@ -57,9 +58,8 @@ def evidence_record(row: EvidenceRowV1) -> EvidenceRecord:
         embedding=tuple(row.embedding), embedding_space=row.embedding_space,
         withheld_spans=tuple(row.withheld_spans),
         entity_bindings=tuple(row.entity_bindings or ()),
-        utc_offset_minutes=(
-            None if row.source_descriptor is None else row.source_descriptor.utc_offset_minutes
-        ),
+        utc_offset_minutes=None if descriptor is None else descriptor.utc_offset_minutes,
+        clock_ahead_ms=0 if descriptor is None else descriptor.clock_ahead_ms or 0,
     )
 
 

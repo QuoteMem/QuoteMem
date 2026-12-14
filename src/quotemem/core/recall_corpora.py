@@ -55,12 +55,13 @@ from weakref import ReferenceType, ref
 from quotemem.core.add_read_view import AddReadView, EntityRecord
 from quotemem.core.category_terms import category_terms
 from quotemem.core.entities import (
+    DESCRIPTIVE,
     USER,
     MemoryLifecycle,
     MemorySnapshotV2,
-    NameKind,
     QuoteSpanV1,
     RevisionReason,
+    StoredNameKind,
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_remainder import current_remainder, masked
@@ -119,8 +120,8 @@ held and forgotten content fails at every clock and never counts.
 _FINEST_FIRST: Final[Mapping[TimeGranularity, int]] = MappingProxyType({
     "HOUR": 0, "DAY": 1, "MONTH": 2, "YEAR": 3, "unanchored": 4,
 })
-_NAME_KIND_ORDER: Final[Mapping[NameKind, int]] = MappingProxyType(
-    {"name": 0, "alias": 1, "former": 2},
+_NAME_KIND_ORDER: Final[Mapping[StoredNameKind, int]] = MappingProxyType(
+    {"name": 0, "alias": 1, "former": 2, "descriptive": 3},
 )
 
 
@@ -390,7 +391,7 @@ class NameEntry:
         entity_id (str): The named `EntityRef`.
         name (str): The name as written.
         name_norm (str): Its ``name_norm``.
-        name_kind (NameKind): ``name``, ``alias`` or ``former``.
+        name_kind (StoredNameKind): ``name``, ``alias``, ``former`` or ``descriptive``.
         tokens (tuple[str, ...]): Its ``token_seq``, of `bound_length` 1..24: the
             whole name, never truncated, which exact phrase matches.
         terms (tuple[str, ...]): Its `sparse_terms`, which name BM25 scores.
@@ -399,18 +400,18 @@ class NameEntry:
     entity_id: str
     name: str
     name_norm: str
-    name_kind: NameKind
+    name_kind: StoredNameKind
     tokens: tuple[str, ...]
     terms: tuple[str, ...]
 
     @classmethod
-    def of(cls, entity_id: str, name: str, name_kind: NameKind) -> NameEntry:
+    def of(cls, entity_id: str, name: str, name_kind: StoredNameKind) -> NameEntry:
         """Index one name of an entity.
 
         Args:
             entity_id (str): The named `EntityRef`.
             name (str): A valid name.
-            name_kind (NameKind): Its kind.
+            name_kind (StoredNameKind): Its kind.
 
         Returns:
             NameEntry: The name with its tokens and sparse terms.
@@ -477,6 +478,8 @@ class EntityRetrieval:
     tokens. BM25 scores each entity's document, the `sparse_terms` of its
     readable names, against statistics over the entities that have a readable
     name.
+    A ``descriptive`` name is no proper name (``StoredNameKind``), so no view holds it: it
+    is token-contained in the statements of its memories, which Search reads anyway.
 
     Args:
         entities (Iterable[EntityEntry]): The view's entities, each listed once.
@@ -590,7 +593,7 @@ class EntityRetrieval:
             names[USER] = []
         for version in versions:
             for annotation in version.naming:
-                if annotation.entity_id in names:
+                if annotation.entity_id in names and annotation.name_kind != DESCRIPTIVE:
                     names[annotation.entity_id].append(NameEntry.of(
                         annotation.entity_id, annotation.name, annotation.name_kind,
                     ))
@@ -1412,6 +1415,8 @@ class EntityCorpus:
     def _view(self, names: Sequence[tuple[EntityNameRowV1, _NamingVersion]]) -> EntityRetrieval:
         grouped: dict[str, list[EntityNameRowV1]] = {}
         for row, _ in names:
+            if row.name_kind == DESCRIPTIVE:
+                continue  # no proper name (StoredNameKind): its statement already holds it
             grouped.setdefault(row.entity_id, []).append(row)
 
         def entries(entity_id: str) -> tuple[NameEntry, ...]:
@@ -1533,7 +1538,7 @@ def cold_build(root: RecallSnapshot, scope_ids: Iterable[str]) -> int:
 
     A scope whose fence closes it serves no corpus and is skipped. An unknown
     scope, or a projection or corpus that cannot be built, raises, which aborts
-    startup before readiness. Nothing is retained.
+    startup before readiness. The bounded same-root cache can serve the first read.
 
     Args:
         root (RecallSnapshot): A root built cold from committed rows.
@@ -1550,9 +1555,9 @@ def cold_build(root: RecallSnapshot, scope_ids: Iterable[str]) -> int:
     for scope_id in scope_ids:
         if _closed(root.scope_fence(scope_id)) is not None:
             continue
-        MemoryCorpus.build(root, scope_id)
-        EntityCorpus.build(root, scope_id)
-        EvidenceCorpus.build(root, scope_id)
+        memory_corpus(root, scope_id)
+        built_corpus("entity", root, scope_id, EntityCorpus.build)
+        built_corpus("evidence", root, scope_id, EvidenceCorpus.build)
         built += 3
     return built
 

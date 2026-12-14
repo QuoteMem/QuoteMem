@@ -87,6 +87,7 @@ from quotemem.store.writer import RowWrite, Writer, WriteTicket
 
 if TYPE_CHECKING:
     from quotemem.ingestion.privacy_recovery import PendingPrivacy
+    from quotemem.store.snapshot_rows import ColdRevisions
 
 BootstrapInput = PolicyBootstrapRunInputV1 | EmbeddingBootstrapRunInputV1
 BootstrapHook = Callable[[str, str, Writer], None]
@@ -503,9 +504,7 @@ class _Bootstrap:
 
     def pending(self, kind: str, control_key: str) -> dict[str, Any] | None:
         found: list[dict[str, Any]] = []
-        for row in self.writer.iter_rows("run"):
-            if row["run_kind"] != kind or row["status"] in {"succeeded", "failed"}:
-                continue
+        for row in self.writer.indexed_reader().pending_runs(kind):
             candidates = self.writer.find_logical_candidates(row["object_id"], "run_input")
             if row["input_ref"] is not None:
                 body = self.writer.read_logical(row["input_ref"], "run_input")
@@ -717,7 +716,7 @@ RecallSnapshot cold build.
 """
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class BootRecovery:
     """What one recovery step runs with.
 
@@ -725,11 +724,13 @@ class BootRecovery:
         writer (Writer): The initialized sole Writer, after the policy load.
         now (int): The boot clock in epoch milliseconds.
         hook (BootstrapHook | None): The crash and evidence observer.
+        revisions: Revisions held only between the audit and the cold projection.
     """
 
     writer: Writer
     now: int
     hook: BootstrapHook | None
+    revisions: ColdRevisions | None = None
 
 
 RecoveryStep = Callable[[BootRecovery], None]
@@ -834,7 +835,7 @@ def _cold_build_recall_snapshot(context: BootRecovery) -> None:
     registering a publisher, and ``cold_build`` builds the memory, entity and
     Evidence corpora of each registered scope whose fence admits reads. A
     projection or corpus that cannot be built aborts startup before readiness.
-    The corpora are dropped. The root is retained for the
+    The bounded corpus cache serves the same root, retained for the
     service's publisher, which adopts it after the job binding when no row
     changed since and otherwise builds its own: a large store is
     then projected once per boot, not twice. The step, a recorded
@@ -844,7 +845,9 @@ def _cold_build_recall_snapshot(context: BootRecovery) -> None:
     from quotemem.store.read_model import StoreReadModel
 
     writer, hook = context.writer, context.hook
-    cold_build(StoreReadModel.build_cold_root(writer, retain=True), [
+    root = StoreReadModel.build_cold_root(writer, retain=True, audited=context.revisions)
+    context.revisions = None
+    cold_build(root, [
         row["key"].removeprefix("scope:") for row in writer.iter_rows("control")
         if row["key"].startswith("scope:")
     ])
@@ -889,8 +892,11 @@ def _audit_entity_names(context: BootRecovery) -> None:
     a duplicate aborts startup with ``parity_mismatch`` before any reader opens.
     """
     from quotemem.store.entity_ops import audit_entity_names
+    from quotemem.store.snapshot_rows import ColdRevisions
 
-    audit_entity_names(context.writer)
+    revisions = ColdRevisions(context.writer)
+    audit_entity_names(context.writer, collect=revisions)
+    context.revisions = revisions
     if context.hook is not None:
         context.hook("entity_name_audit", "names_verified", context.writer)
 
@@ -918,11 +924,12 @@ _RECOVERY: Mapping[RecoveryStepName, RecoveryStep] = MappingProxyType({
 there is no stub and no no-op in its place."""
 
 
-def _run_recovery(context: BootRecovery) -> None:
+def _run_recovery(context: BootRecovery, progress: Callable[[str], None]) -> None:
     """Run every landed recovery step in `RECOVERY_STEPS` order."""
     for name in RECOVERY_STEPS:
         step = _RECOVERY.get(name)
         if step is not None:
+            progress(name)
             step(context)
 
 
@@ -969,6 +976,7 @@ def open_initialized_workspace(
     hook: BootstrapHook | None = None,
     owner: StorageOwner | None = None,
     resources: WorkspaceBootstrapResources | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> Iterator[InitializedWorkspace]:
     """Initialize a workspace and complete proven privacy recovery before yielding.
 
@@ -986,6 +994,7 @@ def open_initialized_workspace(
         hook: Optional crash/evidence observer for bootstrap and privacy checkpoints.
         owner: Optional strict process owner supplied by the service. It replaces
             the legacy lock and remains held until the runtime has shut down.
+        progress: Observe fixed boot step names without workspace content.
         resources: Optional caller-retained bootstrap resources for explicit
             shutdown retry, including initialization failures before the yield.
 
@@ -1007,6 +1016,11 @@ def open_initialized_workspace(
     from quotemem.store.schemas import schema_fingerprint
 
     # Boot steps 1-12 in order (`BOOT_STEPS`), then the recovery steps 13-17.
+    def report(step: str) -> None:
+        if progress is not None:
+            progress(step)
+
+    report("credentials")
     # 1. Validate the chat model settings and load credentials, before any filesystem effect.
     ChatModelProfile.from_environment(environment)
     ChatModelProfile.from_environment(environment, "judge")
@@ -1018,6 +1032,7 @@ def open_initialized_workspace(
     acquired._used = True  # pyright: ignore[reportPrivateUsage]
     stack = acquired._stack  # pyright: ignore[reportPrivateUsage]
     try:
+        report("storage_owner")
         # 2. Take the exclusive storage owner.
         if owner is None:
             stack.enter_context(_exclusive_owner(root))
@@ -1030,6 +1045,7 @@ def open_initialized_workspace(
         # Under the owner, before any database opens: a stopped `quotemem compact` may have
         # left a new copy of a database file, which no later forget reaches.
         remove_compaction_leftovers(root)
+        report("workspace_keyring")
         # 3. Load workspace.json and the keyring.
         stored, keyring = _configuration(root, config)
         # The previous lifetime's Catalog proof and Catalog ledger are taken and
@@ -1037,10 +1053,12 @@ def open_initialized_workspace(
         # ``quotemem.store.catalog_proof``, ``quotemem.store.catalog_ledger``).
         proof = take_catalog_proof(root, stored.workspace_id)
         ledger = take_catalog_ledger(root, stored.workspace_id)
+        report("owner_storage_probe")
         # 4. Probe owner storage.
         if owner is not None:
             owner.probe_storage()
             owner.prepare_databases()
+        report("layout_probe")
         # 5. The offline layout and schema-fingerprint probe, before HB opens.
         probe_workspace_layout(
             root, workspace_id=stored.workspace_id, db_uuid=stored.db_uuid,
@@ -1048,6 +1066,7 @@ def open_initialized_workspace(
             validate_owner=(owner.validate if owner is not None
                             else lambda: validate_private_path(root, directory=True)),
         )
+        report("providers")
         # 6. Create the providers.
         http = client if client is not None else stack.enter_context(httpx.Client())
         providers = create_providers(
@@ -1058,11 +1077,13 @@ def open_initialized_workspace(
             ),
             environment=environment,
         )
+        report("hb_runtime")
         # 7. Open the HB runtime.
         runtime = open_runtime(
             root, workspace_id=stored.workspace_id, owner=owner,
             retain_cleanup=acquired._retain_storage,  # pyright: ignore[reportPrivateUsage]
         )
+        report("writer_epoch")
         # 8. Create the Writer and run initialize_base (writer-epoch CAS).
         writer = Writer(
             runtime,
@@ -1081,16 +1102,19 @@ def open_initialized_workspace(
             ),
             now,
         )
+        report("catalog_repair")
         # 9. Repair the catalog, unless the previous lifetime's clean close or its
         # clean ledger proved it; from here this lifetime keeps its own ledger.
         writer.recover_catalog(proof=proof, ledger=ledger)
         stack.callback(writer.close_catalog_ledger)
         writer.start_catalog_ledger(root, stored.workspace_id)
+        report("bench_invariants")
         # 10. Check the bench-profile invariants.
         if config.profile == "bench":
             writer.read_bench_profile()
         if hook is not None:
             hook("catalog_recovery", "repaired", writer)
+        report("embedding_canary")
         # 11. Run the embedding canary outside the Writer mutex and compare it with
         # the durable baseline, on every start including a complete reopen.
         vectors = providers.embedding.embed(
@@ -1108,6 +1132,7 @@ def open_initialized_workspace(
         if embedding is None or bootstrap.barrier:
             raise QuoteMemError("service_unhealthy", "Bootstrap embedding projection is incomplete")
         bootstrap.check_baseline(embedding, baseline, vectors)
+        report("policies")
         # 12. Load the recall and extraction policies. The extraction policy pins the
         # frozen nomination policy by its digest.
         profile = "bench" if config.profile == "bench" else "product"
@@ -1142,7 +1167,8 @@ def open_initialized_workspace(
         if recall is None:
             raise QuoteMemError("service_unhealthy", "Bootstrap policy projection is incomplete")
         # 13-17. The recovery steps, before any ordinary publisher can exist.
-        _run_recovery(BootRecovery(writer, now, hook))
+        _run_recovery(BootRecovery(writer, now, hook), report)
+        report("service_start")
         token = embedding_state_token(ControlRowV1.model_validate(embedding))
         projection = BootstrapProjection(
             writer.get_counter("commit_seq"), ArtifactId(recall["value"]["current_release_ref"]),

@@ -4,7 +4,11 @@ A memory target explains one version of a memory: the change it made, the
 outcome of the position that wrote it and the judge verdict that admitted it.
 An item target explains one item of a completed Add request. Access is
 History's: a forgotten, absent or other-scope target is refused with the same
-``scope_denied``, and an unfinished forget closes the scope.
+``scope_denied``, and an unfinished forget closes the scope. An item with no
+explained version is forgotten too when a forget denied it (``denied_by_forget``), the
+version its formal code wrote is gone, or a read no longer shows one of its cited spans
+(``p_span``: withheld by a forget, pending or finished, or erased): it is refused with
+those same bytes, so neither its reference nor its outcome, verdict and times are answered.
 
 Why reads only what its contract permits: memory, revision, link, candidate (ids and
 codes) and Evidence-header rows through the readability predicates, and, for a
@@ -24,7 +28,7 @@ Tombstone verdicts are never exposed, not even as a count.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Final, Literal, Protocol, Self
 
 from pydantic import BeforeValidator, Field, model_validator
@@ -38,7 +42,14 @@ from quotemem.core.query import ScopeV1
 from quotemem.core.readability import Readability, SpanRef
 from quotemem.core.semantic import SystemTimestamp
 from quotemem.core.technical_types import ExternalId
-from quotemem.publication.add_items import AddCompletions, ItemRef, frozen_item
+from quotemem.publication.add_items import (
+    AddCompletions,
+    FrozenAddItem,
+    ItemRef,
+    cite_item,
+    frozen_item,
+    item_withheld,
+)
 from quotemem.publication.history import (
     HistoryChange,
     MemoryQuoteV1,
@@ -149,7 +160,8 @@ class MemoryWhyV2(WireValue):
     target, else null. ``outcome`` is null for a privacy version; ``verdict``
     is null for a privacy version, a mechanical outcome and an unavailable
     one. ``quotes`` are the version's ``p_quote`` spans (none
-    when redacted) or a non-formal item's cited spans that pass ``p_span``.
+    when redacted) or a non-formal item's cited spans, every one of which passes ``p_span``
+    (an item with one that does not is refused, `item_withheld`).
     """
 
     target: WhyTargetV2
@@ -263,6 +275,9 @@ class _Plan:
     minted: bool
     spans: tuple[QuoteSpanV1, ...]
     cited: bool
+    item: FrozenAddItem | None = None
+    """The frozen item an item target names (`item_withheld` reads it after the rows are
+    rechecked); None for a memory target."""
 
 
 def _explained(rows: MemoryRows, memory_id: str, revision_id: str | None) -> _Explained:
@@ -414,7 +429,9 @@ class WhyReader:
 
         Raises:
             QuoteMemError: ``scope_denied`` for a forgotten, absent or other-scope
-                target, with identical public bytes; ``index_rebuilding``
+                target, an item with no explained version that a forget denied, whose
+                written version is gone or whose cited words a read no longer shows all
+                included (`item_withheld`), with identical public bytes; ``index_rebuilding``
                 during an unfinished forget or erasure; ``reception_stale`` when
                 the store changed during the read; the shared entry's refusals.
         """
@@ -440,6 +457,8 @@ class WhyReader:
         now = rows.clock()
         read = rows.readability(now)
         explained = plan.explained
+        if plan.item is not None and item_withheld(rows, read, plan.item):
+            raise QuoteMemError("scope_denied", "Why target is unavailable")
         redacted = explained is not None and (
             explained.erased or not read.p_ver(explained.revision.snapshot)
         )
@@ -503,13 +522,12 @@ class WhyReader:
             explained = _explained(rows, revision.memory_id, revision.object_id)
             cite(rows, explained.revision.snapshot)
         cited = explained is None and item.reason_code != "denied_by_forget"
-        for evidence_id in sorted({span.evidence_id for span in item.quote_spans}):
-            rows.evidence(evidence_id)
+        cite_item(rows, item)
         # The frozen item's own verdict locator: the candidate row's current one
         # may belong to a later re-entry of the same position.
-        return self._judged(
+        return replace(self._judged(
             rows, explained, item.reason_code, item.judge_result_ref, item.quote_spans, cited,
-        )
+        ), item=item)
 
     def _span_quotes(
         self, rows: MemoryRows, read: Readability, spans: Sequence[QuoteSpanV1],

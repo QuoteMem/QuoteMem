@@ -30,10 +30,11 @@ year form converts it (`buddhist_era`).
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import Final, Literal
 
+from quotemem.core.extraction_structure import locate
 from quotemem.core.statement import folded
 
 Relation = Literal["last", "this", "next"]
@@ -74,8 +75,9 @@ def _table[T](rows: Mapping[str, T]) -> Mapping[str, T]:
 _YESTERDAY, _TODAY, _TOMORROW = -1, 0, 1
 DAYS: Final[Mapping[str, int]] = _table({
     # English and Chinese (the earlier vocabulary).
-    "yesterday": _YESTERDAY, "today": _TODAY, "tomorrow": _TOMORROW,
+    "yesterday": _YESTERDAY, "today": _TODAY, "tomorrow": _TOMORROW, "tonight": _TODAY,
     "昨天": _YESTERDAY, "今天": _TODAY, "明天": _TOMORROW,
+    "前天": -2, "后天": 2, "後天": 2, "今晚": _TODAY, "明晚": _TOMORROW,
     # Chinese and Japanese: 昨日, 今日 and 明日 are written alike in both.
     "昨日": _YESTERDAY, "今日": _TODAY, "明日": _TOMORROW,
     "きのう": _YESTERDAY, "きょう": _TODAY, "あした": _TOMORROW, "あす": _TOMORROW,
@@ -225,7 +227,8 @@ def _weekdays() -> Mapping[str, tuple[WeekdayReading, int]]:
                 rows[form.format(name)] = reading, weekday
 
     english: tuple[tuple[WeekdayReading, str], ...] = (
-        ("previous", "last {}"), ("current_week", "this {}"), ("following", "next {}"),
+        ("previous", "last {}"), ("previous", "this past {}"), ("current_week", "this {}"),
+        ("following", "next {}"),
     )
     add(("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"), english)
     add(("mon", "tue", "wed", "thu", "fri", "sat", "sun"), english)
@@ -606,7 +609,7 @@ CJK_NUMERALS: Final = MappingProxyType({
 """Chinese and Japanese numerals of the twelve months."""
 
 _EN_PART = r"(?:in the )?(?:morning|afternoon|evening)|night|at night"
-_EN_MARKED = r"\d{1,2}(?::\d{2})? ?[ap]\.?m\.?|\d{1,2}:\d{2}|\d{1,2} o'clock|noon"
+_EN_MARKED = r"\d{1,2}(?:[:.]\d{2})? ?[ap]\.?m\.?|\d{1,2}:\d{2}|\d{1,2} o'clock|noon"
 _EN_AT = rf"(?:at )?(?:{_EN_MARKED})|at \d{{1,2}}"
 _EN_TAIL: Final = re.compile(
     rf",? (?:(?:{_EN_PART})(?:,? (?:{_EN_AT}))?|(?:{_EN_AT})(?: (?:{_EN_PART}))?)",
@@ -615,10 +618,11 @@ _EN_TAIL: Final = re.compile(
 _EN_HEAD: Final = re.compile(rf"(?:{_EN_AT}),? (?:on )?")
 """A clock time written before a day: "at 3 pm ", "3pm on "."""
 _EN_CLOCK: Final = re.compile(
-    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?: ?(?P<twelve>[ap]\.?m\.?| o'clock))?",
+    r"(?P<hour>\d{1,2})(?:[:.](?P<minute>\d{2}))?(?: ?(?P<twelve>[ap]\.?m\.?| o'clock))?",
 )
 
 _ZH_PART = "早上|早晨|上午|中午|下午|傍晚|晚上|夜里|夜裡|凌晨"
+_ZH_NIGHT: Final = ("晚上", "夜里", "夜裡")
 _ZH_NUMBER = "\\d{1,2}|[零〇一二两三四五六七八九十]{1,3}"
 _ZH_CLOCK = (
     f"(?P<hour>{_ZH_NUMBER})[点點时時](?:钟|鐘)?"
@@ -661,14 +665,43 @@ def _clock_valid(hour: int | None, minute: int | None, *, twelve: bool) -> bool:
     return (1 <= hour <= 12 if twelve else 0 <= hour <= 23) and 0 <= minute <= 59
 
 
+def _night_valid(hour: int | None, night: bool) -> bool:
+    """Whether a clock time said with a day's night keeps that day: an hour from 0 to 5, or
+    12, of that night may fall on the next day, so it names none."""
+    return not night or hour is None or 5 < hour < 12 or hour > 12
+
+
+def _english_clock_matches(text: str) -> Iterator[re.Match[str]]:
+    return _EN_CLOCK.finditer(text)
+
+
 def _english_clock_valid(time_of_day: str) -> bool:
-    clock = _EN_CLOCK.search(time_of_day)
+    clock = next(_english_clock_matches(time_of_day), None)
     if clock is None:
         return True  # A part of the day or "noon".
     minute = clock["minute"]
+    hour = int(clock["hour"])
     return _clock_valid(
-        int(clock["hour"]), 0 if minute is None else int(minute), twelve=bool(clock["twelve"]),
-    )
+        hour, 0 if minute is None else int(minute), twelve=bool(clock["twelve"]),
+    ) and _night_valid(hour, "night" in time_of_day.replace(",", " ").split())
+
+
+def clock_value_spans(text: str) -> tuple[tuple[int, int], ...]:
+    """English clock readings explicitly marked with minutes or a clock suffix."""
+    lower = text.lower()
+    if len(lower) != len(text):
+        return ()
+    spans: list[tuple[int, int]] = []
+    for clock in _english_clock_matches(lower):
+        if not (clock["twelve"] or ":" in clock.group()):
+            continue
+        start, end = clock.span()
+        end = len(lower[:end].rstrip("."))
+        value = lower[start:end]
+        if (start, end) not in locate(value, lower).spans or not _english_clock_valid(value):
+            continue
+        spans.append((start, end))
+    return tuple(spans)
 
 
 def _chinese_clock_valid(time_of_day: str) -> bool:
@@ -678,11 +711,12 @@ def _chinese_clock_valid(time_of_day: str) -> bool:
     if clock["colon_hour"] is not None:
         return _clock_valid(int(clock["colon_hour"]), int(clock["colon_minute"]), twelve=False)
     named, minute = clock["named"], clock["minute"]
-    return _clock_valid(
-        _zh_count(clock["hour"]),
-        _ZH_QUARTERS[named] if named else 0 if minute is None else _zh_count(minute),
+    hour = _zh_count(clock["hour"])
+    # Hour 0 may be the start of the day or the end of the one before: it names none.
+    return hour != 0 and _clock_valid(
+        hour, _ZH_QUARTERS[named] if named else 0 if minute is None else _zh_count(minute),
         twelve=False,
-    )
+    ) and _night_valid(hour, any(part in time_of_day for part in _ZH_NIGHT))
 
 
 def time_of_day_days(text: str) -> tuple[str, ...]:

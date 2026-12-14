@@ -27,7 +27,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from quotemem.core.forget_match import told_tie
+from quotemem.core.forget_match import HONORIFIC, told_tie
 from quotemem.core.statement import canonical_statement, own_token, token_contained, token_seq
 
 MAX_REWORDINGS: Final = 16
@@ -49,7 +49,7 @@ _DESCRIPTION: Final = (r"(?P<description>[a-z][a-z-]*(?:(?:['’]s)? [a-z][a-z-]
                        rf"{_SIDE}?|(?:{_HAN_TIE}))")
 """A tie as it reads after "the user's": "wife", "best friend", one of another person's
 ("brother's girlfriend", "daughter's piano teacher"), or a Han kin word ("表哥")."""
-_NAME: Final = r"(?P<name>[^,.;:]{1,64}?)"
+_NAME: Final = rf"(?P<name>{HONORIFIC}[^,.;:]{{1,64}}?)"
 _TIES: Final = (
     re.compile(rf"The user's {_DESCRIPTION} is (?:named|called) {_NAME}\."),
     re.compile(rf"The user's {_DESCRIPTION}'s name is {_NAME}\."),
@@ -96,11 +96,6 @@ _LAST_OF_TWO: Final = r",?\s+and\s+(?:the\s+)?{value}(?=[\s.,;]|$)"
 """The forgotten value last of two ("with Lucas and Tom"): only "and" and it leave."""
 _MEMBER: Final = r"(?-i:[Tt]he user|[A-Z][\w'’-]*|[\u3400-\u9fff]+)"
 """One member of a list of names: the user, a capitalized word or a Han run."""
-_SERIAL: Final = re.compile(
-    rf"(?:^\s*|\b(?:[Ww]ith|and|by|of|for|to|visited|met|saw)\s+)"
-    rf"{_MEMBER}(?:,\s+{_MEMBER})*(,)\s+{_MEMBER}$")
-"""Members of a list of three or more before its last ("The user, 小王", "with Tom, Lucas"):
-the comma before the last one left becomes its "and"."""
 _COUNTED: Final = re.compile(
     rf"\b(?:two|three|four|five|both|2|3|4|5)\s+(?P<noun>[a-z]+)s,?\s+{_MEMBER}$",
     re.IGNORECASE)
@@ -109,8 +104,6 @@ _PLURAL_SUBJECT: Final = re.compile(
     rf"(?P<owner>\s*the user['’]s\s+)(?P<noun>[a-z]+)s(?P<gap>\s+)(?P<verb>are|were)\s+"
     rf"{_MEMBER}$", re.IGNORECASE)
 """A plural tie the two are the complement of ("The user's colleagues are 小王")."""
-_PLURAL_BEFORE: Final = re.compile(rf"\b(?P<plural>(?P<noun>[a-z]+)s)\s+{_MEMBER}$")
-"""A plural noun right before the one left ("colleagues 小王")."""
 _WHAT_THE_USER_IS: Final = re.compile(r"The user (?:is|was) (?:a|an) [a-z][a-z-]*\.",
                                       re.IGNORECASE)
 """What the user is, one noun: it says something of its own ("The user is a designer." of
@@ -144,9 +137,6 @@ _REMOVABLE: Final = frozenset({"from", "at", "in", "near", "with", "for", "and",
                                "an", "left", "quit", "named", "called"})
 """The words a value's phrase takes with it ("from Shanghai", "left Northwind and", "named
 Clover")."""
-_CONTRASTING: Final = frozenset({"not", "rather", "than", "instead", "of", "no", "longer",
-                                 "anymore", "any", "more", "but"})
-"""The words a contrast tail takes with the value it names (`_CONTRAST`): only then."""
 _KINDS: Final = (
     ("幼儿园", "kindergarten"), ("小学", "primary school"), ("初中", "middle school"),
     ("中学", "middle school"), ("高中", "high school"), ("大学", "university"),
@@ -312,10 +302,28 @@ def forgotten_values(statement: str, sources: Sequence[str]) -> list[str]:
     "Northwind") and of two or more Han characters ("星河体育馆", "上海"), whole, that a
     source shows (``token_contained``). A name the statement shows only after a title is one
     only where a source shows it after no title or the same one (`_titled_alike`: "Lee" of
-    "The user's dentist is Dr. Lee." is none for a forgotten "Prof. Lee")."""
+    "The user's dentist is Dr. Lee." is none for a forgotten "Prof. Lee"). A run the statement
+    shows only as the letters of a code is none (`_code_letters`: "BA" of "BA 1170 now, not
+    BA 2490"): the code, digits and all, is the value."""
     return list(dict.fromkeys(run for run in _runs(statement)
-                              if any(token_contained(run, source) and _titled_alike(
+                              if not _code_letters(run, statement)
+                              and any(token_contained(run, source) and _titled_alike(
                                   run, statement, source) for source in sources)))
+
+
+def _code_letters(run: str, statement: str) -> bool:
+    """Whether every showing of a run in a statement is the capital letters right before a
+    code's digits (`_codes`: "BA" of "BA 1170")."""
+    starts = [code.start for code in _codes(statement) if code.lettered is not None]
+    found = statement.find(run)
+    if found < 0 or not starts:
+        return False
+    while found >= 0:
+        end = found + len(run)
+        if not any(start >= end and not statement[end:start].strip(" -") for start in starts):
+            return False
+        found = statement.find(run, end)
+    return True
 
 
 _TITLE_BEFORE: Final = re.compile(
@@ -357,9 +365,11 @@ def _titled_alike(run: str, statement: str, source: str) -> bool:
     return not theirs or bool(theirs & (own | {None}))
 
 
+_CONTRAST_LEAD: Final = (
+    r"(?:,\s+(?:not|no\s+longer|formerly|previously)|"
+    r",?\s+(?:instead\s+of|rather\s+than|in\s+place\s+of|replacing|(?:and|but)\s+not))\s+")
 _NOT_TAIL: Final = re.compile(
-    r"(?:,\s+(?:not|no\s+longer)|,?\s+(?:instead\s+of|rather\s+than|(?:and|but)\s+not))\s+"
-    r"(?:(?:the|a|an)\s+)?"
+    _CONTRAST_LEAD + r"(?:(?:the|a|an)\s+)?"
     r"(?P<value>[^\s,;，；][^,;，；]{0,63}?)(?:\s+(?:any\s?more|any\s+longer))?"
     r"\s*[.!?。]?\s*(?=[,;，；]|$)", re.IGNORECASE)
 """A tail that names what is not, or no longer, the case, up to the next comma or the end:
@@ -370,7 +380,7 @@ _VOID_TAIL: Final = re.compile(
     r"(?P<tail>(?:,\s*|;\s*|\s+(?=(?:and|so|but|while)\s))(?:(?:and|so|but|while)\s+)?"
     r"(?P<value>[^\s,;，；][^,;，；]{0,63}?)\s+(?:is|was|are|were|has\s+been|have\s+been)\s+"
     r"(?:no\s+longer\s+(?:valid|in\s+use|used|active|current|working)|cancell?ed|expired|"
-    r"deactivated|invalid|void|retired|discontinued|obsolete|revoked))"
+    r"deactivated|invalid|void|retired|discontinued|obsolete|revoked|out\s+of\s+service))"
     r"\s*[.!?。]?\s*(?=[,;，；]|$)", re.IGNORECASE)
 """A last clause saying a value is no longer valid, after a comma, a semicolon or "and", "so",
 "but": ", so 1745 is no longer valid" of "The user's door code is 2960, so 1745 is no longer
@@ -481,6 +491,10 @@ def _codes(text: str) -> list[_Code]:
     return found
 
 
+_COUNTRY_CODE: Final = 3
+"""The most digits a country calling code has."""
+
+
 def _one_number(one: str, other: str) -> bool:
     """Whether two numbers of seven digits or more are one number, the longer written with a
     country code or the shorter with a trunk "0": the shorter ends the longer, or does
@@ -490,8 +504,11 @@ def _one_number(one: str, other: str) -> bool:
     if not (one.isdigit() and other.isdigit()) or len(one) == len(other):
         return False
     shorter, longer = sorted((one, other), key=len)
-    return len(shorter) >= 7 and (longer.endswith(shorter) or (
-        shorter.startswith("0") and len(shorter) >= 8 and longer.endswith(shorter[1:])))
+    # A country code cannot account for more than three extra digits.
+    if len(shorter) < 7 or len(longer) - len(shorter) > _COUNTRY_CODE + 1:
+        return False
+    return (longer.endswith(shorter) and len(longer) - len(shorter) <= _COUNTRY_CODE) or (
+        shorter.startswith("0") and len(shorter) >= 8 and longer.endswith(shorter[1:]))
 
 
 def _code_matches(value: str, text: str, *, ending: bool = False,
@@ -610,6 +627,25 @@ def codes_of(text: str) -> list[str]:
         and any(char.isalpha() for char in code)))
 
 
+def code_ranges(text: str) -> list[tuple[int, int]]:
+    """Whole codes outside calendar dates, with a plate's province or a phone's plus."""
+    ranges: list[tuple[int, int]] = []
+    for code in _codes(text):
+        if code.calendar:
+            continue
+        start = code.start
+        if code.core is not None:
+            start = len(text[:start].rstrip(" ·•")) - 1
+        elif start and text[start - 1] == "+":
+            start -= 1
+        ranges.append((start, code.end))
+    return ranges
+
+
+def _contrasts(statement: str) -> list[re.Match[str]]:
+    return list(_NOT_TAIL.finditer(statement))
+
+
 def contrasted_values(statement: str, sources: Sequence[str]) -> list[str]:
     """The values a statement's contrast tails (`_NOT_TAIL`) name, whole, that are forgotten
     too: a ``sources`` text shows the tail's value, or a code of it by its core
@@ -620,11 +656,13 @@ def contrasted_values(statement: str, sources: Sequence[str]) -> list[str]:
     keeps what it says of its own ("The user lives at 27 Pine Lane now.")."""
     shared = forgotten_values(statement, sources)
     return list(dict.fromkeys([
-        *(value for match in _NOT_TAIL.finditer(statement)
+        *(value for match in _contrasts(statement)
           if (value := match["value"].strip())
           and (any(token_contained(value, source) or code_forms(value, source, ending=True)
                    for source in sources)
-               or any(token_contained(run, value) for run in shared))),
+               or any(token_contained(run, value) for run in shared)
+               or any("@" in word and token_contained(word, source)
+                      for word in value.split() for source in sources))),
         *_void_values(statement, sources),
         *(value for match in _FROM_CODE.finditer(statement)
           if is_code(value := match["value"])
@@ -637,13 +675,84 @@ _FROM_CODE: Final = re.compile(r"\bfrom\s+(?P<value>[0-9A-Za-z][0-9A-Za-z -]*?)\
 from 3806 to 23806."): a rewording takes it with its "from" (`_FROM_TO`)."""
 
 
+def _retirements(text: str) -> list[re.Match[str]]:
+    """Clauses explicitly retiring a value, shared by admission and rewording."""
+    return list(_VOID_TAIL.finditer(text))
+
+
+def change_parts(source: str) -> tuple[str, str]:
+    """Clauses on either side of a comma in a quoted change of value."""
+    before, _, after = source.replace("，", ",").partition(",")
+    return before, after
+
+
+def contrast_tail(statement: str) -> tuple[str, str] | None:
+    """A final contrast and the statement before it, for a quoted replacement."""
+    for match in _contrasts(statement):
+        if match.end() == len(statement):
+            return statement[:match.start()].rstrip() + ".", match["value"]
+    return None
+
+
+def separate_assignments(current: str, retired: str, before: str, after: str) -> bool:
+    """A new value and a distinct old one, each supported by its own clause.
+
+    The old field may be abbreviated to its last words, or to "the old one".
+    Require whole literals on opposite sides even when one ends in the other.
+    """
+    subject, sep, new = current.removesuffix(".").partition(" is ")
+    label = subject.removeprefix("The user's ").removeprefix("new ")
+    new = new.removeprefix("now ")
+    if not sep or not subject.startswith("The user's ") or not label or not new:
+        return False
+    if not token_contained(new, before) or token_contained(new, after):
+        return False
+    value = retired.removesuffix(".")
+    # A sibling can state the retirement as a standalone sentence.
+    tail = ", " + value
+    for match in _retirements(tail):
+        if match.span() == (0, len(tail)):
+            value = match["value"]
+            break
+    value = value.removeprefix("and ")
+    field = value.removeprefix("The ").removeprefix("the ").removeprefix("user's ")
+    old_field = field.removeprefix("old ")
+    if old_field == field:
+        return False
+    for index in range(len(label.split()) + 1):
+        suffix = " ".join(label.split()[index:])
+        old = old_field.removeprefix(suffix + " ") if suffix else old_field
+        old = old.removeprefix("one ").removeprefix("is ")
+        if old and token_contained(old, after) and not token_contained(old, before):
+            return True
+    return False
+
+
+def retired_assignment(statement: str, source: str, *, revises: bool = False) -> str | None:
+    """Keep just the grounded new assignment for the normal admission checks."""
+    if not revises and not statement.startswith("The user's new "):
+        return None
+    before, after = change_parts(source)
+    if after:
+        for match in _retirements(statement):
+            current = statement[:match.start()].rstrip() + "."
+            if match.end() == len(statement) and separate_assignments(
+                    current, match["value"], before, after):
+                return current
+        head, separator, tail = statement.replace(";", ",").rpartition(",")
+        if separator and " is " in tail and separate_assignments(
+                head, tail.strip(), before, after):
+            return head.rstrip() + "."
+    return None
+
+
 def _void_values(statement: str, sources: Sequence[str]) -> list[str]:
     """The forgotten values a statement's last clause names as no longer valid
     (`_VOID_TAIL`): each number or code of it that is one of a ``sources`` text's
     (`code_forms`), and each name of it a source shows ("1745" of "The user's door code is
     2960, so 1745 is no longer valid." beside a forgotten "The user's door code is 1745.")."""
     return list(dict.fromkeys(
-        found for match in _VOID_TAIL.finditer(statement) for source in sources
+        found for match in _retirements(statement) for source in sources
         for found in (*code_forms(source, match["value"]),
                       *(run for run in _runs(match["value"]) if token_contained(run, source)))))
 
@@ -652,7 +761,7 @@ def _without_void(text: str, value: str) -> str:
     """``text`` without its last clause naming ``value`` as no longer valid (`_VOID_TAIL`), the
     clause's opening comma or "and" with it: "The user's door code is 2960." of "..., so 1745
     is no longer valid."."""
-    for match in reversed(list(_VOID_TAIL.finditer(text))):
+    for match in reversed(_retirements(text)):
         if value_pattern(value).search(match["value"]) or code_spans(value, match["value"]):
             text = text[:match.start("tail")] + text[match.end("tail"):]
     return text
@@ -777,15 +886,15 @@ def keeps_predicate(statement: str, reworded: str, tie: str | None = None,
              for token in token_seq(kind)}
     if tie is not None and not token_contained(tie, reworded):
         return False
-    contrast = _CONTRASTING if any(
-        re.search(_CONTRAST.format(value=_escaped(run)), statement, re.IGNORECASE)
-        for run in gone) else frozenset[str]()
+    contrast = {token for run in gone for match in re.finditer(
+        _CONTRAST.format(value=_escaped(run)), statement, re.IGNORECASE)
+        for token in token_seq(match.group())}
     # A clause naming a removed value as no longer the case leaves whole, its verb with it,
     # and so does a last clause naming it as no longer valid (`_VOID_TAIL`).
     contrast |= {token for run in gone for match in re.finditer(
         _ENDED_AND.format(value=_escaped(run)), statement, re.IGNORECASE)
         for token in token_seq(match.group())}
-    contrast |= {token for match in _VOID_TAIL.finditer(statement)
+    contrast |= {token for match in _retirements(statement)
                  if any(value_pattern(run).search(match["value"]) or code_spans(
                      run, match["value"]) for run in gone)
                  for token in token_seq(match["tail"])}
@@ -905,7 +1014,7 @@ def _without_name(text: str, name: str, description: str) -> tuple[str, set[str]
     escaped = _escaped(name)
     if re.search(rf"\b{re.escape(description)}s\b", text, re.IGNORECASE):
         found: str | None = None
-        tied = _first_after_tie(text, escaped)
+        tied = _without_member(text, name)
         if tied is None:
             return None
         if tied != text:
@@ -926,6 +1035,10 @@ def _without_name(text: str, name: str, description: str) -> tuple[str, set[str]
         return None  # "not friends with Sofia anymore": no tie stands where it is denied
     ties: set[str] = set()
     for match in reversed(list(value_pattern(name).finditer(text))):
+        if match.group() != name:
+            # The name stands only as it is written: "biscuit" of "means biscuit" is a word,
+            # never the dog Biscuit, so it stays, and the statement shows the name still.
+            continue
         before, after = text[:match.start()], text[match.end():]
         if (postmodifier := re.search(r"\b(?P<noun>[a-z]+)\s+(?:named|called)\s+$", before,
                                       re.IGNORECASE)) is not None and _bearer(
@@ -1002,102 +1115,229 @@ def _escaped(value: str) -> str:
         r"(?![0-9A-Za-z_-])") + r"(?:\s*[(（][^)）]{1,64}[)）])?"
 
 
-_TIED_FIRST: Final = (r"(\b(?:the user['’]s|my|his|her|their)\s+(?P<noun>[a-z]+))s\s+"
-                      r"(?:the\s+)?{value}\s+and\s+(?=(?P<other>{member})(?P<next>[\s.,;]|$))")
-"""The forgotten value first of two a plural tie names ("the user's friends Tom and Lucas"):
-the tie, made one, stays before the one left ("the user's friend Lucas")."""
+@dataclass(frozen=True, slots=True)
+class _Member:
+    """One member of a list of people in a statement: where it stands, the tie right before its
+    name ("the user's colleagues "), whether that tie speaks of several, and its name."""
+
+    start: int
+    end: int
+    tie: str
+    plural: bool
+    name: str
 
 
-def _first_after_tie(text: str, escaped: str) -> str | None:
-    """``text`` without the forgotten value first of two after their plural tie
-    (``_TIED_FIRST``), with a verb the two agreed with agreeing with the one left ("The
-    user's friend Lucas is a hiker." of "The user's friends Tom and Lucas are hikers." is not
-    written: its complement is plural); ``text`` itself when no such phrase names it; None
-    when a word still speaks of two (``_TOGETHER``) or the tie is no kin word."""
-    pattern = re.compile(_TIED_FIRST.format(value=escaped, member=_MEMBER), re.IGNORECASE)
-    match = pattern.search(text)
-    if match is None:
-        return text
-    if not _kin_word(match["noun"]) or _TOGETHER.search(text):
+def _member_at(words: Sequence[tuple[str, int]], at: int) -> tuple[_Member, int, bool] | None:
+    """The member of a list starting at the word ``at``: the user, or a name with the tie right
+    before it; with it the next word's place and whether a comma ends it. None for any other."""
+    def word(index: int) -> str:
+        return words[index][0] if index < len(words) else ""
+
+    start, lowered = words[at][1], word(at).lower()
+    owned = word(at + 1).lower().rstrip(",.;")
+    if lowered == "the" and owned == "user":
+        said, begun = word(at + 1), words[at + 1][1]
+        end = begun + len(said.rstrip(",.;"))
+        return _Member(start, end, "", False, "the user"), at + 2, said.endswith(",")
+    first = at + 2 if lowered == "the" and owned.replace("’", "'") == "user's" else at
+    place = first
+    while place < len(words) and place < first + 3 and word(place).isascii() and (
+            word(place).replace("-", "").isalpha() and word(place).islower()):
+        place += 1
+    noun = word(place - 1) if place > first else ""
+    plural = noun.endswith("s") and _kin_word(noun[:-1])
+    if noun and not _kin_word(noun) or (place - first > 1 if first == at else not noun):
         return None
-    found = text[:match.start()] + match.group(1) + " " + text[match.end():]
-    after = found[match.start() + len(match.group(1)) + 1 + len(match["other"]):]
-    verb = re.match(r"\s+(are|were|have)\b", after, re.IGNORECASE)
-    if verb is not None:
-        return None  # what the two are or have is no fact of one alone
-    return found
+    named, opened = place, False
+    while named < len(words) and (opened or word(named)[0] in "(（" and named > place
+                                  or word(named)[0].isupper() or _HAN_RUN.match(word(named))
+                                  and not opened):
+        said = word(named)
+        opened = (opened or said[0] in "(（") and said.rstrip(",.;")[-1:] not in ")）"
+        named += 1
+        if not opened and said[-1] in ",.;":
+            break
+    if named == place or word(named - 1).replace("’", "'").rstrip(",.;").endswith("'s"):
+        return None
+    begun, last = words[place][1], word(named - 1)
+    end = words[named - 1][1] + len(last.rstrip(",.;"))
+    said = " ".join(word(index) for index in range(place, named)).rstrip(",.;")
+    tie = " ".join(word(index) for index in range(at, place))
+    return _Member(start if tie else begun, end, tie, plural, said), named, last.endswith(",")
+
+
+def _member_lists(text: str) -> list[list[_Member]]:
+    """The lists of two or more members ``text`` names ("the user's colleagues 小王 and 小李",
+    "The user, the user's colleague 小李 and the user's colleague 小王"), in its order."""
+    words: list[tuple[str, int]] = []
+    for word in text.split():
+        words.append((word, text.index(word, words[-1][1] + len(words[-1][0]) if words else 0)))
+    lists: list[list[_Member]] = []
+    at = 0
+    while at < len(words):
+        members: list[_Member] = []
+        place = at
+        while place < len(words) and (found := _member_at(words, place)) is not None:
+            member, place, comma = found
+            members.append(member)
+            joined = place < len(words) and words[place][0] == "and"
+            if not (comma or joined):
+                break
+            place += joined
+        if len(members) > 1:
+            lists.append(members)
+        at = max(place, at + 1) if len(members) > 1 else at + 1
+    return lists
+
+
+def _listing(text: str, value: str) -> tuple[list[_Member], int] | None:
+    """The one list of ``text`` naming ``value`` as a member, and its place in it."""
+    found = [(members, index) for members in _member_lists(text)
+             for index, member in enumerate(members)
+             if value_pattern(value).match(member.name) is not None and (
+                 member.name.casefold() == value.casefold()
+                 or _PARENTHESIS.fullmatch(member.name[len(value):]) is not None)]
+    return found[0] if len(found) == 1 else None
+
+
+def _without_member(text: str, value: str) -> str | None:
+    """``text`` without the member ``value`` of a list of people, the others going on with what
+    it says of them: a tie several shared stays before the ones left, agreeing with one ("the
+    user's colleague 小李"), and so does a verb. ``text`` itself when no list names it, or one
+    told as a count or a complement ("two colleagues, 小王 and 小李", `_one_of_two`); None when
+    what is left cannot agree: a word still speaking of several (``_TOGETHER``) with no one
+    beside the one left, or a verb or noun of no known form."""
+    listing = _listing(text, value)
+    if listing is None:
+        return text
+    members, gone = listing
+    before, after = text[:members[0].start], text[members[-1].end:]
+    told = before.replace("’", "'").split()
+    if before.rstrip().endswith(",") or told[-1:] in (["are"], ["were"]):
+        return text
+    if told[-2:-1] and told[-2].endswith("'s") and told[-1].endswith("s"):
+        return None  # "The user's teammates Tom and Lucas": no tie the rules make agree
+    # The member each one's tie is told with: itself, or the last before it that has one.
+    owners: list[int] = []
+    for index, member in enumerate(members):
+        owned = index > 0 and not member.tie and member.name != "the user"
+        owners.append(owners[-1] if owned else index)
+    staying = [index for index in range(len(members)) if index != gone]
+    left: list[str] = []
+    for index in staying:
+        member, owner = members[index], members[owners[index]]
+        beside = [other for other in staying if owners[other] == owners[index]]
+        tie = member.tie
+        if owner.plural:
+            tie = "" if index != beside[0] else (
+                owner.tie if len(beside) > 1 else owner.tie.removesuffix("s"))
+        left.append(f"{tie} {member.name}".strip() if tie or member.tie
+                    else text[member.start:member.end])
+    # The user, when they are the statement's subject outside the list, is one more.
+    subject = before.lower().removeprefix("the user")
+    others = len(left) + (subject != before.lower() and subject[:1] not in ("'", "’"))
+    spoken = {match.group().lower() for match in _TOGETHER.finditer(text)}
+    if spoken and (spoken != {"together"} or others < 2):
+        return None
+    if len(left) == 1 and not before.strip():
+        agreed = _agreeing_with_one(after)
+        if agreed is None:
+            return None
+        after = agreed
+    return before + (", ".join(left[:-1]) + " and " if len(left) > 1 else "") + left[-1] + after
+
+
+def _agreeing_with_one(after: str) -> str | None:
+    """What a statement says of two (``after`` them) said of one: "is the user's friend" of
+    "are the user's friends"; None for a verb or a noun the rules cannot make agree."""
+    verb = re.match(r"(\s+)(are|were|have)\b", after, re.IGNORECASE)
+    first = re.match(r"\s+([a-z]+)", after, re.IGNORECASE)
+    if verb is None:
+        # "The user and Sofia go swimming": a verb that agrees with two.
+        return after if first is not None and (first.group(1).lower() in _AGREE_ANY
+                                               or first.group(1).lower().endswith("ed")) else None
+    after = verb.group(1) + _SINGULAR[verb.group(2).lower()] + after[verb.end():]
+    complement = re.match(r"(\s+\w+\s+(?:the user['’]s\s+)?)([a-z]+)s\b", after)
+    if complement is None:
+        return after
+    if not _kin_word(complement.group(2)):
+        return None
+    after = complement.group(1) + complement.group(2) + after[complement.end():]
+    # Each plural tie it goes on with agrees too: "colleague and best friend".
+    clause = re.match(r"[^.,;]*", after)
+    words = "" if clause is None else clause.group()
+    for match in reversed([match for match in re.finditer(r"\b([a-z]+)s\b", words)
+                           if _kin_word(match.group(1))]):
+        words = words[:match.start()] + match.group(1) + words[match.end():]
+    return after if clause is None else words + after[clause.end():]
+
+
+@dataclass(frozen=True, slots=True)
+class CoordinatedRemainder:
+    """The members a shared statement still names without one of them, and the tie it told
+    the one left out by."""
+
+    statement: str
+    retained_names: tuple[str, ...]
+    role: str
+
+
+def coordinated_remainder(statement: str, removed_name: str) -> CoordinatedRemainder | None:
+    """Remove one named member of a list, when the list names someone else besides the user."""
+    if len(list(value_pattern(removed_name).finditer(statement))) != 1:
+        return None
+    listing = _listing(statement, removed_name)
+    if listing is None:
+        return None
+    members, gone = listing
+    retained = tuple(member.name for index, member in enumerate(members)
+                     if index != gone and member.name != "the user")
+    rendered = reworded_statement(statement, names={}, values=(removed_name,))
+    if not retained or rendered is None or rendered[1] is not None:
+        return None
+    tie = next((member.tie for member in reversed(members[:gone + 1]) if member.tie), "")
+    return CoordinatedRemainder(rendered[0], retained, tie.rpartition(" ")[2])
+
+
+def listed_names(statement: str) -> list[list[str]]:
+    """The names of each list of people ``statement`` tells of, the user left out (小王 and 小李
+    of "The user climbed 黄山 with the user's colleagues 小王 and 小李.")."""
+    return [[member.name for member in members if member.name != "the user"]
+            for members in _member_lists(statement)]
+
+
+def member_removed(statement: str, reworded: str) -> str | None:
+    """The one person ``reworded`` leaves out of a list of ``statement`` when it is exactly that
+    (`coordinated_remainder`, computed again from the statement): no word added, no other fact
+    touched, no model asked. None for any other rewording."""
+    return next((name for name in left_out(statement, reworded)
+                 if (found := coordinated_remainder(statement, name)) is not None
+                 and found.statement == reworded), None)
 
 
 def _one_of_two(text: str, escaped: str) -> str | None:
-    """``text`` without the forgotten value last of two (``_LAST_OF_TWO``, ``escaped``), with
-    what agreed with the two agreeing with the one left: "Alice is the user's friend." of
-    "Alice and Ben are the user's friends.", "The user's friend Alice came ..." of "The user's
-    friends Alice and Ben came ...". None when the rules cannot make it agree: a word still
-    speaking of two ("both", "together", "they"), or a plural noun of no tie ("are doctors").
-    """
+    """``text`` without the forgotten value last of two (``_LAST_OF_TWO``, ``escaped``) that
+    no list of people names (`_without_member`): one of a counted plural, of a plural tie's
+    complement ("The user's colleague is 小王."), or of two things ("the dog and Max"). None
+    when the rules cannot make what is left agree."""
     match = re.search(_LAST_OF_TWO.format(value=escaped), text, re.IGNORECASE)
     if match is None:
         return text
     before, after = text[:match.start()], text[match.end():]
-    serial = _SERIAL.search(before)
-    if serial is not None:
-        # One of three or more: the two left go on together ("The user and 小王 went
-        # together" of "The user, 小王 and 小李 went together").
-        return before[:serial.start(1)] + " and" + before[serial.end(1):] + after
     counted = _COUNTED.search(before)
     if counted is not None:
         # A counted plural keeps its count, the one left out standing as "another" ("two
         # colleagues, 小王 and another" of "two colleagues, 小王 and 小李").
         return before + " and another" + after if _kin_word(counted["noun"]) else None
     plural = _PLURAL_SUBJECT.match(before)
-    if plural is not None:
-        # The plural tie is the subject and the two its complement: "The user's colleague is
-        # 小王." of "The user's colleagues are 小王 and 小李.".
-        if not _kin_word(plural["noun"]) or _TOGETHER.search(text):
-            return None
-        return (plural["owner"] + plural["noun"] + plural["gap"]
-                + _SINGULAR[plural["verb"].lower()] + before[plural.end("verb"):] + after)
-    owner = re.search(r"(\bthe user['’]s\s+)([a-z]+)s(\s+[^\s,.;]+)$", before, re.IGNORECASE)
-    if not re.fullmatch(r"\s*(?:the user|(?:the user['’]s\s+[a-z]+\s+)?[^\s,.;]+)", before,
-                        re.IGNORECASE):
-        # The two are no subject ("with Alice and Ben"); a plural tie right before the one
-        # left agrees with it ("with the user's colleague 小王").
-        if owner is not None:
-            if not _kin_word(owner.group(2)):
-                return None
-            before = before[:owner.start()] + owner.group(1) + owner.group(2) + owner.group(3)
-        elif (bare := _PLURAL_BEFORE.search(before)) is not None and _kin_word(bare["noun"]):
-            # So does a bare one ("The user and colleague 小王" of "... colleagues 小王 and 小李").
-            before = before[:bare.start("plural")] + bare["noun"] + before[bare.end("plural"):]
+    if plural is None:
         return before + after
-    if _TOGETHER.search(text):
+    # The plural tie is the subject and the two its complement: "The user's colleague is
+    # 小王." of "The user's colleagues are 小王 and 小李.".
+    if not _kin_word(plural["noun"]) or _TOGETHER.search(text):
         return None
-    verb = re.match(r"(\s+)(are|were|have)\b", after, re.IGNORECASE)
-    first = re.match(r"\s+([a-z]+)", after, re.IGNORECASE)
-    if verb is None and (first is None or not (
-            first.group(1).lower() in _AGREE_ANY or first.group(1).lower().endswith("ed"))):
-        return None  # a verb that agrees with two: "The user and Sofia go swimming"
-    if verb is not None:
-        after = verb.group(1) + _SINGULAR[verb.group(2).lower()] + after[verb.end():]
-        complement = re.match(r"(\s+\w+\s+(?:the user['’]s\s+)?)([a-z]+)s\b", after)
-        if complement is not None:
-            if not _kin_word(complement.group(2)):
-                return None
-            after = complement.group(1) + complement.group(2) + after[complement.end():]
-            # Each plural tie it goes on with agrees too: "colleague and best friend".
-            clause = re.match(r"[^.,;]*", after)
-            if clause is not None:
-                words = clause.group()
-                plural = [match for match in re.finditer(r"\b([a-z]+)s\b", words)
-                          if _kin_word(match.group(1))]
-                for match in reversed(plural):
-                    words = words[:match.start()] + match.group(1) + words[match.end():]
-                after = words + after[clause.end():]
-    if owner is not None:
-        if not _kin_word(owner.group(2)):
-            return None
-        before = before[:owner.start()] + owner.group(1) + owner.group(2) + owner.group(3)
-    return before + after
+    return (plural["owner"] + plural["noun"] + plural["gap"]
+            + _SINGULAR[plural["verb"].lower()] + before[plural.end("verb"):] + after)
 
 
 def _number_free(tokens: Collection[str]) -> set[str]:
@@ -1124,7 +1364,7 @@ _SUBJECT_GAP: Final = re.compile(
     r"a|an)\b")
 """A subject followed by no verb but a determiner, a pronoun or a plural tie ("The user his
 parents."): what a rewording that cut the wrong words leaves."""
-_CONTRAST: Final = (r"(?:,?\s+(?:(?:and|but)\s+)?(?:not|rather than|instead of)|,\s+no longer)\s+"
+_CONTRAST: Final = (rf"(?:{_CONTRAST_LEAD}|,?\s+not\s+)"
                     r"(?:(?:the|a|an)\s+)?{value}(?:\s+(?:any\s?more|any\s+longer))?"
                     r"(?=[\s.,;]|$)")
 """A contrast tail naming the forgotten value as what is not, or no longer, the case ("lives in
@@ -1160,7 +1400,7 @@ def _without_value(text: str, value: str, *, keep_kind: bool = False,
     if _NEGATION.search(text) or any(_NAMING_VERB.search(text[:match.start()])
                                      for match in value_pattern(value).finditer(text)):
         return None  # "is not friends with Sofia"; "A company is named 青柠科技."
-    found = _first_after_tie(text, escaped)
+    found = _without_member(text, value)
     if found is None:
         return None
     text = found

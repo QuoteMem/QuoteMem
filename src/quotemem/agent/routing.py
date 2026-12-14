@@ -98,7 +98,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 import httpx
 
 from quotemem.agent.pii import Scrubbing
-from quotemem.agent.proxy import provider_options
+from quotemem.agent.proxy import loopback, provider_options
 from quotemem.agent.secrets import (
     ExtractionTexts,
     SecretMatcher,
@@ -118,6 +118,11 @@ if TYPE_CHECKING:
     from quotemem.agent.spend import CheckSpend, SpendGuard
 
 type Role = Literal["chat", "embedding"]
+EMBEDDING_PROBE_EXTENSION: Final = "quotemem_embedding_probe"
+KEEP_SECRET_PLACEHOLDERS_EXTENSION: Final = "quotemem_keep_secret_placeholders"
+"""A chat request with this extension set gets its reply with secret placeholders as the
+provider wrote them. The console's assistant sets it: its answer is shown on a page and kept
+in a browser, so no value its reads or the scrubbing hid is put back into it."""
 
 SCHEMA_INSTRUCTION = (
     "Return only one JSON object, with no surrounding text, that conforms to this "
@@ -267,9 +272,9 @@ class ProviderRoutes:
     Attributes:
         spend: The daily spend guard, or None when uncapped.
         scrub: Replace email addresses and phone numbers in outgoing texts.
-        secrets: The matcher of what a store that keeps or kept secrets never sends
-            (``KeptSecrets.wire_matcher``), read for each request; None for any other
-            store, which sends texts as they are.
+        secrets: The matcher of what a store that keeps or kept privacy data never sends
+            (``KeptSecrets.wire``), read for each request; None, or a call that answers None,
+            for any other store, which sends its secrets as the Add stored them: redacted.
         strict_thinking: The early check's view: a chat call the provider refuses for its
             ``thinking`` parameter fails, and once that happened every later chat call is
             refused locally, never sent without the parameter.
@@ -281,12 +286,23 @@ class ProviderRoutes:
     health: ProviderHealth = field(default_factory=ProviderHealth)
     spend: SpendGuard | CheckSpend | None = None
     scrub: bool = False
-    secrets: Callable[[], SecretMatcher] | None = None
+    secrets: Callable[[], SecretMatcher | None] | None = None
     strict_thinking: bool = False
     judge: ChatEndpoint | None = None
     """The memory judge's own endpoint; None sends judge attempts to ``chat``."""
     _thinking_refused: threading.Event = field(default_factory=threading.Event, repr=False)
     """Set once the chat provider refused ``thinking`` (``off``); later calls omit it."""
+
+    def client_options(
+        self, options: dict[str, Any], *, asynchronous: bool = False,
+    ) -> dict[str, Any]:
+        """Keep local-only providers direct even with an environment proxy."""
+        if "trust_env" not in options and all(
+            loopback(httpx.URL(endpoint.base_url).host)
+            for endpoint in (self.chat, self.embedding, self.judge) if endpoint is not None
+        ):
+            options["trust_env"] = False
+        return provider_options(options, asynchronous=asynchronous)
 
     def use_endpoints(self, chat: ChatEndpoint, embedding: EmbeddingEndpoint,
                       judge: ChatEndpoint | None = None) -> None:
@@ -537,7 +553,8 @@ class ProviderRoutes:
     ) -> httpx.Response:
         """Map one reply back to the core's identities and record the call.
 
-        A chat reply has every placeholder ``scrubbing`` issued restored first.
+        A chat reply has every placeholder ``scrubbing`` issued restored first, secret ones
+        only for a request without ``KEEP_SECRET_PLACEHOLDERS_EXTENSION``.
         """
         if not response.is_success:
             if self.spend is not None:
@@ -571,11 +588,13 @@ class ProviderRoutes:
             counts["model_mismatch"] = 1
             failure = "model_mismatch"
         if role == "embedding":
-            counts.update(self._embedding_reply(values))
+            counts.update(self._embedding_reply(
+                values, pad=not request.extensions.get(EMBEDDING_PROBE_EXTENSION)))
         elif scrubbing is not None:
             if scrubbing.pii is not None:
                 _restore_choices(values, scrubbing.pii)
-            if scrubbing.secrets is not None:
+            if scrubbing.secrets is not None and not request.extensions.get(
+                    KEEP_SECRET_PLACEHOLDERS_EXTENSION):
                 refused = _restore_secret_choices(values, scrubbing.secrets,
                                                   scrubbing.extraction)
                 if refused:
@@ -597,7 +616,7 @@ class ProviderRoutes:
             content=json.dumps(values, ensure_ascii=False).encode("utf-8"), request=request,
         )
 
-    def _embedding_reply(self, values: dict[str, Any]) -> dict[str, int]:
+    def _embedding_reply(self, values: dict[str, Any], *, pad: bool) -> dict[str, int]:
         counts: dict[str, int] = {}
         entries = values.get("data")
         if isinstance(entries, list):
@@ -607,7 +626,8 @@ class ProviderRoutes:
                 item = cast(dict[str, Any], entry)
                 item.setdefault("index", position)
                 vector = item.get("embedding")
-                if isinstance(vector, list) and len(cast(list[Any], vector)) < self.dimensions:
+                if (pad and isinstance(vector, list)
+                        and len(cast(list[Any], vector)) < self.dimensions):
                     # Zero coordinates change neither norms nor dot products.
                     item["embedding"] = [
                         *cast(list[Any], vector),
@@ -925,7 +945,7 @@ class RoutedClient(httpx.Client):
     """
 
     def __init__(self, routes: ProviderRoutes, **kwargs: Any) -> None:
-        super().__init__(**provider_options(kwargs))
+        super().__init__(**routes.client_options(kwargs))
         self.routes = routes
 
     def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
@@ -973,7 +993,7 @@ class RoutedAsyncClient(httpx.AsyncClient):
     """The asynchronous counterpart, used for the core's bounded calls."""
 
     def __init__(self, routes: ProviderRoutes, **kwargs: Any) -> None:
-        super().__init__(**provider_options(kwargs, asynchronous=True))
+        super().__init__(**routes.client_options(kwargs, asynchronous=True))
         self.routes = routes
 
     async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:

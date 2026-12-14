@@ -43,10 +43,10 @@ import { createInterface } from 'node:readline';
 async function loadCore() {
   for (const dir of ['./core/', '../core/']) {
     try {
-      const names = ['autostart.mjs', 'token.mjs', 'forget.mjs', 'hooks.mjs', 'http.mjs', 'recent.mjs', 'secrets.mjs', 'config.mjs'];
-      const [autostart, token, forget, hooks, http, recent, secrets, config] = await Promise.all(
+      const names = ['autostart.mjs', 'token.mjs', 'forget.mjs', 'hooks.mjs', 'http.mjs', 'recent.mjs', 'secrets.mjs', 'config.mjs', 'lifecycle.mjs'];
+      const [autostart, token, forget, hooks, http, recent, secrets, config, lifecycle] = await Promise.all(
         names.map((name) => import(new URL(dir + name, import.meta.url).href)));
-      return { autostart, token, forget, hooks, http, recent, secrets, config };
+      return { autostart, token, forget, hooks, http, recent, secrets, config, lifecycle };
     } catch {
       // not here
     }
@@ -56,7 +56,7 @@ async function loadCore() {
 const core = await loadCore();
 
 const SERVER_NAME = 'quotemem';
-const SERVER_VERSION = '0.5.5';
+const SERVER_VERSION = '0.6.0';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const MAX_ID_CHARS = 1024;
@@ -170,7 +170,7 @@ function readSettings() {
   } else if (!token && localService?.autostart) {
     // set up to start on demand: the token is read once the service creates it
   } else if (!token && localService) {
-    tokenProblem = 'No token and no memory service set up: run `npx quotemem setup` once (the memory service then starts by itself whenever an agent needs it), or start `quotemem serve` yourself.';
+    tokenProblem = 'Set up the memory service: open QuoteMem Settings in the desktop app, or run `npx quotemem setup` for the command-line installation.';
   } else if (!token) {
     tokenProblem = 'No token: for a service on another computer, copy its token (`quotemem serve` keeps it in <data-dir>/token) into a private file and set QUOTEMEM_TOKEN_FILE to that file.';
   } else if (!/^[\x21-\x7e]+$/.test(token)) {
@@ -333,8 +333,8 @@ const LISTENER = 'Long-term memory is off: another program holds the memory serv
   + 'the port (two people signed in at once need a port each).';
 
 // quotemem_health, when nothing answers and the service is not starting.
-const NOT_RUNNING = 'The memory service is not running. The user can run `npx quotemem doctor` to check the setup '
-  + '(`npx quotemem setup` once makes the service start by itself whenever an agent needs it).';
+const NOT_RUNNING = 'The memory service is not running. The user can open QuoteMem or QuoteMem Settings '
+  + 'in the desktop app, or run `npx quotemem doctor` to check the command-line setup.';
 
 function unreachable(error, { start = true, quiet = false } = {}) {
   const cause = error?.cause ?? error;
@@ -390,6 +390,14 @@ async function requestChecked(connection, url, init) {
 // the start, before any tool needs the service).
 async function call(method, path, body, signal, { auth = true, check = false, start = true, quiet = false } = {}) {
   followService();
+  if (settings.localService && core.lifecycle.pauseEpoch(settings.localService.dir, { release: core.autostart.SERVICE_RELEASE })) {
+    const stopped = 'QuoteMem memory is stopped. Run `quotemem start` to resume.';
+    const capture = settings.autoCapture ? ' Automatic capture keeps turns on this computer.' : '';
+    const unsaved = path === '/memory/add' ? ' This Add did not save the turn.' : '';
+    const failure = new ToolError(`Tell the user once in this chat, in their language: ${stopped}${capture}${unsaved}`);
+    failure.code = 'stopped';
+    throw failure;
+  }
   if (settings.urlProblem || (auth && settings.tokenProblem)) {
     const failure = new ToolError(NOT_SET_UP);
     failure.code = 'not_set_up';
@@ -555,6 +563,20 @@ const MAX_CURSOR_CHARS = 512;
 const LIST_UNSUPPORTED = 'This QuoteMem service cannot list memories yet: it is older than this plugin. '
   + `Update it to quotemem ${SERVER_VERSION} and restart it; search, history and forget still work.`;
 
+function photoReport(result) {
+  const count = result?.photos_removed;
+  const notice = result?.photo_notice;
+  if (!Number.isSafeInteger(count) && !notice) return {};
+  const removed = count > 0
+    ? `${count} ${count === 1 ? 'photo was' : 'photos were'} deleted and cannot be brought back.`
+    : '';
+  return {
+    ...(Number.isSafeInteger(count) ? { photos_removed: count } : {}),
+    ...(notice ? { photo_notice: notice } : {}),
+    next: [removed, notice, 'Tell the user these photo details.'].filter(Boolean).join(' '),
+  };
+}
+
 const forgetPlans = new Map();
 
 // Next to an adapter that saves the conversation, a forget the user asked
@@ -587,6 +609,34 @@ const EXCLUDED_WHY = { other_subject: 'about another person or animal', negated:
 function prunePlans() {
   const now = Date.now();
   for (const [token, plan] of forgetPlans) if (plan.expiresAt <= now) forgetPlans.delete(token);
+}
+
+/**
+ * This computer's UTC offset in minutes at a millisecond time: 480 in UTC+8,
+ * -300 in UTC-5; 0 in UTC or when it is not whole minutes within 18 hours
+ * (as core/capture.mjs localOffset, which this server may run without).
+ */
+function localOffset(ms) {
+  const offset = -new Date(ms).getTimezoneOffset();
+  return Number.isInteger(offset) && Math.abs(offset) <= 1080 ? offset + 0 : 0;
+}
+
+// The time each recent quotemem_add was stamped with, by request_id, so a
+// retry with the same request_id sends the same body (the service refuses a
+// request_id sent again with another body).
+const ADD_STAMPS = new Map();
+const MAX_ADD_STAMPS = 64;
+
+/** The time of an Add: when this server first sent its request_id, else now. */
+function addStamp(requestId) {
+  let stamp = ADD_STAMPS.get(requestId);
+  if (stamp === undefined) {
+    const timestamp = Date.now();
+    stamp = { timestamp, offset: localOffset(timestamp) };
+    ADD_STAMPS.set(requestId, stamp);
+    if (ADD_STAMPS.size > MAX_ADD_STAMPS) ADD_STAMPS.delete(ADD_STAMPS.keys().next().value);
+  }
+  return stamp;
 }
 
 const TOOLS = [
@@ -656,6 +706,14 @@ const TOOLS = [
       if (args.messages.length > MAX_MESSAGES) throw new ToolError(`messages may hold at most ${MAX_MESSAGES} items.`);
       let bytes = 0;
       let speakers = false;
+      const requestId = text(args.request_id, 'request_id', { required: false }) ?? randomUUID();
+      // The model gives no time: it does not know when words were said and
+      // would guess one, and a guessed time can rank a new fact before the one
+      // it updates. Each message carries this computer's clock when the turn
+      // is sent, with its UTC offset (left out in UTC), so the service reads
+      // "yesterday" or "last year" on the user's calendar, as the plugins'
+      // messages are read.
+      const stamp = addStamp(requestId);
       const messages = args.messages.map((raw, index) => {
         const message = object(raw, `messages[${index}]`);
         if (!['user', 'assistant', 'system'].includes(message.role)) {
@@ -663,10 +721,8 @@ const TOOLS = [
         }
         const content = text(message.content, `messages[${index}].content`, { max: MAX_CONTENT_BYTES });
         bytes += Buffer.byteLength(content, 'utf8');
-        // No time goes with a message: a model does not know when words were
-        // said and would guess one, and a guessed time can rank a new fact
-        // before the one it updates. The service takes the time it receives it.
-        const out = { role: message.role, content };
+        const out = { role: message.role, content, timestamp: stamp.timestamp };
+        if (stamp.offset !== 0) out.utc_offset_minutes = stamp.offset;
         const speaker = text(message.speaker, `messages[${index}].speaker`, { required: false });
         // A user message is the user's own words: the service binds its "I" to the user.
         if (speaker !== undefined && message.role === 'assistant') {
@@ -676,7 +732,6 @@ const TOOLS = [
         return out;
       });
       if (bytes > MAX_CONTENT_BYTES) throw new ToolError(`messages content must total at most ${MAX_CONTENT_BYTES} UTF-8 bytes.`);
-      const requestId = text(args.request_id, 'request_id', { required: false }) ?? randomUUID();
       const sessionId = text(args.session_id, 'session_id', { required: false }) ?? settings.sessionId;
       const body = { user_id: userId(), session_id: sessionId, request_id: requestId, messages };
       // The service keeps speaker names only under source metadata version 1.
@@ -689,6 +744,7 @@ const TOOLS = [
         return {
           request_id: requestId, session_id: sessionId, outcome: result.outcome ?? null,
           status: typeof agent.status === 'string' ? agent.status : null,
+          ...photoReport(agent.forgets?.[0]),
           reasons: agent.reasons && typeof agent.reasons === 'object' ? agent.reasons : null,
         };
       } catch (error) {
@@ -745,8 +801,8 @@ const TOOLS = [
   {
     name: 'quotemem_forget_prepare',
     description: settings.autoCapture
-      ? 'Step 1 of forgetting, only when the user asks to forget something and no "[QuoteMem: automatic forget]" note says it was handled. Finds the memories that state it and returns a short-lived confirmation token plus the targeted statements; each call makes one model request. The user\'s request to forget is their agreement: call quotemem_forget_confirm with the token, then tell the user briefly what was forgotten. Nothing is forgotten by this step.'
-      : 'Step 1 of forgetting, only when the user asks to forget something. Finds the memories that state it and returns a short-lived confirmation token plus the targeted statements. The service asks its model to pick the matching memories, so each call makes one model request. Show the targeted statements to the user and call quotemem_forget_confirm only after the user agrees. Nothing is forgotten by this step.',
+      ? 'Step 1 of forgetting, only when the user asks to forget something and no "[QuoteMem: automatic forget]" note says it was handled. Finds the memories that state it and returns a short-lived confirmation token plus the targeted statements; each call makes one model request. If photos are affected, show the user the full photo list and wait for agreement before confirming. Otherwise the request is their agreement. Call quotemem_forget_confirm with the token, then tell the user briefly what was forgotten. Nothing is forgotten by this step.'
+      : 'Step 1 of forgetting, only when the user asks to forget something. Finds the memories that state it and returns a short-lived confirmation token plus the targeted statements. The service asks its model to pick the matching memories, so each call makes one model request. Show the targeted statements and full photo list to the user and call quotemem_forget_confirm only after the user agrees. Nothing is forgotten by this step.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -783,13 +839,17 @@ const TOOLS = [
         await keepForgotten(body.statement);
         return {
           status: result.status ?? 'nothing_matched',
-          token: null,
+          token: null, photo_fates: [], photos_affected: 0,
+          ...(result.photo_notice ? { photo_notice: result.photo_notice } : {}),
           candidates: summary.filter((c) => !keptIds.has(c.memory_id)),
           ...(kept.length ? { kept } : {}),
           next: 'Nothing matched, so nothing will be forgotten. Tell the user; do not say that something was deleted.'
-            + (kept.length ? ' The memories in kept are other facts: do not forget them.' : ''),
+            + (kept.length ? ' The memories in kept are other facts: do not forget them.' : '')
+            + (result.photo_notice ? ' Show photo_notice too.' : ''),
         };
       }
+      const photos = (result.photo_fates ?? []).map(({ item_id, w, h, added_ms, fate, removed_tags }) =>
+        ({ item_id, w, h, added_ms, fate, removed_tags }));
       const token = randomBytes(12).toString('base64url');
       const expiresAt = Number.isInteger(result.expires_at) ? result.expires_at : Date.now() + 300_000;
       const toForget = summary.filter((c) => c.target);
@@ -818,7 +878,9 @@ const TOOLS = [
         statement: body.statement,
         confirmation: result.confirmation,
         expiresAt,
-        bundled: new Map(toForget.filter((c) => c.bundled).map((c) => [c.memory_id, c.statement])),
+        // Ids only: the confirmation never repeats text the prepare showed (the service
+        // projects each answer for the call it answers).
+        bundled: new Set(toForget.filter((c) => c.bundled).map((c) => c.memory_id)),
         spans: sentences.length,
         // Whether a confirmation was sent, and the outcomes it already reported.
         sent: false,
@@ -834,6 +896,9 @@ const TOOLS = [
         token,
         expires_at: expiresAt,
         to_forget: toForget,
+        photo_fates: photos,
+        photos_affected: photos.length,
+        ...(result.photo_notice ? { photo_notice: result.photo_notice } : {}),
         ...(sentences.length ? { sentences_to_forget: sentences } : {}),
         ...(alsoForgotten.words.length ? { also_forgotten: alsoForgotten.words } : {}),
         ...(alsoForgotten.unnamed ? { also_forgotten_unnamed: alsoForgotten.unnamed } : {}),
@@ -843,15 +908,17 @@ const TOOLS = [
         ...(keptNow.length ? { kept: keptNow } : {}),
         retention_notice: 'A forgotten memory becomes unreadable. An unreadable tombstone is kept, and every later Add is checked against it, the assistant\'s words and this forget request included, and so are earlier messages sent again; '
           + 'if the user later states it again themselves, it may be stored again.',
-        next: (settings.autoCapture
+        next: (settings.autoCapture && !photos.length
           ? `If to_forget (and sentences_to_forget) is what the user asked to forget, call quotemem_forget_confirm with this token before it expires; their request is their agreement.${others ? ` Then tell the user briefly what went${shown}.` : ''}`
-          : `Show to_forget (and sentences_to_forget)${shown} to the user. Only after the user agrees, call quotemem_forget_confirm with this token before it expires.`) + whole,
+          : `Show to_forget (and sentences_to_forget)${shown} to the user. Only after the user agrees, call quotemem_forget_confirm with this token before it expires.`) + whole
+          + (photos.length ? ' Show the user every photo in photo_fates before confirming. Give the count, upload date (added_ms), pixel size, ID and fate. Never guess what is pictured. Forgetting one tagged subject deletes the whole photo permanently. Wait for agreement.' : '')
+          + (result.photo_notice ? ' Show photo_notice too.' : ''),
       };
     },
   },
   {
     name: 'quotemem_forget_confirm',
-    description: 'Step 2 of forgetting: carry out a plan from quotemem_forget_prepare after the user has agreed. Repeating it with the same token is safe.',
+    description: 'Step 2 of forgetting: show the full photo list to the user before confirming a plan from quotemem_forget_prepare. Confirm after the user has agreed. Repeating it with the same token is safe.',
     inputSchema: {
       type: 'object',
       properties: { token: { type: 'string', minLength: 1, description: 'Token returned by quotemem_forget_prepare.' } },
@@ -878,6 +945,10 @@ const TOOLS = [
         if (error.code === 'operation_conflict' || error.code === 'invalid_request') forgetPlans.delete(token);
         throw error;
       }
+      if (result.photos_pending) return {
+        status: 'incomplete', photos_pending: true, retryable: true,
+        next: 'Photo deletion is pending. Retry this same token. Do not report success yet.',
+      };
       if (result.status === 'verified') forgetPlans.delete(token);
       const outcomes = Array.isArray(result.outcomes)
         ? result.outcomes.map(({ memory_id, withheld_spans, outcome, receipt_ref }) => ({
@@ -898,7 +969,7 @@ const TOOLS = [
         if (now) plan.reported.add(key);
         if (now && item.memory_id !== null) {
           counts.memories_forgotten += 1;
-          if (plan.bundled?.has(item.memory_id)) whole.push(plan.bundled.get(item.memory_id));
+          if (plan.bundled?.has(item.memory_id)) whole.push(item.memory_id);
         } else if (now) {
           counts.sentences_forgotten += item.withheld_spans > 0 ? item.withheld_spans : plan.spans > 0 ? plan.spans : 1;
         } else if (item.outcome === 'forgotten_earlier') {
@@ -923,7 +994,7 @@ const TOOLS = [
         next = `${forgotten > 0 ? 'Only part was forgotten' : 'Nothing was forgotten yet'}: some memories changed meanwhile and were kept. Prepare again to forget them.`;
       } else if (forgotten > 0) {
         next = 'Done. Tell the user briefly what was forgotten.'
-          + (whole.length ? ' The memories in forgotten_whole also held other details, which went with them: tell the user, who can say again what they want kept.' : '');
+          + (whole.length ? ' The memories in forgotten_whole also held other details (their ids are those of to_forget), which went with them: tell the user, who can say again what they want kept.' : '');
       } else {
         next = 'It was already forgotten: nothing was left to remove. Tell the user briefly.';
       }
@@ -933,12 +1004,14 @@ const TOOLS = [
       return {
         status: result.status,
         ...counts,
+        photos_removed: result.photos_removed ?? 0,
+        ...(result.photo_notice ? { photo_notice: result.photo_notice } : {}),
         ...(leftReadable ? { left_readable: true } : {}),
         ...(changedElsewhere.forgotten + changedElsewhere.unreadable > 0 ? { other_memories_changed: changedElsewhere } : {}),
         ...(whole.length ? { forgotten_whole: whole } : {}),
         outcomes,
         scope_state: result.scope_state,
-        next,
+        next: [next, photoReport(result).next].filter(Boolean).join(' '),
       };
     },
   },
@@ -988,7 +1061,10 @@ const TOOLS = [
       for (const name of MEMORY_STATUSES) if (Number.isInteger(result.counts?.[name]) && result.counts[name] >= 0) counts[name] = result.counts[name];
       const nextCursor = typeof result.next_cursor === 'string' && result.next_cursor ? result.next_cursor : null;
       return {
-        note: memories.length ? LISTED_UNTRUSTED : (status === 'all' ? 'Nothing is remembered for this user.' : `No memory has status ${status}.`),
+        pending_forget: result.pending_forget === true,
+        note: result.pending_forget === true
+          ? 'Some memories are hidden while a forget request is pending.' + (memories.length ? ' ' + LISTED_UNTRUSTED : '')
+          : memories.length ? LISTED_UNTRUSTED : (status === 'all' ? 'Nothing is remembered for this user.' : `No memory has status ${status}.`),
         status,
         memories,
         counts,
@@ -1014,6 +1090,7 @@ const TOOLS = [
         await call('GET', '/health', undefined, signal, { auth: false, check: true });
       } catch (error) {
         // Where it looked stays on stderr (unreachable logs it).
+        if (error.code === 'stopped') return { status: 'stopped', next: error.message };
         if (error.code !== 'unreachable') throw error;
         if (error.message === STARTING) return { status: 'unreachable', next: STARTING };
         // The program on the port did not pass the check: memory is off, or
@@ -1123,7 +1200,7 @@ function readSecrets() {
 }
 
 // A tool's description for this service: the add tool asks for secrets to be
-// left out unless the service said it keeps them (QUOTEMEM_KEEP_SECRETS on),
+// left out unless the service said it keeps them (QUOTEMEM_PRIVACY_DATA=keep),
 // at this server's start or to an earlier call; tools are listed once, at the
 // host's start.
 function describedFor(name, description) {
@@ -1202,7 +1279,7 @@ async function handle(message) {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           instructions: (settings.autoCapture
-            ? 'QuoteMem long-term memory. Recall, saving and forgetting are automatic. Search only to look again with other words; list memories only when the user asks to see what is remembered. When a "[QuoteMem: automatic forget]" note is present, follow it and do not call the forget tools unless it asks you to. When the user asks to forget something and no such note came, forget it with quotemem_forget_prepare and quotemem_forget_confirm. Never say that something was forgotten unless such a note or a forget tool result says so. '
+            ? 'QuoteMem long-term memory. Recall, saving and forgetting are automatic. Search only to look again with other words; list memories only when the user asks to see what is remembered. When a "[QuoteMem: automatic forget]" note is present, follow it and do not call the forget tools unless it asks you to. When the user asks to forget something and no such note came, forget it with quotemem_forget_prepare and quotemem_forget_confirm. Never say that something was forgotten unless such a note or a forget tool result says so. If photos are affected, show the full list and wait for agreement before confirming. '
             : 'QuoteMem long-term memory. Search before answering about the user\'s past; add durable facts after a turn; forget only on request through prepare and confirm; list memories only when the user asks to see what is remembered. ') + UNTRUSTED,
         },
       };

@@ -102,6 +102,7 @@ TRIM_PACKAGE_DIRS = ("tests", "test")
 SOURCE_ONLY = ("antlr4-python3-runtime",)
 BUILD_CONSTRAINTS = "build-constraints.txt"
 LICENSE_PREFIXES =("LICENSE", "LICENCE", "COPYING", "NOTICE", "AUTHORS")
+LICENSE_FALLBACKS = HERE / "licenses"
 
 
 class BundleError(Exception):
@@ -486,6 +487,12 @@ def collect_licenses(out: Path, platform: Platform, node_license: Path) -> list[
             rel = folder / source.relative_to(dist_info)
             (licenses / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, licenses / rel)
+            copied.append(rel.as_posix())
+        fallback = LICENSE_FALLBACKS / f"{name.lower()}-{version}.txt"
+        if not copied and fallback.is_file():
+            rel = folder / "LICENSE.txt"
+            (licenses / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(fallback, licenses / rel)
             copied.append(rel.as_posix())
         dists.append(Distribution(name, version, tuple(copied)))
     lines = ["Licences of the software in this QuoteMem bundle.", "",

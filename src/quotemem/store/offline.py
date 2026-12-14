@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import yaml
-from sqlalchemy import CheckConstraint, Column, MetaData, Table, event, func, inspect, select, true
+from sqlalchemy import CheckConstraint, Column, MetaData, Table, event, func, inspect, select
 
 from quotemem.core.controls import ControlRowV1
 from quotemem.core.errors import QuoteMemError
@@ -469,14 +469,21 @@ def _verify_auxiliary_tables(
     # HeavenBase writes keyword rows only under the shared namespace, in the
     # transaction that writes its fingerprint or after it.
     for table in (tables["hb_gram_keywords"], tables["hb_gram_postings"]):
-        stray = table.c.ns != shared if indexed else true()
-        if read(database, select(1).select_from(table).where(stray).limit(1)):
+        # Probe both ends of each non-null index prefix. A not-equal predicate
+        # visits every posting even when all entries share the expected key.
+        probe = select(1).select_from(table).limit(1)
+        if not indexed and read(database, probe):
             raise QuoteMemError("schema_mismatch", "HB GRAM rows lie outside the shared index")
-    for table in (tables["hb_gram_keywords"], tables["hb_gram_postings"]):
-        if read(database, select(1).select_from(table).where(
-            (table.c.entity_id != entity_id) | (table.c.field_name != field_name),
-        ).limit(1)):
-            raise QuoteMemError("schema_mismatch", "HB GRAM rows have an unknown field")
+        for column, value in ((table.c.ns, shared), (table.c.entity_id, entity_id),
+                              (table.c.field_name, field_name)):
+            if (read(database, probe.where(column < value))
+                    or read(database, probe.where(column > value))):
+                if column is table.c.ns:
+                    raise QuoteMemError(
+                        "schema_mismatch", "HB GRAM rows lie outside the shared index"
+                    )
+                raise QuoteMemError("schema_mismatch", "HB GRAM rows have an unknown field")
+            probe = probe.where(column == value)
     registered = [_decode(MetaSchema.schema(), row) for row in read(
         database, select(metadata).where(
             (metadata.c.object_id == "entity:sys-catalog")

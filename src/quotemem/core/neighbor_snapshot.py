@@ -7,7 +7,7 @@ route and display records are local locators, not additional retention edges.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, Self
+from typing import Annotated, Final, Literal, Self
 
 from pydantic import ConfigDict, Field, model_validator
 
@@ -29,10 +29,13 @@ Binding = Literal["self", "participant", "sdk", "nominated", "open"]
 PartitionMode = Literal["complete", "truncated", "empty_complete", "empty_incomplete"]
 TargetKind = Literal["head", "retired", "sibling"]
 TargetRoute = Literal["entity", "secondary", "scope_dense", "revises", "corrects", "siblings"]
-TombstoneRoute = Literal["exact_digest", "same_entity", "scope"]
+TombstoneRoute = Literal["exact_digest", "same_entity", "scope", "told"]
 CandidateSource = Literal[
     "nominated", "exact_name", "speaker_name", "declaration", "name_bm25", "third_party",
+    "near_name",
 ]
+NEAR_NAME: Final[CandidateSource] = "near_name"
+"""The source of a stored entity offered for a near spelling of its names."""
 _Count = Annotated[int, Field(ge=0)]
 _Score = Annotated[float, Field(allow_inf_nan=False)]
 _Floor = Annotated[float, Field(ge=-1.0, le=1.0)]

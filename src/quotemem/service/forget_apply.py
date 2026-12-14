@@ -41,6 +41,7 @@ class StatementApply(StatementForgetBase):
         support_only: bool = False, modifier: bool = False,
         rewordings: Sequence[ForgetRewordV1] = (),
         asked: Set[ContentBindingDigest] = frozenset(), name_asked: bool = False,
+        naming: ForgetSeedV1 | None = None,
     ) -> ForgetStatementOutcomeV1:
         """One target's forget; ``restating`` sentences join the spans it withholds, a bundled
         target's ``seed`` is its tombstone, and ``enforces`` is the admission time of the forget a
@@ -50,7 +51,8 @@ class StatementApply(StatementForgetBase):
         not name; with ``support_only`` (the cascade's) it takes no replacer; with ``modifier`` the
         user asked to forget only a modifier of a thing of theirs (``asks_modifier``,
         `ForgetOwner.prepare`'s ``modifier_only``). It rewords the ``rewordings``' memories it
-        settles."""
+        settles. ``naming`` is the name its request asked, tombstoned apart
+        (``ForgetIntentV1.naming``)."""
         state, head, content_hash = self._state(scope, target)
         if state != "pending":
             return ForgetStatementOutcomeV1(
@@ -65,7 +67,7 @@ class StatementApply(StatementForgetBase):
                 modifier_only=modifier,
                 rewordings=[wording for wording in rewordings
                             if wording.memory_id != target.memory_id], asked=sorted(asked),
-                name_asked=name_asked, requests=_REQUESTS.get())
+                name_asked=name_asked, requests=_REQUESTS.get(), naming=naming)
             done = self._owner.forget(
                 scope, grant, session_id=session_id, memory_id=target.memory_id,
                 expected_revision_id=head, expected_content_hash=content_hash,

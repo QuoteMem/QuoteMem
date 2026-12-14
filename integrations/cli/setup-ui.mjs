@@ -67,7 +67,8 @@ app only). Save writes ~/.quotemem/service.env, connects the ticked apps,
 starts the memory service and opens the console. In the desktop app the
 page also has an Uninstall button (\`quotemem uninstall\` on a Mac; Uninstall
 QuoteMem.exe on Windows). The page listens on 127.0.0.1 only and stops after
-15 minutes without use. It exits 0 once it saved or uninstalled, else 1.
+15 minutes without use. It exits 0 even if you close it without saving or
+let it time out.
 --no-open prints the page's link instead of opening a window (use it on this
 computer; it works once). When no window opens and the output is not a
 terminal, it exits 4 at once and prints no link.
@@ -190,7 +191,7 @@ export function pageState(env, { release, node = process.execPath, autostart = {
     version: release,
     platform: process.platform,
     envFile: paths.envFile,
-    configured: Boolean(previous.QUOTEMEM_CHAT_API_KEY && previous.QUOTEMEM_CHAT_MODEL),
+    configured: auto.serviceConfigured(previous),
     saved: {
       preset: savedPreset,
       review: reviewOf(previous).value ?? DEFAULT_REVIEW,
@@ -251,7 +252,8 @@ export function checkOutcome(report, code, preset) {
   let kind = 'other';
   if (report?.status === 'failed') kind = 'config';
   else if (/arrear/i.test(providerCode ?? '')) kind = 'arrears';
-  else if (http === '401' || http === '403' || /api.?key/i.test(providerCode ?? '')) kind = 'key';
+  else if (providerCode === 'AccessDenied') kind = 'other';
+  else if (http === '401' || /api.?key/i.test(providerCode ?? '')) kind = 'key';
   else if (http === '429') kind = 'rate';
   return { ok: false, kind, model, what, detail };
 }
@@ -341,8 +343,8 @@ export async function saveSetup(body, { env = process.env, release, node = proce
 
   let autostartResult = null;
   const state = autostartState({ env, ...autostart });
-  if (typeof body?.autostart === 'boolean' && (state.supported || state.on)) {
-    if (body.autostart !== state.current || (!body.autostart && state.on)) autostartResult = setAutostart(body.autostart, { env, ...autostart });
+  if (typeof body?.autostart === 'boolean' && (state.supported || state.on || state.error)) {
+    if (state.error || body.autostart !== state.current || (!body.autostart && state.on)) autostartResult = setAutostart(body.autostart, { env, ...autostart });
   }
 
   // A running service keeps the settings it started with: restart it.
@@ -527,17 +529,8 @@ export async function startSetupServer({
 }
 
 /**
- * The exit of `quotemem setup --ui` once the page stopped: 0 when it saved the
- * settings or uninstalled the app (the launchers then show no failure), else 1.
- * @param {{saved: boolean, uninstalled: boolean}} outcome - the page's `done`.
- */
-export function setupUiExit({ saved, uninstalled }) {
-  return saved || uninstalled ? 0 : 1;
-}
-
-/**
  * `quotemem setup --ui`.
- * @returns {Promise<number>} setupUiExit once the page stopped, or NO_WINDOW when
+ * @returns {Promise<number>} 0 once the page closed or expired, or NO_WINDOW when
  *   no window opened and nobody reads the output.
  */
 export async function cmdSetupUi(argv, { env = process.env, release, out = process.stdout, err = process.stderr, launch = launchDetached, platform = process.platform } = {}) {
@@ -555,7 +548,7 @@ export async function cmdSetupUi(argv, { env = process.env, release, out = proce
   const page = await startSetupServer({ env: full, release });
   let opened = false;
   if (!argv.includes('--no-open') && canShowWindow(platform, full)) {
-    const app = appWindowCommand(page.url, { platform, env: full });
+    const app = appWindowCommand(page.url, { platform, env: full, warn: (line) => err.write(`${line}\n`) });
     if (app && await launch(app.argv)) opened = true;
     else {
       const opener = openerCommand(page.url, { platform, env: full });
@@ -570,5 +563,6 @@ export async function cmdSetupUi(argv, { env = process.env, release, out = proce
     err.write('No browser window could be opened for the setup page; run `quotemem setup --ui --no-open` in a terminal for its link.\n');
     return NO_WINDOW;
   } else out.write(`Open this link in a browser on this computer (it works once):\n${page.url}\n`);
-  return setupUiExit(await page.done);
+  await page.done;
+  return 0;
 }

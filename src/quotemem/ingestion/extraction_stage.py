@@ -70,7 +70,7 @@ import threading
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from quotemem.core.add_read_view import AddReadView, EvidenceRecord, Sigma, span_sigma
@@ -129,7 +129,14 @@ from quotemem.ingestion.context import (
     build_context,
     reconstruct_context,
 )
-from quotemem.ingestion.extract import ExtractionAllowance, ExtractionResult, extract
+from quotemem.ingestion.extract import (
+    ExtractionAllowance,
+    ExtractionResult,
+    PartRequestRanges,
+    RequestRanges,
+    extract,
+    request_projection,
+)
 from quotemem.ingestion.extraction_admission import (
     REFUSALS,
     Admission,
@@ -139,6 +146,7 @@ from quotemem.ingestion.extraction_admission import (
     refers_to_user,
     replay_admission,
     span_key,
+    with_recorded_request_reading,
 )
 from quotemem.ingestion.nomination import resolve_slots
 from quotemem.ingestion.resend_lexicon import assertion_spans, asserts_personal_fact, names_someone
@@ -159,6 +167,7 @@ from quotemem.ingestion.statement_settlement import (
 from quotemem.ingestion.units import StorageBudget, Unit, plan_units
 from quotemem.providers.bindings import inference_binding_for_policy
 from quotemem.providers.contracts import EmbeddingProvider, StructuredInferenceProvider
+from quotemem.service.forget_hooks import HookStore
 from quotemem.store.erasure_gate import withheld_versions
 from quotemem.store.extraction_erasure import erased_extraction_records
 from quotemem.store.memory_commit import (
@@ -168,6 +177,7 @@ from quotemem.store.memory_commit import (
     commit_rejection,
     commit_settlement,
     journaled_positions,
+    journaled_unquoted,
 )
 from quotemem.structure.fields import remember
 
@@ -333,6 +343,8 @@ class UnitExtraction:
         spent (bool): Whether the fresh call's sends were spent with no
             accepted reply: call 0's reply stands, and the unit ends with a
             provider refusal.
+        request_ranges: The standing reply's in-process admission reading. A stored reply
+            replays admission without parsing again and has no reading here.
     """
 
     reference: ArtifactId
@@ -340,6 +352,7 @@ class UnitExtraction:
     reply: ExtractOutputV12
     admission: Admission
     spent: bool = False
+    request_ranges: RequestRanges = field(default_factory=dict[str, PartRequestRanges])
 
 
 def fresh_words(context: ExtractionContext) -> int:
@@ -499,6 +512,7 @@ def extract_unit(
     accounting: UnitCallAccounting,
     replies: ReplyStore,
     bind: Callable[[str, object], ContentBindingDigest] | None = None,
+    store: HookStore | None = None,
 ) -> UnitExtraction | None:
     """Make or replay a unit's extraction call, and its one fresh call when its reply needs it.
 
@@ -523,6 +537,7 @@ def extract_unit(
         replies (ReplyStore): The owner's create-once reply storage.
         bind (Callable[[str, object], ContentBindingDigest] | None): The workspace's keyed
             content binding, for the name check's request digests (`extract`).
+        store (HookStore | None): The user's store, for the request parse (`extract`).
 
     A fresh call whose sends are spent, or whose reply has a length fault
     (`LENGTH_FAULTS`), leaves the first reply standing, marked ``spent``;
@@ -549,7 +564,8 @@ def extract_unit(
         token = _UNIT_CALL.set(call)
         try:
             result = extract(context, policy, provider, authorize=authorize,
-                             allowance=accounting.allowance(unit_no, call), bind=bind)
+                             allowance=accounting.allowance(unit_no, call), bind=bind,
+                             store=store)
         except ExtractionRefused as refused:
             observe_refusal(refused.fault)
             # The refusal names the unit it ended, keeping its cause.
@@ -568,16 +584,22 @@ def extract_unit(
             if shadow_enabled():
                 observe_reply(str(reference), context.record.input_digest, call,
                               result.structure)
-        return UnitExtraction(reference, call, result.result.output, result.admission)
+        return UnitExtraction(reference, call, result.result.output, result.admission,
+                              request_ranges=result.request_ranges)
 
     def replayed(found: StoredReply) -> UnitExtraction:
-        return UnitExtraction(found.reference, found.call, found.reply, replay_admission(
+        admission = replay_admission(
             found.reply, context, profile, found.record, pipeline_version=pipeline,
             implied_health_rule=policy.parameters.extraction_supplement in IMPLIED_HEALTH_RULES,
             self_identity=policy.parameters.self_identity is not None,
             question_support_rule=policy.parameters.quote_grounding == QUESTION_SUPPORT_RULE,
             plain_corrections=agent_release(policy), names_rules=agent_release(policy),
-        ))
+        )
+        recorded_context = with_recorded_request_reading(context, admission.record)
+        return UnitExtraction(
+            found.reference, found.call, found.reply, admission,
+            request_ranges=request_projection(recorded_context),
+        )
 
     stored = {found.call: found for found in replies.stored(context)}
     if 0 in stored:
@@ -798,6 +820,7 @@ class UnitAdmission:
         context_ref (ArtifactId): Its ``decision_set:extraction_context``.
         refused (tuple[RefusedFact, ...]): The positions admission refused.
         sources (tuple[str, ...]): Its fresh Evidence parts, which name its request.
+        request_ranges: The standing reply's in-process admission reading.
     """
 
     unit_no: int
@@ -806,6 +829,7 @@ class UnitAdmission:
     context_ref: ArtifactId
     refused: tuple[RefusedFact, ...] = ()
     sources: tuple[str, ...] = ()
+    request_ranges: RequestRanges = field(default_factory=dict[str, PartRequestRanges])
 
 
 @dataclass(frozen=True, slots=True)
@@ -1055,11 +1079,14 @@ def _admit_unit(
         _LOG.warning("Split piece not started: owner=%s unit=%d reason=owner_time",
                      owner.owner_run_id, unit.unit_no)
         return (SpentUnit(unit.unit_no, sources),)
+    from quotemem.service.forget_sequence import WriterStore
+
     started = owner.clock()
     try:
         extraction = extract_unit(
             unit.unit_no, context, owner.policy, owner.provider, authorize=owner.authorize,
             accounting=accounting, replies=owner.replies, bind=owner.writer.bind_content,
+            store=WriterStore(owner.writer, owner.clock),
         )
     except SendsSpent:
         # The unit's facts are lost and its Evidence stays searchable; this is the only trace.
@@ -1081,7 +1108,8 @@ def _admit_unit(
     if extraction is None:
         return ()
     admitted = UnitAdmission(unit.unit_no, extraction.admission.facts, extraction.reference,
-                             context_ref, extraction.admission.refused, sources)
+                             context_ref, extraction.admission.refused, sources,
+                             extraction.request_ranges)
     return (admitted, SpentUnit(unit.unit_no, sources)) if extraction.spent else (admitted,)
 
 
@@ -1178,6 +1206,7 @@ def store_settlement(owner: ExtractionOwner, settlement: Settlement) -> Artifact
     """
     body = DigestSettlementSetV1(
         settlements=sorted(settlement.records, key=lambda record: record.position_key),
+        unquoted_cut=list(settlement.unquoted_cut),
     )
     stored = [
         (reference, found)
@@ -1187,7 +1216,8 @@ def store_settlement(owner: ExtractionOwner, settlement: Settlement) -> Artifact
     ]
     if stored:
         reference, found = stored[0]
-        if len(stored) > 1 or len(found.settlements) != len(body.settlements) or not all(
+        if len(stored) > 1 or len(found.settlements) != len(body.settlements) or (
+            found.unquoted_cut != body.unquoted_cut) or not all(
             old.read_view_commit_seq <= new.read_view_commit_seq
             and new.model_copy(update={"read_view_commit_seq": old.read_view_commit_seq}) == old
             for old, new in zip(found.settlements, body.settlements, strict=True)
@@ -1287,6 +1317,7 @@ def build_proposals(
             statement_digest=fact.statement_digest, kind=fact.kind, anchors=list(fact.anchors),
             naming=[ProposalNamingV1(
                 anchor_index=naming.anchor_index, name=naming.name, name_kind=naming.name_kind,
+                check=naming.check, check_current=naming.check_current,
             ) for naming in fact.naming],
             quote_spans=spans, support_groups=groups, time_expr=fact.time.expression,
             valid_from=fact.time.valid_from, valid_to=fact.time.valid_to,
@@ -1529,13 +1560,15 @@ class ExtractionOutcome:
             replayed from each unit's stored admission record.
         spent (tuple[SpentUnit, ...]): The units a provider refusal ended.
         withheld (tuple[QuoteSpanV1, ...]): The spans the withholding and settlement
-            transactions withheld for a forget (``agent`` mode only): the owner's input pin
+            transactions withheld for a forget, the unquoted cut's
+            (``Settlement.unquoted_cut``) too (``agent`` mode only): the owner's input pin
             predates them, so its first review reads a pin after them (``owner_pipeline``)
             and never shows a forgotten name to the judge.
         placeholders (tuple[tuple[QuoteSpanV1, str], ...]): Those of them that are a
             forgotten name's occurrences, each with how the judge sees it ("[the user's
             cat]", ``statement_settlement.name_placeholders``); every other withheld range
             renders as the marker.
+        request_ranges: The fresh admission readings by owner and unit.
     """
 
     proposals: Mapping[PositionKey, ArtifactId]
@@ -1547,6 +1580,8 @@ class ExtractionOutcome:
     spent: tuple[SpentUnit, ...] = ()
     withheld: tuple[QuoteSpanV1, ...] = ()
     placeholders: tuple[tuple[QuoteSpanV1, str], ...] = ()
+    request_ranges: Mapping[tuple[str, int], RequestRanges] = field(
+        default_factory=dict[tuple[str, int], RequestRanges])
 
 
 def rebased_outcome(owner: ExtractionOwner) -> ExtractionOutcome | None:
@@ -1677,11 +1712,17 @@ def rebased_outcome(owner: ExtractionOwner) -> ExtractionOutcome | None:
                                        round_no=1, txn="withholding") - erased.keys()
     if not withheld_cut <= cut:
         raise QuoteMemError("binding_mismatch", "A rebased owner withheld for no cut position")
-    if written != settles or cut - withheld_cut:
+    # The unquoted cut is its settlement record's, journaled as written (`commit_settlement`).
+    unquoted = {span_key(span) for span in record.unquoted_cut}
+    withheld_unquoted = journaled_unquoted(writer, owner_run_id, owner_run_id=owner_run_id)
+    if not withheld_unquoted <= unquoted:
+        raise QuoteMemError("binding_mismatch", "A rebased owner withheld an unexpected span")
+    if written != settles or cut - withheld_cut or unquoted - withheld_unquoted:
         if committed:
             raise QuoteMemError("binding_mismatch",
                                 "A rebased owner reviewed before its settlement")
-        _finish_settlement(owner, order, proposals, records, frozenset(unresolved), settles)
+        _finish_settlement(owner, order, proposals, records, frozenset(unresolved), settles,
+                           record.unquoted_cut)
     invalidated: list[RejectionEntryV1] = []
     for key, proposal in erased.items():
         if key in journaled:
@@ -1742,7 +1783,8 @@ def rebased_outcome(owner: ExtractionOwner) -> ExtractionOutcome | None:
     relearn = owner.policy.parameters.chat_forget == CHAT_FORGET_COMPLETE
     denied = [key for key in order if key in records and records[key].code == "denied_by_forget"]
     withheld = (*(span for key in denied for span in proposals[key][1].quote_spans),
-                *(span for key in order for span in proposals[key][1].cut)) if relearn else ()
+                *(span for key in order for span in proposals[key][1].cut),
+                *record.unquoted_cut) if relearn else ()
     placeholders = name_placeholders(view, (
         (proposals[key][1].statement, proposals[key][1].quote_spans, records[key].tombstone_id)
         for key in denied)) if relearn else ()
@@ -1760,10 +1802,10 @@ def _finish_settlement(
     owner: ExtractionOwner, order: Sequence[PositionKey],
     proposals: Mapping[PositionKey, tuple[ArtifactId, ProposalV2]],
     records: Mapping[PositionKey, DigestSettlementV1], unresolved: frozenset[PositionKey],
-    settles: set[PositionKey],
+    settles: set[PositionKey], unquoted: Sequence[QuoteSpanV1] = (),
 ) -> None:
     """Finish a rebased owner's withholding and settlement transactions from its stored
-    records.
+    records, the unquoted cut its settlement record holds (``unquoted``) first.
 
     A process that died between two chunks of either transaction left
     the positions of the committed chunks journaled. The positions are rebuilt
@@ -1827,7 +1869,8 @@ def _finish_settlement(
     owner.authorize()
     commit_settlement(owner.writer, owner.ticket, owner_run_id=owner_run_id,
                       positions=plan.settled, updated_at=owner.clock(),
-                      publish=owner.publish, clock=owner.clock, cuts=plan.cuts)
+                      publish=owner.publish, clock=owner.clock, cuts=plan.cuts,
+                      unquoted_cuts=unquoted)
 
 
 def _rebased_refusals(
@@ -1919,8 +1962,9 @@ class ExtractionStage:
         owner.authorize()
         view = owner.settlement_view()
         relearn = owner.policy.parameters.chat_forget == CHAT_FORGET_COMPLETE
+        parts = sorted({source for unit in (*units, *admitted.spent) for source in unit.sources})
         settlement = settle([UnitFacts(unit.unit_no, unit.facts) for unit in units], view,
-                            owner_run_id=owner.owner_run_id, relearn=relearn)
+                            owner_run_id=owner.owner_run_id, relearn=relearn, parts=parts)
         settlement_ref = store_settlement(owner, settlement)
         if settlement.facts:
             # Positions settled without a forgotten name are reviewed as settlement left them.
@@ -1949,18 +1993,24 @@ class ExtractionStage:
         owner.authorize()
         commit_settlement(owner.writer, owner.ticket, owner_run_id=owner.owner_run_id,
                           positions=plan.settled, updated_at=owner.clock(),
-                          publish=owner.publish, clock=owner.clock, cuts=plan.cuts)
+                          publish=owner.publish, clock=owner.clock, cuts=plan.cuts,
+                          unquoted_cuts=settlement.unquoted_cut)
         refused = tuple(
             RefusedPosition((owner.owner_run_id, unit.unit_no, fact.position), fact.code,
                             unit.sources)
             for unit in units for fact in unit.refused
         )
         withheld = (*(span for position in plan.settled for span in position.withheld),
-                    *(span for position in plan.cuts for span in position.spans))
+                    *(span for position in plan.cuts for span in position.spans),
+                    *settlement.unquoted_cut)
         records = {record.position_key: record for record in settlement.records}
         placeholders = name_placeholders(view, (
             (found[key].statement, found[key].spans, record.tombstone_id)
             for key, record in records.items() if record.code == "denied_by_forget"))
         return ExtractionOutcome(proposals, settlement_ref, embeddings, plan.review,
                                  plan.duplicates, refused, admitted.spent,
-                                 withheld if relearn else (), placeholders if relearn else ())
+                                 withheld if relearn else (), placeholders if relearn else (),
+                                 request_ranges={
+                                     (owner.owner_run_id, unit.unit_no): unit.request_ranges
+                                     for unit in units if unit.request_ranges
+                                 })

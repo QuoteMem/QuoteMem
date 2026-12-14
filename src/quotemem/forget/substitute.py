@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from quotemem.core.statement import canonical_statement, token_seq
-from quotemem.forget.placeholders import Language, PlaceholderKey, language_of, placeholder
+from quotemem.forget.placeholders import DROP, Language, PlaceholderKey, language_of, placeholder
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +44,25 @@ class Substitution:
     replaced: tuple[Replace, ...]
     language: Language
     statement: str
+
+
+def deletion(start: int, end: int) -> tuple[tuple[int, int, str], ...]:
+    """A single span left out, in the form carried by a forget rewording."""
+    return ((start, end, DROP),)
+
+
+def deletes_span(original: str, kept: str, spans: Sequence[tuple[int, int, str]] | None) -> bool:
+    """Whether the only change is deletion of exactly the recorded span."""
+    if not spans or len(spans) != 1:
+        return False
+    start, end, key = spans[0]
+    if (not 0 < start < end <= len(original)
+            or substituted(original, [Replace(start, end, key)]) != kept
+            or kept != original[:start] + original[end:] or token_seq(original[end:])):
+        return False
+    prefix = token_seq(original[:start])
+    aside = token_seq(original[start:end])
+    return bool(prefix and aside and prefix[-1] == aside[-1])
 
 
 def substituted(statement: str, replaced: Sequence[Replace],

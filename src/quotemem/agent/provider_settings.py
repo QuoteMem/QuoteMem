@@ -206,7 +206,9 @@ class ProviderSettings:
 
     def change(self, request: Mapping[str, object]) -> dict[str, object]:
         """Apply new settings: ``{"chat": {...}, "judge": {...}, "embed": {...}}``, each with
-        any of ``SETTINGS`` as text; an empty text removes the setting.
+        any of ``SETTINGS`` as text; an empty text removes the setting (an empty key keeps the
+        saved one). A judge whose other settings are all emptied follows chat again, and
+        its own key goes too.
 
         Returns:
             ``view`` after the change, with ``saved``: whether the settings file holds it.
@@ -282,4 +284,8 @@ def _changes(request: Mapping[str, object]) -> dict[str, str | None]:
             changes[variable(role, setting.upper())] = text or None
     if not changes:
         raise QuoteMemError("invalid_request", "The body changes no setting")
+    key = variable("judge", "API_KEY")
+    own = {variable("judge", setting.upper()) for setting in SETTINGS} - {key}
+    if own <= {name for name, value in changes.items() if value is None}:
+        changes[key] = None  # the judge follows chat again: a key of its own would keep it apart
     return changes

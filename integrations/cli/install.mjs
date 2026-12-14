@@ -486,7 +486,7 @@ const TOOLS = {
       const result = codexInstall({ codexHome, node, write });
       const lines = [...result.lines];
       lines.push('', `Or install the plugin instead: codex plugin marketplace add ${REPO} --sparse .agents --sparse integrations/codex`, '  then: codex plugin add quotemem@quotemem (and trust its hooks with /hooks)');
-      return { ok: result.ok, lines };
+      return { ok: result.ok, lines, installed: result.ok && write };
     },
   },
 
@@ -808,7 +808,7 @@ function inNpxCache(dir) {
 
 /**
  * Plan, and with `write` apply, the install for one tool.
- * @returns {{ok: boolean, lines: string[]}}
+ * @returns {{ok: boolean, lines: string[], installed?: boolean}}
  */
 export function install(name, { write = false, node = process.execPath, project = process.cwd(), args = {} } = {}) {
   const tool = TOOLS[toolOf(name)];
@@ -824,7 +824,7 @@ export function install(name, { write = false, node = process.execPath, project 
   }
   if (tool.run) {
     const result = tool.run({ write, node, project, args });
-    return { ok: result.ok, lines: [...lines, ...result.lines, '', ...envHint(toolOf(name)), ...earlierDefaultNote()] };
+    return { ...result, lines: [...lines, ...result.lines, '', ...envHint(toolOf(name)), ...earlierDefaultNote()] };
   }
   const plan = tool.plan({ node, project, args, write });
   if (plan.problem) return { ok: false, lines: [...lines, plan.problem] };
@@ -856,7 +856,7 @@ export function install(name, { write = false, node = process.execPath, project 
     plan.after?.();
   }
   if (!remove) lines.push('', ...envHint(toolOf(name)), ...earlierDefaultNote());
-  return { ok: true, lines };
+  return { ok: true, lines, installed: write && !remove && plan.files.length > 0 };
 }
 
 /**

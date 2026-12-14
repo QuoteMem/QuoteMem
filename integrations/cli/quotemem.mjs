@@ -33,10 +33,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { BUNDLE_FILE, DEFAULT_PORT, bundledRuntime, recordedRuntime } from '../core/autostart.mjs';
+import { BUNDLE_FILE, DEFAULT_PORT, bundledRuntime, recordedRuntime, resumeService } from '../core/autostart.mjs';
 import { nativeMarkers } from '../core/native.mjs';
 import { homeDir } from '../core/proc.mjs';
-import { CLI_CLIENT, cmdSetup, cmdStatus, cmdStop, doctorLines, runServiceCommand } from './service.mjs';
+import { CLI_CLIENT, cmdSetup, cmdStatus, cmdStop, doctorLines, runServiceCommand, setupInGitBash } from './service.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_DIR = path.resolve(here, '..', '..');
@@ -82,17 +82,17 @@ starts by itself whenever an agent needs it, and keeps running for all of them.
   quotemem start                      start the memory service now and wait until
                                       it serves (the desktop app does at sign-in)
   quotemem status                     is the memory service running? pid, URL, log
-  quotemem stop                       stop the service a plugin started (it starts
-                                      again when needed unless QUOTEMEM_AUTOSTART=0)
+  quotemem stop                       stop plugin workers and the memory service
+                                      (use quotemem start to resume)
   quotemem autostart on|off|status    start the desktop app when you sign in
-  quotemem uninstall                  uninstall the Mac desktop app: sign-in, the apps,
-                                      the service, then both apps to the Trash
+  quotemem uninstall                  remove the desktop app and stop its background programs
 
 plugin commands:
   quotemem install <tool> [--write]   set up one agent; a dry run unless --write
   quotemem mcp                        run the QuoteMem MCP server (stdio)
   quotemem hook <agent> <event>       run the hook program (agents: ${Object.keys(HOOKS).join(', ')})
   quotemem doctor                     check the settings, the token, uvx and the service
+  quotemem doctor --delete-album NAME --yes  delete one set-aside album after recovery
   quotemem doctor --compact           rewrite the stopped store without the free pages that
                                       may keep deleted words (stop the service first)
   quotemem --version
@@ -190,6 +190,10 @@ async function cmdInstall(argv) {
   (result.ok ? process.stdout : process.stderr).write(`${result.lines.join('\n')}\n`);
   if (!result.ok) return 1;
   if (flags.write) {
+    if (result.installed && !resumeService(process.env, bundledRuntime())) {
+      process.stderr.write('QuoteMem is being stopped or this desktop copy was removed. Run the install again from a working copy.\n');
+      return 1;
+    }
     // Once per newly connected tool: how much past history to import (default 1 month).
     const { offerImport } = await import('./import-offer.mjs');
     const { imported, code } = await offerImport(toolOf(rest[0]), flags, {
@@ -229,12 +233,13 @@ async function cmdMcp(argv) {
   await import(pathToFileURL(integration('dsh', 'server.mjs')).href);
 }
 
-// The doctor's line about the service's QUOTEMEM_KEEP_SECRETS switch.
+// The doctor's line about the service's privacy-data setting (QUOTEMEM_PRIVACY_DATA).
 function secretsLine(controls) {
-  if (!controls || typeof controls.keep_secrets !== 'boolean') return null;
-  if (controls.keep_secrets) return 'secrets: kept and searchable (QUOTEMEM_KEEP_SECRETS on); the plugins follow it from their next search or save';
-  if (controls.secrets_hidden) return 'secrets: redacted; secrets kept earlier are hidden';
-  return 'secrets: redacted';
+  if (!controls || typeof controls.privacy_data !== 'string') return null;
+  const pinned = controls.privacy_data_pinned ? ' (set by the environment)' : '';
+  if (controls.privacy_data === 'keep') return `privacy data: kept and searchable (QUOTEMEM_PRIVACY_DATA=keep)${pinned}; the plugins follow it from their next search or save`;
+  if (controls.privacy_data_hidden) return `privacy data: redacted; what was kept earlier is hidden${pinned}`;
+  return `privacy data: redacted${pinned}`;
 }
 
 async function cmdHook(argv) {
@@ -311,7 +316,12 @@ async function cmdService(command, argv) {
     if (sigintTimer !== null || !alive()) return;
     sigintTimer = setTimeout(passOn('SIGINT'), SIGINT_GRACE_MS);
   };
-  const handlers = { SIGINT: onSigint, SIGTERM: passOn('SIGTERM'), SIGHUP: passOn('SIGHUP') };
+  // The Windows console delivers Ctrl+C and Ctrl+Break to the service directly.
+  // Node's child.kill on Windows would terminate it before its drain.
+  const consoleSignal = () => {};
+  const handlers = process.platform === 'win32'
+    ? { SIGINT: consoleSignal, SIGBREAK: consoleSignal, SIGTERM: passOn('SIGTERM') }
+    : { SIGINT: onSigint, SIGTERM: passOn('SIGTERM'), SIGHUP: passOn('SIGHUP') };
   for (const [signal, handler] of Object.entries(handlers)) process.on(signal, handler);
   const [code, signal] = await new Promise((resolve) => {
     child.on('error', (error) => {
@@ -329,13 +339,33 @@ async function cmdService(command, argv) {
   return code ?? 1;
 }
 
-async function cmdDoctor() {
+function deleteAlbum(local, args) {
+  const [flag, name, confirmation] = args;
+  if (!local?.dataDir || flag !== '--delete-album' || !/^photos-set-aside-[a-z0-9_]{8}$/.test(name)
+      || args.length !== 3 || confirmation !== '--yes') {
+    process.stderr.write('Deletion cannot be undone. To confirm, run quotemem doctor --delete-album NAME --yes for one local album listed by doctor.\n');
+    return 2;
+  }
+  const dir = path.join(local.dataDir, 'console');
+  const saved = path.join(dir, name);
+  const parts = new Set(['photos.sqlite3', 'photos.sqlite3-wal', 'photos.sqlite3-shm', 'photos.sqlite3-journal']);
+  if (!fs.lstatSync(dir).isDirectory() || !fs.lstatSync(saved).isDirectory()) throw new Error('Expected a local album directory.');
+  const files = fs.readdirSync(saved, { withFileTypes: true });
+  if (files.some((file) => !parts.has(file.name) || !file.isFile())) throw new Error('Unexpected file in the saved album. Inspect the folder first.');
+  for (const file of files) fs.unlinkSync(path.join(saved, file.name));
+  fs.rmdirSync(saved);
+  process.stdout.write(`Deleted the set-aside album ${saved}.\n`);
+  return 0;
+}
+
+async function cmdDoctor(args) {
   const { envFilePath, hostEnv, parseEnvFile } = await import(pathToFileURL(integration('hooks', 'env.mjs')).href);
   const { resolveSettings } = await import(pathToFileURL(integration('core', 'config.mjs')).href);
   const { serviceTokenFile } = await import(pathToFileURL(integration('core', 'token.mjs')).href);
   const { readServiceEnv } = await import(pathToFileURL(integration('core', 'autostart.mjs')).href);
   const { env, notes } = hostEnv(process.env);
   const settings = resolveSettings({}, env, { client: CLI_CLIENT, version: VERSION });
+  if (args.includes('--delete-album')) return deleteAlbum(settings.localService, args);
   const lines = [];
   let ok = true;
   const line = (good, text) => {
@@ -387,13 +417,14 @@ async function cmdDoctor() {
     const down = settings.localService?.autostart
       ? `service not running at ${settings.url} (${health.error}); a plugin starts it when an agent needs it, or start it with \`${startHint(settings.url)}\``
       : `service unreachable at ${settings.url} (${health.error}); start it with \`${startHint(settings.url)}\`${settings.localService ? ', or run `quotemem setup` once so it starts by itself' : ''}`;
-    line(health.status >= 200 && health.status < 300 ? true : settings.localService?.autostart ? null : false, health.status ? `service answers /health with ${health.status}` : down);
     // A service on this computer gets the token only once the program on its
     // port proved it holds it (the plugins' own check), at the address it checked.
     // GET /agent/status needs the token and touches no memory; it goes on the
     // connection the check proved.
     const checked = health.status && settings.token ? await http.checkedGet(settings, '/agent/status') : null;
-    const listener = checked?.verdict ?? { ok: true, url: base };
+    const listener = checked?.verdict ?? (health.status && http.onThisComputer(settings.url)
+      ? await http.checkListener(settings) : { ok: true, url: base });
+    if (listener.ok) line(health.status >= 200 && health.status < 300 ? true : settings.localService?.autostart ? null : false, health.status ? `service answers /health with ${health.status}` : down);
     if (!listener.ok) {
       const { describeRefusal } = await import(pathToFileURL(path.join(here, '..', 'core', 'listener.mjs')).href);
       line(false, await describeRefusal(settings, listener, { env }));
@@ -570,7 +601,7 @@ async function main() {
     case 'doctor':
       // `uvx quotemem compact` rewrites the store; the service must be stopped.
       if (argv.includes('--compact')) return cmdService('compact', argv.filter((arg) => arg !== '--compact'));
-      return cmdDoctor();
+      return cmdDoctor(argv);
     case 'open': {
       const { OPEN_USAGE, cmdOpen } = await import('./open.mjs');
       if (argv.includes('--help') || argv.includes('-h')) {
@@ -595,13 +626,19 @@ async function main() {
       }
       return cmdStart(process.env, { release: VERSION });
     }
-    case 'setup':
+    case 'setup': {
       if (argv.includes('--ui')) return (await import('./setup-ui.mjs')).cmdSetupUi(argv, { release: VERSION });
-      return cmdSetup(parseArgs(argv).flags, { release: VERSION });
+      const { flags } = parseArgs(argv);
+      if (!flags.yes && !flags.help && !flags.h) {
+        const bridged = setupInGitBash(argv);
+        if (bridged !== null) return bridged;
+      }
+      return cmdSetup(flags, { release: VERSION });
+    }
     case 'autostart': return (await import('./desktop.mjs')).cmdAutostart(argv);
     case 'uninstall': return (await import('./desktop.mjs')).cmdUninstall(argv);
     case 'status': return cmdStatus(process.env, { release: VERSION, probe });
-    case 'stop': return cmdStop(process.env);
+    case 'stop': return cmdStop(process.env, argv);
     case '--version': case '-v': case 'version':
       process.stdout.write(`${VERSION}\n`);
       return 0;

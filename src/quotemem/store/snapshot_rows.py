@@ -32,7 +32,8 @@ from quotemem.core.recall_snapshot import (
     SourceRowV2,
     SpentMintV1,
 )
-from quotemem.store.domain import DOMAIN_ADAPTERS
+from quotemem.core.snapshot_memo import ProjectionSnapshots
+from quotemem.store.domain import DOMAIN_ADAPTERS, RevisionRowV2
 from quotemem.store.indexed import MAX_PAGE_SIZE, RevisionLinks
 from quotemem.store.withheld_bytes import restored_row
 
@@ -153,34 +154,64 @@ def committed_memory(writer: Writer, memory_id: str) -> MemoryRowV2 | None:
         )
 
 
-def cold_projections(rows: Callable[[str], Iterable[Row]]) -> ColdProjections:
+class ColdRevisions:
+    """One boot's verified revisions, shared by the name audit and cold projection."""
+
+    def __init__(self, writer: Writer | None = None) -> None:
+        self.complete = False
+        self.writer = writer
+        self.epoch = writer.storage_epoch if writer is not None else None
+        self.snapshots = ProjectionSnapshots()
+        self.rows: dict[str, Row] = {}
+
+    def current(self, writer: Writer) -> bool:
+        """Require a completed audit on this exact Writer with no intervening mutation."""
+        return self.complete and self.writer is writer and self.epoch == writer.storage_epoch
+
+    def record(self, raw: Row) -> None:
+        """Check each revision once and retain only its strict projection."""
+        revision = RevisionRowV2.model_validate(raw, context=self.snapshots)
+        row = revision.model_dump(mode="json", exclude={"snapshot"})
+        row["snapshot"] = self.snapshots.text(revision.content_hash)
+        self.rows[revision.object_id] = row
+
+    def memories(self, rows: Callable[[str], Iterable[Row]]) -> tuple[MemoryRowV2, ...]:
+        """Join the verified version chains to their items and carried links."""
+        links: dict[str, list[dict[str, Any]]] = {}
+        for raw in rows("link"):
+            link = strict_row("link", raw)
+            links.setdefault(link["source_revision_id"], []).append(link)
+
+        def carried(identity: str) -> list[dict[str, Any]]:
+            return links.get(identity, [])
+
+        memories: list[MemoryRowV2] = []
+        with self.snapshots.projecting():
+            for raw in rows("item"):
+                item = strict_row("item", raw)
+                memories.append(
+                    MemoryRowV2.from_rows(item, version_chain(item, self.rows.get), carried),
+                )
+        return tuple(memories)
+
+
+def cold_projections(
+    rows: Callable[[str], Iterable[Row]], audited: ColdRevisions | None = None,
+) -> ColdProjections:
     """Project every committed memory, active entity, spent declaration, name and hold.
 
     Args:
         rows: Every stored row of a kind.
+        audited: Revisions from the same Writer and storage epoch, when available.
 
     Returns:
         The NL projections of a cold root.
     """
-    revisions = {
-        row["object_id"]: row for row in (strict_row("revision", raw) for raw in rows("revision"))
-    }
-    links: dict[str, list[dict[str, Any]]] = {}
-    for raw in rows("link"):
-        link = strict_row("link", raw)
-        links.setdefault(link["source_revision_id"], []).append(link)
-
-    def carried(identity: str) -> list[dict[str, Any]]:
-        return links.get(identity, [])
-
-    memories: list[MemoryRowV2] = []
-    for raw in rows("item"):
-        item = strict_row("item", raw)
-        with vector_encodings():
-            # One block per memory, so it keeps only that memory's vector encoding.
-            memories.append(
-                MemoryRowV2.from_rows(item, version_chain(item, revisions.get), carried),
-            )
+    if audited is None:
+        audited = ColdRevisions()
+        for raw in rows("revision"):
+            audited.record(raw)
+    memories = audited.memories(rows)
     entities = tuple(
         EntityRowV1.from_row(row) if row["state"] == "active" else SpentMintV1.from_row(row)
         for row in (strict_row("entity", raw) for raw in rows("entity"))
@@ -193,7 +224,7 @@ def cold_projections(rows: Callable[[str], Iterable[Row]]) -> ColdProjections:
         for row in (strict_row("candidate", raw) for raw in rows("candidate"))
         if row["hold_evidence"]
     )
-    return ColdProjections(tuple(memories), entities, names, held)
+    return ColdProjections(memories, entities, names, held)
 
 
 def commit_delta(writer: Writer, root: RecallSnapshot, commit: CommittedRows) -> CommitDelta:

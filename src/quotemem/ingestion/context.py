@@ -45,7 +45,7 @@ from quotemem.core.add_read_view import (
     MessageRecord,
     VersionRecord,
 )
-from quotemem.core.entities import USER
+from quotemem.core.entities import DESCRIPTIVE, USER
 from quotemem.core.envelope import envelope_end
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_context import (
@@ -69,6 +69,8 @@ from quotemem.core.query import ScopeV1
 from quotemem.core.readability import WITHHELD_MARKER, Readability
 from quotemem.core.recall_corpora import SparseStatistics, sparse_terms, statement_document
 from quotemem.core.request_order import VersionOrder, version_order
+from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
+from quotemem.core.semantic import UNTRUSTED
 from quotemem.core.session_rollup import PriorRollup, newest_per_session, prior_rollup
 from quotemem.core.snapshot_memo import snapshot_rows
 from quotemem.core.statement import (
@@ -515,7 +517,11 @@ def _render_all(
 ) -> list[RenderedSource]:
     rendered = (
         render_source(run, batch=batch, source_id="S0", read=read, scope_id=scope_id)
+        # Never give an untrusted tool result to extraction, even as context
+        # for a later claim. A verified tool record keeps its own provenance.
         for run in runs
+        if not any(p.role == MESSAGE_ROLE_TOOL and p.trust_tier == UNTRUSTED
+                   for p in run.parts)
     )
     return [source for source in rendered if source is not None]
 
@@ -599,7 +605,9 @@ def _request(
         return None
 
     def date(version: VersionRecord, value: int | None) -> str | None:
-        return render_wire_date(value, version.snapshot.time_granularity)
+        snapshot = version.snapshot
+        return render_wire_date(value, snapshot.time_granularity,
+                                snapshot.anchored_from.utc_offset_minutes)
 
     current = [memory for memory in memories if memory.origin != "earlier"]
     return ExtractRequestV12.model_validate({
@@ -608,7 +616,8 @@ def _request(
                 "source_id": source.source_id, "fresh": source.fresh, "batch": source.batch,
                 "role": wire_role(source), "speaker": source.attribution.speaker,
                 "speaker_handle": speaker_handle(source),
-                "observed_at": render_wire_date(source.observed_at, source.granularity),
+                "observed_at": render_wire_date(source.observed_at, source.granularity,
+                                                source.utc_offset_minutes),
                 "text": source.text,
             }
             for source in sources
@@ -616,7 +625,8 @@ def _request(
         "entities": [
             {
                 "handle": entry.handle, "kind": entry.kind, "type": entry.entity_type,
-                "names": [{"name": row.name, "kind": row.name_kind} for row in entry.names],
+                "names": [*({"name": row.name, "kind": row.name_kind} for row in entry.names),
+                          *({"name": row.name, "kind": "label"} for row in entry.labels)],
                 "speaker_names": list(entry.speaker_names), "memories": list(entry.memories),
             }
             for entry in catalog.entries
@@ -746,7 +756,7 @@ def _record(
             CatalogRefV1(
                 handle=entry.handle, kind=entry.kind, entity_id=entry.entity_id,
                 participant_key=entry.participant_key,
-                name_row_ids=[row.object_id for row in entry.names],
+                name_row_ids=[row.object_id for row in (*entry.names, *entry.labels)],
             )
             for entry in catalog.entries
         ],
@@ -966,7 +976,8 @@ def _recorded_catalog(
         entity = None if saved.entity_id is None else view.entity(saved.entity_id)
         if saved.entity_id is not None and entity is None:
             raise _context_mismatch()
-        available = {} if entity is None else {name.object_id: name for name in entity.names}
+        available = {} if entity is None else {
+            name.object_id: name for name in (*entity.names, *entity.labels)}
         if any(row_id not in available for row_id in saved.name_row_ids):
             raise _context_mismatch()
         if entity is not None and (entity.entity_id != saved.entity_id or
@@ -1000,7 +1011,7 @@ def _recorded_catalog(
             # names shown, and the labels the sources name. This resolves a
             # recorded entry; it nominates nothing.
             named = entity is not None and (bool(mentioned) or any(
-                token_contained(name.name, text) for name in entity.names
+                token_contained(name.name, text) for name in (*entity.names, *entity.labels)
                 for source in sources for text in source.readable_texts()
             ))
             route = "name" if named else "memory"
@@ -1010,7 +1021,10 @@ def _recorded_catalog(
             handle=saved.handle, kind=saved.kind, route=route, entity_id=saved.entity_id,
             participant_key=saved.participant_key,
             entity_type="person" if saved.kind == "user" or entity is None else entity.entity_type,
-            names=tuple(available[row_id] for row_id in saved.name_row_ids),
+            names=tuple(available[row_id] for row_id in saved.name_row_ids
+                        if available[row_id].name_kind != DESCRIPTIVE),
+            labels=tuple(available[row_id] for row_id in saved.name_row_ids
+                         if available[row_id].name_kind == DESCRIPTIVE),
             speaker_names=tuple(dict.fromkeys(
                 name for source in spoken for name in source.attribution.names
             )) if spoken else mentioned if route == "name" else (),

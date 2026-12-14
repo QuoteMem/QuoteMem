@@ -164,6 +164,21 @@ _BUDGET_REFUSALS = frozenset({"delivery_busy", "index_rebuilding", "budget_excee
 DISCOVERY_INTERVAL_SECONDS = 0.5
 """Seconds between two complete discovery passes, measured from the previous pass's end."""
 
+REFILL_STALE_SECONDS = 5.0
+"""How long a saved overflow Add whose proof a concurrent write made stale waits before the
+discovery reads it again (`AddScheduler._refill_received`)."""
+
+REFILL_INTERVAL_SECONDS = 2.0
+"""How often the discovery restores saved overflow (`AddScheduler._refill_received`)."""
+
+REFILL_EMPTY_SECONDS = 60.0
+"""How long an inputless Add found without a saved input waits before the discovery reads it
+again (`AddScheduler._refill_received`)."""
+
+type _Refill = tuple[str, str, int, int | None, int | None, tuple[str, str], int | None]
+"""A saved overflow Add to restore: scope, Run, received time, source time, work deadline,
+(session, request) and reception sequence (`AddScheduler._refill_received`)."""
+
 RECEPTION_EXPIRY_INTERVAL_SECONDS = 60.0
 """Seconds between cleanup passes for expired roots with no accepted source."""
 
@@ -332,6 +347,9 @@ class OwnerRecovery(RecoveryOperations, Protocol):
     budget on the same owner and frozen prefix.
     """
 
+    def resume_provider_paused(self, scope: ScopeV1, request: CompletionResumeRequestV3) -> None:
+        """Resume a provider pause using its stored failure and observed V3 budget."""
+
     def resume_refused(self, scope: ScopeV1, request: CompletionResumeRequestV3) -> None:
         """Replace the observed refusal through the owner's explicit resume."""
 
@@ -415,10 +433,17 @@ class AddController:
         self._refusal_reason: FailureReason | None = None
         self._on_failure: Callable[[], None] = lambda: None
         self._started = self._withdrawn = self._draining = False
+        # Each saved overflow Add's restoration entry by Run id, with the Run row it was read
+        # from (`_refill_received`).
+        self._refills: dict[str, tuple[dict[str, Any], tuple[int, int], _Refill | None]] = {}
+        # When a saved overflow Add found stale or without input is read again
+        # (`_refill_received`).
+        self._refill_stale: dict[str, float] = {}
         self._accepting = self._starting = self._pool_sealed = False
         self._drain_recovery: Iterator[bool] | None = None
         self._drain_rejected = False
         self._expiry_due = 0.0
+        self._refill_due = 0.0
         self._threads: list[threading.Thread] = []
         self._heartbeat_stop = False
         self._reader = IndexedReader(
@@ -1569,8 +1594,9 @@ class AddController:
         failure cause is ``integrity``, is repaired by the explicit resume of the
         owner its receipt names, whatever its allowance. Each resume grants
         a fresh allowance of at most 1,740 seconds, counts against the owner's
-        shared cap and may follow the original deadline; an active
-        allowance of a scope that is not quarantined never resumes.
+        shared cap and may follow the original deadline. A provider pause
+        uses its stored failure proof after expiry or at the automatic limit,
+        even if the last allowance still has time left.
 
         Raises:
             QuoteMemError: ``operation_conflict`` when the observed budget is no longer
@@ -1578,13 +1604,14 @@ class AddController:
         """
         observed = self.inspect_completion_budget(request)
         budget = observed.budget
-        quarantined = isinstance(observed, CompletionRecoveryResponseV3) and (
-            observed.failure_cause == "integrity"
-        )
+        cause = observed.failure_cause if isinstance(
+            observed, CompletionRecoveryResponseV3) else None
+        quarantined, paused = cause == "integrity", cause == "provider"
         if budget is None or (
             budget.owner_run_id, observed.budget_version, budget.recovery_count,
         ) != (request.owner_run_id, request.budget_version, request.recovery_count) or (
-            not quarantined and budget.state not in {"exhausted", "refused"}
+            not quarantined and budget.state == "active"
+            and not (paused and budget.recovery_count == MAX_AUTOMATIC_RESUMES)
         ):
             raise QuoteMemError("operation_conflict",
                                 "Observed completion budget is no longer current")
@@ -1593,6 +1620,8 @@ class AddController:
             if not isinstance(request, CompletionResumeRequestV3):
                 raise QuoteMemError("operation_conflict", "A quarantine repair requires V3 resume")
             self._recovery.repair_quarantine(scope, request)
+        elif paused and isinstance(request, CompletionResumeRequestV3):
+            self._recovery.resume_provider_paused(scope, request)
         elif isinstance(budget, FinalizeBudgetRefusalV4):
             if not isinstance(request, CompletionResumeRequestV3):
                 raise QuoteMemError("operation_conflict", "A completed refusal requires V3 resume")
@@ -1976,9 +2005,10 @@ class AddController:
         """Restore saved overflow as directory capacity becomes free after recovery."""
         writer = self._ready.writer
         queue = writer.add_admission
-        candidates: list[
-            tuple[str, str, int, int | None, int | None, tuple[str, str], int | None]
-        ] = []
+        candidates: list[_Refill] = []
+        seen: set[str] = set()
+        unavailable: dict[str, bool] = {}
+        scope_epochs: dict[str, tuple[int, int]] = {}
         after: str | None = None
         while True:
             rows = self._reader.inputless_adds(after=after)
@@ -1986,35 +2016,84 @@ class AddController:
                 with self._condition:
                     if self._withdrawn:
                         return
+                seen.add(run["object_id"])
                 if queue.has_saved_input(run["scope_id"], run["object_id"]):
                     continue
-                scope = ScopeV1(scope_kind="user", scope_id=run["scope_id"])
-                if self._scope_unavailable(scope) or self._reader.run_children(
-                    run["object_id"], limit=1,
-                ):
+                if run["scope_id"] not in unavailable:
+                    # Once a pass per scope, not once per saved Add of it.
+                    unavailable[run["scope_id"]] = self._scope_unavailable(
+                        ScopeV1(scope_kind="user", scope_id=run["scope_id"]))
+                if unavailable[run["scope_id"]]:
                     continue
-                saved = writer.read_received_add_input(run["object_id"])
+                # A saved input never changes while its Run row and its scope's erase and
+                # consent epochs do not: an overflow Add the queue cannot take yet is read
+                # once, not at every discovery (every 0.5 s while the scope is busy, which
+                # took a fifth of a busy host's time). A Run that has children is no longer
+                # queued for its input, which changes its row.
+                epochs = scope_epochs.get(run["scope_id"])
+                if epochs is None:
+                    epochs = scope_epochs[run["scope_id"]] = (
+                        writer.get_counter(f"erase_epoch:{run['scope_id']}"),
+                        writer.get_counter(f"consent_epoch:{run['scope_id']}"))
+                known = self._refills.get(run["object_id"])
+                if known is not None and known[0] == run and known[1] == epochs:
+                    if known[2] is not None:
+                        candidates.append(known[2])
+                    continue
+                if self._reader.run_children(run["object_id"], limit=1):
+                    continue
+                stale_at = self._refill_stale.get(run["object_id"])
+                if stale_at is not None and time.monotonic() < stale_at:
+                    continue
+                if not writer.find_logical_candidate_refs(run["object_id"], "run_input"):
+                    # Nothing saved to restore (a forget deleted it; its Add is admitted
+                    # again under another Run). The proof of such a Run reads every
+                    # request of the scope, which a listing of its saved input does not.
+                    self._refill_stale[run["object_id"]] = (
+                        time.monotonic() + REFILL_EMPTY_SECONDS)
+                    continue
+                try:
+                    saved = writer.read_received_add_input(run["object_id"])
+                except QuoteMemError as error:
+                    if error.code != "reception_stale":
+                        raise
+                    # A concurrent write changed its proof, as it does all the time while the
+                    # scope takes Adds: read it again a little later, without dropping the
+                    # rest of this pass.
+                    self._refill_stale[run["object_id"]] = (
+                        time.monotonic() + REFILL_STALE_SECONDS)
+                    continue
+                self._refill_stale.pop(run["object_id"], None)
                 if saved is None:
+                    # No saved input (a forget deleted it; its Add is admitted again under
+                    # another Run): its proof reads every request of the scope, so it is read
+                    # again only after REFILL_EMPTY_SECONDS, not at every pass.
+                    self._refill_stale[run["object_id"]] = (
+                        time.monotonic() + REFILL_EMPTY_SECONDS)
                     continue
                 payload = saved.request_payload
-                if not isinstance(payload, MessagesRequestPayloadV1) or payload.profile != "bench":
-                    continue
-                times = [message.timestamp for message in payload.messages]
-                known_times = [value for value in times if value is not None]
-                source = min(known_times) if len(known_times) == len(times) else None
-                candidates.append((
-                    run["scope_id"], run["object_id"], saved.received_at or run["created_at"],
-                    source, saved.work_deadline_at,
-                    (saved.business_key.session_id, saved.business_key.request_id),
-                    saved.reception_sequence,
-                ))
+                entry: _Refill | None = None
+                if isinstance(payload, MessagesRequestPayloadV1) and payload.profile == "bench":
+                    times = [message.timestamp for message in payload.messages]
+                    known_times = [value for value in times if value is not None]
+                    source = min(known_times) if len(known_times) == len(times) else None
+                    entry = (
+                        run["scope_id"], run["object_id"], saved.received_at or run["created_at"],
+                        source, saved.work_deadline_at,
+                        (saved.business_key.session_id, saved.business_key.request_id),
+                        saved.reception_sequence,
+                    )
+                    candidates.append(entry)
+                self._refills[run["object_id"]] = (dict(run), epochs, entry)
             if len(rows) < _PAGE:
                 break
             after = rows[-1]["object_id"]
+        for run_id in [run_id for run_id in self._refills if run_id not in seen]:
+            del self._refills[run_id]
+        for run_id in [run_id for run_id in self._refill_stale if run_id not in seen]:
+            del self._refill_stale[run_id]
 
-        def order(
-            entry: tuple[str, str, int, int | None, int | None, tuple[str, str], int | None],
-        ) -> tuple[str, int, int, int, int, str]:
+        def order(entry: _Refill) -> tuple[str, int, int, int, int, str]:
             scope, run_id, received, source, _, identity, sequence = entry
             chunk = message_chunk_index(identity[1])
             return scope, int(chunk is None), (
@@ -2061,7 +2140,13 @@ class AddController:
         """Recover owners, clean unsaved roots and discover ordinary idle work."""
         self._recover_work()
         self._expire_receptions()
-        self._refill_received()
+        # The restoration of saved overflow reads every saved Add not in the queue; run at
+        # every discovery (0.5 s) it took the scheduler's thread for seconds a pass while a
+        # forget's overtaken Adds waited, and held back the dispatch of the next head.
+        now = time.monotonic()
+        if now >= self._refill_due:
+            self._refill_due = now + REFILL_INTERVAL_SECONDS
+            self._refill_received()
         self._dispatch_pending_receptions()
         after: str | None = None
         while True:

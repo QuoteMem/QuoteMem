@@ -23,11 +23,20 @@ records, indexes) is made again by this release:
    the first Add ingested after it. A forget is never moved after an Add the old
    store took in later, so a fact the user stated again after a forget meets the
    forget the old store had carried out, never one replayed after its restatement.
-   Each forget statement goes through forget by statement (prepare, then confirm the
-   plan it returns). The old store's forget withheld the words that stated it, so the
-   replay mostly finds nothing. Each statement, found or not, is then tombstoned over
-   the user's withheld markers
-   (``AgentStore.forget_withheld``, a forget of sentences seeded with it), so the new
+   No forgotten statement and no forgotten value is sent to a provider again: the
+   replay never runs a forget by statement, whose Search would embed the statement,
+   whose pick would read it whole and whose confirmation would embed its values. Each
+   statement is tombstoned over the user's withheld markers
+   (``AgentStore.forget_withheld``, a forget of sentences seeded with it), the tombstone
+   carrying the old store's vector of it and its value vectors (``journal.ForgottenVectors``)
+   when the new store embeds in the same space, else a vector near no text and no values,
+   then forgotten over the Evidence of the user's Adds replayed before it
+   (``AgentStore.forget_earlier``, as the safety pass below; the old store's forget withheld
+   the words that stated it, so this mostly finds nothing): a candidate is found by the
+   tombstone's vector and by words, picked with the statement's value hidden
+   (``forget_admission.masked_forgotten``) and taken when it carries the value
+   (``carries_forgotten``). In another space only words find candidates and the relearn
+   check reads the statement by words and the judge alone. So the new
    store holds the old one's tombstones and forget shadow (a later restatement is
    treated as the old store treated it: the shadow's names take the old forget's time, or
    the latest date of its user's earlier messages when later (``restamp_times``,
@@ -44,7 +53,9 @@ records, indexes) is made again by this release:
    and the later Adds meet it ended, as they did in the old store. When the old
    store is a data directory, the export's skipped counts are printed first
    (``unplaced_retired`` and ``ambiguous_retired`` are ended memories the rebuild
-   cannot name, which the replay may bring back as current). After the last record a
+   cannot name, which the replay may bring back as current). What the old store held when
+   it was exported is no candidate of a replayed forget (``held_ranges``,
+   ``AgentStore.held_memories``, below). After the last record a
    safety pass (``safety_pass``) replays every forget once more, in time order: each
    statement is forgotten again over the Evidence of its user's Adds the old store
    took at or before it alone (``AgentStore.forget_earlier``: a current memory drawn
@@ -67,6 +78,13 @@ records, indexes) is made again by this release:
    nothing left to forget. A
    resumed rebuild of a journal file needs the same key again. On completion the
    journal copy and its rebuild key are deleted and the state is marked complete.
+5. The photos the export wrote beside the journal (``<journal>.photos``,
+   ``agent.photo_transfer``) are copied with it and, once every record and the safety pass
+   are done, attached to the matching live subjects of the new store
+   (``SubjectPhotos.adopt``): a subject is matched by its type and the original messages its
+   memories quote, never by its old id or a name. A photo whose subject the new store does
+   not hold is dropped. Memory photos require a unique exact passage match for every
+   selection and a match for every tag. No photo is sent to a provider.
 
 A rebuild never writes into a data directory that holds anything but its own
 unfinished rebuild.
@@ -98,9 +116,15 @@ from quotemem.agent.journal import (
     read_journal,
 )
 from quotemem.agent.journal_key import JournalKey, KeySource, key_for, write_key_file
+from quotemem.agent.photo_transfer import read_sidecar, sidecar_path
+from quotemem.agent.photos import PHOTOS_FILE, SubjectPhotos
 from quotemem.agent.probe import probe_providers
 from quotemem.agent.routing import RoutedAsyncClient, RoutedClient
+from quotemem.agent.secret_registry import store_key
 from quotemem.agent.secrets import (
+    KEEP,
+    OFF,
+    PRIVACY_DATA_ENV,
     SecretMatcher,
     ValueKey,
     is_short,
@@ -118,9 +142,9 @@ from quotemem.agent.settings import (
 from quotemem.api.memory_retire import QuotedRange
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
-from quotemem.core.forget_pick import MAX_FORGET_STATEMENT_CHARS
 from quotemem.core.platform_files import ensure_private_directory, open_private_file
 from quotemem.core.request_budget import DEFAULT_REQUEST_CONTRACT_VERSION
+from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
 from quotemem.providers.config import DEFAULT_ADD_MODE
 from quotemem.service.listener import UvicornListener
 from quotemem.store.metadata import StrictModel
@@ -131,7 +155,8 @@ CHAT_CALLS_PER_ADD: Final = 2
 EMBEDDING_CALLS_PER_ADD: Final = 2
 """The stored sentences and the memories made from them."""
 CALLS_PER_FORGET_STATEMENT: Final = 1
-"""One judge pick and one query vector per statement."""
+"""At most one judge pick per statement, which reads it with its value hidden; a forgotten
+statement is never embedded."""
 RETRY_ATTEMPTS: Final = 8
 """Sends of one record before the rebuild stops and leaves it for a resume."""
 _RETRYABLE_STATUS: Final = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
@@ -177,8 +202,7 @@ class RebuildPlan:
             "resume_at": self.resume_at, "remaining_records": remaining,
             "estimated_chat_calls": self.adds * CHAT_CALLS_PER_ADD
             + self.forget_statements * CALLS_PER_FORGET_STATEMENT,
-            "estimated_embedding_calls": self.adds * EMBEDDING_CALLS_PER_ADD
-            + self.forget_statements * CALLS_PER_FORGET_STATEMENT,
+            "estimated_embedding_calls": self.adds * EMBEDDING_CALLS_PER_ADD,
             "estimated_input_tokens": self.content_bytes // 4 * CHAT_CALLS_PER_ADD,
             "note": "Estimates assume about two chat calls per Add; resumed records are "
                     "answered from the new store without new calls",
@@ -198,10 +222,13 @@ class RebuildOptions:
             A rebuild is how a store moves to another review.
         dry_run: Print the plan and stop before opening the new store.
         request_timeout_seconds: The budget of one Add or forget.
-        keep_secrets: The new folder keeps secrets (``--keep-secrets on``). Off, the
+        privacy_data: The new folder keeps privacy data (``--privacy-data keep``). Off, the
             secrets of a journal that kept them are hidden in each replayed Add, across
             its messages, and in each forgotten statement, before it is sent (`add_body`,
-            `replay`).
+            `replay`), and the new store redacts every email address and phone number of
+            each replayed Add (``ingest.normalize_add``). The export of a data directory
+            follows the same choice: with keep it holds what the old store kept, whatever
+            the old store's own setting is now.
     """
 
     source: Path
@@ -211,7 +238,7 @@ class RebuildOptions:
     review: ReviewMode | None = None
     dry_run: bool = False
     request_timeout_seconds: float = 600.0
-    keep_secrets: bool = False
+    privacy_data: bool = False
 
 
 def _now_ms() -> int:
@@ -316,25 +343,54 @@ def held_ranges(
     return {user: frozenset(ranges) for user, ranges in found.items()}
 
 
+def held_quotes(
+    held: dict[str, frozenset[tuple[QuotedRange, str]]],
+) -> dict[str, frozenset[tuple[str, str, int, int, int]]]:
+    """Per user, the ranges of ``held`` alone (session id, request id, message ordinal, byte
+    start, byte end): the words a memory the old store held quoted, whatever its statement."""
+    return {user: frozenset((item.session_id, item.request_id, item.ordinal, item.byte_start,
+                             item.byte_end) for item, _ in ranges)
+            for user, ranges in held.items()}
+
+
+def partly_withheld(entries: tuple[ReplayEntry, ...]) -> dict[str, frozenset[tuple[str, str]]]:
+    """Per user, the (session id, request id) of the Adds whose words the old store withheld
+    in part: the safety pass forgets a memory drawn only from them that no held memory's words
+    reach (``AgentStore.forget_earlier``)."""
+    found: dict[str, set[tuple[str, str]]] = {}
+    for entry in entries:
+        if isinstance(entry, JournalAddV1) and entry.withheld:
+            found.setdefault(entry.user_id, set()).add((entry.session_id, entry.request_id))
+    return {user: frozenset(adds) for user, adds in found.items()}
+
+
 type Safety = tuple[Forget, frozenset[tuple[str, str]]]
 """(a journal forget, the (session id, request id) of its user's Adds replayed before it)."""
+
+
+def earlier_adds(entries: tuple[ReplayEntry, ...]) -> dict[int, frozenset[tuple[str, str]]]:
+    """By replay position, each forget's user's Adds that the old store took at or before it
+    (those ``in_time_order`` places before it), as (session id, request id): the Evidence it
+    is forgotten over (``AgentStore.forget_earlier``). ``entries`` are in replay order."""
+    before: dict[str, set[tuple[str, str]]] = {}
+    found: dict[int, frozenset[tuple[str, str]]] = {}
+    for index, entry in enumerate(entries):
+        if isinstance(entry, Forget):
+            found[index] = frozenset(before.get(entry.user_id, ()))
+        else:
+            before.setdefault(entry.user_id, set()).add((entry.session_id, entry.request_id))
+    return found
 
 
 def safety_pass(entries: tuple[ReplayEntry, ...]) -> tuple[Safety, ...]:
     """The forgets the safety pass replays once more after every Add, in replay order.
 
-    Each comes with the Adds of its user that the old store took at or before it (those
-    ``in_time_order`` places before it): the Evidence it is forgotten over again
+    Each comes with the Adds of its user that the old store took at or before it
+    (`earlier_adds`): the Evidence it is forgotten over again
     (``AgentStore.forget_earlier``). ``entries`` are in replay order.
     """
-    before: dict[str, set[tuple[str, str]]] = {}
-    found: list[Safety] = []
-    for entry in entries:
-        if isinstance(entry, Forget):
-            found.append((entry, frozenset(before.get(entry.user_id, ()))))
-        else:
-            before.setdefault(entry.user_id, set()).add((entry.session_id, entry.request_id))
-    return tuple(found)
+    sources = earlier_adds(entries)
+    return tuple((cast(Forget, entries[index]), found) for index, found in sources.items())
 
 
 def _open(journal: Journal, keys: KeySource, target: Path) -> tuple[ReplayEntry, ...]:
@@ -346,6 +402,44 @@ def _open(journal: Journal, keys: KeySource, target: Path) -> tuple[ReplayEntry,
     if local.exists() or local.is_symlink():
         keys = KeySource(key_file=local)
     return in_time_order(journal.open(key_for(journal.header.encryption, keys)))
+
+
+def _journal_key(journal: Journal, keys: KeySource, target: Path) -> JournalKey:
+    """The key the journal and its photos file are sealed under; a rebuild's own first."""
+    local = _rebuild_dir(target) / "journal.key"
+    if local.exists() or local.is_symlink():
+        keys = KeySource(key_file=local)
+    return key_for(journal.header.encryption, keys)
+
+
+def photo_adopter(journal: Journal, keys: KeySource, target: Path,
+                  ) -> Callable[[AgentStore], dict[str, int]] | None:
+    """Attaches the journal's photos (``agent.photo_transfer``) to matching subjects
+    and memories in the rebuilt store (``SubjectPhotos.adopt``); None without a photos file. A
+    photos file written with another journal, or changed, brings no photo."""
+    sidecar = sidecar_path(_rebuild_dir(target) / "journal.jsonl")
+    if not sidecar.is_file():
+        return None
+    try:
+        key = _journal_key(journal, keys, target)
+    except QuoteMemError as error:
+        notice({"status": "photos_skipped", "code": error.code,
+                "message": "The photos file is sealed under the journal's key; name it to "
+                           "bring the photos"})
+        return None
+
+    def adopt(store: AgentStore) -> dict[str, int]:
+        photos = SubjectPhotos(target / PHOTOS_FILE, lambda: store_key(target / "workspace"))
+        try:
+            return photos.adopt(read_sidecar(sidecar, key, journal.sha256), store)
+        except QuoteMemError as error:
+            notice({"status": "photos_skipped", "code": error.code,
+                    "message": "The photos file does not belong to this journal"})
+            return {"attached": 0, "unmatched": 0}
+        finally:
+            photos.close()
+
+    return adopt
 
 
 def _same_place(first: Path, second: Path) -> bool:
@@ -408,10 +502,24 @@ def prepare(
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(staged, journal_path)
+        carried = sidecar_path(source)
+        if carried.is_file():
+            # The photos the export wrote beside the journal, sealed under its key.
+            staged = journal_path.with_name("journal.jsonl.photos.tmp")
+            staged.unlink(missing_ok=True)
+            descriptor = open_private_file(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(descriptor, "wb") as stream, carried.open("rb") as original:
+                shutil.copyfileobj(original, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(staged, sidecar_path(journal_path))
     else:
         key = JournalKey.generate()
         write_key_file(_rebuild_dir(target) / "journal.key", key)
-        exported = export_store(source, journal_path, key=key)
+        # The export shows what the new store is to keep: with --privacy-data keep, what the old
+        # store kept, whatever its own setting is now.
+        exported = export_store(source, journal_path, key=key, temporary=True, environment={
+            PRIVACY_DATA_ENV: KEEP if options.privacy_data else OFF})
         notice({"status": "exported", "skipped": asdict(exported.skips)})
     journal = read_journal(journal_path)
     if copied is not None and copied.sha256 != journal.sha256:
@@ -478,6 +586,8 @@ def add_body(entry: JournalAddV1, *, hide: SecretMatcher | None = None) -> dict[
         "user_id": entry.user_id, "session_id": entry.session_id,
         "request_id": entry.request_id, "messages": messages,
     }
+    if any(message.role == MESSAGE_ROLE_TOOL for message in entry.messages):
+        body["include_tool_output"] = True
     if versioned:
         body["source_metadata_version"] = 1
     return body
@@ -567,62 +677,57 @@ def restamp_times(entries: tuple[ReplayEntry, ...]) -> dict[int, int]:
 
 
 async def _forget(
-    http: httpx.AsyncClient, entry: Forget, *, record: int,
-    withheld: Callable[[str, str], int] | None = None,
-    store: AgentStore | None = None, stamp: tuple[int, int] | None = None,
+    store: AgentStore, entry: Forget, *, record: int, sources: frozenset[tuple[str, str]],
+    keep: frozenset[str], complete: bool, stamp: tuple[int, int] | None = None,
 ) -> _Forgotten:
-    """Forget each statement of one journal forget; what that did.
+    """Forget each statement of one journal forget at its place in time; what that did.
 
-    A plan whose target changed before its confirmation is prepared again, up to
-    ``RETRY_ATTEMPTS`` times. Each statement is tombstoned over the user's withheld
-    markers by ``withheld`` (``AgentStore.forget_withheld``) when given, before its
-    prepare (whose Search then records no words of it) and again after: the
-    old store's forget withheld its words, so the replay holds the marker where they
-    were, and a marker not withheld again would be read back as a literal
-    ``[withheld]`` hit. That holds whether or not the prepare found a memory in the new
-    store (a later Add may state the fact again, and a rebuild's chat model may pick it
-    as the forgotten one): every journal statement is one of the old store's
-    tombstones. Without ``withheld`` (a store whose forgets do not forget sentences
-    alone) it is done. With ``store`` and ``stamp`` (since, at), the names stamped since
-    ``since`` (the end of the previous record, so also by an attempt a crash cut short)
-    are then stamped with ``at`` (`restamp_times`, ``AgentStore.restamp_names``): the
-    rebuild's clock is later than every replayed message's date, and a name is lifted
-    only by a restatement dated after its stamp.
+    No statement and no value of it is sent to a provider. In a store whose forgets forget
+    sentences alone (``complete``, the ``agent`` Add mode), each statement is first
+    tombstoned over the user's withheld markers (``AgentStore.forget_withheld``), with the
+    old store's vectors of it when they are in this store's space (``Forget.carried``): the
+    old store's forget withheld its words, so the replay holds the marker where they were,
+    and every journal statement is one of the old store's tombstones. It is then forgotten
+    over the Evidence of ``sources``, the user's Adds replayed before it
+    (``AgentStore.forget_earlier``: found by the tombstone's vector and by words, picked
+    with the value hidden), sparing ``keep``, the memories the old store held when it was
+    exported (``AgentStore.held_memories``), and tombstoned over the markers again, so a
+    marker the forget left readable is no ``[withheld]`` hit. What the old store never held
+    beside withheld words (``partly``, ``held``) is left to the safety pass: the journal's
+    withheld ranges are the old store's at export, from every forget, not from this one, so
+    taking those memories here would end, before the Adds between this forget and a later
+    one, memories the old store still held then. With ``stamp`` (since, at),
+    the names stamped since ``since`` (the end of the previous record, so also by an attempt
+    a crash cut short) are then stamped with ``at`` (`restamp_times`,
+    ``AgentStore.restamp_names``): the rebuild's clock is later than every replayed
+    message's date, and a name is lifted only by a restatement dated after its stamp.
+
+    Raises:
+        RebuildStopped: When a forget did not complete (a provider that did not answer the
+            pick, a forget a concurrent change refused); the rebuild resumes at it.
     """
     done_by = _Forgotten()
-    for number, statement in enumerate(entry.statements):
-        if withheld is not None:
-            # Tombstoned first as well, so the scope holds a tombstone when the prepare
-            # searches: its delivery record then keeps no words of the forgotten statement
-            # (``bench_search.kept_bundle``), as the old store's held none once it forgot.
-            await asyncio.to_thread(withheld, entry.user_id, statement)
-        for attempt in range(RETRY_ATTEMPTS):
-            prepared = await _post(http, "/memory/forget/prepare", {
-                "schema_version": 1, "user_id": entry.user_id,
-                "client_session_id": "quotemem-rebuild",
-                "request_id": f"rebuild-forget-{record}-{number}-{attempt}",
-                "statement": statement[:MAX_FORGET_STATEMENT_CHARS],
-            }, record=record)
-            confirmation = prepared.get("confirmation")
-            if not isinstance(confirmation, dict):
-                break
-            done = await _post(http, "/memory/forget/confirm",
-                               cast(dict[str, object], confirmation), record=record)
-            done_by.memories += sum(
-                1 for outcome in cast(list[dict[str, Any]], done.get("outcomes", []))
-                if outcome.get("outcome") == "verified" and outcome.get("memory_id")
-            )
-            if done.get("status") == "verified":
-                break
-        else:
-            raise RebuildStopped(
-                "operation_conflict", f"Record {record}'s forget did not complete; run again",
-            )
-        if withheld is not None and await asyncio.to_thread(withheld, entry.user_id, statement):
-            done_by.tombstoned += 1
-    if store is not None and stamp is not None:
-        await asyncio.to_thread(partial(store.restamp_names, entry.user_id, since=stamp[0],
-                                        at=stamp[1]))
+    at = entry.at_ms if stamp is None else stamp[1]
+    try:
+        for statement, vectors in zip(entry.statements, entry.carried(), strict=True):
+            if complete:
+                await asyncio.to_thread(partial(store.forget_withheld, entry.user_id,
+                                                statement, vectors=vectors, replay_at=at))
+            done_by.memories += await asyncio.to_thread(partial(
+                store.forget_earlier, entry.user_id, statement, sources, keep=keep, replay_at=at))
+            if complete and await asyncio.to_thread(partial(
+                    store.forget_withheld, entry.user_id, statement,
+                    vectors=vectors, replay_at=at)):
+                done_by.tombstoned += 1
+        if complete and stamp is not None:
+            await asyncio.to_thread(partial(store.restamp_names, entry.user_id,
+                                            since=stamp[0], at=stamp[1]))
+    except RebuildStopped:
+        raise
+    except QuoteMemError as error:
+        raise RebuildStopped(
+            error.code, f"Record {record}'s forget did not complete ({error.code}); run again",
+        ) from error
     return done_by
 
 
@@ -676,11 +781,15 @@ async def replay(
     state: RebuildStateV1,
     *, async_transport: httpx.AsyncBaseTransport | None = None,
     progress: Progress | None = None, hide: SecretMatcher | None = None,
+    photos: Callable[[AgentStore], dict[str, int]] | None = None,
 ) -> RebuildStateV1:
     """Send the journal's opened records from ``state.next`` to a runtime over ``service``.
 
     ``entries`` are in replay order (``in_time_order``); ``state.next`` counts in it.
     ``hide`` hides the secrets of each Add (`add_body`) and of each forgotten statement.
+    ``photos`` attaches the journal's photos to the new store once every record and
+    the safety pass are done (`photo_adopter`); a resumed rebuild attaches only those whose
+    subject has none yet.
 
     Returns:
         The final state, ``complete`` when every record was sent.
@@ -689,11 +798,13 @@ async def replay(
 
     if hide is not None:
         entries = tuple(Forget(entry.user_id, entry.at_ms, tuple(
-            hide.mask(statement) for statement in entry.statements))
+            hide.mask(statement) for statement in entry.statements), entry.vectors)
             if isinstance(entry, Forget) else entry for entry in entries)
     ending = retirements(entries)
     rewithholding = late_markers(entries)
     stamps = restamp_times(entries)
+    befores = earlier_adds(entries)
+    held = held_ranges(entries)
     target = service.options.data_dir
     runtime = bench_runtime(
         service.workspace, service.config, service.core_environment(), job_id=AGENT_JOB_ID,
@@ -726,8 +837,15 @@ async def replay(
             while state.next < state.total:
                 entry = entries[state.next]
                 if isinstance(entry, JournalAddV1):
-                    await _post(http, "/memory/add", add_body(entry, hide=hide),
-                                record=state.next)
+                    answer = await _post(http, "/memory/add", add_body(entry, hide=hide),
+                                         record=state.next)
+                    report = cast(dict[str, object] | None, answer.get("agent"))
+                    if report and report.get("refused_units"):
+                        raise RebuildStopped(
+                            "provider_unavailable",
+                            f"Record {state.next} has refused extraction units. Fix the provider "
+                            "and rebuild into a fresh directory.",
+                        )
                     if state.next in ending:
                         retired += await asyncio.to_thread(
                             _retire, service, ending[state.next])
@@ -735,13 +853,17 @@ async def replay(
                         late = rewithholding[state.next]
                         await asyncio.to_thread(partial(
                             service.store.forget_withheld, late.user_id, late.statements[-1],
-                            enforces=late.at_ms))
+                            enforces=late.at_ms, vectors=late.carried()[-1]))
                 else:
+                    # What the old store held is spared, as by the safety pass.
+                    keep = await asyncio.to_thread(
+                        service.store.held_memories, entry.user_id,
+                        held.get(entry.user_id, frozenset()))
                     # The previous record ended at updated_at_ms: every name stamped since
                     # is this forget's, an interrupted attempt's included.
                     done_by = await _forget(
-                        http, entry, record=state.next, withheld=withheld,
-                        store=None if withheld is None else service.store,
+                        service.store, entry, record=state.next, sources=befores[state.next],
+                        keep=keep, complete=withheld is not None,
                         stamp=(state.updated_at_ms, stamps[state.next]))
                     forgotten += done_by.memories
                     tombstoned += done_by.tombstoned
@@ -760,23 +882,37 @@ async def replay(
                 # A repeat adds to what the replay forgot: the forget shadow keeps the stamps
                 # the replay gave it, and what it adds takes the forget's own time. What the
                 # old store held is read once per user, before the pass forgets anything.
-                held = held_ranges(entries)
-                keep: dict[str, frozenset[str]] = {}
+                quoted = held_quotes(held)
+                withheld_adds = partly_withheld(entries)
+                kept: dict[str, frozenset[str]] = {}
                 for forget, sources in safety_pass(entries):
-                    if forget.user_id not in keep:
-                        keep[forget.user_id] = await asyncio.to_thread(
+                    if forget.user_id not in kept:
+                        kept[forget.user_id] = await asyncio.to_thread(
                             service.store.held_memories, forget.user_id,
                             held.get(forget.user_id, frozenset()))
-                    for statement in forget.statements:
+                    for statement, vectors in zip(forget.statements, forget.carried(),
+                                                  strict=True):
                         forgotten += await asyncio.to_thread(partial(
                             service.store.forget_earlier, forget.user_id, statement, sources,
-                            enforces=forget.at_ms, keep=keep[forget.user_id]))
+                            enforces=forget.at_ms, keep=kept[forget.user_id],
+                            partly=sources & withheld_adds.get(forget.user_id, frozenset()),
+                            held=quoted.get(forget.user_id, frozenset())))
                         if await asyncio.to_thread(partial(
                                 service.store.forget_withheld, forget.user_id, statement,
-                                enforces=forget.at_ms)):
+                                enforces=forget.at_ms, vectors=vectors)):
                             tombstoned += 1
                 notice({"status": "safety_pass", "memories_forgotten": forgotten,
                         "statements_tombstoned": tombstoned})
+            if not state.complete and photos is not None:
+                adopted = await asyncio.to_thread(photos, service.store)
+                dropped = adopted["unmatched"] + adopted.get("attachments_unmatched", 0)
+                if dropped:
+                    notice({"status": "photos_unmatched", "count": dropped,
+                            "message": f"Could not match {dropped} photos to the rebuilt store."})
+                notice({"status": "photos_attached", "photos": adopted["attached"],
+                        "photos_unmatched": adopted["unmatched"],
+                        "attachments_attached": adopted.get("attachments_attached", 0),
+                        "attachments_unmatched": adopted.get("attachments_unmatched", 0)})
             if not state.complete:
                 state = state.model_copy(update={"complete": True, "updated_at_ms": _now_ms()})
                 _write_state(target, state)
@@ -845,7 +981,7 @@ def run_rebuild(
             dimensions=options.dimensions or store.embedding_dimensions,
             add_mode=options.add_mode, review=options.review,
             request_timeout_seconds=options.request_timeout_seconds,
-            keep_secrets=options.keep_secrets,
+            privacy_data=options.privacy_data,
         ), environment)
     except QuoteMemError as error:
         if error.code != "workspace_locked":
@@ -856,6 +992,7 @@ def run_rebuild(
     # memory source.
     service.gateway.console = None
     service.gateway.sources = None
+    service.gateway.photos = None
     with RoutedClient(service.routes, transport=transport) as client:
         probed = probe_providers(client, service.routes)
         service.state.probed(ok=probed.ok, role=probed.role, code=probed.code, hint=probed.hint)
@@ -868,9 +1005,10 @@ def run_rebuild(
         final = asyncio.run(replay(
             service, client, entries, state, async_transport=async_transport,
             progress=progress,
+            photos=photo_adopter(journal, keys or KeySource(), options.target.expanduser()),
             hide=kept_values(entries) if journal.header.kept_secrets
-            and not options.keep_secrets else None))
-    for name in ("journal.jsonl", "journal.key"):
+            and not options.privacy_data else None))
+    for name in ("journal.jsonl", "journal.jsonl.photos", "journal.key"):
         (_rebuild_dir(options.target.expanduser()) / name).unlink(missing_ok=True)
     notice({"status": "rebuilt", "records": final.total,
             "data_dir": str(options.target.expanduser()),

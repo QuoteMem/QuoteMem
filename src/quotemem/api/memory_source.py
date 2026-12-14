@@ -1,0 +1,1249 @@
+"""One user's original messages, for the console's original-text view: ``POST /memory/sessions``
+and ``POST /memory/messages``.
+
+The store keeps every message of every Add as Evidence parts. `SourceReading` reads them at
+the same registered Search pin as the memory list (`quotemem.api.memory_list`), with the
+listing's forget machinery, and answers in two routes:
+
+- ``/memory/sessions``: the user's conversations (one per ``session_id`` the client sent)
+  that still show a message, each with its first words (``preview``), the first and last
+  time of a message it shows (the said time, else the time the service received it), its
+  message count, the listed memories that quote it and the tools that saved them. The
+  session id is a label the client chose that may hold words a forget took and no reading
+  can withhold, so it is never returned or matched: each conversation is opened and paged
+  by an opaque ``conversation`` handle (a keyed digest of the session id). Newest last
+  message first, then the handle; the cursor is the last listed conversation's time and
+  handle. ``query`` keeps the conversations whose rendered text holds it, read through
+  `quotemem.core.statement.folded` (NFKC, case folded).
+- ``/memory/messages``: one conversation's messages in order (the order of the message's
+  first part: said or received time, commit, ordinal, then the request id), opened by its
+  ``conversation`` handle (never by the session id), by a listed memory (``memory_id``: the
+  conversation of its first shown quote) or by one message part (``evidence_id``, the id of a
+  Search "message" hit). Each message is rendered only through ``Readability.render_masked``.
+  A page cursor names a message by a keyed digest of its first part's id (bound under the
+  store's key), found again by scanning the conversation inside the pinned read: it carries no
+  time, id, request id or order of a message that may be withheld (a part id is a ULID, which
+  encodes when the service stored the message).
+
+What a message shows, and never shows:
+
+- A part shows only when it passes ``p_src`` (active, indexed, unexpired, in the exact
+  scope). A message still being processed (a part not indexed yet) is ``processing`` and
+  carries no text; while any part of it is withheld (every part, while a forget is accepted)
+  it is ``withheld`` instead. A message nothing of which can be shown (erased by a user's
+  deletion, or every part withheld) is ``withheld``: one marker, with no role, speaker or
+  time. A withheld message gives a conversation no time either, and a conversation that shows
+  no message is not listed.
+- Bytes a forget withheld are never rendered: each run of unreadable bytes is one withheld
+  piece, so after the scrub no fill character is ever sent.
+- Only what Search lets through shows. Both read what is hidden from one function
+  (`quotemem.api.bench_search.scope_hiding`), evaluated by the scope reading Search ranks
+  (`quotemem.core.recall.agent_withheld`), so this view has no hiding rule of its own but
+  the next one. A part is withheld whole when it holds a marked sentence or a forget
+  request, when the forget shadow matches it, when it waits for its review (a user who
+  forgot something may have said it again, until the review has read the message), and
+  when no rule read it, such as a part a pending candidate holds, or one a forget
+  withheld bytes of whose rest is not embedded (yet), which no Search finds either.
+- While a forget of the user is accepted and not yet erased (`quotemem.store.erasure_gate`),
+  every message is withheld: until its run has read the scope, no reader knows which other
+  sentences restate what it takes (an assistant echoing the fact), so none is shown. The
+  conversation list then says so (``pending_forget``), so a client does not present the
+  history as empty. A forget accepted while the answer is built makes it build again.
+- The memories named are those the memory list shows, less any that Search hides. A piece
+  names the memories whose readable quotes cover it, so a view highlights only text it
+  already shows; a memory's statement is its delivery projection's, as in the list.
+
+Every field of an answer (text, previews, tool labels, handles, cursors, times, ids, filter
+matches) is made by one function, `project`, inside the guarded pinned read, from the
+rendered view and the final mask (the stored-text rule of the service's one projection,
+``agent.privacy_projection``, which every answer also passes at its delivery), so a privacy
+commit that revokes the pin fails the read instead of releasing withdrawn bytes. Each answer
+carries the view mark it was read under (`quotemem.api.memory_graph.view_mark`, as
+``view_mark``) and, beside the body (`SourceAnswer`), that mark, the first time a part it
+read expires and the user's review version: the gateway delivers it only while the mark, the
+version and the mask are unchanged and before that time, and reads it again otherwise.
+Nothing else of the store is read: no tombstone, sealed byte, candidate, run, artifact,
+judge record or vector reaches an answer. A user the store has never seen has no
+conversations and is not registered.
+
+The text a message sends is split into pieces rather than carrying offsets, so the mask can
+rewrite the text without breaking a highlight.
+
+Cost: every read takes the scope's agent listing (`agent_listing`) and its hidden parts
+(`agent_withheld`) over all of the user's memories and Evidence, and renders each message it
+reads once. The root's recall cache keeps both, under every input of the forget rules, until
+the root changes or what Search hides of it does. The conversation list renders every
+message of the user (for its times, previews and the query). `SourceCache` keeps the last
+list rendered, before any mask, so the next page and each query keystroke render nothing
+again while nothing changed: it is kept under the pinned root, the view mark, what Search
+hides of that root (`quotemem.api.bench_search.Hiding.identity`) and the process privacy
+epoch (`quotemem.core.privacy_epoch`), and not while a forget withholds anything or a message
+shows on the early check alone. What Search hides is gathered for each read, so a message
+stored or reviewed since changes the key. It answers only a read made before the first part
+it read expires (a source reaching its deadline changes what shows without a commit), and
+for at most `SOURCE_CACHE_TTL_MS`, since statuses move with the clock. A read with any other
+key drops the kept list, and every forget, forget confirmation and user deletion clears it,
+so forgotten text does not stay in the process. A page masks only what it reads: the query is
+matched in list order until the page and one more conversation are found, and only the
+page's previews are cut.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from functools import cached_property
+from itertools import pairwise
+from typing import Annotated, Final, Literal, Self, cast
+
+from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from quotemem.api.bench_search import (
+    Hiding,
+    ShadowKey,
+    quote_speakers,
+    review_version,
+    scope_hiding,
+)
+from quotemem.api.memory_graph import ViewMark, mark_digest, view_mark
+from quotemem.core import privacy_epoch
+from quotemem.core.add_read_view import span_sigma
+from quotemem.core.delivery import delivery_projections
+from quotemem.core.entities import QuoteSpanV1
+from quotemem.core.errors import QuoteMemError
+from quotemem.core.identity import scope_id
+from quotemem.core.query import ReturnedMemoryV1, ScopeV1
+from quotemem.core.readability import MaskedText, Readability
+from quotemem.core.recall import ListedMemory
+from quotemem.core.recall_agent import Status
+from quotemem.core.recall_snapshot import RecallSnapshot, SourceRowV2
+from quotemem.core.statement import folded
+from quotemem.core.technical_types import ExternalId
+from quotemem.core.tool_names import shown_tool
+from quotemem.providers.auth import AuthProvider, AuthRequest
+from quotemem.store.metadata import StrictModel
+from quotemem.store.read_model import StoreReadModel
+from quotemem.store.writer import Writer
+
+MAX_SESSION_LIMIT: Final = 200
+DEFAULT_SESSION_LIMIT: Final = 50
+MAX_MESSAGE_LIMIT: Final = 500
+DEFAULT_MESSAGE_LIMIT: Final = 100
+MAX_SPAN_BYTE: Final = 1_048_576
+"""The last message byte a quote span may name (`QuoteSpanV1`)."""
+MAX_QUERY: Final = 200
+PREVIEW_CHARS: Final = 160
+"""The most characters of text a conversation's preview holds."""
+PREVIEW_MORE: Final = "\u2026"
+"""Ends a preview cut short."""
+SOURCE_CACHE_TTL_MS: Final = 60_000
+"""How long a kept conversation list may answer again (`SourceCache`)."""
+CURSOR_PURPOSE: Final = "source-message-cursor"
+"""The purpose a message cursor's token is bound under (`_Reading.token`)."""
+CONVERSATION_PURPOSE: Final = "source-conversation"
+"""The purpose a conversation's handle is bound under (`_Reading.handle`)."""
+_PAGE_ATTEMPTS: Final = 3
+"""How often an answer is built again because a forget was accepted while it was built."""
+
+type MessageState = Literal["shown", "processing", "withheld"]
+type MessageOrder = tuple[int, int, int, int, int, str, int]
+"""A message's place in its conversation: its first part's σ, its request id and ordinal."""
+
+
+def _valid_user(value: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("The user id must contain valid Unicode") from None
+    return value
+
+
+class MemorySessionsRequestV1(StrictModel):
+    """``POST /memory/sessions``: one page of a user's conversations; ``query`` keeps only the
+    conversations whose shown text (or session id) holds it."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+    schema_version: Literal[1]
+    user_id: Annotated[ExternalId, Field(repr=False)]
+    limit: Annotated[int, Field(ge=1, le=MAX_SESSION_LIMIT)] = DEFAULT_SESSION_LIMIT
+    cursor: Annotated[str | None, Field(max_length=2048)] = None
+    query: Annotated[str | None, Field(min_length=1, max_length=MAX_QUERY, repr=False)] = None
+
+    @field_validator("user_id")
+    @classmethod
+    def valid_user(cls, value: str) -> str:
+        """Keep the exact user id after checking it is valid Unicode."""
+        return _valid_user(value)
+
+    @field_validator("query")
+    @classmethod
+    def valid_query(cls, value: str | None) -> str | None:
+        """Keep a query that is valid Unicode and holds more than spaces."""
+        if value is not None and not folded(_valid_user(value)).strip():
+            raise ValueError("The query holds no text")
+        return value
+
+    @property
+    def scope(self) -> ScopeV1:
+        """The caller's exact user scope."""
+        return ScopeV1(scope_kind="user", scope_id=scope_id("user", self.user_id))
+
+
+class MemoryMessagesRequestV1(StrictModel):
+    """``POST /memory/messages``: one page of one conversation, named by exactly one of
+    ``conversation`` (the opaque handle a listed conversation carries), ``memory_id`` or
+    ``evidence_id``; ``cursor`` pages forward and ``before`` back, and only from a
+    ``conversation``. The session id a tool sent opens nothing: it is a label that may hold
+    forgotten words, and a lookup by it would confirm them."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+    schema_version: Literal[1]
+    user_id: Annotated[ExternalId, Field(repr=False)]
+    conversation: Annotated[str | None, Field(min_length=1, max_length=128)] = None
+    memory_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    evidence_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    limit: Annotated[int, Field(ge=1, le=MAX_MESSAGE_LIMIT)] = DEFAULT_MESSAGE_LIMIT
+    cursor: Annotated[str | None, Field(max_length=4096)] = None
+    before: Annotated[str | None, Field(max_length=4096)] = None
+
+    @field_validator("user_id")
+    @classmethod
+    def valid_user(cls, value: str) -> str:
+        """Keep the exact user id after checking it is valid Unicode."""
+        return _valid_user(value)
+
+    @model_validator(mode="after")
+    def one_target(self) -> Self:
+        """Require exactly one target, and paging only within a named conversation."""
+        named = [value for value in (self.conversation, self.memory_id, self.evidence_id)
+                 if value is not None]
+        if len(named) != 1:
+            raise ValueError("Name exactly one of conversation, memory_id or evidence_id")
+        if self.cursor is not None and self.before is not None:
+            raise ValueError("Page with cursor or before, not both")
+        if self.conversation is None and (self.cursor is not None or self.before is not None):
+            raise ValueError("Pages follow a conversation")
+        return self
+
+    @property
+    def scope(self) -> ScopeV1:
+        """The caller's exact user scope."""
+        return ScopeV1(scope_kind="user", scope_id=scope_id("user", self.user_id))
+
+
+class PreviewPieceV1(StrictModel):
+    """One run of a conversation's preview: shown text, or a withheld run (``text`` null)."""
+
+    model_config = ConfigDict(frozen=True)
+    text: str | None
+    withheld: bool
+
+    @model_validator(mode="after")
+    def text_or_withheld(self) -> Self:
+        """A withheld piece carries no text."""
+        if self.withheld != (self.text is None):
+            raise ValueError("A piece is text or withheld")
+        return self
+
+
+class SourceSessionV1(StrictModel):
+    """One conversation: its first words (``preview``: the first shown user message, else the
+    first shown message, as the conversation renders it, cut to `PREVIEW_CHARS`), the first
+    and last time of a message it shows (a withheld message gives no time), how many messages
+    it holds (in any state), the listed memories quoting it and the tools whose Adds saved
+    those memories. ``conversation`` is the opaque handle that opens and pages it; the session
+    id the client sent is a label that may hold forgotten words, and is never returned."""
+
+    model_config = ConfigDict(frozen=True)
+    conversation: str
+    preview: list[PreviewPieceV1]
+    first_at_ms: int
+    last_at_ms: int
+    messages: int
+    memories: int
+    memory_ids: list[str]
+    tools: list[str]
+
+
+class MemorySessionsV1(StrictModel):
+    """``POST /memory/sessions`` response. ``pending_forget``: a forget of the user is accepted
+    and not yet erased, so every message is withheld until it finishes and only a conversation
+    with a message still being processed is listed; a client says so rather than showing an
+    empty history. ``view_mark``: the user's view mark the answer was read under
+    (`quotemem.api.memory_graph.view_mark`, the digest ``/memory/graph/mark`` answers)."""
+
+    model_config = ConfigDict(frozen=True)
+    schema_version: Literal[1] = 1
+    sessions: list[SourceSessionV1]
+    next_cursor: str | None
+    pending_forget: bool
+    view_mark: str | None
+
+
+class MessagePieceV1(StrictModel):
+    """One run of a shown message: text the listed ``memory_ids`` quote (none: plain text),
+    or a withheld run (``text`` null)."""
+
+    model_config = ConfigDict(frozen=True)
+    text: str | None
+    withheld: bool
+    memory_ids: list[str]
+
+    @model_validator(mode="after")
+    def text_or_withheld(self) -> Self:
+        """A withheld piece carries no text and names no memory."""
+        if self.withheld != (self.text is None) or (self.withheld and self.memory_ids):
+            raise ValueError("A piece is text or withheld")
+        return self
+
+
+class SourceMessageV1(StrictModel):
+    """One message of a conversation (see the module docstring for ``state``)."""
+
+    model_config = ConfigDict(frozen=True)
+    position: int
+    role: str | None
+    speaker: str | None
+    said_at_ms: int | None
+    received_at_ms: int | None
+    utc_offset_minutes: int | None
+    state: MessageState
+    pieces: list[MessagePieceV1]
+    memory_ids: list[str]
+
+
+class MessageMemoryV1(StrictModel):
+    """A listed memory a page names: its statement and status, as the memory list gives them."""
+
+    model_config = ConfigDict(frozen=True)
+    memory_id: str
+    statement: str
+    status: Status
+
+
+class MessageFocusV1(StrictModel):
+    """The message a page was opened on, and the memory that opened it."""
+
+    model_config = ConfigDict(frozen=True)
+    position: int
+    memory_id: str | None
+
+
+class MemoryMessagesV1(StrictModel):
+    """``POST /memory/messages`` response: ``conversation`` is the opaque handle that pages
+    it, ``view_mark`` the view mark the answer was read under (as `MemorySessionsV1`)."""
+
+    model_config = ConfigDict(frozen=True)
+    schema_version: Literal[1] = 1
+    conversation: str
+    total: int
+    messages: list[SourceMessageV1]
+    memories: list[MessageMemoryV1]
+    next_cursor: str | None
+    prev_cursor: str | None
+    focus: MessageFocusV1 | None
+    view_mark: str | None
+
+
+def parse_sessions_request(body: bytes) -> MemorySessionsRequestV1:
+    """Parse one ``/memory/sessions`` body; ``invalid_request`` for any it does not accept."""
+    try:
+        return MemorySessionsRequestV1.model_validate_json(body)
+    except ValidationError:
+        raise QuoteMemError("invalid_request", "Conversation list request is invalid") from None
+
+
+def parse_messages_request(body: bytes) -> MemoryMessagesRequestV1:
+    """Parse one ``/memory/messages`` body; ``invalid_request`` for any it does not accept."""
+    try:
+        return MemoryMessagesRequestV1.model_validate_json(body)
+    except ValidationError:
+        raise QuoteMemError("invalid_request", "Conversation request is invalid") from None
+
+
+def _encode(value: list[object]) -> str:
+    raw = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode(cursor: str) -> list[object]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        value: object = json.loads(raw.decode("utf-8"))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        raise QuoteMemError("invalid_request", "The cursor is invalid") from None
+    if not isinstance(value, list):
+        raise QuoteMemError("invalid_request", "The cursor is invalid")
+    return cast(list[object], value)
+
+
+def _whole(value: object) -> int:
+    """One whole number of a cursor; ``invalid_request`` for anything else."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise QuoteMemError("invalid_request", "The cursor is invalid")
+    return value
+
+
+def _text(value: object) -> str:
+    """One string of a cursor; ``invalid_request`` for anything else."""
+    if not isinstance(value, str):
+        raise QuoteMemError("invalid_request", "The cursor is invalid")
+    return value
+
+
+def _session_key(cursor: str) -> tuple[int, str]:
+    """The (last_at_ms, handle) place a conversation cursor names (`_Listed.key`)."""
+    value = _decode(cursor)
+    if len(value) != 2:
+        raise QuoteMemError("invalid_request", "The cursor is invalid")
+    return _whole(value[0]), _text(value[1])
+
+
+def _message_key(cursor: str) -> str:
+    """The token a message cursor carries (`_Reading.token`); resolved only by scanning the
+    conversation inside the pinned read (`_Reading.position`)."""
+    value = _decode(cursor)
+    if len(value) != 1:
+        raise QuoteMemError("invalid_request", "The cursor is invalid")
+    return _text(value[0])
+
+
+@dataclass(frozen=True, slots=True)
+class _Range:
+    """A withheld byte range of a rendered part."""
+
+    byte_start: int
+    byte_end: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Part:
+    """One Evidence part as the view renders it: the stored part, with every range the view
+    withholds beside the forget's own (the whole part when it is withheld whole)."""
+
+    object_id: str
+    scope_kind: str
+    scope_id: str
+    state: str
+    route_state: str
+    expires_at: int | None
+    session_id: str
+    request_id: str
+    ordinal: int
+    part_no: int
+    byte_start: int
+    byte_end: int
+    text: str
+    withheld_spans: tuple[_Range, ...]
+
+    @classmethod
+    def of(cls, row: SourceRowV2, *, whole: bool) -> _Part:
+        """``row`` as rendered; ``whole`` withholds every byte of it."""
+        spans = (_Range(row.byte_start, row.byte_end),) if whole and row.byte_end > (
+            row.byte_start) else tuple(_Range(span.byte_start, span.byte_end)
+                                       for span in row.withheld_spans)
+        return cls(row.object_id, row.scope_kind, row.scope_id, row.state, row.route_state,
+                   row.expires_at, row.session_id, row.request_id, row.ordinal, row.part_no,
+                   row.byte_start, row.byte_end, row.text, spans)
+
+
+@dataclass(frozen=True, slots=True)
+class _Message:
+    """Every part of one message, by ``part_no``."""
+
+    parts: tuple[SourceRowV2, ...]
+
+    @property
+    def order(self) -> MessageOrder:
+        first = self.parts[0]
+        return (*span_sigma(first, first.byte_start), first.request_id, first.ordinal)
+
+    @property
+    def live(self) -> bool:
+        """Whether a part is not erased."""
+        return any(part.state != "erased" for part in self.parts)
+
+    @property
+    def at(self) -> int:
+        """Its time: the first part's said time, else when the service received it."""
+        return self.order[0]
+
+
+@dataclass(frozen=True, slots=True)
+class _Whole:
+    """A version quoting one whole message, to resolve the message's speaker."""
+
+    quote_spans: tuple[QuoteSpanV1, ...]
+    statement: str = ""
+    support_groups: tuple[tuple[int, ...], ...] = ((0,),)
+
+
+@dataclass(slots=True)
+class _Reading:
+    """What one pinned read of a scope shows of its messages."""
+
+    root: RecallSnapshot
+    scope: ScopeV1
+    read: Readability
+    now: int
+    sessions: dict[str, list[_Message]]
+    listed: dict[str, ListedMemory]
+    quoted: dict[str, list[tuple[str, int, int]]]
+    """By part: (memory id, byte start, byte end) of each readable quote of a listed memory."""
+    hidden: frozenset[str]
+    pending: bool
+    """Whether an accepted forget not yet erased withholds every message."""
+    bind: Callable[[str, object], str]
+    """The store's keyed digest (`Writer.bind_content`), for message cursors."""
+    orders: dict[str, list[MessageOrder]] = field(default_factory=lambda: dict[
+        str, list[MessageOrder]]())
+    rendered: dict[tuple[str, int], SourceMessageV1] = field(default_factory=lambda: dict[
+        tuple[str, int], SourceMessageV1]())
+    """Each message rendered so far, by (session id, position): one pin renders it once."""
+
+    def messages(self, session_id: str) -> list[_Message]:
+        """A listed conversation's messages; ``invalid_request`` for any other."""
+        messages = self.sessions.get(session_id)
+        if messages is None or not any(message.live for message in messages):
+            raise QuoteMemError("invalid_request", "No such conversation")
+        return messages
+
+    def order(self, session_id: str) -> list[MessageOrder]:
+        found = self.orders.get(session_id)
+        if found is None:
+            found = self.orders[session_id] = [message.order for message in
+                                               self.messages(session_id)]
+        return found
+
+    @property
+    def until(self) -> int | None:
+        """The first time a part it read expires after it was read (None: none does): what
+        it shows may change then without a commit."""
+        return min((part.expires_at for messages in self.sessions.values()
+                    for message in messages for part in message.parts
+                    if part.expires_at is not None and part.expires_at > self.now), default=None)
+
+    def handle(self, session_id: str) -> str:
+        """The opaque handle a conversation is opened and paged by: a keyed digest of the
+        scope and its session id. The session id is the client's label and may hold what a
+        mask hides, so cursors carry this handle instead, and the console opens by it."""
+        return str(self.bind(CONVERSATION_PURPOSE, [self.scope.scope_id, session_id]))
+
+    def session_of(self, handle: str) -> str:
+        """The conversation ``handle`` names; ``invalid_request`` for one it does not."""
+        for session in self.sessions:
+            if self.handle(session) == handle:
+                return session
+        raise QuoteMemError("invalid_request", "No such conversation")
+
+    def token(self, session_id: str, message: _Message) -> str:
+        """The token a cursor names ``message`` by: a keyed digest of the scope, the
+        conversation and the id of its first part. A part id is a ULID, whose leading bits are
+        the time the service stored the message, so the id itself never leaves the read."""
+        return str(self.bind(CURSOR_PURPOSE, [self.scope.scope_id, session_id,
+                                              message.parts[0].object_id]))
+
+    def cursor(self, session_id: str, message: _Message) -> str:
+        """The cursor naming ``message``: its token, nothing of its time, id or order."""
+        return _encode([self.token(session_id, message)])
+
+    def position(self, session_id: str, token: str) -> int:
+        """The position of the message a cursor's ``token`` names; ``invalid_request`` when
+        the conversation holds none."""
+        for index, message in enumerate(self.messages(session_id)):
+            if self.token(session_id, message) == token:
+                return index
+        raise QuoteMemError("invalid_request", "The cursor is invalid")
+
+
+def _pieces(masked: MaskedText, quoted: Mapping[str, Sequence[tuple[str, int, int]]],
+            ) -> list[MessagePieceV1]:
+    """The pieces of one rendered message: its readable runs, split where a listed memory's
+    quote starts or ends, and one withheld piece for each marker between them."""
+    pieces: list[MessagePieceV1] = []
+
+    def add(text: str | None, memory_ids: list[str]) -> None:
+        last = pieces[-1] if pieces else None
+        if text is None:
+            if last is None or not last.withheld:
+                pieces.append(MessagePieceV1(text=None, withheld=True, memory_ids=[]))
+            return
+        if not text:
+            return
+        if last is not None and not last.withheld and last.memory_ids == memory_ids:
+            assert last.text is not None
+            pieces[-1] = MessagePieceV1(text=last.text + text, withheld=False,
+                                        memory_ids=memory_ids)
+            return
+        pieces.append(MessagePieceV1(text=text, withheld=False, memory_ids=memory_ids))
+
+    cursor = 0
+    for segment in masked.segments:
+        if segment.rendered_char_start > cursor:
+            add(None, [])
+        text = masked.text[segment.rendered_char_start:segment.rendered_char_end]
+        raw = text.encode("utf-8")
+        cuts = {0, len(text)}
+        covering: list[tuple[str, int, int]] = []
+        for memory_id, start, end in quoted.get(segment.evidence_id, ()):
+            low, high = max(start, segment.msg_byte_start), min(end, segment.msg_byte_end)
+            if low >= high:
+                continue
+            try:
+                first = len(raw[:low - segment.msg_byte_start].decode("utf-8"))
+                last = len(raw[:high - segment.msg_byte_start].decode("utf-8"))
+            except UnicodeDecodeError:
+                continue  # Not on a character boundary: no highlight, the text stays.
+            cuts.update((first, last))
+            covering.append((memory_id, first, last))
+        for low, high in pairwise(sorted(cuts)):
+            add(text[low:high], sorted({memory_id for memory_id, first, last in covering
+                                        if first <= low and high <= last}))
+        cursor = segment.rendered_char_end
+    if cursor < len(masked.text):
+        add(None, [])
+    return pieces
+
+
+def _masked_run(run: Sequence[MessagePieceV1], mask: Callable[[str], str],
+                ) -> list[MessagePieceV1]:
+    """One run of readable pieces masked as one text; one piece when the mask changed it."""
+    joined = "".join(piece.text or "" for piece in run)
+    masked = mask(joined)
+    if masked == joined:
+        return list(run)
+    return [MessagePieceV1(text=masked, withheld=False, memory_ids=sorted({
+        memory_id for piece in run for memory_id in piece.memory_ids}))]
+
+
+def _runs(pieces: Sequence[MessagePieceV1]) -> tuple[str | None, ...]:
+    """A rendered message's text as runs: each run of shown text joined, None for each
+    withheld run between them."""
+    runs: list[str | None] = []
+    texts: list[str] = []
+    for piece in pieces:
+        if piece.text is not None:
+            texts.append(piece.text)
+            continue
+        if texts:
+            runs.append("".join(texts))
+            texts = []
+        runs.append(None)
+    if texts:
+        runs.append("".join(texts))
+    return tuple(runs)
+
+
+def _preview(runs: Sequence[str | None]) -> list[PreviewPieceV1]:
+    """A conversation's first words: the (masked) runs of its preview message, cut to
+    `PREVIEW_CHARS` characters of text."""
+    preview: list[PreviewPieceV1] = []
+    room = PREVIEW_CHARS
+    for run in runs:
+        if run is None:
+            preview.append(PreviewPieceV1(text=None, withheld=True))
+            continue
+        if not run:
+            continue
+        if len(run) > room:
+            preview.append(PreviewPieceV1(text=run[:room].rstrip() + PREVIEW_MORE,
+                                          withheld=False))
+            break
+        preview.append(PreviewPieceV1(text=run, withheld=False))
+        room -= len(run)
+        if not room:
+            break
+    return preview
+
+
+@dataclass(frozen=True, slots=True)
+class _Listed:
+    """One listed conversation as a reading renders it, before any mask: all a page of the
+    conversation list needs of it."""
+
+    handle: str
+    first_at_ms: int
+    last_at_ms: int
+    messages: int
+    memory_ids: tuple[str, ...]
+    runs: tuple[tuple[str | None, ...], ...]
+    """Each message's text as runs (`_runs`); a processing message has none."""
+    lead: int | None
+    """The message its preview reads: its first shown user message, else its first shown one;
+    None when it shows no text."""
+
+    @property
+    def key(self) -> tuple[int, str]:
+        """Its place in the list: newest last message first, then its handle (a cursor names
+        this place)."""
+        return -self.last_at_ms, self.handle
+
+
+@dataclass(frozen=True, slots=True)
+class _Listing:
+    """A scope's listed conversations in list order, whether an accepted forget not yet
+    erased withholds every message, and the first time a part it read expires after it was
+    read (``until``, None: none expires), when what it shows may change without a commit."""
+
+    sessions: tuple[_Listed, ...]
+    pending: bool
+    until: int | None
+
+
+type SourceKey = tuple[str, tuple[int, str], ViewMark, tuple[object, ...] | None, int]
+"""Scope id, the pinned root (its generation and identity), view mark, what Search hides of
+that root (`quotemem.api.bench_search.Hiding.identity`) and process privacy epoch
+(`quotemem.core.privacy_epoch`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class _KeptListing:
+    key: SourceKey
+    listing: _Listing
+    at_ms: int
+
+
+class SourceCache:
+    """The last conversation list rendered, read again under the same key (see the module
+    docstring).
+
+    Args:
+        clock: Trusted wall clock in epoch milliseconds.
+        ttl_ms: How long a kept list may answer.
+    """
+
+    def __init__(self, clock: Callable[[], int], ttl_ms: int = SOURCE_CACHE_TTL_MS) -> None:
+        self._clock, self._ttl_ms = clock, ttl_ms
+        self._lock = threading.Lock()
+        self._kept: _KeptListing | None = None
+        privacy_epoch.owned(self.clear)
+
+    def get(self, key: SourceKey, now: int) -> _Listing | None:
+        """Reuse a list from its query time up to the first expiry, for at most one
+        minute of elapsed time. An older pin cannot evict a newer generation."""
+        from time import monotonic_ns
+
+        with self._lock:
+            kept = self._kept
+            if kept is None or key[1][0] < kept.key[1][0]:
+                return None
+            until = kept.listing.until
+            if (kept.key != key or key[-1] != privacy_epoch.current()
+                    or now < kept.at_ms or monotonic_ns() >= self._deadline_ns
+                    or until is not None and now >= until):
+                self._kept = None
+                return None
+            return kept.listing
+
+    def put(self, key: SourceKey, listing: _Listing, *, now: int | None = None) -> None:
+        """Keep the list read at query time ``now`` unless a newer generation won the race."""
+        from time import monotonic_ns
+
+        with self._lock:
+            if key[-1] != privacy_epoch.current():
+                return
+            if self._kept is not None and key[1][0] < self._kept.key[1][0]:
+                return
+            self._deadline_ns = monotonic_ns() + self._ttl_ms * 1_000_000
+            self._kept = _KeptListing(key, listing, self._clock() if now is None else now)
+
+    def clear(self) -> None:
+        """Drop the kept list (a forget, its confirmation or a user deletion)."""
+        with self._lock:
+            self._kept = None
+
+    @property
+    def keeps(self) -> bool:
+        """Whether a list is kept."""
+        with self._lock:
+            return self._kept is not None
+
+
+type ToolsOf = Callable[[Sequence[str]], Mapping[str, str]]
+"""The tool (client) that saved each of some listed memories, by memory id; a memory
+without a record is left out."""
+
+
+@dataclass(frozen=True, slots=True)
+class SessionsView:
+    """What one conversation list page is projected from: the scope's rendered conversations
+    (unmasked), the page's place and its filter (`project`)."""
+
+    listing: _Listing
+    after: tuple[int, str] | None
+    query: str | None
+    """The filter, folded (`quotemem.core.statement.folded`)."""
+    limit: int
+
+
+@dataclass(frozen=True, slots=True)
+class MessagesView:
+    """What one conversation page is projected from: the page as rendered, unmasked, with
+    no view mark (`project`)."""
+
+    page: MemoryMessagesV1
+
+
+@dataclass(frozen=True, slots=True)
+class SourceAnswer:
+    """One answer of a source route, built whole inside the pinned read (`project`): its
+    body, the view mark it was read under (`quotemem.api.memory_graph.view_mark`; None for a
+    user the store never saw), the first time a part it read expires (None: none does) and
+    the scope's review version (`quotemem.api.bench_search.review_version`). It may be
+    delivered only while the mark and the review version are the same and before that time."""
+
+    body: bytes
+    mark: ViewMark | None
+    until: int | None
+    review: int = -1
+
+
+def project(view: SessionsView | MessagesView, *, mask: Callable[[str], str] | None,
+            tools: ToolsOf | None, mark: str | None,
+            words: Callable[[str], str] | None = None) -> bytes:
+    """The one projection every source answer leaves through, inside the pinned read: every
+    field the answer returns is made here from the rendered view, with the final ``mask``
+    (the stored-text rule of the service's one projection,
+    ``agent.privacy_projection.PrivacySnapshot.masks``) applied to every text it holds, before
+    a filter reads it and before a preview is cut. Text is the only thing masked: handles,
+    cursors, ids, counts and times are opaque or numeric.
+
+    - A conversation page: each run of readable pieces is masked as one text, so a value a
+      highlight splits is still found (a run the mask changes becomes one piece naming every
+      memory its pieces named); statements are masked too, and a speaker's label, one word, by
+      ``words`` when given (the marker over a whole label that shows a hidden value in any
+      case, ``PrivacySnapshot.word_mask``).
+    - A conversation list page: the filter matches the masked runs of each conversation, in
+      list order, until the page and one more are found; each preview is cut from masked
+      runs; the tools that saved the listed memories (``tools``) are shown by
+      `quotemem.core.tool_names.shown_tool`: a known agent's id, else ``other``. The session
+      id the client sent is never returned or matched: it is a label that may hold
+      forgotten words no reading can withhold.
+
+    Both answers carry ``mark``, the digest of the view mark they were read under.
+    """
+    def text(value: str) -> str:
+        return value if mask is None else mask(value)
+
+    label = text if words is None else words
+
+    if isinstance(view, MessagesView):
+        messages: list[SourceMessageV1] = []
+        for message in view.page.messages:
+            pieces: list[MessagePieceV1] = []
+            run: list[MessagePieceV1] = []
+            for piece in message.pieces:
+                if piece.withheld:
+                    pieces += _masked_run(run, text) if run else []
+                    run = []
+                    pieces.append(piece)
+                else:
+                    run.append(piece)
+            pieces += _masked_run(run, text) if run else []
+            messages.append(message.model_copy(update={
+                "pieces": pieces,
+                "speaker": None if message.speaker is None else label(message.speaker)}))
+        memories = [memory.model_copy(update={"statement": text(memory.statement)})
+                    for memory in view.page.memories]
+        return view.page.model_copy(update={
+            "messages": messages, "memories": memories, "view_mark": mark,
+        }).model_dump_json().encode("utf-8")
+    found: list[_Listed] = []
+    for entry in view.listing.sessions:
+        if view.after is not None and entry.key <= (-view.after[0], view.after[1]):
+            continue
+        if view.query is not None and not any(
+                view.query in folded(text(run)) for runs in entry.runs for run in runs
+                if run is not None):
+            continue
+        found.append(entry)
+        if len(found) > view.limit:
+            break
+    page = found[:view.limit]
+    last = page[-1] if page and len(found) > view.limit else None
+    named = sorted({memory_id for entry in page for memory_id in entry.memory_ids})
+    saved: Mapping[str, str] = tools(named) if tools is not None and named else {}
+    return MemorySessionsV1(
+        sessions=[SourceSessionV1(
+            conversation=entry.handle,
+            preview=[] if entry.lead is None else _preview(
+                [None if run is None else text(run) for run in entry.runs[entry.lead]]),
+            first_at_ms=entry.first_at_ms, last_at_ms=entry.last_at_ms,
+            messages=entry.messages, memories=len(entry.memory_ids),
+            memory_ids=list(entry.memory_ids),
+            tools=sorted({shown_tool(saved[memory_id]) for memory_id in entry.memory_ids
+                          if memory_id in saved}),
+        ) for entry in page],
+        next_cursor=None if last is None else _encode([last.last_at_ms, last.handle]),
+        pending_forget=view.listing.pending, view_mark=mark,
+    ).model_dump_json().encode("utf-8")
+
+
+class SourceReading:
+    """Read one user's conversations and messages through the registered Search pin (see the
+    module docstring).
+
+    Args:
+        writer: The sole Writer, read only.
+        publisher: The read model registered for ``writer``.
+        auth: Resolves the caller's exact scope.
+        clock: Trusted wall clock in epoch milliseconds.
+        cache: The kept conversation list to answer from and to fill; None renders every time.
+    """
+
+    def __init__(
+        self, writer: Writer, publisher: StoreReadModel, auth: AuthProvider, *,
+        clock: Callable[[], int], cache: SourceCache | None = None,
+    ) -> None:
+        if StoreReadModel.get(writer) is not publisher:
+            raise QuoteMemError("binding_mismatch",
+                                "Reading requires the Writer's registered publisher")
+        self._writer, self._publisher, self._auth, self._clock = writer, publisher, auth, clock
+        self._cache = cache
+
+    @cached_property
+    def _shadow_key(self) -> ShadowKey:
+        return ShadowKey(self._writer.bind_content)
+
+    def _pinned(self, scope: ScopeV1,
+                build: Callable[[RecallSnapshot, int, ViewMark], tuple[SessionsView | MessagesView,
+                                                                     int | None]],
+                mask: Callable[[str], str] | None, tools: ToolsOf | None,
+                words: Callable[[str], str] | None, hidden: bool) -> SourceAnswer | None:
+        """One answer inside the guarded pinned read: ``build`` (of the pinned root, the
+        read's time and the view mark read before it) gives the rendered view and its first
+        expiry, and `project` makes the whole answer from it; its mark names ``hidden``, the
+        privacy-data setting off, as ``/memory/graph/mark`` does (`mark_digest`). A forget
+        accepted, released or expired while it is built (the view mark changed) makes it
+        build again. The answer carries the review version read before the pin
+        (`quotemem.api.bench_search.review_version`): the root then holds whatever every
+        review counted by it withheld. None for a scope never registered (nothing is read
+        and nothing registered)."""
+        if self._writer.get_control(f"scope:{scope.scope_id}") is None:
+            return None
+        grant = self._auth.resolve(AuthRequest(requested_scope=scope, now_ms=self._clock()))
+        review = review_version(self._writer, scope)
+        context = self._publisher.begin_search(grant, query_time=self._clock())
+        now = context.query_time
+        answers: list[SourceAnswer] = []
+        with self._publisher.pin_search(context) as guard:
+
+            def operation(root: RecallSnapshot) -> None:
+                for _ in range(_PAGE_ATTEMPTS):
+                    mark = view_mark(self._writer, scope.scope_id, now=now)
+                    if mark is None:
+                        raise QuoteMemError("service_unhealthy", "The scope left the store")
+                    view, until = build(root, now, mark)
+                    body = project(view, mask=mask, tools=tools, words=words,
+                                   mark=mark_digest(mark, hidden=hidden))
+                    if view_mark(self._writer, scope.scope_id, now=now) == mark:
+                        answers.append(SourceAnswer(body, mark, until, review))
+                        return
+                raise QuoteMemError("delivery_busy", "Forgets kept changing the conversation")
+
+            guard.consume_search(context, operation)
+        if len(answers) != 1:
+            raise QuoteMemError("service_unhealthy", "The read did not deliver one answer")
+        return answers[0]
+
+    def _hiding(self, root: RecallSnapshot, scope: ScopeV1, now: int) -> Hiding:
+        """What Search hides of the scope at this pinned read, and no less: a part that waits
+        for its review is hidden here with the early check off too (`scope_hiding`)."""
+        return scope_hiding(self._writer, root, scope, now=now, digest=self._shadow_key,
+                            reviewed_only=True)
+
+    def _reading(self, root: RecallSnapshot, scope: ScopeV1, now: int, hiding: Hiding,
+                 ) -> _Reading:
+        """The scope's messages at ``root``, its listed memories and withheld parts by
+        ``hiding``."""
+        root = hiding.projected or root
+        cache = self._publisher.recall_corpora(root)
+        assert hiding.agent is not None
+        withheld = hiding.withheld(root, scope, now=now, cache=cache)
+        listed = tuple(memory for memory in hiding.listing(root, scope, now=now, cache=cache)
+                       if memory.document.memory_id not in withheld.memories)
+        read = Readability(scope.scope_kind, scope.scope_id, now, root.get_source)
+        rows = root.scope_sources(scope.scope_id)
+        # Until an accepted forget's run has read the scope, nothing tells which sentences
+        # restate what it takes: every part is withheld, where Search withholds its targets.
+        hidden = frozenset(row.object_id for row in rows) if hiding.held else withheld.parts
+        quoted: dict[str, list[tuple[str, int, int]]] = {}
+        for memory in listed:
+            for span in memory.document.snapshot.quote_spans:
+                if span.evidence_id not in hidden and read.p_span(span):
+                    quoted.setdefault(span.evidence_id, []).append(
+                        (memory.document.memory_id, span.byte_start, span.byte_end))
+        parts: dict[tuple[str, str, int], list[SourceRowV2]] = {}
+        for row in rows:
+            if (row.scope_kind, row.scope_id) != (scope.scope_kind, scope.scope_id):
+                raise QuoteMemError("service_unhealthy", "A part crossed its exact scope")
+            parts.setdefault((row.session_id, row.request_id, row.ordinal), []).append(row)
+        sessions: dict[str, list[_Message]] = {}
+        for (session, _, _), members in parts.items():
+            sessions.setdefault(session, []).append(
+                _Message(tuple(sorted(members, key=lambda row: row.part_no))))
+        for messages in sessions.values():
+            messages.sort(key=lambda message: message.order)
+        return _Reading(root, scope, read, now, sessions,
+                        {memory.document.memory_id: memory for memory in listed}, quoted,
+                        hidden, bool(hiding.held), self._writer.bind_content)
+
+    # Conversations -----------------------------------------------------------------------
+    def sessions(self, request: MemorySessionsRequestV1,
+                 mask: Callable[[str], str] | None = None, tools: ToolsOf | None = None, *,
+                 hidden: bool = False) -> SourceAnswer:
+        """One page of the user's conversations as ``/memory/sessions`` answers it.
+
+        A conversation is listed while it shows a message (shown or processing); its times
+        are those messages'. The rendered list is kept (`SourceCache`); `project` makes the
+        page from it with ``mask`` and ``tools`` (the tool that saved each listed memory),
+        inside the pinned read. ``hidden``: the privacy-data setting is off.
+
+        Raises:
+            QuoteMemError: ``invalid_request`` for a bad cursor; the authorization, pin and
+                projection refusals of a Search (``index_rebuilding`` while a forget or
+                erasure is unfinished).
+        """
+        after = None if request.cursor is None else _session_key(request.cursor)
+        query = None if request.query is None else folded(request.query)
+        scope = request.scope
+
+        def build(root: RecallSnapshot, now: int, mark: ViewMark,
+                  ) -> tuple[SessionsView, int | None]:
+            # The list is a function of the pinned root, the read's time and what Search hides
+            # of the root now (`Hiding.identity`): it is kept under them, and only while
+            # something can be compared. The mark is read again after the build, so a list a
+            # forget has overtaken is not put back into the process.
+            hiding = self._hiding(root, scope, now)
+            hides = hiding.identity
+            key: SourceKey = (scope.scope_id, (root.generation, root.root_identity), mark, hides,
+                              privacy_epoch.current())
+            listing = None if self._cache is None or hides is None else self._cache.get(key, now)
+            if listing is None:
+                listing = self._listing(self._reading(root, scope, now, hiding))
+                if self._cache is not None:
+                    if hides is not None and view_mark(
+                            self._writer, scope.scope_id, now=now) == mark:
+                        self._cache.put(key, listing, now=now)
+                    else:
+                        self._cache.clear()
+            return SessionsView(listing, after, query, request.limit), listing.until
+
+        answer = self._pinned(scope, build, mask, tools, None, hidden)
+        if answer is not None:
+            return answer
+        return SourceAnswer(MemorySessionsV1(
+            sessions=[], next_cursor=None, pending_forget=False, view_mark=None,
+        ).model_dump_json().encode("utf-8"), None, None)
+
+    def _listing(self, reading: _Reading) -> _Listing:
+        """The scope's listed conversations, each message rendered once, before any mask."""
+        listed: list[_Listed] = []
+        for session, messages in reading.sessions.items():
+            rendered = [self._shown(reading, session, index) for index in range(len(messages))]
+            visible = [message for message, entry in zip(messages, rendered, strict=True)
+                       if entry.state != "withheld"]
+            if not visible:
+                continue
+            shown = [index for index, entry in enumerate(rendered) if entry.state == "shown"]
+            users = [index for index in shown if rendered[index].role == "user"]
+            memory_ids = sorted({memory_id for message in messages for part in message.parts
+                                 for memory_id, _, _ in reading.quoted.get(part.object_id, ())})
+            listed.append(_Listed(
+                handle=reading.handle(session),
+                first_at_ms=min(message.at for message in visible),
+                last_at_ms=max(message.at for message in visible), messages=len(messages),
+                memory_ids=tuple(memory_ids),
+                runs=tuple(_runs(entry.pieces) for entry in rendered),
+                lead=(users or shown)[0] if shown else None))
+        listed.sort(key=lambda entry: entry.key)
+        return _Listing(tuple(listed), reading.pending, reading.until)
+
+    # Messages ----------------------------------------------------------------------------
+    def messages(self, request: MemoryMessagesRequestV1,
+                 mask: Callable[[str], str] | None = None, *,
+                 words: Callable[[str], str] | None = None, hidden: bool = False,
+                 ) -> SourceAnswer:
+        """One page of one conversation as ``/memory/messages`` answers it, made by `project`
+        with ``mask`` and ``words`` inside the pinned read. ``hidden``: the privacy-data
+        setting is off.
+
+        Raises:
+            QuoteMemError: ``invalid_request`` for a bad cursor or a conversation, memory or
+                part the user's listing does not show; the refusals of a Search read.
+        """
+        after = None if request.cursor is None else _message_key(request.cursor)
+        before = None if request.before is None else _message_key(request.before)
+
+        def build(root: RecallSnapshot, now: int, mark: ViewMark,
+                  ) -> tuple[MessagesView, int | None]:
+            reading = self._reading(root, request.scope, now,
+                                    self._hiding(root, request.scope, now))
+            focus: MessageFocusV1 | None = None
+            if request.conversation is not None:
+                session = reading.session_of(request.conversation)
+            else:
+                session, position = self._target(reading, request)
+                focus = MessageFocusV1(position=position, memory_id=request.memory_id)
+            messages = reading.messages(session)
+            if focus is not None:
+                start = focus.position // request.limit * request.limit
+                end = start + request.limit
+            elif after is not None:
+                start = reading.position(session, after) + 1
+                end = start + request.limit
+            elif before is not None:
+                end = reading.position(session, before)
+                start = max(0, end - request.limit)
+            else:
+                start, end = 0, request.limit
+            end = min(end, len(messages))
+            shown = [self._shown(reading, session, index) for index in range(start, end)]
+            shown = self._with_speakers(reading, messages[start:end], shown)
+            named = sorted({memory_id for message in shown for memory_id in message.memory_ids})
+            return MessagesView(MemoryMessagesV1(
+                conversation=reading.handle(session), total=len(messages), messages=shown,
+                memories=self._memories(reading, named),
+                next_cursor=reading.cursor(session, messages[end - 1])
+                if end < len(messages) else None,
+                prev_cursor=reading.cursor(session, messages[start])
+                if 0 < start < len(messages) else None,
+                focus=focus, view_mark=None,
+            )), reading.until
+
+        answer = self._pinned(request.scope, build, mask, None, words, hidden)
+        if answer is None:
+            raise QuoteMemError("invalid_request", "No such conversation")
+        return answer
+
+    @staticmethod
+    def _target(reading: _Reading, request: MemoryMessagesRequestV1) -> tuple[str, int]:
+        """The conversation and message position a memory or a part opens."""
+        if request.memory_id is not None:
+            if request.memory_id not in reading.listed:
+                raise QuoteMemError("invalid_request", "No such memory")
+            places: list[tuple[MessageOrder, str]] = []
+            for session, messages in reading.sessions.items():
+                for message in messages:
+                    if any(memory_id == request.memory_id for part in message.parts
+                           for memory_id, _, _ in reading.quoted.get(part.object_id, ())):
+                        places.append((message.order, session))
+            if not places:
+                raise QuoteMemError("invalid_request", "The memory shows no original text")
+            order, session = min(places)
+        else:
+            row = reading.root.get_source(request.evidence_id or "")
+            if row is None or (row.scope_kind, row.scope_id) != (
+                    reading.scope.scope_kind, reading.scope.scope_id):
+                raise QuoteMemError("invalid_request", "No such message")
+            session = row.session_id
+            order = next((message.order for message in reading.sessions.get(session, [])
+                          if any(part.object_id == row.object_id for part in message.parts)),
+                         None)
+            if order is None:
+                raise QuoteMemError("invalid_request", "No such message")
+        reading.messages(session)
+        return session, reading.order(session).index(order)
+
+    @classmethod
+    def _shown(cls, reading: _Reading, session: str, position: int) -> SourceMessageV1:
+        """The message at ``position`` of ``session`` as rendered, once per reading."""
+        key = (session, position)
+        found = reading.rendered.get(key)
+        if found is None:
+            found = reading.rendered[key] = cls._message(
+                reading, reading.sessions[session][position], position)
+        return found
+
+    @staticmethod
+    def _message(reading: _Reading, message: _Message, position: int) -> SourceMessageV1:
+        """One message as the view shows it (see the module docstring)."""
+        placed = [part for part in message.parts if part.state != "erased"]
+        withheld = SourceMessageV1(
+            position=position, role=None, speaker=None, said_at_ms=None, received_at_ms=None,
+            utc_offset_minutes=None, state="withheld",
+            pieces=[MessagePieceV1(text=None, withheld=True, memory_ids=[])], memory_ids=[])
+        processing = any(part.state == "active" and part.route_state != "indexed"
+                         for part in placed)
+        if not placed or processing and any(part.object_id in reading.hidden for part in placed):
+            # A message still being processed shows only its role and times; one a forget or
+            # a Search withholds any part of (every part while a forget is accepted) shows
+            # nothing, not even those.
+            return withheld
+        head = placed[0]
+        if processing:
+            return SourceMessageV1(
+                position=position, role=head.role, speaker=None,
+                said_at_ms=head.source_observed_at, received_at_ms=head.ingested_at,
+                utc_offset_minutes=head.utc_offset_minutes or None, state="processing",
+                pieces=[], memory_ids=[])
+        try:
+            masked = reading.read.render_masked(
+                [_Part.of(part, whole=part.object_id in reading.hidden)
+                 for part in message.parts])
+        except ValueError:
+            raise QuoteMemError("service_unhealthy", "A stored message cannot be rendered"
+                                ) from None
+        if not masked.segments:
+            return withheld
+        pieces = _pieces(masked, reading.quoted)
+        return SourceMessageV1(
+            position=position, role=head.role, speaker=None,
+            said_at_ms=head.source_observed_at, received_at_ms=head.ingested_at,
+            utc_offset_minutes=head.utc_offset_minutes or None, state="shown",
+            pieces=pieces, memory_ids=sorted({memory_id for piece in pieces
+                                              for memory_id in piece.memory_ids}))
+
+    def _with_speakers(self, reading: _Reading, messages: Sequence[_Message],
+                       shown: list[SourceMessageV1]) -> list[SourceMessageV1]:
+        """Each shown message with its speaker: the frozen labels' speaker of the whole
+        message (one source), kept only when the message's own speaker metadata names it or
+        its shown text holds it, so a withheld label never names it."""
+        wholes: dict[int, QuoteSpanV1] = {}
+        for index, (message, entry) in enumerate(zip(messages, shown, strict=True)):
+            placed = [part for part in message.parts if part.state != "erased"]
+            if entry.state != "shown" or not placed:
+                continue
+            low = min(part.byte_start for part in placed)
+            high = max(part.byte_end for part in placed)
+            if low < high <= MAX_SPAN_BYTE:
+                wholes[index] = QuoteSpanV1(evidence_id=placed[0].object_id, byte_start=low,
+                                            byte_end=high)
+        if not wholes:
+            return shown
+        found = quote_speakers(self._writer, reading.root, reading.scope,
+                               [_Whole((span,)) for span in wholes.values()], now=reading.now)
+        result = list(shown)
+        for index, span in wholes.items():
+            speaker = found.get((span.evidence_id, span.byte_start, span.byte_end))
+            text = "".join(piece.text or "" for piece in shown[index].pieces)
+            if speaker and (speaker == messages[index].parts[0].speaker_entity
+                            or speaker in text):
+                result[index] = shown[index].model_copy(update={"speaker": speaker})
+        return result
+
+    @staticmethod
+    def _memories(reading: _Reading, named: Sequence[str]) -> list[MessageMemoryV1]:
+        """The page's memories with their presented statements and listed statuses."""
+        if not named:
+            return []
+        memories = [reading.listed[memory_id] for memory_id in named]
+        projections = delivery_projections(
+            reading.root, scope=reading.scope, returned=tuple(ReturnedMemoryV1(
+                kind="memory", object_id=memory.document.memory_id,
+                revision_id=memory.document.row.current_revision_id,
+                content_hash=memory.document.row.content_hash, rank=rank, score=0.0,
+            ) for rank, memory in enumerate(memories, 1)),
+            mode="plain", at_time=reading.now, speakers={}, replaced=True)
+        found: list[MessageMemoryV1] = []
+        for memory, projection in zip(memories, projections, strict=True):
+            presented = projection.memory
+            if presented is None:
+                raise QuoteMemError("service_unhealthy", "A listed memory has no presentation")
+            found.append(MessageMemoryV1(memory_id=memory.document.memory_id,
+                                         statement=presented.statement, status=memory.status))
+        return found

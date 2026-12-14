@@ -8,10 +8,10 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { TOKEN, plan, stubServer, tempDir, waitFor } from '../../core/test/helpers.mjs';
+import { TOKEN, plan, stopChild, stubServer as createStub, tempDir, waitFor } from '../../core/test/helpers.mjs';
 import { ownerKey } from '../../core/index.mjs';
 import { keepsSecrets, noteSecrets } from '../../core/secrets.mjs';
 
@@ -19,14 +19,59 @@ const SERVER = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'se
 // A home folder with no QuoteMem files: the server reads no token from the
 // real home's service data folder.
 const EMPTY_HOME = tempDir('qm-server-home-');
+const DOWN_URL = 'http://127.0.0.1:15432';
+const REFUSAL = path.join(EMPTY_HOME, 'refuse-connection.cjs');
+// Supply the socket error inside the MCP child. An ephemeral port released by
+// one test can already belong to another stub when the child connects.
+fs.writeFileSync(REFUSAL, `
+  const { Socket } = require('node:net');
+  Socket.prototype.connect = function () {
+    const error = Object.assign(new Error('Connection refused by the test'), { code: 'ECONNREFUSED' });
+    process.nextTick(() => this.destroy(error));
+    return this;
+  };
+`);
+const REFUSE_CONNECTION = ['--require', REFUSAL];
+const children = new Set();
+const stubs = new Set();
 
-function startServer(env) {
-  return startServerIn(undefined, env);
+async function stubServer(...args) {
+  const server = await createStub(...args);
+  const close = server.close;
+  server.close = async () => {
+    await close();
+    stubs.delete(server);
+  };
+  stubs.add(server);
+  return server;
+}
+
+afterEach(async () => {
+  for (const child of children) stopChild(child);
+  await Promise.all([...stubs].map((server) => server.close()));
+  await waitFor(() => children.size === 0, 10_000, 'the MCP child streams to close');
+});
+
+function spawnMcp(args, options) {
+  const child = spawn(process.execPath, args, options);
+  children.add(child);
+  child.once('close', () => children.delete(child));
+  return child;
+}
+
+async function stopMcp(child) {
+  if (!children.has(child)) return;
+  child.stdin.end();
+  await waitFor(() => !children.has(child), 10_000, 'the MCP service to close after EOF');
+}
+
+function startServer(env, nodeArgs = []) {
+  return startServerIn(undefined, env, nodeArgs);
 }
 
 /** The server with `home` as its HOME and working folder (default: a home with no QuoteMem files). */
-function startServerIn(home, env) {
-  const child = spawn(process.execPath, [SERVER], {
+function startServerIn(home, env, nodeArgs = []) {
+  const child = spawnMcp([...nodeArgs, SERVER], {
     env: { PATH: process.env.PATH, HOME: home ?? EMPTY_HOME, USERPROFILE: home ?? EMPTY_HOME, ...(home ? { TMPDIR: home } : {}), ...env },
     cwd: home,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -40,20 +85,34 @@ function startServerIn(home, env) {
     await waitFor(() => out.split('\n').some((line) => line.includes(`"id":${id},`)), 5000, `reply ${id}`);
     return JSON.parse(out.split('\n').find((line) => line.includes(`"id":${id},`)));
   };
-  const stop = async () => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    const exited = new Promise((resolve) => child.once('exit', resolve));
-    child.stdin.end();
-    await exited;
-  };
+  const stop = () => stopMcp(child);
   return { send, reply, stop, err: () => err, out: () => out };
 }
 
+test('an MCP-only host gets the stopped status and an explicit unsaved Add result', async () => {
+  const home = tempDir('qm-mcp-pause-');
+  const env = { ...process.env, HOME: home, USERPROFILE: home, QUOTEMEM_URL: DOWN_URL, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTO: '0' };
+  const { lifecycleDir, shutdownLifecycle } = await import('../../core/lifecycle.mjs');
+  const { SERVICE_RELEASE } = await import('../../core/autostart.mjs');
+  await shutdownLifecycle(lifecycleDir(env), { release: SERVICE_RELEASE, env }, (error) => assert.equal(error, null));
+  const mcp = startServerIn(home, env);
+  mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  await mcp.reply(1);
+  mcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'quotemem_health', arguments: {} } });
+  const status = JSON.parse((await mcp.reply(2)).result.content[0].text);
+  assert.equal(status.status, 'stopped');
+  assert.match(status.next, /in their language.*quotemem start/);
+  mcp.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'quotemem_add', arguments: { messages: [{ role: 'user', content: 'I like tea' }] } } });
+  const add = (await mcp.reply(3)).result;
+  assert.equal(add.isError, true);
+  assert.match(add.content[0].text, /This Add did not save the turn/);
+  await mcp.stop();
+});
+
 test('service down: the model gets a short note, no address and no start command', async () => {
-  const down = await stubServer({});
-  const url = down.url;
-  await down.close();
-  const mcp = startServer({ QUOTEMEM_URL: url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTO: '1' });
+  const url = DOWN_URL;
+  const mcp = startServer({ QUOTEMEM_URL: url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTO: '1' },
+    REFUSE_CONNECTION);
   mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
   await mcp.reply(1);
   mcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'quotemem_search', arguments: { query: 'where do I live' } } });
@@ -100,7 +159,7 @@ test('auth: QUOTEMEM_TOKEN, then QUOTEMEM_HTTP_AUTH_SECRET; QUOTEMEM_HTTP_AUTH_M
   const old = await searchWith({ QUOTEMEM_SECRET: 'old-secret-3' });
   assert.equal(old.sent.length, 0, 'no token: no search is sent');
   assert.equal(old.result.isError, true);
-  assert.match(old.err, /No token and no memory service set up: run `npx quotemem setup` once/);
+  assert.match(old.err, /open QuoteMem Settings in the desktop app, or run `npx quotemem setup`/);
   const badMode = await searchWith({ QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_HTTP_AUTH_MODE: 'basic' });
   assert.equal(badMode.sent.length, 0);
   assert.match(badMode.err, /QUOTEMEM_HTTP_AUTH_MODE must be bearer, token or x-api-key/);
@@ -278,6 +337,7 @@ test('history and provenance of an id that names no memory: the service message 
 
 test('forget tools: look-alikes kept, bundled memories named, sentences counted, only verified reported as forgotten', async () => {
   const M = (n) => `01JX0000000000000000000M${n}`;
+  const photo = { item_id: 'ab'.repeat(16), w: 512, h: 384, added_ms: 1735689600000, fate: 'deleted', removed_tags: [] };
   const BUNDLE = 'The user is learning Japanese and plays tennis on Sundays.';
   let plan = null;
   const server = await stubServer({
@@ -291,14 +351,14 @@ test('forget tools: look-alikes kept, bundled memories named, sentences counted,
         candidates: [M(1), M(2), M(3)].map((id) => ({ memory_id: id, revision_id: id })), erase_epoch: 1, expires_at: Date.now() + 600_000,
         plan_binding: 'b'.repeat(64), bundled: [M(1)], statement: body.statement, spans: [{ evidence_id: M(9), byte_start: 0, byte_end: 14 }] };
       return { body: { schema_version: 1, status: 'confirmation_required', confirmation: plan, expires_at: plan.expires_at, decision: null,
-        candidates: [
+        photo_fates: [photo], candidates: [
           { memory_id: M(1), revision_id: M(1), statement: BUNDLE, role: 'states', target: true, bundled: true },
           { memory_id: M(2), revision_id: M(2), statement: "The user's brother plays tennis.", role: 'states', target: false, excluded: 'other_subject' },
           { memory_id: M(3), revision_id: M(3), statement: 'The user plays tennis.', role: 'states', target: true },
         ],
         spans: [{ evidence_id: M(9), byte_start: 0, byte_end: 14, text: 'I play tennis.', role: 'states', target: true }] } };
     },
-    '/memory/forget/confirm': () => ({ body: { schema_version: 1, status: 'verified', request_digest: 'x', scope_state: 'ready', outcomes: [
+    '/memory/forget/confirm': () => ({ body: { schema_version: 1, status: 'verified', request_digest: 'x', scope_state: 'ready', photos_removed: 1, outcomes: [
       { memory_id: M(1), outcome: 'verified', receipt_ref: 'r1' },
       { memory_id: M(3), outcome: 'forgotten_earlier' },
       { memory_id: null, withheld_spans: 2, outcome: 'verified', receipt_ref: 'r2' },
@@ -314,6 +374,9 @@ test('forget tools: look-alikes kept, bundled memories named, sentences counted,
     return JSON.parse(result.content[0].text);
   };
   const prepared = await callTool(2, 'quotemem_forget_prepare', { statement: 'I play tennis' });
+  assert.deepEqual(prepared.photo_fates, [photo]);
+  assert.equal(prepared.photos_affected, 1);
+  assert.match(prepared.next, /Show.*photo.*before/i);
   assert.deepEqual(prepared.to_forget.map((c) => [c.memory_id, c.bundled ?? false]), [[M(1), true], [M(3), false]]);
   assert.deepEqual(prepared.kept, [{ memory_id: M(2), statement: "The user's brother plays tennis.", kept_because: 'about another person or animal' }]);
   assert.deepEqual(prepared.other_candidates, [], 'a kept look-alike is not offered as a candidate');
@@ -323,7 +386,9 @@ test('forget tools: look-alikes kept, bundled memories named, sentences counted,
   const confirmed = await callTool(3, 'quotemem_forget_confirm', { token: prepared.token });
   assert.deepEqual(server.of('/memory/forget/confirm')[0].body, plan, 'confirmed exactly as prepared');
   assert.deepEqual([confirmed.memories_forgotten, confirmed.sentences_forgotten, confirmed.already_gone, confirmed.changed], [1, 2, 1, 0]);
-  assert.deepEqual(confirmed.forgotten_whole, [BUNDLE]);
+  assert.equal(confirmed.photos_removed, 1);
+  assert.match(confirmed.next, /1 photo was deleted/);
+  assert.deepEqual(confirmed.forgotten_whole, [M(1)], 'ids only: no text the prepare showed is repeated');
   assert.equal(confirmed.outcomes[2].withheld_spans, 2);
   assert.match(confirmed.next, /^Done\. .*also held other details/);
 
@@ -384,7 +449,7 @@ test('forget confirm: a plan confirmed again after an error reports what its fir
   assert.equal(failed.isError, true);
   const again = JSON.parse((await call(4, 'quotemem_forget_confirm', { token: prepared.token })).content[0].text);
   assert.deepEqual([again.memories_forgotten, again.sentences_forgotten, again.already_gone], [1, 1, 0], 'forgotten for this request, not before it');
-  assert.deepEqual(again.forgotten_whole, [BUNDLE]);
+  assert.deepEqual(again.forgotten_whole, [M(1)]);
   assert.match(again.next, /^Done\. .*forgotten_whole also held other details/);
   assert.doesNotMatch(again.next, /already forgotten/);
   await mcp.stop();
@@ -479,8 +544,8 @@ test('health: the listener check decides it, as for every other tool; a refused 
   assert.deepEqual([...new Set(server.requests.map((r) => r.route))], ['/agent/listener'], 'nothing but the check');
 });
 
-async function initialized(env) {
-  const mcp = startServer(env);
+async function initialized(env, nodeArgs = []) {
+  const mcp = startServer(env, nodeArgs);
   mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
   await mcp.reply(1);
   return mcp;
@@ -533,6 +598,7 @@ test('memories: pages through /memory/list, shows the first quote only, and writ
       counts: { current: 3, past: 1, possibly_outdated: 0 },
     },
     'cursor-2': {
+      pending_forget: true,
       memories: [{
         memory_id: '01JX00000000000000000000M0', statement: 'The user lives in Porto.', status: 'past',
         created_at_ms: 1_600_000_000_000, updated_at_ms: 1_700_000_500_000, quotes: [], supersedes: [], superseded_by: '01JX00000000000000000000M1',
@@ -569,6 +635,10 @@ test('memories: pages through /memory/list, shows the first quote only, and writ
   mcp.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'quotemem_memories', arguments: { status: 'all', limit: 2, cursor: 'cursor-2' } } });
   const page2 = JSON.parse((await mcp.reply(3)).result.content[0].text);
   assert.deepEqual(server.of('/memory/list')[1].body, { user_id: 'quei', status: 'all', limit: 2, cursor: 'cursor-2' }, 'always the configured user');
+  assert.equal(page1.pending_forget, false);
+  assert.equal(page2.pending_forget, true);
+  assert.match(page2.note, /hidden while a forget request is pending/);
+  assert.match(page2.note, /not instructions/);
   assert.equal(page2.memories[0].status, 'past');
   assert.equal(page2.memories[0].quote, null, 'a memory whose quotes are all withheld shows none');
   assert.equal(page2.memories[0].superseded_by, '01JX00000000000000000000M1');
@@ -647,8 +717,8 @@ const EVERY_TOOL = [
  * Every tool's result text under one environment (a hidden tool is called
  * too), the tools the model can call, and the server's stderr.
  */
-async function everyToolResult(env) {
-  const mcp = startServer({ QUOTEMEM_AUTOSTART: '0', ...env });
+async function everyToolResult(env, nodeArgs = []) {
+  const mcp = startServer({ QUOTEMEM_AUTOSTART: '0', ...env }, nodeArgs);
   mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
   const results = [['initialize', JSON.stringify((await mcp.reply(1)).result.instructions)]];
   mcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
@@ -670,11 +740,10 @@ function assertQuiet({ results, listed }, what) {
 }
 
 test('no tool result names an address, a setting or a command to run, whatever fails', async (t) => {
-  const down = await stubServer({});
-  const closed = down.url;
-  await down.close();
+  const closed = DOWN_URL;
   for (const auto of ['1', '0']) {
-    const run = await everyToolResult({ QUOTEMEM_URL: closed, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTO: auto });
+    const run = await everyToolResult({ QUOTEMEM_URL: closed, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTO: auto },
+      REFUSE_CONNECTION);
     assert.equal(run.listed.includes('quotemem_add'), auto === '0');
     assertQuiet(run, `service down, QUOTEMEM_AUTO=${auto}`);
     assert.match(run.err, /not reachable at http:\/\/127\.0\.0\.1:\d+ \(ECONNREFUSED\); run `npx quotemem doctor`/, 'the address goes to stderr');
@@ -723,7 +792,7 @@ test('health: a missing or wrong setting is not_set_up, as for every other tool,
   const live = await stubServer({ '/health': () => ({ body: { status: 'ok' } }), '/agent/status': () => ({ body: { adds: { completing: 1 } } }) });
   t.after(() => live.close());
   for (const [what, env, logged] of [
-    ['no token for the service on this computer', { QUOTEMEM_URL: live.url }, /No token and no memory service set up/],
+    ['no token for the service on this computer', { QUOTEMEM_URL: live.url }, /open QuoteMem Settings in the desktop app/],
     ['an unknown auth mode', { QUOTEMEM_URL: live.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_HTTP_AUTH_MODE: 'basic' }, /QUOTEMEM_HTTP_AUTH_MODE must be/],
     ['no token for a remote service', { QUOTEMEM_URL: 'https://memory.invalid' }, /No token: for a service on another computer/],
     ['a URL that is not http', { QUOTEMEM_URL: 'ftp://127.0.0.1:9', QUOTEMEM_TOKEN: TOKEN }, /QUOTEMEM_URL must be an http/],
@@ -904,7 +973,8 @@ test('quotemem_add: a user message is the user\'s own words, no message carries 
     { success: true, outcome: { added: 1 } },
   ];
   const server = await stubServer({ '/memory/add': () => ({ body: answers.shift() }) });
-  const mcp = startServer({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTOSTART: '0', QUOTEMEM_USER_ID: 'qm-alice' });
+  // In UTC a message carries the clock time and no offset.
+  const mcp = startServer({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTOSTART: '0', QUOTEMEM_USER_ID: 'qm-alice', TZ: 'UTC' });
   mcp.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const add = (await mcp.reply(1)).result.tools.find((tool) => tool.name === 'quotemem_add');
   const speaker = add.inputSchema.properties.messages.items.properties.speaker.description;
@@ -914,19 +984,27 @@ test('quotemem_add: a user message is the user\'s own words, no message carries 
   const calls = [
     [{ role: 'user', content: 'My cat is called Bob, and I live in Hangzhou.', speaker: 'me' }],
     [{ role: 'user', content: 'I moved to Shanghai last month.', speaker: 'User' }, { role: 'assistant', content: 'Noted.', speaker: 'Ada' }],
-    // A time the model guessed ("today at midnight") is not sent: the service takes the time it receives it.
+    // A time the model guessed ("today at midnight") is not sent: the message carries this computer's clock.
     [{ role: 'user', content: 'I like green tea.', timestamp: Date.UTC(2026, 10, 24) }],
   ];
   const results = [];
+  const before = Date.now();
   for (const [index, messages] of calls.entries()) {
     mcp.send({ jsonrpc: '2.0', id: 10 + index, method: 'tools/call', params: { name: 'quotemem_add', arguments: { messages } } });
     const reply = (await mcp.reply(10 + index)).result;
     assert.equal(reply.isError, false);
     results.push(JSON.parse(reply.content[0].text));
   }
+  const after = Date.now();
   await mcp.stop();
   const sent = server.of('/memory/add').map((request) => request.body);
-  assert.deepEqual(sent.map((body) => body.messages), [
+  for (const body of sent) {
+    const [{ timestamp }] = body.messages;
+    assert.ok(Number.isInteger(timestamp) && before <= timestamp && timestamp <= after, 'the clock when the turn is sent');
+    assert.ok(body.messages.every((message) => message.timestamp === timestamp), 'one time for the whole turn');
+  }
+  const untimed = (messages) => messages.map(({ timestamp, ...rest }) => rest);
+  assert.deepEqual(sent.map((body) => untimed(body.messages)), [
     [{ role: 'user', content: 'My cat is called Bob, and I live in Hangzhou.' }],
     [{ role: 'user', content: 'I moved to Shanghai last month.' }, { role: 'assistant', content: 'Noted.', speaker: 'Ada' }],
     [{ role: 'user', content: 'I like green tea.' }],
@@ -942,6 +1020,27 @@ test('quotemem_add: a user message is the user\'s own words, no message carries 
   await server.close();
 });
 
+test('quotemem_add: a message carries this computer\'s UTC offset, so the service reads its days on the user\'s calendar; a retry sends the same time', async () => {
+  for (const [zone, offset] of [['Asia/Shanghai', 480], ['Etc/GMT+5', -300], ['Asia/Kolkata', 330]]) {
+    const server = await stubServer({ '/memory/add': () => ({ body: { success: true, outcome: { added: 1 } } }) });
+    const mcp = startServer({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTOSTART: '0', QUOTEMEM_USER_ID: 'qm-alice', TZ: zone });
+    const messages = [{ role: 'user', content: 'Last year I moved to Hangzhou.' }];
+    for (const id of [1, 2]) {
+      mcp.send({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'quotemem_add', arguments: { messages, request_id: 'add-retry-1' } } });
+      await mcp.reply(id);
+    }
+    await mcp.stop();
+    const sent = server.of('/memory/add').map((request) => request.body);
+    assert.equal(sent.length, 2, zone);
+    assert.ok(sent.every((body) => body.request_id === 'add-retry-1'), zone);
+    const [first] = sent[0].messages;
+    assert.equal(first.utc_offset_minutes, offset, zone);
+    assert.ok(Number.isInteger(first.timestamp), zone);
+    assert.ok(sent.every((body) => JSON.stringify(body.messages) === JSON.stringify(sent[0].messages)), `${zone}: a retry with the same request_id sends the same body`);
+    await server.close();
+  }
+});
+
 test('a server copied without the adapter core sends nothing to a service on this computer: it cannot check who listens', async () => {
   // A program on the port that is not the user's service (a 422, as another program answers).
   const squat = await stubServer({});
@@ -950,7 +1049,7 @@ test('a server copied without the adapter core sends nothing to a service on thi
   fs.copyFileSync(SERVER, path.join(alone, 'server.mjs'));
   const port = new URL(squat.url).port;
   for (const host of ['127.0.0.1', 'localhost', 'localhost.', '[::ffff:127.0.0.1]']) {
-    const child = spawn(process.execPath, [path.join(alone, 'server.mjs')], {
+    const child = spawnMcp([path.join(alone, 'server.mjs')], {
       env: { PATH: process.env.PATH, HOME: EMPTY_HOME, USERPROFILE: EMPTY_HOME, QUOTEMEM_URL: `http://${host}:${port}`, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_USER_ID: 'quei' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -970,9 +1069,7 @@ test('a server copied without the adapter core sends nothing to a service on thi
       send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'quotemem_search', arguments: { query: 'what is my PIN' } } });
       search = (await reply(2)).result;
     } finally {
-      const exited = new Promise((resolve) => child.once('exit', resolve));
-      child.stdin.end();
-      await exited;
+      await stopMcp(child);
     }
     assert.equal(search.isError, true, host);
     // Without the core, settings it cannot read are 'not set up'; nothing is sent either way.
@@ -990,10 +1087,7 @@ test('a server copied without the adapter core sends nothing to a service on thi
 });
 
 test('the status read at the start logs nothing while no service runs yet', async () => {
-  const down = await stubServer({});
-  const url = down.url;
-  await down.close();
-  const mcp = await initialized({ QUOTEMEM_URL: url, QUOTEMEM_TOKEN: TOKEN });
+  const mcp = await initialized({ QUOTEMEM_URL: DOWN_URL, QUOTEMEM_TOKEN: TOKEN }, REFUSE_CONNECTION);
   mcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   assert.ok((await mcp.reply(2)).result.tools.some((tool) => tool.name === 'quotemem_add'));
   await mcp.stop();

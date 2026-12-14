@@ -61,10 +61,12 @@ from quotemem.core.forget_match import TIES, ties, word_ties
 from quotemem.core.statement import (
     MAX_KEYWORD_CHARS,
     canonical_statement,
+    folded,
     is_name,
     name_norm,
     token_contained,
     token_seq,
+    token_spans,
 )
 
 MAX_VALUE_TOKENS: Final = 6
@@ -551,6 +553,32 @@ def kind_change(statement: str, kinds: Collection[str]) -> DescriptorChangeV1 | 
     return DescriptorChangeV1(old=old, new=new, naming=False)
 
 
+def exact_name_spans(name: str, text: str) -> tuple[tuple[int, int], ...]:
+    """Find the admitted spelling at token boundaries, including in unspaced scripts.
+
+    Args:
+        name: An admitted name to locate.
+        text: The original source text.
+
+    Returns:
+        Half-open character offsets into the original text. Token boundaries use
+        folded coordinates, so their offsets are never used to slice the source.
+    """
+    if not token_seq(name):
+        return ()
+    tokens = token_spans(text)
+    starts = {start for _, start, _ in tokens}
+    ends = {end for _, _, end in tokens}
+    found: list[tuple[int, int]] = []
+    start = text.find(name)
+    while start >= 0:
+        end = start + len(name)
+        if len(folded(text[:start])) in starts and len(folded(text[:end])) in ends:
+            found.append((start, end))
+        start = text.find(name, start + 1)
+    return tuple(found)
+
+
 def _occurrences(text: str, value: str) -> list[re.Match[str]]:
     """Whole-word, case-insensitive occurrences of a value; a possessive may follow."""
     return list(re.finditer(r"(?<![\w-])" + re.escape(value) + r"(?![\w-])", text,
@@ -1015,6 +1043,7 @@ __all__ = [
     "DescriptorChangeV1",
     "HeadRepairV1",
     "descriptor_change",
+    "exact_name_spans",
     "generic_descriptor",
     "relational_descriptor",
     "kind_assertion",

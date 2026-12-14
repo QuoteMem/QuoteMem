@@ -1,4 +1,4 @@
-// Whether the service keeps secrets (QUOTEMEM_KEEP_SECRETS on), as the plugins
+// Whether the service keeps secrets (QUOTEMEM_PRIVACY_DATA=keep), as the plugins
 // learn it. A service that keeps them marks its successful answers with
 // `x-quotemem-secrets: kept`; the plugin then keeps
 // owners/<owner>/secrets.json ({kept, at}) in its state folder and stops

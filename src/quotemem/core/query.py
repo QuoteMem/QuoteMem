@@ -34,6 +34,9 @@ from quotemem.store.metadata import (
 MAX_QUERY_BUNDLE_BYTES = 65536
 QUERY_OMISSION = "\n[... query middle omitted ...]\n"
 """The marker a bounded Search query keeps between its head and tail."""
+QUERY_NOT_KEPT = "[query not kept]"
+"""What a ``recall`` row keeps in place of the words of a query (`QueryBundleV1.without_words`):
+of a forget's own Searches, and of every Search of a user who forgot something."""
 MAX_CARRIED_PARTS = 256
 """Most Evidence parts a bounded query's bundle records as carried by its whole text."""
 CARRIED_RESERVE_BYTES = (
@@ -157,6 +160,7 @@ class QueryBundleV1(StrictModel):
     embedding_epoch: Annotated[IntegrityDigest, OpaqueIdSpec("digest")]
     query_vector: EmbeddingVector | None = None
     top_k: Annotated[int, Field(ge=1, le=1000)]
+    exclude_untrusted: bool = Field(default=False, exclude_if=lambda value: not value)
     carried: list[
         Annotated[ULID, RefSpec("evidence", ref_mode="snapshot_locator", gc_root=False)]
     ] = Field(
@@ -181,3 +185,14 @@ class QueryBundleV1(StrictModel):
         if len(canonical_json(self).encode("utf-8")) > MAX_QUERY_BUNDLE_BYTES:
             raise ValueError("QueryBundle exceeds 64 KiB")
         return self
+
+    def without_words(self) -> Self:
+        """The bundle with `QUERY_NOT_KEPT` in place of the query and of each answer choice in
+        its options; an explicit time order (`core.time_order`) and the vector stay."""
+        options = self.options
+        if isinstance(options, list):
+            hidden: dict[str, JsonValue] | list[str] = [QUERY_NOT_KEPT] if options else []
+        else:
+            hidden = {key: value for key, value in options.items() if key == "time_order"}
+            hidden["choices"] = [QUERY_NOT_KEPT] if options.get("choices") else []
+        return self.model_copy(update={"query": QUERY_NOT_KEPT, "options": hidden})

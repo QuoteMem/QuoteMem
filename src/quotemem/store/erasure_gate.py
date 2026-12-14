@@ -42,6 +42,7 @@ about what was erased, and recovery resumes a fence before any request is served
 from __future__ import annotations
 
 import asyncio
+import secrets
 import threading
 import time
 import weakref
@@ -374,10 +375,16 @@ class ErasureGate:
         self._seq = count(1)
         self._closed = False
         self._generations: dict[str, int] = {}
+        self._epochs: dict[str, int] = {}
+        self.instance: Final = secrets.token_hex(8)
+        """This gate's own random name: an epoch counts from 0 in each gate, so a view mark
+        names the gate too (`hold_epoch`), and no epoch of a gate made after a restart reads
+        as one of the gate before it."""
         self._operations: dict[tuple[str, str], _Operation] = {}
         self._waiters: dict[str, int] = {}
         self._read_waiters: dict[str, int] = {}
         self._unheld: dict[int, list[str]] = {}
+        self._attended: dict[str, Withheld] = {}
 
     # Turns -------------------------------------------------------------------------------
     def holds(self, scope_id: str) -> bool:
@@ -656,11 +663,13 @@ class ErasureGate:
         with self._cond:
             self._holds[key] = hold
             self._generations[scope_id] = self._generations.get(scope_id, 0) + 1
+            self._changed(scope_id)
         try:
             yield
         finally:
             with self._cond:
-                self._holds.pop(key, None)
+                if self._holds.pop(key, None) is not None:
+                    self._changed(scope_id)
                 self._cond.notify_all()
 
     def wait_unheld(self, scope_id: str, *, deadline: float, mutex_held: bool = False) -> int:
@@ -742,6 +751,11 @@ class ErasureGate:
             state = self._scopes.get(hold.scope_id)
             if hold.until <= now and not (state is not None and state.holder == hold.thread):
                 del self._holds[key]
+                self._changed(hold.scope_id)
+
+    def _changed(self, scope_id: str) -> None:
+        """Note a change of what reads of ``scope_id`` withhold (`epoch`). Under the lock."""
+        self._epochs[scope_id] = self._epochs.get(scope_id, 0) + 1
 
     def generation(self, scope_id: str) -> int:
         """How many withheld sets of ``scope_id`` were registered so far. A read notes it
@@ -751,17 +765,45 @@ class ErasureGate:
         with self._cond:
             return self._generations.get(scope_id, 0)
 
-    def withheld(self, scope_id: str) -> Withheld:
-        """What reads of ``scope_id`` withhold now (expired holds dropped)."""
+    def epoch(self, scope_id: str) -> int:
+        """How often what reads of ``scope_id`` withhold has changed: a withheld set taken,
+        released (with or without its erasure) or expired, or a fence's set changed. A view
+        that read the scope at one epoch shows what another epoch withholds differently, so
+        a view mark includes it; `generation` counts only what was taken."""
         with self._cond:
+            self._expire()
+            return self._epochs.get(scope_id, 0)
+
+    def withheld(self, scope_id: str) -> Withheld:
+        """What reads of ``scope_id`` withhold now (expired holds dropped), with what a forget
+        refused for good keeps withheld while its fence waits for repair (`attend`)."""
+        with self._cond:
+            attended = self._attended.get(scope_id, Withheld())
             if not self._holds:
-                return Withheld()
+                return attended
             self._expire()
             holds = [hold for hold in self._holds.values() if hold.scope_id == scope_id]
         if not holds:
-            return Withheld()
-        return Withheld(frozenset[str]().union(*(hold.memory_ids for hold in holds)),
-                        tuple(span for hold in holds for span in hold.spans))
+            return attended
+        return Withheld(frozenset[str]().union(attended.memory_ids,
+                                               *(hold.memory_ids for hold in holds)),
+                        (*attended.spans, *(span for hold in holds for span in hold.spans)))
+
+    def attend(self, scope_id: str, held: Withheld) -> None:
+        """What the scope's fences left to repair withhold from its reads (the read model's
+        reading of the durable fences, `read_model.StoreReadModel`): their memories and the
+        spans they had not withheld yet. A change bumps the scope's hold generation, so open
+        reads build again; it never makes a prepare wait (`wait_unheld` reads only holds)."""
+        with self._cond:
+            if self._attended.get(scope_id, Withheld()) == held:
+                return
+            if held:
+                self._attended[scope_id] = held
+            else:
+                self._attended.pop(scope_id, None)
+            self._generations[scope_id] = self._generations.get(scope_id, 0) + 1
+            self._changed(scope_id)
+            self._cond.notify_all()
 
 
 _GATES: weakref.WeakKeyDictionary[object, ErasureGate] = weakref.WeakKeyDictionary()
@@ -819,3 +861,11 @@ def hold_generation(writer: object, scope_id: str) -> int:
     without a gate."""
     gate = known_gate(writer)
     return 0 if gate is None else gate.generation(scope_id)
+
+
+def hold_epoch(writer: object, scope_id: str) -> str:
+    """`ErasureGate.epoch` of ``scope_id`` in ``writer``'s store, named by its gate
+    (``<instance>.<epoch>``), so it never recurs across gates (a restart makes a new one); empty
+    for a store without a gate."""
+    gate = known_gate(writer)
+    return "" if gate is None else f"{gate.instance}.{gate.epoch(scope_id)}"

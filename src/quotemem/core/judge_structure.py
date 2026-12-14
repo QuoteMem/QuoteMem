@@ -742,19 +742,23 @@ type _Runs = list[tuple[list[str], bool]]
 
 @dataclass(frozen=True, slots=True)
 class MemberConstraintsV1:
-    """The member-level verdict values one member's own form rules out.
+    """The member-level verdict values one member's own form rules out, or lets in.
 
     Attributes:
         atomicity (frozenset[str]): Excluded ``atomicity`` values.
         attribution (frozenset[str]): Excluded ``sensitive_attribution`` values.
+        told (bool): Whether the tombstone verdict ``told_again`` is offered: only to a
+            member whose user's own words came after one of its tombstones' forgets
+            (``told_after``); every other member's schema leaves it out.
     """
 
     atomicity: frozenset[str] = frozenset()
     attribution: frozenset[str] = frozenset()
+    told: bool = False
 
     def __bool__(self) -> bool:
-        """Whether any value is excluded."""
-        return bool(self.atomicity or self.attribution)
+        """Whether any value is excluded or ``told_again`` is offered."""
+        return bool(self.atomicity or self.attribution or self.told)
 
 
 NO_CONSTRAINTS: Final = MemberConstraintsV1()
@@ -928,10 +932,10 @@ def settle_tombstone(verdict: str, *, bounded: bool) -> str:
             only asks the assistant about the tombstone's topic (``topic_request``).
 
     Returns:
-        str: ``other`` for a ``restates`` of a bounded earlier episode; otherwise the
-            judged value.
+        str: ``other`` for a ``restates`` or ``told_again`` of a bounded earlier episode;
+            otherwise the judged value.
     """
-    return "other" if bounded and verdict == "restates" else verdict
+    return "other" if bounded and verdict in ("restates", "told_again") else verdict
 
 
 def habit_episode(statement: str, time_text: str | None, tombstone: str, *,
@@ -1194,7 +1198,7 @@ def self_report(
         attendance = {
             (event["event"], event["time"]): event
             for _, speaker, line in readings if speaker == reporter
-            for part in re.split(r"[.!]", line)
+            for part in _told(line)
             if (event := _ATTENDANCE.fullmatch(" ".join(_self_words(
                 part, reporter=reporter, source=True)).split(" and ")[0])) is not None
         }
@@ -1204,7 +1208,7 @@ def self_report(
             event = None
         if event is not None:
             claimed = _event_words(claimed, event, source=False)
-        for part in (part.strip() for part in re.split(r"[.!]", text) if part.strip()):
+        for part in _told(text):
             # Earlier context interprets an event or speaker; it is never a
             # substitute for the sentence holding the member's own quote.
             if quote.sentence is None or part not in quote.sentence:
@@ -1247,6 +1251,11 @@ def _self_lines(quote: StructureQuoteV1) -> Iterator[tuple[str | None, str]]:
             yield reporter, text
 
 
+def _told(text: str) -> list[str]:
+    """The sentences a line asserts, without their marks."""
+    return [part.strip() for part in re.split(r"[.!]", text) if part.strip()]
+
+
 def _self_words(text: str, *, reporter: str | None, source: bool) -> list[str]:
     """Normalize only person/verb agreement, articles and degree intensifiers."""
     words = _uncontracted(_tokens(text))
@@ -1277,6 +1286,32 @@ def _self_words(text: str, *, reporter: str | None, source: bool) -> list[str]:
             out.append(_SELF_GRAMMAR.get(word, word))
         index += 1
     return out
+
+
+def whole_report(statement: str, user_quotes: Sequence[StructureQuoteV1]) -> bool:
+    """Whether a statement is, word for word, its speaker's own sentence told of them (rule 3).
+
+    Every quote lies in one sentence, which, with only the person, the agreement and the
+    articles changed (`_self_words`), is the statement: "I had dinner at Nopa with my parents."
+    and "The user had dinner at Nopa with the user's parents.". Such a statement drops nothing
+    its quotes assert, whatever a stored memory says besides.
+
+    Args:
+        statement: The member's statement.
+        user_quotes: Its user-message quotes, with their sentences and line contexts.
+
+    Returns:
+        True when each quote lies in a readable sentence the statement repeats whole.
+    """
+    def repeated(quote: StructureQuoteV1) -> bool:
+        for reporter, text in _self_lines(quote):
+            told = [part for part in _told(text) if part in (quote.sentence or "")]
+            if len(told) == 1 and _SELF in (
+                    said := _self_words(told[0], reporter=reporter, source=True)):
+                return said == _self_words(statement, reporter=reporter, source=False)
+        return False
+
+    return _english(statement) and bool(user_quotes) and all(map(repeated, user_quotes))
 
 
 def _event_words(words: list[str], event: re.Match[str], *, source: bool) -> list[str]:

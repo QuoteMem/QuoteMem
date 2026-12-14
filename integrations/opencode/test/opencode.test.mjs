@@ -299,6 +299,8 @@ test('1.x: silent forget runs after the pending turns are stored, then one note'
   assert.equal(note.length, 1);
   assert.ok(note[0].text.startsWith(FORGET_HEADER));
   assert.match(note[0].text, /Done: 1 stored memory was forgotten/);
+  assert.ok(note[0].text.endsWith("Start a new chat so that this tool's own history doesn't bring it back."));
+  assert.doesNotMatch(note[0].text, /Lisbon/);
   assert.ok(!/quotemem_|request_id|01JX/.test(note[0].text), 'no tool names or ids');
   await host.assistant('ses_F', u, 'Done, I forgot where you live.');
   await host.turn('ses_F', 'I work at a bakery.', 'Bakery.');
@@ -383,15 +385,24 @@ test('1.x: QuoteMem down, slow or misconfigured never blocks or breaks OpenCode'
 });
 
 test('1.x: dispose hands what is left to the detached background sender', async () => {
-  const server = await serve({ '/memory/add': () => ({ delay: 300, body: { success: true } }), '/memory/search': () => ({ body: { data: [] } }) });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const server = await serve({
+    '/memory/add': async () => { await held; return ok(); },
+    '/memory/search': () => ({ body: { data: [] } }),
+  });
   const e = env(server.url);
   const host = await v1(e);
   await host.turn('ses_X', 'I am learning Rust.', 'Nice.');
-  const started = Date.now();
-  await host.hooks.dispose();
-  assert.ok(Date.now() - started < 1000, 'dispose does not wait for /memory/add');
-  await waitFor(() => server.of('/memory/add').length === 1, WAIT_MS, 'the batch from the detached sender');
-  assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), ['I am learning Rust.', 'Nice.']);
+  try {
+    let disposed = false;
+    const done = host.hooks.dispose().then(() => { disposed = true; });
+    await waitFor(() => disposed && server.of('/memory/add').length === 1, WAIT_MS, 'dispose and the held batch from the detached sender');
+    await done;
+    assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), ['I am learning Rust.', 'Nice.']);
+  } finally {
+    release();
+  }
   await waitFor(() => !fs.readdirSync(e.QUOTEMEM_STATE_DIR, { recursive: true }).some((name) => path.basename(name) === 'flusher.lock'), WAIT_MS, 'the sender exits when idle');
 });
 
@@ -414,7 +425,7 @@ test('1.x: a stop signal without dispose still hands the rest to the background 
   proc.emit('SIGTERM', 'SIGTERM');
   assert.deepEqual(proc.listeners('SIGTERM'), [own], 'the plugin stops watching at once');
   assert.equal(proc.listenerCount('exit'), 0);
-  await new Promise((resolve) => setImmediate(resolve));
+  await waitFor(() => kills.length > 0, WAIT_MS, 'the signal to be raised again');
   assert.deepEqual(kills, [[4242, 'SIGTERM']], 'the signal is raised again, so OpenCode\'s own handler stops the process');
   await waitFor(() => server.of('/memory/add').length === 2, WAIT_MS, 'both batches, sent by the detached sender');
   assert.deepEqual(server.of('/memory/add').map((r) => r.body.messages[0].content).sort(), ['I collect vinyl records.', 'My favourite band is Radiohead.']);
@@ -752,4 +763,42 @@ test('install snippets parse and point at real files', () => {
     assert.ok(fs.existsSync(mcp.command[1]), `${name}: the MCP launcher`);
     assert.ok(!text.includes('TOKEN'), `${name}: no token in the config`);
   }
+});
+
+test('only the OpenCode request copy masks old messages and tool fields', async () => {
+  const server = await serve({ '/agent/history': ({ texts }) => ({
+    body: { ranges: texts.map((text) => {
+      const at = text.indexOf('Nimbus');
+      return at < 0 ? [] : [[at, at + 6]];
+    }) },
+  }) });
+  const { hooks } = await v1(env(server.url));
+  const old = { info: { role: 'user' }, parts: [{ text: 'keep Nim' }, { text: 'bus' }] };
+  const tool = { info: { role: 'assistant' }, parts: [{ type: 'tool', callID: 'keep', state: { output: 'Nimbus' } }] };
+  const current = { info: { role: 'user' }, parts: [{ text: 'continue' }] };
+  const output = { messages: [old, tool, current] };
+  await hooks['experimental.chat.messages.transform']({}, output);
+  assert.equal(output.messages[0].parts.map((p) => p.text).join(''), 'keep ██████');
+  assert.equal(output.messages[1].parts[0].state.output, '██████');
+  assert.equal(output.messages[1].parts[0].callID, 'keep');
+  assert.equal(output.messages[2], current);
+  assert.equal(old.parts[0].text, 'keep Nim');
+  assert.equal(tool.parts[0].state.output, 'Nimbus');
+});
+
+test('2.x context leaves the source, the current user and disabled or unavailable chats intact', async () => {
+  const server = await serve({ '/agent/history': ({ texts }) => ({
+    body: { ranges: texts.map(() => [[0, 6]]) },
+  }) });
+  const old = Object.freeze({ role: 'assistant', content: [{ type: 'text', text: 'Nimbus and pottery' }] });
+  const current = { role: 'user', content: [{ text: 'Nimbus today' }] };
+  for (const url of [server.url, 'http://127.0.0.1:1', 'invalid']) {
+    const { hooks } = await v2(env(url));
+    const event = { sessionID: 'ctx', messages: [old, current], system: [] };
+    await hooks.get('context')?.(event);
+    assert.equal(event.messages[0].content[0].text, url === server.url ? '██████ and pottery' : 'Nimbus and pottery');
+    assert.equal(old.content[0].text, 'Nimbus and pottery');
+    assert.equal(event.messages[1], current);
+  }
+  assert.equal(server.of('/agent/history').length, 1);
 });

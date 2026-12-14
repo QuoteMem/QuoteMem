@@ -28,12 +28,19 @@ to: one decoded snapshot was already shared by all readers of its view.
 
 from __future__ import annotations
 
+import hashlib
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Final, cast
 
+from pydantic_core import to_json
+
+from quotemem.core import privacy_epoch
 from quotemem.core.entities import MemorySnapshotV2
 from quotemem.core.gc_safe import IdentityMemo
+from quotemem.core.identity import canonical_json
 from quotemem.core.vector_score import UnitArray, UnitRows, UnitVector, unit_array, unit_vector
 
 SNAPSHOT_MEMO_SIZE: Final = 131072
@@ -63,6 +70,86 @@ _reads = 0
 _refused = 0
 _units: IdentityMemo[MemorySnapshotV2, UnitVector] = IdentityMemo()
 _arrays: IdentityMemo[MemorySnapshotV2, UnitArray] = IdentityMemo()
+
+
+def _vector_text(vector: list[float]) -> str:
+    """Format a finite vector using Python's scientific-notation thresholds.
+
+    The fast encoder writes the same shortest round-trip digits, but differs
+    for small decimals and negative exponents. Let Python spell those numbers
+    itself. Searching for either marker can include extra numbers (10.00001,
+    for example), which Python simply formats the same way.
+    """
+    text = to_json(vector).decode("ascii")
+    for marker in ("0.0000", "e-"):
+        position = text.find(marker)
+        if position < 0:
+            continue
+        chunks: list[str] = []
+        offset = 0
+        while position >= 0:
+            start = max(1, text.rfind(",", offset, position) + 1, offset)
+            end = text.find(",", position)
+            if end < 0:
+                end = len(text) - 1
+            chunks.extend((text[offset:start], repr(float(text[start:end]))))
+            offset = end
+            position = text.find(marker, end)
+        chunks.append(text[offset:])
+        text = "".join(chunks)
+    return text
+
+
+def _snapshot_text(snapshot: MemorySnapshotV2) -> str:
+    """Format only the validated finite vector with the fast numeric encoder."""
+    values = snapshot.model_dump(mode="json", exclude={"embedding"})
+    values["embedding"] = None
+    return canonical_json(values).replace(
+        '"embedding":null', '"embedding":' + _vector_text(snapshot.embedding), 1,
+    )
+
+
+class ProjectionSnapshots:
+    """Carry the exact canonical bytes proved by revision validation into a cold root."""
+
+    def __init__(self) -> None:
+        self._by_text: dict[str, MemorySnapshotV2] = {}
+        self._by_hash: dict[str, str] = {}
+
+    def record(self, snapshot: MemorySnapshotV2, digest: str) -> None:
+        """Prove the same canonical digest as an ordinary revision read."""
+        text = _snapshot_text(snapshot)
+        if hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
+            # The ordinary encoder remains authoritative on any disagreement.
+            text = canonical_json(snapshot)
+            if hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
+                raise ValueError("content_hash is not the snapshot digest")
+        self._by_text[text] = snapshot
+        self._by_hash[digest] = text
+
+    def text(self, digest: str) -> str:
+        """Return the canonical bytes just checked for this revision."""
+        return self._by_hash[digest]
+
+    @contextmanager
+    def projecting(self) -> Iterator[None]:
+        """Limit reuse to the synchronous projection of this batch of validated rows."""
+        token = _projecting.set(self)
+        try:
+            yield
+        finally:
+            _projecting.reset(token)
+
+    @classmethod
+    def proved(cls, text: str, digest: str) -> MemorySnapshotV2 | None:
+        """Match both the canonical text and the content hash before reusing a model."""
+        batch = _projecting.get()
+        if batch is not None and batch._by_hash.get(digest) == text:
+            return batch._by_text[text]
+        return None
+
+
+_projecting: ContextVar[ProjectionSnapshots | None] = ContextVar("projecting", default=None)
 
 
 def decoded_snapshot(snapshot_json: str) -> MemorySnapshotV2:
@@ -176,3 +263,6 @@ def clear_snapshot_memos() -> None:
     released.clear()
     _units.clear()
     _arrays.clear()
+
+
+privacy_epoch.owned(clear_snapshot_memos)

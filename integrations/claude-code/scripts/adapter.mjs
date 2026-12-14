@@ -101,7 +101,7 @@ export function open(env = process.env) {
   settings.recallTimeoutMs = Math.min(settings.recallTimeoutMs, MAX_RECALL_WAIT_MS);
   // idleWait: a chat's last turns are saved once it has been idle for
   // QUOTEMEM_IDLE_FLUSH_MS, by a background flusher that waits (armIdle).
-  const memory = new HookMemory({ settings, log, host: HOST, label: 'Claude Code plugin', env: hostEnv, idleWait: true, listFolder: true });
+  const memory = new HookMemory({ settings, log, host: HOST, label: 'Claude Code plugin', env: hostEnv, idleWait: true, listFolder: true, keepsTranscript: true });
   return { settings, log, memory };
 }
 
@@ -148,19 +148,27 @@ export async function runHook(event, input, env = process.env) {
     const subagent = typeof payload.agent_id === 'string' && payload.agent_id.length > 0;
     if (subagent && !settings.includeSubagents) return '';
     const turn = typeof payload.prompt_id === 'string' && payload.prompt_id ? payload.prompt_id : null;
+    const captureStatus = async () => {
+      if (host) return '';
+      const systemMessage = await memory.captureNotice(session, { direct: true });
+      return systemMessage ? JSON.stringify({ systemMessage }) : '';
+    };
 
     switch (name) {
       case 'SessionStart':
         await memory.sweep();
         await memory.sessionStarted({ session });
-        return '';
+        return captureStatus();
       case 'UserPromptSubmit': {
         if (!session) return '';
         const text = cleanPrompt(payload.prompt);
         if (!text || isCommand(text) || isHostInjected(text)) return '';
-        const out = await memory.prompt({ session, turn, text, time: Date.now() });
         const cursor = host === 'cursor' && cursorPromptContext(settings.cursorPromptContext, payload.cursor_version);
-        return out?.context ? promptOutput(out.context, { cursor }) : '';
+        const out = await memory.prompt({ session, turn, text, time: Date.now(), notice: host !== 'cursor' || cursor });
+        const output = out?.context ? promptOutput(out.context, { cursor }) : '';
+        if (!out?.notice) return output;
+        if (cursor) return promptOutput([out.notice, out.context].filter(Boolean).join('\n'), { cursor });
+        return JSON.stringify({ systemMessage: out.notice, ...JSON.parse(output || '{}') });
       }
       case 'Stop': {
         if (!session) return '';
@@ -176,7 +184,7 @@ export async function runHook(event, input, env = process.env) {
           time = kept?.time ?? time;
         }
         await memory.reply({ session, turn, text, time, completed: text !== null });
-        return '';
+        return captureStatus();
       }
       case 'StopFailure':
         if (session) await memory.reply({ session, turn, completed: false });

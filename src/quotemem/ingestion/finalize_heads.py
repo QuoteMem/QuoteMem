@@ -198,7 +198,7 @@ def row_elements(
     index = writer.scope_evidence()
     known = index.elements(query.scope)
     token = writer.storage_epoch
-    bindings = evidence_bindings(writer, reader, query, None, headers, recheck, known)
+    bindings = evidence_bindings(writer, reader, query, headers, recheck, known)
     result: list[RowElement] = []
     fresh: dict[str, RowElement] = {}
     for header, binding in zip(headers, bindings, strict=True):
@@ -215,19 +215,19 @@ def row_elements(
 
 def evidence_bindings(
     writer: Writer, reader: IndexedReader, query: FinalizeEvidenceQuery,
-    after: FinalizeEvidenceCursor | None, headers: Sequence[FinalizeSourceHeaderV1],
+    headers: Sequence[FinalizeSourceHeaderV1],
     recheck: Callable[[], None], known: Container[str] = frozenset(),
 ) -> tuple[tuple[str, ContentBindingDigest] | None, ...]:
     """Return each header's row canonical bytes and row-state digest, in page order.
 
-    ``headers`` is ``support_headers``'s rows from ``after`` on. A row whose
+    ``headers`` is ``support_headers``'s rows. A row whose
     identity is in ``known`` is neither looked up nor read; its value is None.
     A row whose bytes the binding memo still proves unchanged is not read
-    again; each run of consecutive memo misses is read in full by
-    ``finalize_evidence_page`` statements of at most ``MAX_PAGE_SIZE`` rows at
-    its position, which must be exactly the headers' rows. A late Add of a
-    long user therefore reads only its new rows in full, instead of every
-    earlier row of the scope.
+    again; the memo misses are read in full by locator
+    (``IndexedReader.finalize_evidence_rows``, at most ``MAX_PAGE_SIZE`` a read),
+    under the same eligibility, and each must match its header. A late Add of a
+    long user therefore reads only its new rows, and by locator: a page at the
+    rows' support position sorted every row of the scope to return them.
     ``recheck`` runs after that read, as after any page, so a mutation that
     landed in between is reported by the caller's own census or lifetime
     check before this function reports the changed rows.
@@ -242,33 +242,21 @@ def evidence_bindings(
         found.append(None if memoized is MISSING else cast(
             tuple[str, ContentBindingDigest, int, int], memoized,
         ))
-    first = 0
-    while first < len(found):
-        if found[first] is not None:
-            first += 1
-            continue
-        last = first
-        while (last + 1 < len(found) and found[last + 1] is None
-               and last + 1 - first < MAX_PAGE_SIZE):
-            last += 1
+    missing = [index for index, value in enumerate(found) if value is None]
+    for first in range(0, len(missing), MAX_PAGE_SIZE):
+        chunk = missing[first:first + MAX_PAGE_SIZE]
         token = writer.storage_epoch
-        rows = reader.finalize_evidence_page(
-            query, after=after if first == 0 else FinalizeEvidenceCursor.at(headers[first - 1]),
-            limit=last - first + 1,
-        )
+        rows = reader.finalize_evidence_rows(query, [headers[index].object_id for index in chunk])
         recheck()
-        if [row.object_id for row in rows] != [
-            header.object_id for header in headers[first:last + 1]
-        ] or any(
-            FinalizeSourceHeaderV1.model_validate(row.model_dump(
-                mode="python", include=set(FinalizeSourceHeaderV1.model_fields),
-            )) != header for row, header in zip(rows, headers[first:last + 1], strict=True)
-        ):
-            raise QuoteMemError("stale_evidence",
-                                "Finalize Evidence changed during its header scan")
-        for index, row in enumerate(rows, first):
+        for index in chunk:
+            header = headers[index]
+            row = rows.get(header.object_id)
+            if row is None or FinalizeSourceHeaderV1.model_validate(row.model_dump(
+                    mode="python", include=set(FinalizeSourceHeaderV1.model_fields),
+            )) != header:
+                raise QuoteMemError("stale_evidence",
+                                    "Finalize Evidence changed during its header scan")
             found[index] = _row_binding(writer, memo, token, row)
-        first = last + 1
     result: list[tuple[str, ContentBindingDigest] | None] = []
     for header, value in zip(headers, found, strict=True):
         if value is _KNOWN:

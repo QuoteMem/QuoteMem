@@ -2,13 +2,16 @@
 
 ``/memory/forget/prepare`` and ``/memory/forget`` select one memory.
 ``/memory/forget/statement/prepare`` and ``/memory/forget/statement`` forget a
-statement: they are mounted only for operations that implement them.
+statement, and ``/memory/forget/statement/read`` reads what one user message asks to
+forget: they are mounted only for operations that implement them.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Literal
 
+from pydantic import ValidationError
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.routing import Route
@@ -19,10 +22,13 @@ from quotemem.adapters.http.auth import HTTPCredentials
 from quotemem.adapters.http.errors import forget_public_error
 from quotemem.adapters.http.models import _object_body  # pyright: ignore[reportPrivateUsage]
 from quotemem.api.memory_forget import (
+    ForgetReadOperations,
     ForgetRequest,
     MemoryForgetOperations,
     MemoryForgetPreparedV2,
     MemoryForgetPrepareRequestV1,
+    MemoryForgetReadRequestV1,
+    MemoryForgetReadResponseV1,
     MemoryForgetRequestV1,
     MemoryForgetResponseV2,
     MemoryForgetStatementPreparedV1,
@@ -35,12 +41,13 @@ from quotemem.api.memory_forget import (
 from quotemem.core.errors import QuoteMemError
 from quotemem.service.request_key import MemoryForgetResponseV3
 
-type _Kind = Literal["prepare", "confirm", "statement_prepare", "statement"]
+type _Kind = Literal["prepare", "confirm", "statement_prepare", "statement", "statement_read"]
 _MODELS: dict[_Kind, type[ForgetRequest]] = {
     "prepare": MemoryForgetPrepareRequestV1,
     "confirm": MemoryForgetRequestV1,
     "statement_prepare": MemoryForgetStatementPrepareRequestV1,
     "statement": MemoryForgetStatementRequestV1,
+    "statement_read": MemoryForgetReadRequestV1,
 }
 
 
@@ -55,6 +62,23 @@ class _Response(Response):
 class _Disconnected(Response):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         self.body = b""
+
+
+_log = logging.getLogger(__name__)
+
+
+def _unhealthy(kind: str, error: BaseException) -> None:
+    """Log why a forget route answers 503 ``service_unhealthy``: the internal code a route
+    has no public meaning for, or the type of an unexpected exception. The answer names no
+    reason (``PublicErrorV1``); without this line a 503 left nothing to look for. Never the
+    error's message, which may hold what the user asked to forget."""
+    reason = error.code if isinstance(error, QuoteMemError) else type(error).__name__
+    if isinstance(error, ValidationError):
+        # The model and each failing field and kind, never the input that failed.
+        reason += f" {error.title} " + ", ".join(
+            f"{'.'.join(str(part) for part in entry['loc'])}:{entry['type']}"
+            for entry in error.errors()[:3])
+    _log.warning("forget route %s answered service_unhealthy: %s", kind, reason)
 
 
 class MemoryForgetHTTP:
@@ -79,7 +103,8 @@ class MemoryForgetHTTP:
         # plan and outcomes. Any other value fails closed rather than reaching
         # the caller.
         result: (MemoryForgetPreparedV2 | MemoryForgetResponseV2 | MemoryForgetResponseV3
-                 | MemoryForgetStatementPreparedV1 | MemoryForgetStatementResponseV1)
+                 | MemoryForgetStatementPreparedV1 | MemoryForgetStatementResponseV1
+                 | MemoryForgetReadResponseV1)
         expected: type
         if isinstance(selected, MemoryForgetRequestV1):
             result = self._operations.forget_memory(selected)
@@ -90,6 +115,11 @@ class MemoryForgetHTTP:
             expected = MemoryForgetPreparedV2
         elif self._statements is None:
             raise QuoteMemError("invalid_request", "Forget by statement is not served")
+        elif isinstance(selected, MemoryForgetReadRequestV1):
+            if not isinstance(self._statements, ForgetReadOperations):
+                raise QuoteMemError("invalid_request", "Forget requests are not read here")
+            result = self._statements.read_forget_requests(selected)
+            expected = MemoryForgetReadResponseV1
         elif isinstance(selected, MemoryForgetStatementPrepareRequestV1):
             result = self._statements.prepare_statement_forget(selected)
             expected = MemoryForgetStatementPreparedV1
@@ -105,7 +135,7 @@ class MemoryForgetHTTP:
             raw: bytes | None = None
             selected: ForgetRequest | None = None
             body: bytes | None = None
-            statement = kind in ("statement_prepare", "statement")
+            statement = kind in ("statement_prepare", "statement", "statement_read")
             try:
                 credentials.verify(request.headers.raw)
                 admit(request.scope)
@@ -127,6 +157,8 @@ class MemoryForgetHTTP:
                         # (intent_expired, reception_stale, budget_exceeded).
                         try:
                             code = forget_public_error(error, statement=statement).body.code
+                            if code == "service_unhealthy":
+                                _unhealthy(kind, error)
                         finally:
                             discard_exception(error)
                         raise QuoteMemError(code, code) from None
@@ -145,6 +177,10 @@ class MemoryForgetHTTP:
                     # The forget routes' own code set and their
                     # resend-cannot-succeed mappings (the errors table).
                     mapped = forget_public_error(error, statement=statement)
+                    if mapped.body.code == "service_unhealthy" and not (
+                            isinstance(error, QuoteMemError) and error.code == "service_unhealthy"
+                            and error.__cause__ is None and error.__context__ is None):
+                        _unhealthy(kind, error)
                 finally:
                     discard_exception(error)
                 return _Response(
@@ -169,6 +205,9 @@ class MemoryForgetHTTP:
         async def statement_confirm(request: Request) -> Response:
             return await handle(request, kind="statement")
 
+        async def statement_read(request: Request) -> Response:
+            return await handle(request, kind="statement_read")
+
         routes = [
             Route("/memory/forget/prepare", prepare, methods=["POST"]),
             Route("/memory/forget", confirm, methods=["POST"]),
@@ -177,5 +216,6 @@ class MemoryForgetHTTP:
             routes += [
                 Route("/memory/forget/statement/prepare", statement_prepare, methods=["POST"]),
                 Route("/memory/forget/statement", statement_confirm, methods=["POST"]),
+                Route("/memory/forget/statement/read", statement_read, methods=["POST"]),
             ]
         return routes

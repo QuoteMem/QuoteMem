@@ -32,14 +32,15 @@ relational descriptor is stored as ``atomic``.
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Literal, Self, cast, get_args
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Annotated, Any, Final, Literal, Self, cast, get_args
 
 from pydantic import Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from quotemem.core.add_read_view import Sigma
+from quotemem.core.entities import FORMER, NAME
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import (
     AdvertisedRequest,
@@ -70,16 +71,17 @@ from quotemem.core.judge_structure import (
     settle_tombstone,
     topic_request,
     unrelated,
+    whole_report,
 )
 from quotemem.core.judge_template_v8 import MEMORY_JUDGE_PROMPT_V8
 from quotemem.core.semantic import TimeGranularity
 from quotemem.core.sensitivity import SensitivityClass
-from quotemem.core.statement import token_seq
+from quotemem.core.statement import folded, token_seq
 from quotemem.store.metadata import OpaqueIdSpec, OpaquePayloadSpec, StrictModel
 
 JUDGE_BATCH_V8_SCHEMA_ID = "judge-batch-v8"
 JUDGE_V8_SCHEMA_ID = "judge-v8"
-JUDGE_BATCH_V8_SCHEMA_REVISION = 12
+JUDGE_BATCH_V8_SCHEMA_REVISION = 14
 """Revision of judge-batch-v8's per-member result schema and acceptance.
 
 The wire keeps the schema name ``judge_batch_v8``, so a judge binding pins this
@@ -111,6 +113,11 @@ Message entries carry their source order when known. Dialogue ellipsis
 and an object pronoun are settled only with comparable, explicit source chronology.
 Acceptance stores ``compound`` as ``atomic`` for one attribute of a subject
 whose relational descriptor only identifies it (``identified_attribute``).
+A member lists ``told_after``, the tombstones whose forget its user's own words
+came after, and only such a member's schema offers the tombstone verdict ``told_again``; one
+given for any other tombstone is stored as ``restates``.
+A named subject's descriptor can identify the person performing one
+quoted activity (``_quoted_activity``).
 """
 MAX_BATCH_MEMBERS = 4
 """The full mode's members a request."""
@@ -121,17 +128,26 @@ at most ``MAX_UNIT_FACTS`` (128) a unit, in one request where it fits."""
 REASON_CHARS = 400
 COPY_CHECK_TOKENS = 6
 HANDLE_PATTERN = r"^[MHSTENCQ][a-z2-7]{10}(?:[a-z2-7]{6})?$"
-SAID_AT_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$"
+_ZONE = r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
+SAID_AT_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}" + _ZONE + "$"
 Handle = Annotated[str, StringConstraints(pattern=HANDLE_PATTERN)]
 SaidAt = Annotated[str, StringConstraints(pattern=SAID_AT_PATTERN)]
 Slot = Annotated[int, Field(ge=0, le=7)]
 EntityType = Annotated[str, Field(min_length=1, max_length=64)]
 SupportVerdict = Literal["supported", "contradicted", "insufficient"]
+
 Relation = Literal[
     "independent", "contradicts", "same", "supplement", "update", "correct", "retract",
     "unclear",
 ]
+_SUPPORTED: Final[SupportVerdict] = "supported"
+_INSUFFICIENT: Final[SupportVerdict] = "insufficient"
+_COMPLETE: Final = "complete"
+_INCOMPLETE: Final = "incomplete"
+_INDEPENDENT: Final[Relation] = "independent"
 Atomicity = Literal["atomic", "indivisible", "compound", "uncertain"]
+_ATOMIC: Final[Atomicity] = "atomic"
+_INDIVISIBLE: Final[Atomicity] = "indivisible"
 Attribution = Literal["direct", "inferred", "none"]
 JudgeFault = Literal[
     "envelope", "missing", "result_schema", "group_support", "entities", "relations",
@@ -147,18 +163,24 @@ ATTRIBUTIONS: tuple[str, ...] = get_args(Attribution)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _RETIRED_TARGET_RELATIONS = frozenset({"independent", "same", "correct", "retract", "unclear"})
 _CHANGE_RELATIONS = frozenset({"update", "correct", "retract"})
+_FOLD_RELATIONS = frozenset({"same", "supplement"})
 
 
-def render_said_at(value: int) -> str:
+def render_said_at(value: int, utc_offset_minutes: int | None = None) -> str:
     """Render an object's maximum σ time as ``said_at``.
 
     Args:
         value: Epoch milliseconds of a system time.
+        utc_offset_minutes: The clock to show it on, the member's sender's; None or 0
+            is UTC. One member shows every ``said_at`` on one clock, so they order as
+            text.
 
     Returns:
-        str: RFC 3339 UTC with milliseconds, such as ``2024-05-08T13:56:00.000Z``.
+        str: RFC 3339 with milliseconds: ``2024-05-08T13:56:00.000Z`` in UTC, or
+            ``2024-05-08T21:56:00.000+08:00`` on a clock 8 hours ahead.
     """
-    moment = _EPOCH + timedelta(milliseconds=value)
+    zone = timezone(timedelta(minutes=utc_offset_minutes)) if utc_offset_minutes else UTC
+    moment = (_EPOCH + timedelta(milliseconds=value)).astimezone(zone)
     return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
@@ -368,6 +390,11 @@ class JudgeMemberV8(StrictModel):
     targets: Annotated[list[Handle], Field(max_length=64)]
     history: Annotated[list[Handle], Field(max_length=80)]
     tombstones: Annotated[list[Handle], Field(max_length=8)]
+    told_after: Annotated[list[Handle], Field(max_length=8)] = Field(
+        default_factory=list[Handle])
+    """The tombstones whose forget the user's own dated words quoted by a support group came
+    after, received and dated (``core/relearn.after``): the only ones the judge may find
+    ``told_again``. Set in the ``agent`` mode only; structural, never read from words."""
 
     @model_validator(mode="after")
     def member_handles(self) -> Self:
@@ -397,6 +424,9 @@ class JudgeMemberV8(StrictModel):
                 handle[0] not in prefixes for handle in handles
             ):
                 raise ValueError("Context, targets, history, tombstones and revises are typed")
+        if len(set(self.told_after)) != len(self.told_after) or not set(
+                self.told_after) <= set(self.tombstones):
+            raise ValueError("told_after lists distinct tombstones of the member")
         if self.external_only_allowed and not (
             self.correction_requested and self.entity_partition_complete
         ):
@@ -519,10 +549,11 @@ def judge_member_constraints(
     """
     targets = [entry.statement for handle in member.targets
                if isinstance(entry := catalog[handle], JudgeMemoryEntryV8 | JudgeSiblingEntryV8)]
-    return member_constraints(
+    found = member_constraints(
         member.statement, correction_requested=member.correction_requested,
         targets=targets,
     )
+    return replace(found, told=True) if member.told_after else found
 
 
 def _user_quotes(
@@ -633,7 +664,8 @@ def judge_batch_schema(
             }), 64),
             "restates_history": array(handle(), 80),
             "tombstones": array(closed({
-                "tombstone": handle(), "verdict": enum(["restates", "revises", "other"]),
+                "tombstone": handle(), "verdict": enum(
+                    ["restates", "revises", "other", *(["told_again"] if excluded.told else [])]),
             }), 8),
             "external_only": nullable({"type": "boolean"}),
             "change_span": nullable(handle()),
@@ -746,7 +778,7 @@ class JudgeTombstoneVerdictV8(StrictModel):
     """The one verdict of the member on one issued tombstone."""
 
     tombstone: Annotated[str, OpaqueIdSpec("local")]
-    verdict: Literal["restates", "revises", "other"]
+    verdict: Literal["restates", "revises", "other", "told_again"]
 
 
 class JudgeV8(StrictModel):
@@ -771,6 +803,23 @@ class JudgeV8(StrictModel):
     change_span: Annotated[str, OpaqueIdSpec("local")] | None
     reason: Annotated[str, Field(min_length=1)]
 
+
+    @property
+    def has_independent_support(self) -> bool:
+        """Whether this complete fact stands alone with an insufficient alternative group."""
+        return (
+            self.support == _SUPPORTED
+            and self.fidelity == _COMPLETE
+            and set(self.group_support) == {_SUPPORTED, _INSUFFICIENT}
+            and all(entry.relation == _INDEPENDENT for entry in self.relations)
+        )
+
+    @property
+    def faithful(self) -> bool:
+        """Whether the reply finds one fact, supported and whole: nothing it says of the
+        statement itself refuses it."""
+        return (self.support == _SUPPORTED and self.fidelity == _COMPLETE
+                and self.atomicity in (_ATOMIC, _INDIVISIBLE))
 
 class JudgeBatchReplyItemV8(StrictModel):
     """One returned item; its result is accepted per member, never as a whole."""
@@ -799,9 +848,9 @@ class JudgeMemberAcceptanceV8:
         reason_readable: False when the reason is over 400 characters or failed the
             copy check; the verdict is kept and only its reason is never shown.
         fallback: For a member refused only for its ``entities`` (`_entities_fallback`),
-            the same verdict with its slips, or else every judged slot, ``ambiguous``; held in
-            memory only, for the member's last reply
-            (``ingestion/judge_batch.prepare_member_outputs``).
+            the same verdict with its slips, or else every judged slot, ``ambiguous``, or only
+            for ``external_only`` (`_external_only_fallback`); held in memory only, for the
+            member's last reply (``ingestion/judge_batch.prepare_member_outputs``).
         shape: For a member refused for its ``entities``, each entry's slot, verdict and
             what its choice names (`_entities_shape`), for the service log: handles and closed
             words only.
@@ -904,6 +953,24 @@ def _entities_fallback(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8 | Non
     return fallback if _member_fault(member, fallback) is None else None
 
 
+def _external_only_fallback(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8 | None:
+    """A last reply refused only for an ``external_only`` true it was not asked read as null,
+    its lone ``change_span`` dropped: a fact that is no correction never waits for that change span.
+    Return None for an asked null, a correction whose target round 2 may still bring."""
+    if _external_only_asked(member, verdict):
+        return None
+    changed = any(relation.relation in _CHANGE_RELATIONS for relation in verdict.relations)
+    fallback = verdict.model_copy(update={
+        "external_only": None, "change_span": verdict.change_span if changed else None})
+    return fallback if _member_fault(member, fallback) is None else None
+
+
+_FALLBACKS: Final[Mapping[JudgeFault | None, Callable[[JudgeMemberV8, JudgeV8],
+                                                      JudgeV8 | None]]] = {
+    "entities": _entities_fallback, "external_only": _external_only_fallback}
+"""The faults a member's last reply may be read past, each with how it is read."""
+
+
 def _confirmed(verdict: JudgeV8) -> JudgeV8:
     """Store a ``confirm`` that named its nominee with its choice null.
 
@@ -939,14 +1006,98 @@ def _unasked_false_dropped(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8:
     return verdict.model_copy(update={"external_only": None})
 
 
+def _whole_kept(
+    member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8], verdict: JudgeV8,
+) -> JudgeV8:
+    """Read ``incomplete`` as ``complete`` for a statement that repeats its speaker's own
+    sentence whole (`whole_report`), or return the verdict unchanged.
+
+    Fidelity asks what the statement drops of its own quotes. A judge also calls a detail of a
+    told event incomplete for lacking the day only the stored memory states ("I had dinner at
+    Nopa with my parents." beside "The user had dinner at Nopa yesterday."), which refused the
+    detail for good. Support, atomicity and every relation stay as the judge gave them.
+    """
+    quotes = _user_quotes(member, catalog)
+    if verdict.fidelity != _INCOMPLETE or len(quotes) != len(member.quotes) or not whole_report(
+            member.statement, quotes):
+        return verdict
+    return verdict.model_copy(update={"fidelity": _COMPLETE})
+
+
+def _nulls_answered(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8:
+    """Fill an asked null the rest of the reply already answers, or return it unchanged.
+
+    ``external_only`` asks whether the member repairs an assertion no target states. A member
+    the reply only folds into its targets (``same``, ``supplement``) has its place there, and
+    a true would name a ``change_span``: with none, the null is a false. ``change_span`` asks
+    which quote states the change: a member with one quote has one answer.
+
+    Only a `faithful` verdict is read so, one that can store the fact: any other would refuse
+    the fact for good on a malformed reply, and is resent. So is a null beside no fold: the
+    reply left open what the correction changes, and a resend often names the target.
+    Neither field says whose words the quotes are: resolution reads speaker and attribution
+    from the quotes' own messages, whatever is filled here.
+    """
+    if not verdict.faithful or verdict.change_span is not None:
+        return verdict
+    related = {relation.relation for relation in verdict.relations} - {_INDEPENDENT}
+    if verdict.external_only is None and _external_only_asked(member, verdict):
+        return verdict.model_copy(update={"external_only": False}) if (
+            related and related <= _FOLD_RELATIONS) else verdict
+    if len(member.quotes) == 1 and (related & _CHANGE_RELATIONS or verdict.external_only is True):
+        return verdict.model_copy(update={"change_span": member.quotes[0].handle})
+    return verdict
+
+
 def _excluded(verdict: JudgeV8, constraints: MemberConstraintsV1) -> bool:
     """Whether a result uses a value its member's constraints exclude."""
     return (verdict.atomicity in constraints.atomicity
-            or verdict.sensitive_attribution in constraints.attribution)
+            or verdict.sensitive_attribution in constraints.attribution
+            or not constraints.told and any(entry.verdict == "told_again"
+                                            for entry in verdict.tombstones))
+
+
+def renames_itself(naming: Sequence[JudgeNamingV8]) -> bool:
+    """Whether a member's own annotations rename one of its anchors: they give it a name and,
+    as a former name, another ("The user's sister is named Clare, formerly Clara."). Its
+    statement then states one fact, the name; the old one it writes is the annotation's."""
+    named = {(entry.slot, entry.name) for entry in naming if entry.name_kind == NAME}
+    return any(entry.name_kind == FORMER and any(
+        slot == entry.slot and name != entry.name for slot, name in named) for entry in naming)
+
+
+def _quoted_activity(
+    member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8],
+    quotes: Sequence[StructureQuoteV1],
+) -> bool:
+    """The primary's descriptor is already accounted for by its own naming sibling."""
+    primary = member.anchors[0].entity
+    if primary is None:
+        return False
+    entity = catalog[primary]
+    if (not isinstance(entity, JudgeNewEntityEntryV8) or len(member.quotes) != 1
+            or not quotes or len(member.naming) != 1 or member.naming[0].slot != 0
+            or member.naming[0].name != entity.proposed_name):
+        return False
+    parts = member.statement.removesuffix(".").rsplit(" ", 2)
+    if len(parts) != 3 or folded(parts[0]) != folded(entity.descriptor):
+        return False
+    subject, verb, obj = parts
+    name = member.naming[0].name
+    # Require two bare tokens after the full descriptor, verbatim with the
+    # name in the same user quote. A list or an extra clause stays compound.
+    return (subject.endswith(" " + name)
+            and token_seq(f"{verb} {obj}") == [folded(verb), folded(obj)]
+            and quotes[0].text.removesuffix(".").endswith(f" {name} {verb} {obj}")
+            and any(isinstance(sibling := catalog[target], JudgeSiblingEntryV8)
+                    and primary in sibling.about and sibling.statement.endswith(" " + name + ".")
+                    and sibling.statement.startswith(subject.removesuffix(name))
+                    for target in member.targets))
 
 
 def _settled(
     member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8], verdict: JudgeV8,
+    carries: Callable[[str, str], bool] | None = None,
 ) -> JudgeV8:
     """Store what the member's own form settles (``judge_structure``).
 
@@ -962,7 +1113,9 @@ def _settled(
     only asks the assistant about the tombstone's topic (``topic_request``). A ``same`` of a
     sibling that shares no topic word with the member is stored as ``independent``
     (``unrelated``). A ``compound`` for one attribute whose subject only has an
-    identifying relational descriptor is stored as ``atomic`` (``identified_attribute``).
+    identifying relational descriptor, or for a member whose own annotations rename an anchor
+    (`renames_itself`: "named Clare, formerly Clara", which was rejected ``not_atomic`` and
+    lost the rename), is stored as ``atomic`` (``identified_attribute``).
     Any other verdict is returned as it is, so its stored bytes do not change.
     """
     relations: list[JudgeRelationV8] = []
@@ -981,11 +1134,14 @@ def _settled(
         relations.append(relation if settled == relation.relation
                          else relation.model_copy(update={"relation": settled}))
     changes: dict[str, object] = {}
-    if verdict.atomicity == "compound" and identified_attribute(member.statement):
+    quotes = _user_quotes(member, catalog)
+    if verdict.atomicity == "compound" and (
+        identified_attribute(member.statement) or renames_itself(member.naming)
+        or _quoted_activity(member, catalog, quotes)
+    ):
         changes["atomicity"] = "atomic"
     if any(new is not old for new, old in zip(relations, verdict.relations, strict=True)):
         changes["relations"] = relations
-    quotes = _user_quotes(member, catalog)
     attribution = settle_attribution(
         verdict.sensitive_attribution,
         reported=verdict.sensitive_attribution == "inferred" and (
@@ -998,13 +1154,33 @@ def _settled(
     )
     if attribution != verdict.sensitive_attribution:
         changes["sensitive_attribution"] = attribution
-    tombstones = [entry if (settled := settle_tombstone(entry.verdict, bounded=_bounded(
+    tombstones = [entry if (settled := settle_tombstone(_told_where_after(
+        member, entry.tombstone, entry.verdict), bounded=_bounded(
         member, catalog[entry.tombstone]) or _habit(member, catalog[entry.tombstone])
-        or _topic_asked(member, catalog[entry.tombstone]))) == entry.verdict
+        or _topic_asked(member, catalog[entry.tombstone]) or _other_value(
+            member, catalog[entry.tombstone], carries))) == entry.verdict
         else entry.model_copy(update={"verdict": settled}) for entry in verdict.tombstones]
     if any(new is not old for new, old in zip(tombstones, verdict.tombstones, strict=True)):
         changes["tombstones"] = tombstones
     return verdict.model_copy(update=changes) if changes else verdict
+
+
+def _told_where_after(member: JudgeMemberV8, tombstone: str, verdict: str) -> str:
+    """A ``told_again`` stands only for a tombstone the member's user spoke after
+    (``told_after``); of any other tombstone the member offered it for, it is ``restates``:
+    the user did not say it again after that forget."""
+    return "restates" if verdict == "told_again" and tombstone not in member.told_after \
+        else verdict
+
+
+def _other_value(member: JudgeMemberV8, entry: CatalogEntryV8,
+                 carries: Callable[[str, str], bool] | None) -> bool:
+    """Whether a member the judge found to restate a tombstone carries another value than the
+    forgotten one: the judge read the tombstone with its value hidden (``FORGOTTEN_VALUE``) and
+    decided only that the member states its fact, and ``carries`` (the caller's local check of
+    the member against the tombstone's own statement) finds the forgotten value missing."""
+    return (carries is not None and isinstance(entry, JudgeForgottenEntryV8)
+            and not carries(member.statement, entry.statement))
 
 
 def _bounded(member: JudgeMemberV8, entry: CatalogEntryV8) -> bool:
@@ -1099,13 +1275,17 @@ def _reason_readable(
 
 
 def accept_judge_batch(
-    request: JudgeBatchRequestV8, output: JudgeBatchOutputV8,
+    request: JudgeBatchRequestV8, output: JudgeBatchOutputV8, *,
+    carries: Callable[[str, str], bool] | None = None,
 ) -> tuple[JudgeMemberAcceptanceV8, ...]:
     """Accept each member of one reply on its own.
 
     Args:
         request: The physical request the reply answers.
         output: The reply's structurally valid envelope.
+        carries: Whether the judge read a forgotten statement's value beside the member (the
+            caller's local check, `store.forget_admission.carries_forgotten`): a ``restates``
+            of a tombstone whose value it did not read is stored as ``other`` (`_other_value`).
 
     Returns:
         tuple[JudgeMemberAcceptanceV8, ...]: One outcome per member, in request
@@ -1114,8 +1294,11 @@ def accept_judge_batch(
             closed vocabularies, or using a value its member's constraints exclude,
             is ``result_schema``; otherwise the first broken
             acceptance rule is named. A ``confirm`` of a slot that is not judged is dropped
-            first (`_unjudged_dropped`); a member refused only for its ``entities`` carries
-            its ``fallback`` (`_entities_fallback`), read only for its last reply. An
+            first (`_unjudged_dropped`), an ``incomplete`` statement that repeats its
+            speaker's whole sentence is complete (`_whole_kept`) and an asked null the reply
+            itself answers is filled (`_nulls_answered`); a member refused only for its
+            ``entities`` or its ``external_only`` carries its ``fallback`` (`_entities_fallback`,
+            `_external_only_fallback`), read only for its last reply. An
             accepted ``confirm`` that named its nominee has its choice null, an unasked
             ``external_only`` false is null, a relation the member's form settles is stored settled;
             a compound whose subject descriptor only identifies it is atomic;
@@ -1142,20 +1325,23 @@ def accept_judge_batch(
         if _excluded(verdict, constraints.get(item.member_id, NO_CONSTRAINTS)):
             outcomes.append(_refused(item.member_id, "result_schema"))
             continue
-        verdict = _unjudged_dropped(item.member, verdict)
+        verdict = _nulls_answered(item.member, _whole_kept(
+            item.member, request.catalog, _unjudged_dropped(item.member, verdict)))
         fault = _member_fault(item.member, verdict)
-        if fault == "entities":
-            fallback = _entities_fallback(item.member, verdict)
+        if (fallen := _FALLBACKS.get(fault)) is not None:
+            fallback = fallen(item.member, verdict)
             outcomes.append(JudgeMemberAcceptanceV8(
                 item.member_id, None, fault, False, None if fallback is None else _settled(
-                    item.member, request.catalog, _unasked_false_dropped(item.member, fallback)),
-                _entities_shape(item.member, verdict)))
+                    item.member, request.catalog, _unasked_false_dropped(item.member, fallback),
+                    carries),
+                _entities_shape(item.member, verdict) if fallen is _entities_fallback
+                else None))
             continue
         outcomes.append(_refused(item.member_id, fault) if fault is not None else (
             JudgeMemberAcceptanceV8(
                 item.member_id,
                 _settled(item.member, request.catalog,
-                         _confirmed(_unasked_false_dropped(item.member, verdict))),
+                         _confirmed(_unasked_false_dropped(item.member, verdict)), carries),
                 None, _reason_readable(item.member, request.catalog, verdict.reason),
             )
         ))

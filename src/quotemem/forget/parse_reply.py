@@ -24,6 +24,9 @@ NoneAnswer = Literal["dismissal", "reminder", "question", "instruction", "plan",
 PARSE_SCHEMA_ID: Final = "forget-parse-reply-v1"
 PREVIOUS: Final = "previous"
 """The id of the previous user message among a parse's quoted texts."""
+HELD: Final = "held"
+"""The key of the names the user's memories hold that a parse's message shows (a JSON list;
+never quoted by a reply)."""
 
 
 class QuoteV1(StrictModel):
@@ -43,6 +46,17 @@ class ParseReplyV1(StrictModel):
     scope: list[QuoteV1]
     replacement: QuoteV1 | None
     none_reason: NoneAnswer
+
+
+SCREEN_SCHEMA_ID: Final = "forget-screen-reply-v1"
+
+
+class ScreenReplyV1(StrictModel):
+    """One screen vote: the offered sentences that ask, or may ask, to forget (the prompt file
+    defines each field)."""
+
+    asks: list[str]
+    unsure: list[str]
 
 
 def _closed(properties: dict[str, Any]) -> dict[str, Any]:
@@ -79,3 +93,24 @@ def advertise_forget_parse(request: AdvertisedRequest) -> dict[str, Any]:
         "replacement": {"anyOf": [quote, {"type": "null"}]},
         "none_reason": _choices(NoneAnswer),
     })
+
+
+def advertise_forget_screen(request: AdvertisedRequest) -> dict[str, Any]:
+    """The strict ``forget-screen-reply-v1`` schema of one request: ids of the sentences the
+    request offers only.
+
+    Raises:
+        QuoteMemError: ``binding_mismatch`` for a request that lost its sentences.
+    """
+    try:
+        payload = cast(dict[str, object], json.loads(request.messages[-1].content))
+        rows = cast(list[dict[str, object]], payload["sentences"])
+        offered = [str(row["id"]) for row in rows]
+    except (IndexError, KeyError, TypeError, ValueError):
+        raise QuoteMemError("binding_mismatch", "A forget screen request lost its sentences") \
+            from None
+    if not offered or len(set(offered)) != len(offered):
+        raise QuoteMemError("binding_mismatch", "A forget screen request repeats a sentence")
+    ids = {"type": "array", "maxItems": len(offered),
+           "items": {"type": "string", "enum": offered}}
+    return _closed({"asks": ids, "unsure": ids})

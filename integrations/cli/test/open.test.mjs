@@ -35,7 +35,7 @@ function freshHome({ setUp = true } = {}) {
   seq += 1;
   const home = path.join(root, `home-${seq}`);
   fs.mkdirSync(path.join(home, '.quotemem'), { recursive: true, mode: 0o700 });
-  if (setUp) fs.writeFileSync(path.join(home, '.quotemem', 'service.env'), 'QUOTEMEM_CHAT_MODEL=stub-model\n', { mode: 0o600 });
+  if (setUp) fs.writeFileSync(path.join(home, '.quotemem', 'service.env'), 'QUOTEMEM_CHAT_MODEL=stub-model\nQUOTEMEM_CHAT_API_KEY=fixture-key\n', { mode: 0o600 });
   return home;
 }
 
@@ -108,6 +108,19 @@ test('app window on Windows: the App Paths record, then the program folders; var
   assert.equal(lookup([]), null);
 });
 
+test('Windows browser discovery reports a registry failure and still checks install paths', () => {
+  const warnings = [];
+  const edge = 'C:\\PF86\\Microsoft\\Edge\\Application\\msedge.exe';
+  const app = open.appWindowCommand(URL_, {
+    platform: 'win32', env: { 'ProgramFiles(x86)': 'C:\\PF86' },
+    appPaths() { throw new Error('registry access denied'); },
+    isFile: (file) => file === edge,
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(app.argv[0], edge);
+  assert.match(warnings.join('\n'), /registry access denied/);
+});
+
 test('the default browser, and whether a window can be shown', () => {
   assert.deepEqual(open.openerCommand(URL_, { platform: 'darwin' }), ['open', URL_]);
   assert.deepEqual(open.openerCommand(URL_, { platform: 'win32' }), ['explorer.exe', URL_]);
@@ -120,6 +133,29 @@ test('the default browser, and whether a window can be shown', () => {
 });
 
 // ------------------------------------------------------------ cmdOpen
+test('a settings file without the provider key directs first launch to setup', async () => {
+  const home = freshHome({ setUp: false });
+  fs.writeFileSync(path.join(home, '.quotemem', 'service.env'), 'QUOTEMEM_CHAT_MODEL=stub-model\n');
+  const code = await open.cmdStart({ HOME: home, USERPROFILE: home }, {
+    release: VERSION, out: sink(), err: sink(), bundle: null,
+    autostart: () => assert.fail('a keyless service cannot start'),
+  });
+  assert.equal(code, open.NOT_SET_UP);
+});
+
+test('start, also used by desktop opening and sign-in, clears a pause when the service is ready', async () => {
+  const server = await service();
+  const home = freshHome();
+  const env = envFor(server, home);
+  const { lifecycleDir, shutdownLifecycle, pauseEpoch } = await import('../../core/lifecycle.mjs');
+  const dir = lifecycleDir(env);
+  await shutdownLifecycle(dir, { release: VERSION, env }, (error) => assert.equal(error, null));
+  assert.ok(pauseEpoch(dir, { release: VERSION, env }));
+  const code = await open.cmdStart(env, { release: VERSION, out: sink(), err: sink(), bundle: null });
+  assert.equal(code, 0);
+  assert.equal(pauseEpoch(dir, { release: VERSION, env }), null);
+});
+
 
 test('a running service: one code request (token, tool, show_tray), then the console in an app window', async () => {
   const server = await service();

@@ -16,7 +16,7 @@ under other names ([Which user](service.md#which-user)).
 `quotemem memories --html memories.html` writes one local, read-only page
 with a search box: it holds no token, loads nothing from the network and only
 you can read it. These only read the memory, from the running service or,
-when it is stopped, from its data folder. Forgotten memories never appear.
+when it is stopped, from its data folder. The list omits memories marked forgotten.
 
 ## Open the memory console
 
@@ -48,6 +48,38 @@ quotemem open --no-window     # Python command only: print the one-time link ins
   must name `localhost`, `127.0.0.1` or `[::1]`. With a `QUOTEMEM_URL` on
   another computer, run `quotemem open` there.
 
+## Manage Parallel City places
+
+The waterfront comes with QuoteMem. To use Place Bellecour in Lyon, choose
+**Place** in Parallel City and confirm the download, or run the install
+command. The download is 50 MB and uses 94 MB on disk. Map data comes
+from Métropole de Lyon, 2018 to 2023.
+Listing places makes no network request.
+
+```sh
+quotemem place list
+quotemem place install lyon-bellecour
+quotemem place remove lyon-bellecour
+```
+
+The service keeps downloading if you close the page. To resume after a
+network interruption, choose **Try again**. If this computer cannot reach
+GitHub, copy `lyon-bellecour-2-1.0.zip` from the
+[separate map release](https://github.com/QuoteMem/QuoteMem/releases/tag/lyon-bellecour-2-1.0)
+to it. Leave the ZIP intact. QuoteMem unpacks it when you run
+`quotemem place install lyon-bellecour --file lyon-bellecour-2-1.0.zip`.
+Both routes check the ZIP size and SHA-256 before unpacking, then verify
+each file against the manifest. Allow room for the download and installed
+files together. `quotemem place list` reports both sizes in bytes and shows
+`ready` when the place is available.
+
+Use the service’s `--data-dir` on each command if it uses a custom folder.
+The pack and its credits, `ATTRIBUTION.md` and `SOURCES.json`, are under
+`<data-dir>/places/lyon-bellecour/<ZIP SHA-256>/`. The files stay on this
+computer, outside the memory workspace, cloud copies and journal backups.
+Removing the place clears the installed files and any partial download.
+Removing the whole data directory also removes the places.
+
 ## List the memories
 
 `POST /memory/list` returns one page of a user's memories. It takes the same
@@ -62,23 +94,47 @@ curl -s http://127.0.0.1:28765/memory/list \
 ```
 
 - The body takes `user_id` (required), `status` (`current`, `past`,
-  `possibly_outdated` or `all`, the default), `limit` (1 to 200, default 50)
-  and `cursor` (the `next_cursor` of the previous page). Any other body
+  `possibly_outdated` or `all`, the default), `limit` (1 to 200, default 50),
+  `cursor` (the `next_cursor` of the previous page) and `memory_ids` (1 to 200
+  ids: only these memories, each exactly as the whole listing shows it; one
+  that is not listed is left out). Any other body
   answers 422 `invalid_request`.
 - The answer holds `schema_version` (`1`), `memories`, `next_cursor`
   (`null` on the last page) and `counts`: how many memories have each status,
   whatever the filter.
 - Each memory has `memory_id`, `statement`, `status`, `kind`,
   `created_at_ms`, `updated_at_ms`, `quotes` (each with `role`, `speaker`,
-  `said_at_ms` and `text`), `supersedes`, `superseded_by` and `source`: the
+  `said_at_ms`, `utc_offset_minutes` and `text`; the offset is the sender's, or `null`
+  for UTC or none stated, and the text listing shows each quote on the sender's day),
+  `supersedes`, `superseded_by` and `source`: the
   tool whose Add saved it, as that tool named itself (`client`, `version`,
   `at_ms`, `action`), or `null` when the service kept no record
   ([Which tool saved a memory](service.md#which-tool-saved-a-memory)).
+- Each memory also carries every other stored field a person can read:
+  - `subjects`: the user and the people, pets, places and other entities it is
+    about (`entity_id`, `entity_type`, `role` and `names`, as `/memory/graph`
+    names them, and `tie`: how the memory says each is tied to the user, such as
+    `sibling` or `colleague`, or `null`);
+  - `values`: the places, times, numbers, amounts, contacts and ids its
+    statement states (`kind` and `text`, the words as the statement shows them);
+  - `time`: when the fact holds (`valid_from_ms`, `valid_to_ms`, `granularity`,
+    `anchored_from`, `anchor_time_ms`, `utc_offset_minutes`), and the source's
+    time words in `expression` when the statement or a listed quote shows them;
+  - `trust`, `origin`, `security_level`, `sensitivity` and `sensitivity_basis`
+    (`explicit_source`: the user said it is sensitive; `policy_classification`),
+    `importance`, `keywords`, `activation`, `last_confirmed_at_ms` and `versions`;
+  - `links`: every link to another listed memory, either way (`supersedes`,
+    `superseded_by`, `contradicts`, `contradicted_by`, `corrects_history`,
+    `corrected_by`), with that memory's `statement`;
+  - `support_groups`: the listed quotes that support the statement together, as
+    quote indexes, and `quotes_omitted`, the readable quotes past the four
+    listed (History lists them all);
+  - for each quote, `source_kind` (the kind of message it quotes) and `trust`.
 - The status is the one Search's `Status:` line gives. The newest change
   comes first (`updated_at_ms`, then `memory_id`), so a page boundary stays
   stable while memories are added.
-- Nothing forgotten is listed, and withheld words are never shown. A user the
-  store has never seen gets an empty list.
+- The list omits memories marked forgotten and withholds removed passages.
+  A new user with no memories gets an empty list.
 
 `quotemem memories` shows the same list in a terminal:
 

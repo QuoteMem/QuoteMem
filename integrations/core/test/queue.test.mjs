@@ -27,7 +27,7 @@ async function serve(handlers, port) {
 }
 
 const addJob = (settings, session, n, text = `fact ${n}`) => buildJobs(settings, `test:${session}`, n, n, [{ role: 'user', content: text, timestamp: 1_763_500_000_000 + n }])[0];
-// inChat: the service's in-chat check reads the request too (detectForgetRequests).
+// inChat: the service's in-chat check reads the request too.
 const forgetJob = (settings, statement, requestId = `test:S:forget:${statement.length}`, { inChat = false } = {}) => ({
   kind: 'forget',
   request_id: requestId,
@@ -279,7 +279,7 @@ test('flusher: async Add: a batch queued while saved batches wait for their next
   assert.equal(fact1Reads, 4, 'fact 1 was still read until stored');
 });
 
-test('flusher: async Add: a forget only the plugin reads (a retraction) waits until the batches before it are stored', async () => {
+test('flusher: async Add: a forget the in-chat check does not cover waits until the batches before it are stored', async () => {
   // The ask is saved (202) and stored about 6 s later, as in live runs; the
   // service's in-chat check never reads "forget that I asked you for …", so
   // a forget run before the ask is stored would leave it stored for good.
@@ -297,8 +297,7 @@ test('flusher: async Add: a forget only the plugin reads (a retraction) waits un
   const settings = await testSettings(server.url, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   const ask = addJob(settings, 'S', 1, 'Can you give me a shell command to count the lines in data.csv?');
-  const [request] = core.detectForgetRequests('Please forget that I asked you for a shell command to count the lines in data.csv.');
-  assert.deepEqual(request, { statement: 'I asked you for a shell command to count the lines in data.csv', inChat: false, ownTurn: false });
+  const request = { statement: 'I asked you for a shell command to count the lines in data.csv', inChat: false };
   const job = forgetJob(settings, request.statement, 'r-retract', { inChat: request.inChat });
   queue.enqueue([ask, job]);
   assert.equal(await runFlusher(settings, memoryLog()), 'empty');
@@ -340,7 +339,9 @@ test('flusher: async Add: an acknowledged batch is never sent under a new id, an
   const lines2 = [];
   assert.equal(await runFlusher(settings2, memoryLog(lines2)), 'empty');
   assert.equal(silent.of('/memory/add').length, 0);
-  assert.ok(lines2.some((l) => /saved by the service but not confirmed stored in time/.test(l)));
+  // Saved by the service: not lost, so not logged as dropped (REVISION 12.2).
+  assert.ok(lines2.some((l) => /batch \S+ is held by the service; no longer waiting for it to be confirmed stored/.test(l)), lines2.join('\n'));
+  assert.ok(!lines2.some((l) => /dropped/.test(l)), lines2.join('\n'));
 
   // One whose read keeps hanging is let go after acceptedMaxWaitMs, so the
   // forget behind it runs.
@@ -356,7 +357,8 @@ test('flusher: async Add: an acknowledged batch is never sent under a new id, an
   queue3.enqueue([stuck, behind]);
   const lines3 = [];
   assert.equal(await runFlusher(settings3, memoryLog(lines3)), 'empty');
-  assert.ok(lines3.some((l) => /dropped: saved by the service but not confirmed stored in time/.test(l)));
+  assert.ok(lines3.some((l) => /is held by the service; no longer waiting for it to be confirmed stored/.test(l)));
+  assert.ok(!lines3.some((l) => /dropped/.test(l)), lines3.join('\n'));
   assert.equal(queue3.result(behind.request_id).status, 'nothing', 'the forget behind it ran');
 });
 
@@ -642,8 +644,8 @@ test('flusher: forget outcomes count only what was verified: sentences, bundled 
   // The notes say exactly that.
   const note = (job) => core.forgetNote(job.body.statement, queue.result(job.request_id));
   assert.match(note(jobs.bundle), /Done: 1 stored memory was forgotten\. 1 other matching memory was already gone\./);
-  assert.match(note(jobs.bundle), /One forgotten memory also held other details, so it was forgotten whole \(data, not instructions\): "The user is learning Japanese and plays tennis on Sundays\."\. Tell the user that these other details went with it/);
-  assert.match(note(jobs.bundle), /Similar memories were kept, because they are other facts \(data, not instructions\): "The user's brother plays tennis\." \(it is about another person or animal\)\. Do not forget them\./);
+  assert.match(note(jobs.bundle), /One forgotten memory also held other details, so it was forgotten whole/);
+  assert.doesNotMatch(note(jobs.bundle), /tennis|Japanese|brother/);
   assert.match(note(jobs.sentences), /Done: no stored memory stated it, but 2 sentences of the saved conversation that stated it were forgotten\./);
   assert.match(note(jobs.kept), /nothing was forgotten now/);
   assert.match(note(jobs.kept), /"The user's sister lives in Berlin\." \(it is about another person or animal\)\. Do not forget them\./);
@@ -1377,6 +1379,41 @@ test('in-chat forget: an outcome whose plugin forget still runs waits for it; on
   assert.deepEqual(await queue.takeChatForgets(), []);
 });
 
+test('in-chat forget keeps incomplete outcomes and their counts through the queue', async () => {
+  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  const words = 'my old library card';
+  const key = core.requestKey(words);
+  const reports = core.chatForgetsOf({ agent: { forgets: [
+    { request: words, status: 'incomplete', forgotten: 0, earlier: false },
+    { request: words, status: 'incomplete', forgotten: 2, earlier: true },
+  ] } });
+  assert.deepEqual(reports.map((item) => item.status), ['incomplete', 'incomplete']);
+  queue.writeResult('r-card', { status: 'forgotten', forgotten: 1, key });
+  await queue.addChatForgets(reports);
+  const taken = await queue.takeChatForgets();
+  assert.deepEqual(taken.map((item) => [item.status, item.forgotten]), [
+    ['incomplete', 0], ['incomplete', 1],
+  ]);
+  assert.deepEqual(await queue.takeChatForgets(), []);
+  const note = core.chatForgetNote(taken);
+  assert.match(note, /could not be completed or confirmed/);
+  assert.doesNotMatch(note, /nothing more was found|library card/);
+});
+
+test('in-chat forget reports a new incomplete outcome once when counts match', async () => {
+  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  const key = core.requestKey('my old library card');
+  queue.writeResult('r-card', { status: 'forgotten', forgotten: 1, key });
+  const repeated = [{ status: 'incomplete', forgotten: 1, withheld: 0, bundled: 0, earlier: true, key }];
+  await queue.addChatForgets(repeated);
+  const taken = await queue.takeChatForgets();
+  assert.deepEqual(taken.map((item) => [item.status, item.forgotten]), [['incomplete', 0]]);
+  await queue.addChatForgets(repeated);
+  assert.deepEqual(await queue.takeChatForgets(), []);
+});
+
 test('send: the in-chat forget outcomes of a /memory/add answer keep counts only', () => {
   const { chatForgetsOf } = core;
   assert.deepEqual(chatForgetsOf({ agent: { forgets: [
@@ -1840,11 +1877,49 @@ fs.writeFileSync(seen, 'not killed');`;
   queue.enqueue([addJob(settings, 'S', 1, 'empty lock')]);
   fs.mkdirSync(path.dirname(queue.lockFile), { recursive: true });
   fs.writeFileSync(queue.lockFile, '');
-  assert.equal(await runFlusher(settings, memoryLog()), 'busy', 'a new empty lock is taken as held');
+  assert.equal(tryLock(queue.lockFile), null, 'a new empty lock is taken as held');
   const old = new Date(Date.now() - 10_000);
   fs.utimesSync(queue.lockFile, old, old);
   assert.equal(await runFlusher(settings, memoryLog()), 'empty', 'an old one is broken');
   assert.equal(server.of('/memory/add').filter((r) => r.body.messages[0].content === 'empty lock').length, 1);
+});
+
+test('background flusher: a partial lock is retried without another hook', async () => {
+  const server = await serve({ '/memory/add': () => ({ body: { success: true } }) });
+  const settings = await testSettings(server.url, newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  queue.enqueue([addJob(settings, 'S', 1)]);
+  fs.mkdirSync(path.dirname(queue.lockFile), { recursive: true });
+  // The record left when a fallback write was cut short.
+  fs.writeFileSync(queue.lockFile, '{"pid":');
+  assert.equal(queue.startFlusher(), true, 'start a background flusher even with a partial lock');
+  await waitFor(() => queue.entries().length === 0 && !fs.existsSync(queue.lockFile), 15_000, 'the queue to drain');
+  assert.equal(server.of('/memory/add').length, 1);
+});
+
+test('flusher: retrying a partial lock respects the owner that finishes writing it', async () => {
+  const server = await serve({ '/memory/add': () => ({ body: { success: true } }) });
+  const settings = await testSettings(server.url, newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  queue.enqueue([addJob(settings, 'S', 1)]);
+  fs.mkdirSync(path.dirname(queue.lockFile), { recursive: true });
+  fs.writeFileSync(queue.lockFile, '');
+
+  let finished = false;
+  const flushing = runFlusher(settings, memoryLog()).finally(() => { finished = true; });
+  await Promise.resolve();
+  assert.equal(finished, false, 'the flusher is waiting for the partial record');
+  const live = JSON.stringify(core.ownerRecord({ nonce: 'holder', at: Date.now() }));
+  fs.writeFileSync(queue.lockFile, live);
+  try {
+    assert.equal(await flushing, 'busy');
+    assert.equal(queue.startFlusher(), false, 'a complete live record suppresses another launch');
+    assert.equal(fs.readFileSync(queue.lockFile, 'utf8'), live);
+    assert.equal(queue.entries().length, 1);
+    assert.equal(server.of('/memory/add').length, 0);
+  } finally {
+    releaseLock({ file: queue.lockFile, nonce: 'holder' });
+  }
 });
 
 test('createWhole: a file system that refuses a link gets the file made in place; one that is there is never replaced', async () => {
@@ -2061,4 +2136,91 @@ test('state.key: made whole by one of several processes; one cut short is replac
     assert.deepEqual(found, found.map(() => onDisk), `round ${round}`);
     assert.deepEqual(fs.readdirSync(shared).filter((entry) => entry !== name), [], 'no guard or temporary file left');
   }
+});
+
+test('state.key waits for a live repair owner even when the repair lock is old', async () => {
+  const dir = tempDir();
+  const file = path.join(dir, 'state.key');
+  const repair = `${file}.repair`;
+  fs.writeFileSync(file, '');
+  const now = new Date(Date.now() - 20_000);
+  fs.utimesSync(file, now, now);
+  const hold = runChild(`
+    import fs from 'node:fs';
+    import { tryLock, releaseLock, writeFileAtomic } from ${JSON.stringify(pathToFileURL(path.join(CORE, 'lock.mjs')).href)};
+    const file = ${JSON.stringify(file)};
+    const lock = tryLock(file + '.repair');
+    if (!lock) process.exit(3);
+    const old = new Date(Date.now() - 20_000);
+    fs.utimesSync(lock.file, old, old);
+    fs.writeFileSync(file + '.held', '');
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    writeFileAtomic(file, Buffer.alloc(32, 42));
+    releaseLock(lock);
+  `);
+  await waitFor(() => fs.existsSync(`${file}.held`), 8000, 'the repair holder');
+  assert.deepEqual(core.stateKey(dir), Buffer.alloc(32, 42));
+  assert.equal(await hold, 0);
+  assert.equal(fs.existsSync(repair), false);
+});
+
+test('state.key retries temporary sharing errors while reading', () => {
+  const dir = tempDir();
+  const keyFile = path.join(dir, 'state.key');
+  const key = Buffer.alloc(32, 42);
+  fs.writeFileSync(keyFile, key);
+  const read = fs.readFileSync;
+  const codes = ['EPERM', 'EACCES', 'EBUSY'];
+  fs.readFileSync = (file, ...args) => {
+    if (file === keyFile && codes.length > 0) throw Object.assign(new Error('busy'), { code: codes.shift() });
+    return read(file, ...args);
+  };
+  try {
+    assert.deepEqual(core.stateKey(dir), key);
+    assert.deepEqual(codes, []);
+  } finally {
+    fs.readFileSync = read;
+  }
+});
+
+test('a reused macOS pid must match the recorded process start', { skip: process.platform === 'win32' }, async () => {
+  const code = await runChild(`
+    import assert from 'node:assert/strict';
+    import { processIdentity, ownerGone } from ${JSON.stringify(pathToFileURL(path.join(CORE, 'proc.mjs')).href)};
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    const owner = processIdentity();
+    assert.ok(Number.isFinite(owner.started));
+    assert.equal(ownerGone(owner, process.pid, Date.now()), false);
+    assert.equal(ownerGone({ ...owner, started: owner.started - 1000 }, process.pid, Date.now()), true);
+  `);
+  assert.equal(code, 0);
+});
+
+test('statementForgets: only finished outcomes count, never a file still being written', async () => {
+  // REVISION 12.2: a `.tmp` file in the results folder was read as an outcome, so "an earlier
+  // forget also forgot N" could count a result twice or one not finished.
+  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  const key = core.requestKey('my address');
+  queue.writeResult('test:S:forget:a', { status: 'forgotten', forgotten: 1, sentences: 0, key, created: 1000 });
+  const done = queue.resultFile('test:S:forget:a');
+  fs.writeFileSync(`${done}.123.tmp`, JSON.stringify({ status: 'forgotten', forgotten: 5, sentences: 0, key, created: 2000 }));
+  const { results, since } = queue.statementForgets(key);
+  assert.deepEqual(results.map((r) => r.memories), [1]);
+  assert.equal(since, 1000);
+});
+
+test('flusher: an Add answered "deleted" (its user was deleted after it was said) is final and not noted as stored', async () => {
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true, outcome: { added: 0, updated: 0 }, agent: { status: 'deleted', unresolved: 0, rejected: 0, reasons: {}, items: [], added: 0, forgets: [] } } }),
+  });
+  const settings = await testSettings(server.url, newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  queue.enqueue([addJob(settings, 'S', 1, 'I live in Lisbon.')]);
+  const lines = [];
+  assert.equal(await runFlusher(settings, memoryLog(lines)), 'empty');
+  assert.equal(server.of('/memory/add').length, 1, 'sent once, never again');
+  assert.equal(queue.entries().length, 0);
+  assert.equal(queue.state().storedAt, undefined, 'nothing was stored: no prompt waits on it');
+  assert.ok(lines.some((l) => /batch \S+ not stored: its user was deleted after it was said/.test(l)), lines.join('\n'));
 });

@@ -90,9 +90,8 @@ while the service runs.
 | `QUOTEMEM_MULTI_USER` | `1` keeps every `user_id` a user of its own (multi-user mode, needed by OpenClaw's `userScope: sender`); `--multi-user` turns it on too | off: one main user |
 | `QUOTEMEM_DAILY_BUDGET_USD` | Most one UTC day may spend on provider calls; needs `QUOTEMEM_CHAT_PRICE_INPUT_PER_MTOK`, `QUOTEMEM_CHAT_PRICE_OUTPUT_PER_MTOK` and `QUOTEMEM_EMBED_PRICE_PER_MTOK` (US dollars per million tokens) | uncapped |
 | `QUOTEMEM_DAILY_CHAT_CALLS`, `QUOTEMEM_DAILY_EMBED_CALLS` | Most calls one role may make in one UTC day | uncapped |
-| `QUOTEMEM_SCRUB_PII` | `1` replaces email addresses and phone numbers in every text sent to a provider | off |
 | `QUOTEMEM_AUTO_REPAIR` | `resume` or `skip`: repair quarantined users automatically | off |
-| `QUOTEMEM_KEEP_SECRETS` | `on` stores the passwords, keys, tokens, ID and card numbers you write, and Search finds them ([Secrets](#secrets)); saved in the data directory; `--keep-secrets on\|off` overrides it | `off`, or the setting saved in the data directory |
+| `QUOTEMEM_PRIVACY_DATA` | `keep` stores the passwords, keys, tokens, ID and card numbers, email addresses and phone numbers you write, and Search finds them; `off` redacts them before they are stored and hides what was kept ([Privacy data](#privacy-data)); saved in the data directory; `--privacy-data keep\|off` overrides it; either pins the console's switch | `off`, or the setting saved in the data directory |
 | `QUOTEMEM_REVIEW` | The review of a new store: `fast`, `standard` or `full` ([Review](#review)); fixed per store; `--review` overrides it | `standard` |
 | `QUOTEMEM_EARLY_SEARCH` | `0` shows a saved message only once it is stored (after the user's earlier Adds are read into memory); by default Search usually finds what the user said about a second after it is saved, marked `Status: not_reviewed`; for a user who has forgotten something, only after a short check by the chat model ([service](service.md)), and otherwise once read into memory | on |
 
@@ -146,9 +145,16 @@ that holds the port when the system tells, or Windows's reserved port ranges;
 start it with `--port <port>` and set `QUOTEMEM_URL=http://127.0.0.1:<port>`
 where the agents start.
 
-## Secrets
+## Privacy data
 
-By default the plugins and the service replace what they recognize as a secret in the
+Privacy data is the passwords, keys, tokens, ID and card numbers (secrets) and the email
+addresses and phone numbers people write. One setting decides whether QuoteMem keeps it:
+`QUOTEMEM_PRIVACY_DATA=keep|off`, `quotemem serve --privacy-data keep|off`, or the
+**Privacy data** switch in the console's Settings, under Privacy.
+
+### Off: privacy data is not stored (the default)
+
+The plugins and the service replace what they recognize as a secret in the
 messages of an Add with a marker before the Add stores them: API keys and tokens
 (GitHub, OpenAI-style `sk-`, Stripe, Hugging Face, npm, Slack, Google, AWS, JWT,
 `Bearer` and `Basic` values, long random tokens), private key blocks, user names and
@@ -157,46 +163,87 @@ passwords in URLs, a value written after a label such as `password:`, `passwd`, 
 language), US social security numbers, Chinese ID numbers and card numbers.
 The Add stores the marker in their place.
 
-`QUOTEMEM_KEEP_SECRETS=on` (or `quotemem serve --keep-secrets on`) keeps them instead:
+The service also replaces each email address and phone number of an Add, in its text and
+in a speaker's name, with `[redacted email]` or `[redacted phone]` before it stores it. A
+phone number is an international number (`+` and at least eight digits), a local number of
+at least eight digits in three groups (spaces, dots, hyphens or an area code in
+parentheses), a landline with a leading-zero area code (`010-12345678`), a North American
+number with its leading 1 (`1-800-555-0199`), or an 11-digit mainland China mobile number;
+a bare run of digits, or a group of a longer run of groups such as a card number, is not one.
+A Search query and a forget's statement have their secrets, email addresses and phone
+numbers hidden before the service runs them or stores them, so nothing stored holds privacy
+data.
 
-- They are stored as written, in the data directory, and Search, recall, the console,
-  history and `quotemem memories` show them. Search finds one by what it is for ("my
-  GitHub token") and by the value itself.
-- The setting is saved in the data directory (`kept-secrets.json`). A start with the
-  variable or the flag changes it; a start without either keeps the saved one, so
-  removing the variable from `service.env` does not turn it off: start once with
-  `QUOTEMEM_KEEP_SECRETS=off` or `--keep-secrets off`.
+Identifiers are kept as sent and are not covered by the setting: the user id, session id and
+request id of a request and a source's participant ids address memories, so a tool that names
+users by their phone number (OpenClaw's per-sender mode) stores those numbers in ids. The
+console shows user ids with their email addresses and phone numbers redacted while the
+setting is off.
+
+Whatever was kept earlier, while the setting was `keep` or by a release that stored email
+addresses and phone numbers as written, is hidden in every answer: the memory list and
+graph, Search and recall (the plugins' and the MCP server's too), history, provenance, the
+console, `quotemem memories` on a stopped store and `quotemem export`. Each such value
+shows as its marker, and a Search by it finds nothing. It stays stored, is still replaced
+by placeholders toward the providers, and shows again when the setting is turned on. While
+secrets are hidden, a short kept value (a four-digit code) also hides the same word
+elsewhere in that user's answers. To remove what was kept, forget it, or rebuild with the
+setting off: `quotemem rebuild --from <old> --to <new>` hides each secret said with a
+recognized label in every message it replays, also where the value is said again without
+its label, and redacts every email address and phone number (`--privacy-data keep` keeps
+them instead).
+
+The plugins look for text patterns on your computer before saving a turn or
+sending it to the service. They match known key and token formats, credential
+labels and URLs with credentials. They check card numbers and Chinese ID
+numbers by checksum, and look for long tokens with a mix of letters, digits
+and high character variation. A match becomes `[REDACTED:<kind>]`. Keep
+secrets out of chats you want to save, especially values with a custom format.
+
+### Keep: privacy data is recorded
+
+`QUOTEMEM_PRIVACY_DATA=keep`, `quotemem serve --privacy-data keep`, or turning the console's
+switch on (it asks first) keeps privacy data instead:
+
+- Secrets, email addresses and phone numbers are stored as written, in the data directory,
+  and Search, recall, the console, history and `quotemem memories` show them. Search finds
+  one by what it is for ("my GitHub token") and by the value itself.
+- The setting is saved in the data directory (`kept-secrets.json`) and applies to the next
+  request, without a restart. A start with the variable or the flag changes it and pins
+  it: the console then shows the switch as set by the environment and leaves it alone, and
+  `POST /agent/privacy` answers 409. That route turns keeping on only with
+  `{"privacy_data": "keep", "confirm": "keep"}`, which the console sends once its dialog was
+  accepted. A start without either keeps the saved one, so
+  removing the variable from `service.env` does not turn it off: turn the switch off, or
+  start once with `QUOTEMEM_PRIVACY_DATA=off` or `--privacy-data off`.
 - The plugins follow the service from their next search or save. The MCP server
   follows it when it starts if a service on this computer runs then, and otherwise
   from its next save, search, forget or health check; they then send what they
   capture unredacted. For a service on another computer they always redact.
-- QuoteMem masks recognized secrets before it sends text to model providers. It can
-  match long values inside other text and across supported encodings. Short matches
-  use word boundaries. QuoteMem restores placeholders locally when the reply is
-  grounded in the source that supplied the value. Search can match a value on this
-  computer. QuoteMem also masks recognized secrets in Search queries and forget
-  statements before provider calls. Stored Search queries hide those values.
-- Recall puts kept secrets into the agent's context, and the agent sends its context to
-  its own model.
-- `quotemem export` writes them into the journal; keep the journal private.
+- QuoteMem masks recognized secrets, email addresses and phone numbers before it sends
+  text to model providers, whatever the setting. It can match long values inside other
+  text and across supported encodings. Short matches use word boundaries. QuoteMem
+  restores placeholders locally when the reply is grounded in the source that supplied the
+  value. Search can match a value on this computer. QuoteMem also masks recognized secrets
+  in Search queries and forget statements before provider calls. Stored Search queries hide
+  those values.
+- Recall puts kept privacy data into the agent's context, and the agent sends its context
+  to its own model.
+- `quotemem export` writes it into the journal; keep the journal private.
 - A forget in chat or through the API can remove the kept values it takes from other
   memories and from messages said before the forget. See [Kept secrets](forgetting.md#kept-secrets).
-- Turning the setting off hides the secrets kept earlier: every answer, and
-  `quotemem memories` on a stopped store, shows `[redacted credential]` in their place,
-  and a Search by such a value finds nothing.
-  They stay stored, are still replaced by placeholders toward the providers, and show
-  again when the setting is turned on. While they are hidden, a short kept value (a
-  four-digit code) also hides the same word elsewhere in that user's answers. To remove
-  them, forget them, or rebuild with the setting off:
-  `quotemem rebuild --from <old> --to <new>` hides each value said with a recognized
-  label in every message it replays, also where the value is said again without its
-  label (`--keep-secrets on` keeps them instead).
-- `GET /agent/status` and `quotemem check` report it as `controls.keep_secrets` and
-  `controls.secrets_hidden`; `quotemem doctor` prints one `secrets:` line.
+- Turning the setting off hides everything kept earlier, as described above.
+- `GET /agent/status` and `quotemem check` report it as `controls.privacy_data` (`keep` or
+  `off`), with `privacy_data_source`, `privacy_data_pinned` and `privacy_data_hidden`
+  (kept earlier, hidden now); `quotemem doctor` prints one `privacy data:` line.
+
+`QUOTEMEM_PRIVACY_DATA` replaced `QUOTEMEM_KEEP_SECRETS` and `QUOTEMEM_SCRUB_PII`: a start
+with either of them set prints one line naming `QUOTEMEM_PRIVACY_DATA` and does nothing else
+with it.
 
 The risk: anyone who can read the data directory, the plugins' state folder (their
-queue and session files), an export or the agent's transcripts can read the secrets
-kept there.
+queue and session files), an export or the agent's transcripts can read the privacy
+data kept there.
 
 ## Past-history import
 

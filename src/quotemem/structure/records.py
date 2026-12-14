@@ -43,13 +43,15 @@ ValueKind = Literal["place", "time", "number", "money", "contact", "id", "other"
 """What kind of value a statement span states."""
 VALUE_KINDS: Final[tuple[ValueKind, ...]] = get_args(ValueKind)
 
-StructureSource = Literal["extraction", "backfill"]
-"""Who named the structure: the Add's own extraction call, or the one-time backfill."""
+StructureSource = Literal["extraction", "backfill", "admission"]
+"""How the structure was located: extraction, one-time backfill or admitted evidence."""
+
+ADMISSION_SOURCE: Final[StructureSource] = "admission"
 
 Agreement = Literal["confirmed", "unconfirmed", "conflict"]
 """How far a mention's binding may be trusted (the forget's contract).
 
-- ``confirmed``: an independent stored signal agrees with the model's binding (`Basis`). Only a
+- ``confirmed``: stored signals or admitted evidence prove the binding (`Basis`). Only a
   confirmed binding may be used for a span substitution, a rewording or a direct take.
 - ``unconfirmed``: nothing stored disagrees, nothing confirms. It may only nominate its memory
   for the forget's judge; the kernel verifies; nothing is reworded from it.
@@ -58,13 +60,15 @@ Agreement = Literal["confirmed", "unconfirmed", "conflict"]
   without being one of the user's names. Kept for measurement; never used.
 """
 
-Basis = Literal["name", "tie", "none"]
+Basis = Literal["name", "tie", "admitted", "none"]
 """What confirmed a binding at write time.
 
 - ``name``: the words are a stored name (a name row or this version's naming) of exactly one
   entity of the scope, the bound one. Two entities with one name never confirm by name.
 - ``tie``: the version states the bound entity's tie to the user and exactly one entity of the
   scope holds that tie.
+- ``admitted``: the revision's admitted evidence locates an exact source occurrence for
+  this anchor. A statement span requires unique ownership in that revision.
 - ``none``: not confirmed. A reader that needs certainty now re-checks the basis against the
   scope as it is (a namesake may have been added since).
 """
@@ -73,6 +77,9 @@ StructureEntity = Annotated[
     str, StringConstraints(pattern=r"^(?:user|[0-7][0-9A-HJKMNP-TV-Z]{25})$"),
 ]
 """An anchor of the version: an entity id or ``user``."""
+
+ADMITTED_BASIS: Final[Basis] = "admitted"
+NAMED_BASIS: Final[Basis] = "name"
 
 MAX_STRUCTURE_ITEMS: Final = 32
 """At most this many mentions, ties and values each."""
@@ -152,11 +159,20 @@ class StructureTieV1(StrictModel):
     Attributes:
         entity_id: The tied anchor; never ``user``.
         tie: The closed tie code.
+        quotes: The admitted source ranges that prove the tie, in quote order.
     """
 
     model_config = ConfigDict(frozen=True)
     entity_id: Annotated[ULID, OpaqueIdSpec("local")]
     tie: TieKind
+    quotes: Annotated[list[QuoteHit], Field(
+        max_length=MAX_ITEM_SPANS, exclude_if=lambda value: not value)] = []
+
+    @model_validator(mode="after")
+    def check_quotes(self) -> Self:
+        """The tie cites sorted, distinct source ranges."""
+        _check_hits(self.quotes)
+        return self
 
 
 class StructureValueV1(StrictModel):
@@ -193,7 +209,7 @@ class MemoryStructureV1(StrictModel):
 
     Attributes:
         schema_version: Always 1.
-        source: Who named it (`StructureSource`).
+        source: How it was located (`StructureSource`).
         binding: `structure_binding` of the snapshot it was located in.
         mentions: Each name or description located for an anchor, by `StructureMentionV1.order_key`.
         ties: The anchors' ties to the user, at most one per entity, by entity id.

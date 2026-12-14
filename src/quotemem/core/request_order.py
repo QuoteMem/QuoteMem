@@ -21,7 +21,7 @@ def version_order(version: VersionRecord) -> VersionOrder:
 
 def name_order(row: EntityNameRecord) -> tuple[int, int, str, str, int]:
     """Order readable names by kind, newest commit, normalized spelling and annotation."""
-    return ("name", "alias", "former").index(row.name_kind), -row.commit_seq, (
+    return ("name", "alias", "former", "descriptive").index(row.name_kind), -row.commit_seq, (
         row.name_norm), row.name, row.annotation_index
 
 

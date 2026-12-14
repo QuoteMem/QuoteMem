@@ -6,7 +6,7 @@
 // agent needs it (integrations/core/autostart.mjs). Keys are read from
 // setup's input (a terminal shows one * per character) or from the
 // environment, never from the command line, and are never printed.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -205,6 +205,34 @@ function sameHost(a, b) {
 
 const printable = (value) => /^[\x20-\x7e]+$/.test(value) && value.trim() === value;
 
+/** Give native Node a console when Git Bash provides only a POSIX terminal. */
+export function setupInGitBash(argv, {
+  env = process.env, input = process.stdin, echo = process.stderr,
+  platform = process.platform, run = spawnSync,
+} = {}) {
+  const bridge = 'QUOTEMEM_SETUP_WINPTY';
+  if (platform !== 'win32' || input.isTTY || (!env.MSYSTEM && !env[bridge])) return null;
+  const unavailable = () => {
+    echo.write('QuoteMem cannot hide your key in this Git Bash terminal. Run quotemem setup from PowerShell or use QuoteMem Settings.\n');
+    return 2;
+  };
+  if (env[bridge]) return unavailable();
+
+  // MSYS recognises the terminal behind Node's input pipe. A real pipeline
+  // still uses the ordinary line reader and must not be consumed by winpty.
+  const terminal = run('stty.exe', ['-g'], {
+    env, stdio: ['inherit', 'ignore', 'ignore'], timeout: 2000, windowsHide: true,
+  });
+  if (terminal.error || terminal.status === null) return unavailable();
+  if (terminal.status !== 0) return null;
+
+  const cli = fileURLToPath(new URL('./quotemem.mjs', import.meta.url));
+  const setup = run('winpty.exe', [process.execPath, cli, 'setup', ...argv], {
+    env: { ...env, [bridge]: '1' }, stdio: 'inherit',
+  });
+  return setup.error || setup.status === null ? unavailable() : setup.status;
+}
+
 /**
  * A question reader on a terminal or on piped lines. Whether the answers come
  * from a terminal decides alone. On a terminal the answers are echoed to
@@ -221,6 +249,7 @@ export function prompter(input, output, echo) {
   const lines = [];
   const waiting = [];
   let closed = false;
+  let warnedAboutSecrets = false;
   rl.on('line', (line) => {
     const next = waiting.shift();
     if (next) next(line);
@@ -231,7 +260,11 @@ export function prompter(input, output, echo) {
     for (const next of waiting.splice(0)) next(null);
   });
   return {
-    async ask(question) {
+    async ask(question, { secret = false } = {}) {
+      if (secret && !warnedAboutSecrets) {
+        warnedAboutSecrets = true;
+        (echo ?? output).write('This input cannot hide typing. For a hidden key prompt, use a native terminal or QuoteMem Settings.\n');
+      }
       output.write(question);
       const line = lines.length > 0 ? lines.shift() : closed ? null : await new Promise((resolve) => waiting.push(resolve));
       if (line === null) throw endOfInput('EOF');
@@ -274,13 +307,9 @@ function terminalPrompter(input, output, echoTo) {
       const c = pending[0];
       if (c === '\x1b') {
         // CSI (ESC [ params final) or SS3 (ESC O x); wait for the rest of a split one.
-        const match = /^\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|[^[O])/.exec(pending);
-        if (!match) {
-          if (pending.length < 16) return;
-          pending = pending.slice(1);
-          continue;
-        }
-        pending = pending.slice(match[0].length);
+        const match = /^\x1b(?:\[[0-?]*[ -/]*[@-~]|O[@-~])/.exec(pending);
+        if (!match && /^\x1b(?:\[[0-?]*[ -/]*|O)?$/.test(pending) && pending.length < 16) return;
+        pending = pending.slice(match?.[0].length ?? 1);
         afterCr = false;
         continue;
       }
@@ -733,7 +762,7 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     return 2;
   }
   const review = flags.review === undefined ? undefined : normalReview(flags.review);
-  const { dataDirOf, readServiceEnv, serviceEnvironment, servicePaths } = await core('autostart.mjs');
+  const { bundledRuntime, dataDirOf, readServiceEnv, resumeService, serviceEnvironment, servicePaths } = await core('autostart.mjs');
   const paths = servicePaths(env);
   const previous = readServiceEnv(env) ?? {};
   const { pluginEnvFile, resolveUser } = await core('config.mjs');
@@ -835,6 +864,10 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
 
   writeServiceEnv(paths, serialize(values, previous));
   writePluginUser(pluginEnvFile(env), values[USER]);
+  if (!resumeService(env, bundledRuntime())) {
+    echo.write('QuoteMem is being stopped or this desktop copy was removed. Run setup again from a working copy.\n');
+    return 1;
+  }
   const preset = presetOf(values);
   output.write(`\nSaved to ${paths.envFile}${preset ? `: preset ${preset}` : ''}, review ${values[REVIEW]}.\n`);
   output.write(`Memory name: ${values[USER]} (saved for the agents in ${pluginEnvFile(env)}).\n`);
@@ -923,7 +956,9 @@ export function checkFailure(report, exitCode, preset) {
   let hint;
   if (/arrear/i.test(providerCode ?? '')) {
     hint = 'The Alibaba Cloud account is overdue: top it up, then run `quotemem check`.';
-  } else if (http === '401' || http === '403' || /api.?key/i.test(providerCode ?? '')) {
+  } else if (providerCode === 'AccessDenied' || (http === '403' && !/api.?key/i.test(providerCode ?? ''))) {
+    hint = 'Check that the model is activated and your account or API key is allowed to use it.';
+  } else if (http === '401' || /api.?key/i.test(providerCode ?? '')) {
     hint = modelStudio
       ? `Use a Model Studio key (${new URL(MODEL_STUDIO_CONSOLE).host}, China region), not a DeepSeek key; run \`quotemem setup\` again.`
       : `The ${keyName} was refused. Run \`quotemem setup\` again with a working key.`;
@@ -939,6 +974,7 @@ export function checkFailure(report, exitCode, preset) {
 /** `quotemem status`: whether the service runs, where, and its log. */
 export async function cmdStatus(env = process.env, { release, probe }) {
   const auto = await core('autostart.mjs');
+  const { pauseEpoch, STOPPED_MESSAGE } = await core('lifecycle.mjs');
   const { hostEnv } = await import(pathToFileURL(path.join(here, '..', 'hooks', 'env.mjs')).href);
   const { resolveSettings } = await core('config.mjs');
   const settings = resolveSettings({}, hostEnv(env).env, { client: CLI_CLIENT, version: release });
@@ -962,10 +998,11 @@ export async function cmdStatus(env = process.env, { release, probe }) {
   lines.push(`settings: ${fs.existsSync(paths.envFile) ? paths.envFile : 'none (run `quotemem setup`)'}`);
   lines.push(`review: ${reviewLine(auto.readServiceEnv(env))}`);
   const local = settings.localService;
+  const stopped = local && pauseEpoch(paths.dir, { env, release });
   const runEnv = auto.serviceEnvironment(env, auto.readServiceEnv(env));
   const launcher = local?.autostart ? auto.serviceLauncher(runEnv, { release, extra: auto.wantsTrayExtra(runEnv) ? 'tray' : null }) : null;
   const through = launcher && launcher.kind !== 'uvx' ? `the QuoteMem app's Python, ${launcher.command}` : 'uvx';
-  lines.push(`autostart: ${!local ? 'off (QUOTEMEM_URL is not on this computer)' : local.autostart ? `on (quotemem==${release} through ${through})` : !local.configured ? 'off (run `quotemem setup`)' : 'off (QUOTEMEM_AUTOSTART=0)'}`);
+  lines.push(`autostart: ${stopped ? STOPPED_MESSAGE : !local ? 'off (QUOTEMEM_URL is not on this computer)' : local.autostart ? `on (quotemem==${release} through ${through})` : !local.configured ? 'off (run `quotemem setup`)' : 'off (QUOTEMEM_AUTOSTART=0)'}`);
   const other = answering && local ? await otherUserNote(settings, env) : null;
   if (other) lines.push(`problem: ${other}`);
   process.stdout.write(`${lines.join('\n')}\n`);
@@ -1008,18 +1045,35 @@ async function otherUserNote(settings, env) {
 /**
  * Whether a stopService result leaves no recorded service running: it
  * stopped, or none was running (none recorded, or the recorded one is gone).
- * @param {{stopped: boolean, message: string}} result
+ * @param {{stopped: boolean, message: string, kept?: string}} result
  */
 export function stopSucceeded(result) {
-  return result.stopped || /not running|no started/.test(result.message);
+  return result.stopped || Boolean(result.kept) || /not running|no started/.test(result.message);
 }
 
 /** `quotemem stop`: stop the instance a plugin started (only that one). */
-export async function cmdStop(env = process.env) {
-  const { stopService } = await core('autostart.mjs');
-  const result = await stopService(env);
-  process.stdout.write(`${result.message}${result.stopped ? '; it starts again when an agent needs it, unless QUOTEMEM_AUTOSTART=0' : ''}\n`);
-  return stopSucceeded(result) ? 0 : 1;
+export async function cmdStop(env = process.env, argv = []) {
+  const { bundledRuntime, recordedRuntime, servicePaths, stopService, SERVICE_RELEASE } = await core('autostart.mjs');
+  const { shutdownLifecycle } = await core('lifecycle.mjs');
+  const { hostEnv } = await import(pathToFileURL(path.join(here, '..', 'hooks', 'env.mjs')).href);
+  const runtime = argv[0]?.slice('--runtime='.length);
+  if (argv.length > 0 && (argv.length !== 1 || !argv[0].startsWith('--runtime=') || !path.isAbsolute(runtime))) return 2;
+  const full = hostEnv(env).env;
+  const bundle = runtime && process.platform === 'win32' ? path.dirname(path.dirname(runtime)) : bundledRuntime()?.root;
+  const recorded = recordedRuntime(full)?.python;
+  const pythonDir = recorded ? path.dirname(path.dirname(recorded)) : null;
+  const desktop = bundle ?? (pythonDir && (process.platform === 'win32' ? pythonDir : path.dirname(pythonDir)));
+  const result = await shutdownLifecycle(servicePaths(full).dir, { bundle: desktop, source: desktop ?? here, env: full, release: SERVICE_RELEASE }, async (workers, verify) => {
+    const service = await stopService(full, runtime ? { runtime, release: null } : {});
+    const error = workers ?? (stopSucceeded(service) ? await verify() : service.message);
+    return { error, message: service.message };
+  });
+  if (result.error) {
+    process.stderr.write(`${result.error}\n`);
+    return 1;
+  }
+  process.stdout.write(`${result.message}. Run quotemem start when you want memory again.\n`);
+  return 0;
 }
 
 /** The review of service.env, for `status` and `doctor`. */
@@ -1057,6 +1111,7 @@ export function modelsLine(serviceEnv) {
 /** Doctor lines about the setup and autostart: [good (true/false/null), text]. */
 export async function doctorLines(env, settings) {
   const auto = await core('autostart.mjs');
+  const { pauseEpoch, STOPPED_MESSAGE } = await core('lifecycle.mjs');
   const paths = auto.servicePaths(env);
   const out = [];
   let stat = null;
@@ -1072,6 +1127,7 @@ export async function doctorLines(env, settings) {
   if (serviceEnv) out.push([null, modelsLine(serviceEnv)]);
   const local = settings.localService;
   if (!local) out.push([null, 'autostart: off, QUOTEMEM_URL is not on this computer']);
+  else if (pauseEpoch(paths.dir, { env, release: auto.SERVICE_RELEASE })) out.push([null, `autostart: ${STOPPED_MESSAGE}`]);
   else if (local.autostart) out.push([true, `autostart: on; a plugin starts the service when nothing answers at ${settings.url}`]);
   else if (local.configured) out.push([null, 'autostart: off (QUOTEMEM_AUTOSTART=0)']);
   else out.push([null, 'autostart: off until `quotemem setup` is run']);
@@ -1080,6 +1136,17 @@ export async function doctorLines(env, settings) {
   if (state.record && state.running) out.push([true, `started by a plugin: pid ${state.record.pid ?? 'unknown'}, log ${paths.log}`]);
   else if (state.record) out.push([null, `the last started service (pid ${state.record.pid ?? 'unknown'}) is not running; see ${paths.log}`]);
   out.push(...compactionLines(local));
+  if (local?.dataDir) {
+    const dir = path.join(local.dataDir, 'console');
+    if (fs.existsSync(dir)) for (const file of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (/^photos-pending-[a-f0-9]{64}$/.test(file.name)) {
+        out.push([false, `An unfinished photo deletion has a record at ${path.join(dir, file.name)}. Leave this file in place. If it persists after restart, recover the original record before using this album.`]);
+        continue;
+      }
+      if (!file.isDirectory() || !/^photos-set-aside-[a-z0-9_]{8}$/.test(file.name)) continue;
+      out.push([false, `An unreadable photo album was set aside in ${path.join(dir, file.name)}. Later forgets do not reach this copy. After recovery, delete it with quotemem doctor --delete-album ${file.name} --yes.`]);
+    }
+  }
   // Windows: background processes start through PowerShell, so they hold
   // none of an agent's handles; without it they are started directly.
   const proc = await core('proc.mjs');

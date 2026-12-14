@@ -568,20 +568,40 @@ def _pack_batches(
         attached[dependent.anchor].append(dependent)
     sequence = writer.get_counter("commit_seq") + 1
     batches: list[PrivacyBatch] = []
-    pending: list[_Effect] = []
+    pending: list[list[_Effect]] = []
+    sizes: list[int] = []
+    shared: int | None = None
 
-    def measure(batch_no: int, effects: Sequence[_Effect]) -> int:
+    def measure(batch_no: int, groups: Sequence[Sequence[_Effect]]) -> int:
+        effects = [effect for group in groups for effect in group]
         return rowops(
             [row for _, row, _ in effects if row is not None],
             [delete for _, _, delete in effects if delete is not None],
             batch_bumps(batch_no, [entry for entry, _, _ in effects]),
         )
 
-    def flush() -> None:
-        entries = sorted((entry for entry, _, _ in pending), key=_order)
+    def flush(groups: Sequence[Sequence[_Effect]]) -> None:
+        entries = sorted((entry for group in groups for entry, _, _ in group), key=_order)
         batches.append(PrivacyBatch(len(batches), tuple(canonical_json(e) for e in entries)))
-        pending.clear()
 
+    def close() -> None:
+        # The batch is measured whole once; while it is over the budget (its groups shared
+        # fewer rows than the estimate allowed), its last groups go to a batch of their own.
+        groups = list(pending)
+        pending.clear()
+        sizes.clear()
+        while groups:
+            back: list[list[_Effect]] = []
+            while len(groups) > 1 and measure(len(batches), groups) > max_rowops:
+                back.insert(0, groups.pop())
+            flush(groups)
+            groups = back
+
+    # Each group is measured once, alone: a batch is estimated as the sum of its groups,
+    # less what each group alone counts again (the owner rows and counter bumps every
+    # measurement includes, ``shared``, read once from the first pair measured together).
+    # Measuring the whole batch again for every group added made packing a large erase
+    # quadratic in its groups.
     for identity in sorted(targets):
         row = targets[identity]
         action = tombstone_evidence(row, lambda value: _digest(writer, value))
@@ -594,17 +614,25 @@ def _pack_batches(
             _dependent_effect(writer, dependent, sequence=sequence, effect_time=effect_time)
             for dependent in sorted(attached[identity], key=lambda value: value.row["object_id"])
         ]
-        if pending and measure(len(batches), [*pending, *group]) <= max_rowops:
-            pending.extend(group)
-            continue
-        if pending:
-            flush()
-        if measure(len(batches), group) > max_rowops:
+        size = measure(len(batches), [group])
+        if size > max_rowops:
             raise QuoteMemError(
                 "invalid_request", "An indivisible privacy group exceeds the physical row budget"
             )
-        pending.extend(group)
-    flush()
+        if pending:
+            if shared is None:
+                joint = measure(len(batches), [*pending, group])
+                shared = max(0, min(sizes[0] + size - joint, sizes[0], size))
+            estimate = sum(sizes) + size - shared * len(sizes)
+            if estimate <= max_rowops:
+                pending.append(group)
+                sizes.append(size)
+                continue
+            close()
+            size = measure(len(batches), [group])
+        pending.append(group)
+        sizes.append(size)
+    close()
     return batches
 
 
@@ -638,6 +666,7 @@ class PlanBlockBuilder:
         self._records = tuple(canonical_json(record) for record in proof.records())
         self._position = 0
         self._block_no: int = 0
+        self._last_size = 0
         self._max_records = max_records
         self._fits = fits
         self._stream = _stream(proof)
@@ -688,8 +717,35 @@ class PlanBlockBuilder:
                 "invalid_request", "A minimum privacy record exceeds physical Artifact capacity"
             )
         lower, upper = 2, len(available)
-        # Added records cannot reduce body/ref/RowOp capacity. Binary search
-        # bounds actual StoragePlan probes independently of the 512 record cap.
+        # Added records cannot reduce body/ref/RowOp capacity. The search starts at the
+        # previous block's size (one record for the first block) and steps away from it by
+        # doubling steps until the answer is bracketed, then halves the bracket: blocks of one
+        # erase are alike, so a few probes decide each one where a search of the whole range
+        # took nine, each probe measuring a whole block. The block is the largest that fits.
+        guess = min(max(self._last_size, 1), upper)
+        if upper >= lower:
+            step = 1
+            proposed = accepted if guess == 1 else candidate(guess)
+            if guess == 1 or self._fits(proposed):
+                accepted, lower = proposed, guess + 1
+                while lower <= upper:
+                    count = min(guess + step, upper)
+                    proposed = candidate(count)
+                    if not self._fits(proposed):
+                        upper = count - 1
+                        break
+                    accepted, lower = proposed, count + 1
+                    step *= 2
+            else:
+                upper = guess - 1
+                while lower <= upper:
+                    count = max(guess - step, lower)
+                    proposed = candidate(count)
+                    if self._fits(proposed):
+                        accepted, lower = proposed, count + 1
+                        break
+                    upper = count - 1
+                    step *= 2
         while lower <= upper:
             count = (lower + upper) // 2
             proposed = candidate(count)
@@ -700,6 +756,7 @@ class PlanBlockBuilder:
                 upper = count - 1
         for record in accepted.records:
             self._stream.append(record)
+        self._last_size = len(accepted.records)
         self._position += len(accepted.records)
         self._block_no += 1
         if self.complete and self._stream.finish() != self._proof.plan_digest:

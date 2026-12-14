@@ -26,6 +26,7 @@ the one way the storage rules allow:
 from __future__ import annotations
 
 import hashlib
+import itertools
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
@@ -54,9 +55,11 @@ from quotemem.store.row_proofs import activation_mode
 
 if TYPE_CHECKING:
     from quotemem.core.forget_state import ForgetRewordV1
+    from quotemem.store.snapshot_rows import ColdRevisions
     from quotemem.store.writer import RowDelete, RowWrite, Writer
 
 Row = dict[str, Any]
+_ACTIVE: Final = "active"
 _REQUOTE_CARRY: Final = frozenset({"supersedes", "contradicts", "corrects_history"})
 _MERGE_CARRY: Final = frozenset({"supersedes", "contradicts"})
 
@@ -124,6 +127,26 @@ class TxnRows:
         if (kind, object_id) not in self.reseals:
             self.reseals.append((kind, object_id))
 
+    def heads(self, items: Iterable[Row], *,
+              sources: bool = False) -> Iterator[tuple[Row, Row | None]]:
+        """Read the selected items' heads in order, keeping this transaction's overlay."""
+        for batch in itertools.batched(items, MAX_PAGE_SIZE):
+            keys = [("revision", item["current_revision_id"]) for item in batch]
+            ids = [identity for kind, identity in keys
+                   if (kind, identity) not in self.deleted and (kind, identity) not in self.written]
+            heads = self.writer.get_rows("revision", ids)
+            if sources:
+                self.writer.prefetch_evidence(
+                    part for head in heads if head is not None for part in head["evidence_ids"])
+            stored = iter(heads)
+            for item, key in zip(batch, keys, strict=True):
+                if key in self.deleted:
+                    yield item, None
+                elif key in self.written:
+                    yield item, dict(self.written[key])
+                else:
+                    yield item, next(stored)
+
     def pages(self, query: IndexedQuery) -> Iterator[Row]:
         """Every stored row of one bounded indexed query, page by page."""
         reader = self.writer.indexed_reader()
@@ -173,6 +196,20 @@ class TxnRows:
             scope_kind=self.scope_kind, scope_id=self.scope_id, entity_id=entity_id
         )
         return self.merged("item", self.pages(query), lambda row: row["entity_id"] == entity_id)
+
+    def current_about(self, entity_id: str) -> list[tuple[Row, Row]]:
+        """Current heads anchored to the entity, including secondary anchors."""
+        items = {row["object_id"]: row for row in self.memories_of(entity_id)}
+        for link in self.links_to("about_entity", entity_id):
+            revision = self.get("revision", link["source_revision_id"])
+            if revision is None:
+                continue
+            item = self.get("item", revision["memory_id"])
+            if item is not None and item["current_revision_id"] == revision["object_id"]:
+                items[item["object_id"]] = item
+        return [(item, head) for _, item in sorted(items.items())
+                if item["lifecycle_state"] == _ACTIVE
+                and (head := self.get("revision", item["current_revision_id"])) is not None]
 
     def row_writes(self) -> list[RowWrite]:
         """The transaction's post-images as Writer row writes, in write order."""
@@ -228,7 +265,7 @@ def name_rows(txn: TxnRows, item: Row, head: Row) -> list[Row]:
         The rows of an ``active`` memory with a readable head, else none.
     """
     snapshot = head["snapshot"]
-    if item["lifecycle_state"] != "active" or not snapshot["statement"]:
+    if item["lifecycle_state"] != _ACTIVE or not snapshot["statement"]:
         return []
     return [{
         "object_id": new_ulid(), "scope_kind": item["scope_kind"], "scope_id": item["scope_id"],
@@ -279,11 +316,12 @@ def _name_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
             row["scope_id"])
 
 
-def audit_entity_names(writer: Writer) -> None:
+def audit_entity_names(writer: Writer, *, collect: ColdRevisions | None = None) -> None:
     """Rebuild every ``entity_name`` row from the heads and compare.
 
     Args:
         writer: The single Writer, before readers open.
+        collect: The boot projection to populate during the same scan.
 
     Raises:
         QuoteMemError: ``parity_mismatch`` when a stored name differs from the
@@ -295,11 +333,13 @@ def audit_entity_names(writer: Writer) -> None:
     heads: dict[str, list[dict[str, Any]]] = {}
     active = 0
     for item in writer.iter_rows("item"):
-        if item["lifecycle_state"] == "active":
+        if item["lifecycle_state"] == _ACTIVE:
             heads.setdefault(item["current_revision_id"], []).append(item)
             active += 1
     found: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    for revision in writer.iter_rows("revision"):
+    for revision in writer.indexed_reader().cold_revisions():
+        if collect is not None:
+            collect.record(revision)
         owners = heads.get(revision["object_id"], ())
         if owners:
             # Only the fields the derivation reads are kept, not the vector.
@@ -327,6 +367,8 @@ def audit_entity_names(writer: Writer) -> None:
     stored = [_name_key(row) for row in writer.iter_rows("entity_name")]
     if len(set(stored)) != len(stored) or set(stored) != expected:
         raise QuoteMemError("parity_mismatch", "Stored entity names differ from their derivation")
+    if collect is not None:
+        collect.complete = True
 
 
 # Entities --------------------------------------------------------------------------
@@ -463,6 +505,30 @@ def project_about(txn: TxnRows, head: Row) -> None:
     """Write one ``about_entity`` link per snapshot ``about_entity_ids`` entry."""
     for entity_id in head["snapshot"]["about_entity_ids"]:
         txn.put("link", link_row(txn, head, "about_entity", entity_id))
+
+
+def rebind_head(txn: TxnRows, item: Row, head: Row, snapshot: MemorySnapshotV2, *,
+                policy_release_ref: str) -> None:
+    """Change a head's anchors or naming while keeping its fact, support and relations."""
+    memory_id = str(item["object_id"])
+    revision_id = str(head["object_id"])
+    revision_key = ("revision", revision_id)
+    if revision_key in txn.written:
+        # The confirming component already wrote this head. Keep its candidate's revision.
+        revision = {**head, "snapshot": snapshot.model_dump(mode="json"),
+                    "content_hash": str(integrity_digest(snapshot))}
+        for link in txn.links_of(revision_id):
+            if link["link_type"] == "about_entity":
+                txn.delete("link", link["object_id"])
+    else:
+        revision = revision_row(
+            txn, memory_id=memory_id, previous=head, op="revise", reason="rewording",
+            snapshot=snapshot, source_candidate_id=None, policy_release_ref=policy_release_ref,
+        )
+        carry_links(txn, head, revision, _REQUOTE_CARRY)
+    txn.put("revision", revision)
+    txn.put("item", head_memory(txn, item, revision, memory_id=memory_id))
+    project_about(txn, revision)
 
 
 def support_union(
@@ -760,7 +826,7 @@ def erase_head(txn: TxnRows, memory_id: str, *, policy_release_ref: str) -> Row:
         snapshot=snapshot, source_candidate_id=None, policy_release_ref=policy_release_ref,
     ))
     item = head_memory(txn, before, revision, memory_id=memory_id)
-    if before["lifecycle_state"] == "active":
+    if before["lifecycle_state"] == _ACTIVE:
         item.update(lifecycle_state="erased", retired_at=txn.now)
     txn.put("item", item)
     rederive_entity_names(txn, memory_id, before=txn.writer.get_row("item", memory_id))

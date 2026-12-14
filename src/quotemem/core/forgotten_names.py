@@ -24,8 +24,9 @@ occurrence as whom it names (``statement_settlement.name_placeholders``). Settle
 before review (``ingestion/statement_settlement._without_forgotten_names``), and the owner's
 withholding transaction withholds the name's bytes a kept position's quotes were cut around
 before that review, whatever it decides; the commit withholds those a written head's quote
-was cut around too (``store/component_commit``). Nothing here reads a withheld byte: the name
-comes from a tombstone, which only Add reads.
+was cut around too (``store/component_commit``). A sentence no position quotes ("Is Bob hungry
+again?") is withheld in the same transaction (`unquoted`). Nothing here reads a withheld byte:
+the name comes from a tombstone, which only Add reads.
 """
 
 from __future__ import annotations
@@ -41,7 +42,8 @@ from quotemem.core.forget_match import ties as tie_words
 from quotemem.core.name_forms import name_located
 from quotemem.core.privacy import naming_value
 from quotemem.core.recall_agent import sentences
-from quotemem.core.statement import canonical_statement, own_token, token_seq
+from quotemem.core.statement import canonical_statement, name_norm, own_token, token_seq
+from quotemem.core.written_names import fold, latin_words, name_words
 
 _HAN: Final = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 _SUBJECT: Final = (
@@ -345,6 +347,40 @@ def bearer_of(entity_id: str, about: Iterable[str], statement: str) -> str | Non
     return next(iter(others))
 
 
+def gives(name: str, entity_id: str, about: Iterable[str], statement: str) -> bool:
+    """Whether a tombstone's statement gives ``name`` (as `written_names.fold` compares names)
+    to someone or something as `forgotten_names` reads it: a naming or tie statement
+    (`tie_of`) with a bearer (`bearer_of`)."""
+    tied = tie_of(statement)
+    return tied is not None and fold(tied[0]) == fold(name) and bearer_of(
+        entity_id, about, statement) is not None
+
+
+def naming_statement(name: str) -> str | None:
+    """The statement that gives ``name`` to a thing and says nothing else: "A thing is named
+    瑞金医院.", whose tombstone `forgotten_names` reads as that name's (`tie_of`); None when it
+    would not read back as exactly that name."""
+    statement = canonical_statement(f"A thing is named {name}.")
+    tied = tie_of(statement)
+    return statement if tied is not None and tied[0] == name else None
+
+
+def asked_name(words: str, told: Iterable[str]) -> str | None:
+    """The name a request for all of who or what its words name asks ("瑞金医院", "Ruijin
+    Hospital"), as the first statement of ``told`` (what its forget takes) showing the words
+    writes them: a run of no Latin word, or one with a capitalised name word
+    (`written_names.name_words`). A statement writes a description of the user's own
+    otherwise ("my boss" is "the user's boss"), and "the hospital" holds no name word. None
+    when no statement shows the words or they make no `naming_statement`."""
+    for statement in told:
+        for start, end in occurrences(words, statement):
+            found = statement[start:end]
+            if (not latin_words(found) or name_words(found)) and (
+                    naming_statement(found) is not None):
+                return found
+    return None
+
+
 def forgotten_names(
     tombstones: Iterable[tuple[str, str, Iterable[str], str]],
     bearers: Callable[[str], Iterable[str]],
@@ -386,7 +422,7 @@ def occurrences(name: str, text: str) -> list[tuple[int, int]]:
     with Han characters or for a lowercase name, else as written or capitalized ("Pepper",
     never the "pepper" on eggs)."""
     joined: list[tuple[int, int]] = []
-    for start, end in sorted(found for form in name_forms(name) for found in _found(form, text)):
+    for start, end in sorted(hit for form in name_forms(name) for hit in written_form(form, text)):
         if joined and start < joined[-1][1]:
             joined[-1] = (joined[-1][0], max(joined[-1][1], end))
         else:
@@ -394,14 +430,17 @@ def occurrences(name: str, text: str) -> list[tuple[int, int]]:
     return joined
 
 
-def _found(name: str, text: str) -> list[tuple[int, int]]:
-    """`occurrences` of one form of a name."""
+def written_form(name: str, text: str, *, folded: bool | None = None) -> list[tuple[int, int]]:
+    """Offsets of one spelling. A caller reading a mixed-script message can supply
+    its case policy for the whole message before masking other names."""
     if _HAN.search(name) is not None:
         return [(match.start(), match.end()) for match in re.finditer(re.escape(name), text)]
     body = r"\s+".join(re.escape(word) for word in name.split())
     if not body:
         return []
-    if name == name.casefold() or _HAN.search(text) is not None:
+    if folded is None:
+        folded = name == name.casefold() or _HAN.search(text) is not None
+    if folded:
         pattern = re.compile(rf"(?<![0-9A-Za-z]){body}(?![0-9A-Za-z])", re.IGNORECASE)
     else:
         spellings = {name, " ".join(word[:1].upper() + word[1:] for word in name.split())}
@@ -483,9 +522,21 @@ def shows(text: str, name: ForgottenName) -> bool:
     """Whether a text shows the forgotten name in a form the name rules produce: one of its
     `name_forms` ("Lin Xiaoyu" of "林晓雨（Lin Xiaoyu）") as written (`occurrences`) or inflected
     (``name_forms.name_located``: "Роуэна" for "Роуэн"). A transliteration or a translation
-    they cannot produce ("鲍勃" for "bob") is none: the review judge reads it unsupported."""
+    they cannot produce ("鲍勃" for "bob") is none: the review judge reads it unsupported.
+    A Latin name with a capital that the text shows only in lowercase is a word there, never
+    read as an inflection of the name ("black pepper" beside a dog called Pepper); any other
+    case ("PEPPER") still shows it (`_lowercase_only`)."""
     return bool(occurrences(name.name, text)) or any(
-        name_located(form, [text]) for form in name_forms(name.name))
+        name_located(form, [text]) for form in name_forms(name.name)
+        if not _lowercase_only(form, text))
+
+
+def _lowercase_only(form: str, text: str) -> bool:
+    """Whether a Latin ``form`` with a capital shows in ``text`` only in lowercase: each of
+    its occurrences in any case (`occurrences` of its `name_norm`) is all lowercase."""
+    found = [text[start:end] for start, end in occurrences(name_norm(form), text)]
+    return form.isascii() and form != form.lower() and bool(found) and all(
+        word == word.lower() for word in found)
 
 
 def ties(statement: str, name: ForgottenName) -> bool:
@@ -652,3 +703,47 @@ def touching(spans: Sequence[QuoteSpanV1], text: str, byte_start: int, evidence_
             found_spans.append(QuoteSpanV1(evidence_id=evidence_id, byte_start=first,
                                            byte_end=last))
     return found_spans
+
+
+def unquoted(name: ForgottenName, kind: Kind, text: str, byte_start: int, evidence_id: str,
+             quoted: Sequence[QuoteSpanV1], *, named: bool = False) -> list[QuoteSpanV1]:
+    """The occurrences of a forgotten name an Add withholds in a fresh part of the user's,
+    in the sentences none of its positions quotes (``quoted``, the positions' spans): "Bob" of
+    "Is Bob hungry again?" after "forget my cat's name", which no fact quotes and so no cut
+    meets (``Settlement.unquoted_cut``). An occurrence is the bearer's, as settlement reads a
+    quoted one: a Latin name unless the sentence puts someone clearly else beside it ("My
+    coworker Bob fixed the printer.", `declared_another_beside`), a Han name only in a
+    sentence naming the bearer's sort (`Kind.shown`) or when the Add's parse read it as the
+    bearer's name elsewhere (``named``). A sentence giving the name anew ("My cat is called
+    Bob.", `gives_name`) keeps it, as the relearn path does.
+
+    Args:
+        name: The name.
+        kind: Its bearer's sort.
+        text: The part's text.
+        byte_start: The part's first message byte.
+        evidence_id: The part.
+        quoted: The spans the Add's positions quote.
+        named: The Add withholds the name where a position quotes it.
+
+    Returns:
+        The occurrences as byte spans, in text order.
+    """
+    found = occurrences(name.name, text)
+    spans: list[QuoteSpanV1] = []
+
+    def at(offset: int) -> int:
+        return byte_start + len(text[:offset].encode("utf-8"))
+
+    for low, high in sentences(text) if found else ():
+        inside = [(start, end) for start, end in found if low <= start < high]
+        said = text[low:high]
+        if not inside or any(span.evidence_id == evidence_id and at(low) < span.byte_end
+                             and span.byte_start < at(high) for span in quoted):
+            continue
+        if gives_name(said, name.name) or declared_another_beside(said, name, kind) or (
+                name.han and not named and not kind.shown(said)):
+            continue
+        spans.extend(QuoteSpanV1(evidence_id=evidence_id, byte_start=at(start),
+                                 byte_end=at(end)) for start, end in inside)
+    return spans

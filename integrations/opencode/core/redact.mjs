@@ -61,6 +61,31 @@ const SSN = /(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])
 const PRC_ID = /(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])/g;
 const LONG_TOKEN = /[A-Za-z0-9+/_=-]{40,}/g;
 
+const asciiLetter = (code) => (code >= 97 && code <= 122) || (code >= 65 && code <= 90);
+
+/**
+ * Whether a value said bare after a label (`text.slice(start, end)`, not quoted) is
+ * hidden: unless it reads as the first word of ordinary text, a plain word (fewer than 8
+ * characters, ASCII letters only, no capital after the first) that more words follow
+ * (spaces or tabs, then an ASCII letter): "password: what do I use". A single token is
+ * hidden whatever it is ("password: kitten"). The service applies the same test
+ * (quotemem.ingestion.boundary.bare_value_counts).
+ * @param {string} text - the text the value is in.
+ * @param {number} start - the value's first UTF-16 index.
+ * @param {number} end - the index after the value.
+ * @returns {boolean} whether it counts as a secret.
+ */
+export function bareValueCounts(text, start, end) {
+  if ([...text.slice(start, end)].length >= 8) return true;
+  for (let index = start; index < end; index += 1) {
+    const code = text.charCodeAt(index);
+    if (!asciiLetter(code) || (code <= 90 && index > start)) return true;
+  }
+  let after = end;
+  while (after < text.length && (text[after] === ' ' || text[after] === '\t')) after += 1;
+  return !(after > end && after < text.length && asciiLetter(text.charCodeAt(after)));
+}
+
 /**
  * Replace secrets and credentials with `[REDACTED:<kind>]` markers.
  * @param {string} input - message or query text.
@@ -76,7 +101,7 @@ export function redactText(input) {
   };
   for (const [kind, pattern] of SECRET_RULES) text = text.replace(pattern, () => mark(kind));
   text = text.replace(URL_CREDENTIALS, (_m, scheme) => `${scheme}${mark('url_credentials')}@`);
-  text = text.replace(ASSIGNMENT, (match, prefix, quote, value) => (value.startsWith('[REDACTED:') ? match : `${prefix}${quote}${mark('credential')}${quote}`));
+  text = text.replace(ASSIGNMENT, (match, prefix, quote, value, offset, string) => (value.startsWith('[REDACTED:') || (!quote && !bareValueCounts(string, offset + prefix.length, offset + match.length)) ? match : `${prefix}${quote}${mark('credential')}${quote}`));
   text = text.replace(SSN, () => mark('id_number'));
   text = text.replace(CARD, (match) => {
     const digits = match.replace(/\D/g, '');

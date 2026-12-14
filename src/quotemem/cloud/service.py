@@ -45,6 +45,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final, Protocol, cast
 
+from quotemem.agent.photos import PHOTOS_FILE, shred_seq
 from quotemem.cloud import words
 from quotemem.cloud.approval import CloudApprovals, CopyIdentity
 from quotemem.cloud.crypto import DeviceKey, EpochKeys, SealBroken, recovery_key
@@ -253,17 +254,20 @@ class CloudService:
         return self.store is not None and self.store.open
 
     def read_marks(self) -> tuple[dict[str, tuple[int, int, int]], int | None, int] | None:
-        """Every user scope's marks, the compaction time and the scrub's count of deleting
-        transactions; None while the store is closed."""
+        """Every user scope's marks, the compaction time and the count of deleting
+        transactions: the scrub's, and the subject photos' shreds (``agent.photos.shred_seq``),
+        so a removed photo replaces the copy as a forget does; None while the store is closed
+        or the photos file cannot be read now."""
         store = self.store
         if store is None or not store.open:
             return None
         try:
             marks = store.privacy_marks()
-        except QuoteMemError:
+            shredded = shred_seq(self.data_dir / PHOTOS_FILE)
+        except (QuoteMemError, sqlite3.Error):
             return None
         return cast(dict[str, tuple[int, int, int]], marks.scopes), \
-            cast(int | None, marks.compacted_at_ms), cast(int, marks.scrubbed)
+            cast(int | None, marks.compacted_at_ms), cast(int, marks.scrubbed) + shredded
 
     def current_fingerprint(self) -> str | None:
         store = self.store

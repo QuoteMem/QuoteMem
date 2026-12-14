@@ -163,7 +163,8 @@ export function create(container, state) {
   // where time last stood still (planLine's restT): a following lens's pages are counted from the
   // stations told by then, so at rest the lens holds the newest stations, all named, and while
   // time moves (a play, a scrub) the stations already shown keep their places. Time stands still
-  // when a play stops, or REST_MS after the last change of a scrub, a key step or a jump
+  // when a play stops, or REST_MS after the last change of a scrub, a key step or a jump was drawn
+  // (counted from the picture, so a slow frame in the middle of a scrub is no standstill)
   let restT = state.time;
   let restTimer = 0;
   const REST_MS = 450;
@@ -246,7 +247,7 @@ export function create(container, state) {
   function schedule(rebuild) {
     if (rebuild) { full = true; }
     if (raf || !shown) { return; }
-    raf = window.requestAnimationFrame(() => { raf = 0; render(); });
+    raf = window.requestAnimationFrame(() => { raf = 0; render(); rest(); });
   }
 
   const visible = (p) => p.section.offsetParent !== null;
@@ -931,23 +932,29 @@ export function create(container, state) {
   left.svg.addEventListener("pointerup", onUp);
   left.svg.addEventListener("pointercancel", onCancel);
 
-  /* The legend: the design's three lines (a "How to read it" row on phones, tablets and beside a
-     card). */
+  /* The guide of this page, under its panes (a "How to read it" row on phones, tablets and beside a
+     card): one short line for each kind of mark, its key drawn as the map draws it. */
+  const GREEN = "#1D9E75"; // a sample line's colour
+  const KEYS = [
+    ["line", (g) => { sv("line", { x1: 2, y1: 5, x2: 34, y2: 5, stroke: GREEN, "stroke-width": 2.5, "stroke-linecap": "round" }, g); sv("line", { x1: 3, y1: 13, x2: 33, y2: 13, stroke: GREEN, "stroke-width": 6, "stroke-linecap": "round" }, g); }],
+    ["stop", (g) => { sv("line", { x1: 0, y1: 9, x2: 20, y2: 9, stroke: GREEN, "stroke-width": 4 }, g); glyph(g, { glyph: "stop" }, 10, 9, GREEN); sv("rect", { x: 23, y: 4, width: 12, height: 10, rx: 2, fill: GREEN, "fill-opacity": 0.35, stroke: GREEN, "stroke-width": 1 }, g); }],
+    ["interchange", (g) => { sv("line", { x1: 2, y1: 5, x2: 34, y2: 5, stroke: GREEN, "stroke-width": 3 }, g); sv("line", { x1: 2, y1: 13, x2: 34, y2: 13, stroke: "#D85A30", "stroke-width": 3 }, g); sv("rect", { x: 13, y: 1, width: 10, height: 16, rx: 5, class: "tm-surface-fill tm-outline-stroke", "stroke-width": 2 }, g); }],
+    ["amber", (g) => { amberRow(g, 2, 7, 3, 9); }],
+    ["assistant", (g) => { sv("rect", { x: 5, y: 7, width: 26, height: 5, fill: "none", stroke: GREY, "stroke-width": 1.2 }, g); }],
+    ["past", (g) => { glyph(g, { glyph: "past" }, 9, 10, GREEN); sv("path", { d: "M17 8Q25 2 32 8M28.5 7.5L32 8L32.5 4.5", fill: "none", stroke: GREY, "stroke-width": 1.2, "stroke-dasharray": "4 2" }, g); }],
+    ["marks", (g) => { glyph(g, { glyph: "doubt" }, 9, 9, GREEN); glyph(g, { glyph: "retract" }, 28, 9, GREEN); }],
+  ];
   let legendFolded = false;
   function fillLegend() {
     clear(legend);
     legendFolded = Boolean(state.selection);
     paneRoles();
-    const rows = [
-      ["transit.legend.line", "transit.legend.stop", "transit.legend.interchange"],
-      ["transit.legend.seal", "transit.legend.amber", "transit.legend.assistant"],
-      ["transit.legend.past", "transit.legend.doubt", "transit.legend.retract", "transit.legend.bars", "transit.legend.fold"],
-    ];
-    const body = el("div", "transit-legend-rows");
-    for (const keys of rows) {
-      const row = el("p", "transit-legend-row");
-      keys.forEach((key) => row.appendChild(el("span", "transit-legend-item", t(key))));
-      body.appendChild(row);
+    const body = el("ul", "transit-legend-rows");
+    for (const [row, draw] of KEYS) {
+      const item = el("li", "transit-legend-item");
+      draw(sv("svg", { width: 36, height: 18, viewBox: "0 0 36 18", "aria-hidden": "true", focusable: "false", class: "transit-legend-key" }, item));
+      item.appendChild(el("span", "", t("transit.legend." + row)));
+      body.appendChild(item);
     }
     if (compactLegend() || state.selection) {
       const details = el("details", "transit-legend-fold");
@@ -1037,10 +1044,13 @@ export function create(container, state) {
     restT = state.time;
     if (was !== index.countBy(state.entityId, restT)) { schedule(true); }
   }
-  offs.push(state.on("time", () => {
-    schedule(false);
+  function rest() {
     window.clearTimeout(restTimer);
-    restTimer = state.playing ? 0 : window.setTimeout(settle, REST_MS);
+    restTimer = state.playing || restT === state.time ? 0 : window.setTimeout(settle, REST_MS);
+  }
+  offs.push(state.on("time", () => {
+    window.clearTimeout(restTimer);
+    if (shown) { schedule(false); } else { settle(); }
   }));
   offs.push(state.on("play", () => { if (!state.playing) { settle(); } }));
   offs.push(() => window.clearTimeout(restTimer));

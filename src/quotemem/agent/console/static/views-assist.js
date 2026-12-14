@@ -1,0 +1,934 @@
+/* QuoteMem console: the memory assistant. The Memories page and a memory's drawer open it as a side
+   panel; the floating button on every page (universe/assist-float.js; the viewer drags it out of
+   the way) opens it as a small window, dragged by its heading. One conversation, two shapes. It
+   asks the service (api/assist/stream, falling back to api/assist) and shows the answer as
+   Markdown built from DOM nodes only: memory text cannot add markup. The service
+   keeps no conversation; the transcript stays in this browser, per user, under the forget mark it
+   was made under. It is shown only once the current mark is confirmed equal, and is cleared when
+   the mark differs or cannot be read, and every stored transcript is checked when the console
+   starts and after any forget or deletion, so an old answer cannot keep a forgotten fact on
+   screen or at rest. */
+(function () {
+  "use strict";
+  var QM = window.QM = window.QM || {};
+  var el = QM.el, icon = QM.icon, t = QM.t;
+  var KEY_STORE = "quotemem.console.key";
+  var NOTICE_STORE = "quotemem.console.assist.notice";
+  var CHANGED_STORE = "quotemem.console.changed";
+  var TRANSCRIPT_PREFIX = "quotemem.console.assist.t:";
+  var MAX_TURNS = 20;
+  var IDLE_MS = 90000;
+  var MARK_EVERY_MS = 20000;
+  var ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+  var EXAMPLES = ["recent", "outdated", "contradict", "count"]; // with nothing selected
+  var OF_MEMORY = ["that_day", "related", "source"], OF_SUBJECT = ["about", "latest", "others"], OF_SUBJECTS = ["between", "together", "each"];
+
+  var s = { open: false, status: null, busy: false, context: null, markTimer: null,
+    user: null, data: null, controller: null, verified: false, seenMark: undefined };
+  var FLOAT = { w: 460, h: 780 };  // the window's size, where there is room (the universe page has the same: assist.js)
+  var swept = false;
+  var dom = {};
+
+  /* Requests: same origin, the page key in its header, as api.js sends them. */
+  function pageKey() {
+    try { return window.sessionStorage.getItem(KEY_STORE); } catch (e) { return null; }
+  }
+  function headers(json) {
+    var h = { "Accept": json ? "application/json" : "text/event-stream" };
+    var key = pageKey();
+    if (key) { h["x-quotemem-console"] = key; }
+    h["Content-Type"] = "application/json";
+    return h;
+  }
+  function failure(status, data) {
+    var code = data && typeof data.code === "string" ? data.code : "http_" + status;
+    var message = data && typeof data.message === "string" ? data.message : "";
+    return new QM.ApiError(status, code, message, data);
+  }
+  function getJson(route) {
+    var h = headers(true);
+    delete h["Content-Type"];
+    return fetch("api/" + route, { method: "GET", credentials: "same-origin", cache: "no-store", headers: h })
+      .then(function (r) { return r.json().then(function (d) { if (!r.ok) { throw failure(r.status, d); } return d; }); });
+  }
+  function postJson(route, body) {
+    return fetch("api/" + route, { method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: headers(true), body: JSON.stringify(body) })
+      .then(function (r) {
+        return r.text().then(function (text) {
+          var d = null;
+          try { d = text ? JSON.parse(text) : {}; } catch (e) { d = null; }
+          if (!r.ok) { throw failure(r.status, d); }
+          return d || {};
+        });
+      }, function () { throw new QM.ApiError(0, "network_error", ""); });
+  }
+
+  /* The stream: data events, keepalive comments; idle after IDLE_MS without a byte. */
+  function stream(body, onEvent) {
+    var controller = window.AbortController ? new AbortController() : null;
+    s.controller = controller;
+    var started = false;
+    return fetch("api/assist/stream", { method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: headers(false), body: JSON.stringify(body), signal: controller ? controller.signal : undefined })
+      .then(function (r) {
+        if (!r.ok || !r.body || !r.body.getReader) {
+          return r.text().then(function (text) {
+            var d = null;
+            try { d = JSON.parse(text); } catch (e) { d = null; }
+            var error = failure(r.status, d);
+            error.beforeStart = r.ok;
+            throw error;
+          });
+        }
+        var reader = r.body.getReader();
+        var decoder = new TextDecoder();
+        var buffer = "";
+        var timer = null;
+        function arm() {
+          clearTimeout(timer);
+          timer = setTimeout(function () { if (controller) { controller.abort(); } }, IDLE_MS);
+        }
+        arm();
+        function pump() {
+          return reader.read().then(function (chunk) {
+            arm();
+            if (chunk.done) { clearTimeout(timer); return; }
+            buffer += decoder.decode(chunk.value, { stream: true });
+            var cut;
+            while ((cut = buffer.indexOf("\n\n")) >= 0) {
+              var block = buffer.slice(0, cut);
+              buffer = buffer.slice(cut + 2);
+              block.split("\n").forEach(function (line) {
+                if (line.indexOf("data: ") !== 0) { return; }
+                var event = null;
+                try { event = JSON.parse(line.slice(6)); } catch (e) { event = null; }
+                if (event) { if (event.type === "start") { started = true; } onEvent(event); }
+              });
+            }
+            return pump();
+          });
+        }
+        return pump();
+      })
+      .then(null, function (error) {
+        if (!(error instanceof QM.ApiError)) {
+          error = new QM.ApiError(0, controller && controller.signal.aborted ? "assistant_idle" : "network_error", "");
+          error.beforeStart = !started;
+        }
+        throw error;
+      });
+  }
+
+  /* Transcripts: per user, with the forget mark they were made under. */
+  function storeKey(user) { return TRANSCRIPT_PREFIX + user; }
+  function load(user) {
+    var data = null;
+    try { data = JSON.parse(window.localStorage.getItem(storeKey(user)) || "null"); } catch (e) { data = null; }
+    if (!data || typeof data !== "object" || !Array.isArray(data.turns)) { data = { mark: null, turns: [] }; }
+    return data;
+  }
+  function save() {
+    if (!s.user || !s.data) { return; }
+    s.data.turns = s.data.turns.slice(-MAX_TURNS * 2);
+    try { window.localStorage.setItem(storeKey(s.user), JSON.stringify(s.data)); } catch (e) { /* storage may be full or off */ }
+  }
+  function clearTranscript(notice) {
+    if (!s.data) { return; }
+    s.data.turns = [];
+    save();
+    renderTranscript();
+    if (notice) { showNote(t("assist.cleared_forget"), "info"); }
+  }
+
+  /* The forget mark, failing closed: the transcript shows only once the current mark equals the
+     one it was made under; a different mark clears it (with a notice), and so does a check that
+     fails, since a forget may be what is running. The "Talking about" statement goes the same
+     way: once a mark has been seen in this panel, a different one (or a check that fails) drops
+     it, since the memory it names may be the one forgotten. */
+  function dropContext() {
+    if (s.context) { select(null); } // the suggestions name it too
+  }
+  function checkMark() {
+    var user = s.user;
+    if (!user) { return Promise.resolve(null); }
+    return postJson("graph_mark", { schema_version: 1, user_id: user }).then(function (doc) {
+      var mark = doc && typeof doc.mark === "string" ? doc.mark : null;
+      if (user !== s.user || !s.data) { return mark; }
+      if (s.seenMark !== undefined && s.seenMark !== mark) { dropContext(); }
+      s.seenMark = mark;
+      if (s.data.mark !== mark) {
+        var had = s.data.turns.length > 0;
+        s.data.mark = mark;
+        s.verified = true;
+        clearTranscript(had);
+      } else {
+        s.verified = true;
+        renderTranscript();
+      }
+      return mark;
+    }, function () {
+      if (user === s.user && s.data) {
+        s.verified = true;
+        if (s.seenMark !== undefined) { dropContext(); s.seenMark = undefined; }
+        if (s.data.turns.length) { clearTranscript(false); }
+      }
+      return null;
+    });
+  }
+
+  /* Every stored transcript, checked against its user's current mark: one that differs, or
+     cannot be checked, is removed. Only a transcript still under the mark checked is removed,
+     so one saved meanwhile under a newer mark stays. */
+  function drop(user, checked) {
+    if (load(user).mark !== checked) { return; }
+    try { window.localStorage.removeItem(storeKey(user)); } catch (e) { /* storage may be off */ }
+    if (user === s.user) {
+      s.data = { mark: null, turns: [] };
+      renderTranscript();
+    }
+  }
+  function sweep() {
+    if (!QM.api || !QM.api.hasKey()) { return; }
+    swept = true;
+    var keys = [];
+    try {
+      for (var i = 0; i < window.localStorage.length; i++) {
+        var key = window.localStorage.key(i);
+        if (key && key.indexOf(TRANSCRIPT_PREFIX) === 0) { keys.push(key); }
+      }
+    } catch (e) { return; }
+    keys.forEach(function (key) {
+      var user = key.slice(TRANSCRIPT_PREFIX.length);
+      var stored = load(user);
+      postJson("graph_mark", { schema_version: 1, user_id: user }).then(function (doc) {
+        var mark = doc && typeof doc.mark === "string" ? doc.mark : null;
+        if (mark !== stored.mark) { drop(user, stored.mark); }
+      }, function () { drop(user, stored.mark); });
+    });
+  }
+
+  /* Markdown as DOM -------------------------------------------------------------
+     A memory the answer cites is drawn from what the service listed for it (statement,
+     status, the day it was said on the viewer's clock, its subjects), never from the
+     answer's own words. Inline it is a chip that wraps with the text; a bullet or a table
+     row that is about one memory becomes a card: the statement, then the day, the subjects
+     and the status. A table stays a table only when its rows are not memories. */
+  function listed(id, memories) {
+    return memories && Object.prototype.hasOwnProperty.call(memories, id) ? memories[id] : null;
+  }
+
+  function chipFor(id, memories, onChip) {
+    var memory = listed(id, memories);
+    if (!memory) { return null; }
+    var label = String(memory.statement || id);
+    if (label.length > 80) { label = label.slice(0, 77) + "…"; }
+    return el("button.assist-chip.status-" + String(memory.status || "current"), {
+      type: "button", title: String(memory.statement || id), "data-id": id,
+      on: { click: function () { if (onChip) { onChip(id, memory); } } } },
+    icon("memories", "icon-sm"), el("span", { text: label }));
+  }
+
+  function statusText(status) {
+    return QM.i18n.has("status." + status) ? t("status." + status) : status;
+  }
+
+  /* A word the card already shows for this memory: a status (in either language) or its day. */
+  var STATUSES = ["current", "past", "possibly_outdated"];
+  function shownWord(word, memory) {
+    var w = String(word).trim().toLowerCase();
+    if (!w) { return true; }
+    if (memory.day && w === String(memory.day).toLowerCase()) { return true; }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(w)) { return true; }
+    return STATUSES.some(function (status) {
+      return w === status || w === status.replace("_", " ") || w === statusText(status).toLowerCase();
+    });
+  }
+
+  /* A value the privacy rules keep from the assistant, as its reads or the wire mark it. */
+  var HIDDEN_VALUE = /\[(?:redacted (?:credential|email|phone)|secret-\d+)\]/;
+
+  /* One memory as a card: what it says, then when it was said, who it is about and its
+     status (current is the default and is not named). `note` is the rest of the answer's
+     line, as plain text: a leading bracket of what the card shows (its status, a date) goes
+     with its closing bracket, so no half bracket stays. */
+  function memoryCard(id, memories, onChip, note) {
+    var memory = listed(id, memories);
+    var status = String(memory.status || "current");
+    var subjects = Array.isArray(memory.subjects) ? memory.subjects.slice(0, 4) : [];
+    var meta = [];
+    if (typeof memory.day === "string" && memory.day) {
+      meta.push(el("span.assist-mem-day", { text: t("assist.said_on", { date: memory.day }) }));
+    }
+    subjects.forEach(function (name) {
+      meta.push(el("span.assist-mem-subject", { text: String(name), title: String(name) }));
+    });
+    if (status !== "current") {
+      meta.push(el("span.assist-mem-status", { text: statusText(status) }));
+    }
+    var rest = String(note || "").replace(/^[\s:：,，;；—–\-·]+/, "");
+    var group = /^[(（\[]([^()（）\[\]]*)[)）\]]/.exec(rest);
+    if (group && group[1].split(/[\s,，;；·、/]+/).every(function (word) { return shownWord(word, memory); })) {
+      rest = rest.slice(group[0].length);
+    }
+    rest = rest.replace(/^[\s:：,，;；—–\-·]+|[\s:：,，;；—–\-·.。]+$/g, "");
+    var whole = /^[(（]([^()（）]*)[)）]$/.exec(rest);
+    if (whole) { rest = whole[1].trim(); }
+    if (rest && memory.day && rest === memory.day) { rest = ""; }
+    // A value the privacy rules keep from the assistant: say so, so the memory does not look
+    // as if it lost it (the card opens the memory, which shows it).
+    var hidden = HIDDEN_VALUE.test(String(memory.statement || ""));
+    return el("button.assist-mem.status-" + status, { type: "button", "data-id": id,
+      title: String(memory.statement || id),
+      on: { click: function () { if (onChip) { onChip(id, memory); } } } },
+    el("span.assist-mem-text", { text: String(memory.statement || id) }),
+    meta.length ? el("span.assist-mem-meta", meta) : null,
+    rest ? el("span.assist-mem-note", { text: rest }) : null,
+    hidden ? el("span.assist-mem-hidden", { text: t("assist.hidden_value") }) : null);
+  }
+
+  var CITE = /`([0-9A-HJKMNP-TV-Z]{26})`|\b([0-9A-HJKMNP-TV-Z]{26})\b/g;
+
+  /* The listed memory ids a piece of answer text cites, in order. */
+  function cited(text, memories) {
+    var found = [];
+    var match;
+    CITE.lastIndex = 0;
+    while ((match = CITE.exec(text)) !== null) {
+      var id = match[1] || match[2];
+      if (listed(id, memories) && found.indexOf(id) < 0) { found.push(id); }
+    }
+    return found;
+  }
+
+  /* A bullet that starts with one cited memory and cites no other: that memory, and the
+     rest of the line. */
+  function memoryLine(text, memories) {
+    var ids = cited(text, memories);
+    if (ids.length !== 1) { return null; }
+    var lead = /^\s*(?:\*\*)?`?([0-9A-HJKMNP-TV-Z]{26})`?(?:\*\*)?/.exec(text);
+    if (!lead || lead[1] !== ids[0]) { return null; }
+    return { id: ids[0], rest: text.slice(lead[0].length).replace(/[`*]/g, "") };
+  }
+
+  /* Inline text: `code`, **bold**, and memory ids the answer may cite. */
+  function inline(text, memories, onChip) {
+    var out = [];
+    var pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|([0-9A-HJKMNP-TV-Z]{26})/g;
+    var last = 0;
+    var match;
+    while ((match = pattern.exec(text)) !== null) {
+      if (match.index > last) { out.push(document.createTextNode(text.slice(last, match.index))); }
+      var chip = null;
+      if (match[1] !== undefined && ULID.test(match[1])) { chip = chipFor(match[1], memories, onChip); }
+      if (match[3] !== undefined) { chip = chipFor(match[3], memories, onChip); }
+      if (chip) { out.push(chip); }
+      else if (match[1] !== undefined) { out.push(el("code", { text: match[1] })); }
+      else if (match[2] !== undefined) { out.push(el("strong", { text: match[2] })); }
+      else { out.push(document.createTextNode(match[0])); }
+      last = pattern.lastIndex;
+    }
+    if (last < text.length) { out.push(document.createTextNode(text.slice(last))); }
+    return out;
+  }
+
+  function cells(line) {
+    var body = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+    return body.split("|").map(function (cell) { return cell.trim(); });
+  }
+
+  function plain(cell) { return cell.replace(/`/g, "").replace(/\*\*/g, ""); }
+
+  function tableTools(tsv) {
+    return el("div.assist-table-tools", QM.copyButton ? copyTsv(tsv) : null);
+  }
+
+  /* Columns a memory card already shows: its status, and the day it was said. */
+  var STATUS_HEAD = /^(status|状态)$/i;
+  var SAID_HEAD = /^(said|said on|said at|told|date|day|when|说于|说的|说的时间|日期|时间)$/i;
+
+  function table(rows, memories, onChip) {
+    var head = cells(rows[0]);
+    var body = rows.slice(2).map(cells);
+    var tsv = [head].concat(body).map(function (row) {
+      return row.map(plain).join("\t");
+    }).join("\n");
+    /* Rows that are each about one memory: a list of memory cards, the other cells their
+       note, each named by its column (the cards have no header row), less what the card
+       already shows (its status, the day it was said). The copy keeps the table. */
+    var about = body.map(function (row) {
+      var ids = cited(row.join(" "), memories);
+      return ids.length === 1 ? ids[0] : null;
+    });
+    if (body.length && about.every(Boolean)) {
+      return el("div.assist-list-wrap", tableTools(tsv),
+        el("ul.assist-mems", body.map(function (row, at) {
+          var memory = listed(about[at], memories);
+          var note = [];
+          row.forEach(function (cell, column) {
+            if (cited(cell, memories).indexOf(about[at]) >= 0) { return; }
+            var label = plain(head[column] || "");
+            var value = plain(cell);
+            if (STATUS_HEAD.test(label)) { return; }
+            if (SAID_HEAD.test(label) && memory.day && value.indexOf(memory.day) === 0) {
+              value = value.slice(memory.day.length).trim();
+            }
+            if (!value || value === "-" || value === "—" || (!label && shownWord(value, memory))) { return; }
+            if (!/\d/.test(value) && shownWord(value, memory)) { return; }
+            note.push(label ? label + (/[一-鿿]/.test(label) ? "：" : ": ") + value : value);
+          });
+          return el("li", memoryCard(about[at], memories, onChip, note.join(" · ")));
+        })));
+    }
+    var numeric = head.map(function (cell, column) {
+      return body.length > 0 && body.every(function (row) {
+        return /^[\s\d.,%+\-–:]*$/.test(plain(row[column] || ""));
+      });
+    });
+    var grid = el("table.assist-table",
+      el("thead", el("tr", head.map(function (cell, column) {
+        return el("th" + (numeric[column] ? ".is-num" : ""), { scope: "col" }, inline(cell, memories, onChip));
+      }))),
+      el("tbody", body.map(function (row) {
+        return el("tr", row.map(function (cell, column) {
+          return el("td" + (numeric[column] ? ".is-num" : ""), inline(cell, memories, onChip));
+        }));
+      })));
+    return el("div.assist-table-wrap", tableTools(tsv), el("div.assist-table-scroll", grid));
+  }
+
+  function copyTsv(tsv) {
+    return el("button.link-btn.tiny", { type: "button", on: { click: function () { QM.copyText(tsv); } } },
+      icon("copy", "icon-sm"), el("span", { text: t("assist.copy_tsv") }));
+  }
+
+  /* Paragraphs, headings, lists, fenced code and pipe tables. */
+  function markdown(text, memories, onChip) {
+    var root = el("div.assist-md");
+    var lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+    var i = 0;
+    var para = [];
+    function flush() {
+      if (!para.length) { return; }
+      root.appendChild(el("p", inline(para.join(" "), memories, onChip)));
+      para = [];
+    }
+    while (i < lines.length) {
+      var line = lines[i];
+      var trimmed = line.trim();
+      if (!trimmed) { flush(); i++; continue; }
+      if (/^```/.test(trimmed)) {
+        flush();
+        var code = [];
+        i++;
+        while (i < lines.length && !/^```/.test(lines[i].trim())) { code.push(lines[i]); i++; }
+        i++;
+        root.appendChild(el("pre", el("code", { text: code.join("\n") })));
+        continue;
+      }
+      var heading = /^(#{1,4})\s+(.*)$/.exec(trimmed);
+      if (heading) {
+        flush();
+        root.appendChild(el("h4.assist-h", inline(heading[2], memories, onChip)));
+        i++;
+        continue;
+      }
+      if (trimmed.charAt(0) === "|" && i + 1 < lines.length && /^\|?\s*:?-{2,}/.test(lines[i + 1].trim())) {
+        flush();
+        var rows = [];
+        while (i < lines.length && lines[i].trim().charAt(0) === "|") { rows.push(lines[i]); i++; }
+        root.appendChild(table(rows, memories, onChip));
+        continue;
+      }
+      var bullet = /^([-*]|\d+[.)])\s+(.*)$/.exec(trimmed);
+      if (bullet) {
+        flush();
+        var ordered = /\d/.test(bullet[1].charAt(0));
+        var items = [];
+        while (i < lines.length) {
+          var item = /^\s*([-*]|\d+[.)])\s+(.*)$/.exec(lines[i]);
+          if (!item) { break; }
+          items.push(item[2]);
+          i++;
+        }
+        /* A list whose every item is about one memory is a list of memory cards. */
+        var cards = items.map(function (body) { return memoryLine(body, memories); });
+        if (cards.every(Boolean)) {
+          root.appendChild(el("ul.assist-mems", cards.map(function (card) {
+            return el("li", memoryCard(card.id, memories, onChip, card.rest));
+          })));
+          continue;
+        }
+        root.appendChild(el(ordered ? "ol" : "ul", items.map(function (body, at) {
+          var card = cards[at];
+          return el("li", card ? memoryCard(card.id, memories, onChip, card.rest) : inline(body, memories, onChip));
+        })));
+        continue;
+      }
+      para.push(trimmed);
+      i++;
+    }
+    flush();
+    return root;
+  }
+  QM.assistMarkdown = markdown;
+
+  /* The panel ----------------------------------------------------------------- */
+  function toolName(tool) {
+    return QM.i18n.has("assist.tool." + tool) ? t("assist.tool." + tool) : t("assist.tool.other");
+  }
+
+  function thought(steps, seconds) {
+    if (!steps || !steps.length) { return null; }
+    return el("details.assist-thought",
+      el("summary", icon("chevron", "icon-sm"), el("span", { text: t("assist.thought", { s: seconds }) })),
+      el("ol.assist-steps", steps.map(function (step) {
+        return el("li" + (step.ok === false ? ".is-failed" : ""),
+          el("div.assist-step-line",
+            el("span.assist-step-tool", { text: toolName(step.tool) }),
+            el("span.assist-step-meta", { text: t("assist.step_meta", { rows: step.rows || 0, ms: step.ms || 0 }) })),
+          typeof step.detail === "string" && step.detail ? el("code.assist-step-detail", { text: step.detail }) : null);
+      })));
+  }
+
+  function openChip(id, memory) {
+    if (QM.assistEmbed) { QM.assistEmbed.openMemory(id); return; }
+    QM.openMemory(id, QM.state.memoryCache && QM.state.memoryCache[id] || memory);
+  }
+
+  function turnNode(turn) {
+    if (turn.role === "user") {
+      return el("div.assist-turn.assist-q", el("div.assist-bubble", { text: turn.content }));
+    }
+    var meta = turn.meta || {};
+    var seconds = Math.max(1, Math.round((meta.elapsed_ms || 0) / 1000));
+    var foot = meta.model ? el("div.assist-foot", { text: t("assist.footer", {
+      model: meta.model, n: meta.calls && meta.calls.chat || 0 }) }) : null;
+    return el("div.assist-turn.assist-a", thought(meta.steps, seconds),
+      markdown(turn.content, meta.memories || {}, openChip), foot);
+  }
+
+  /* A selected memory leads with the questions about it, "what else did we do that day" first. */
+  /* What to ask: about the selected memory, about the selected subjects by name, else in general.
+     Each entry is the question's words. */
+  function examples() {
+    var c = s.context;
+    var others = c ? c.subjects.filter(function (x) { return x.id !== "user"; }) : [];
+    var names = c && c.memory_id ? OF_MEMORY : !others.length ? EXAMPLES : others.length > 1 ? OF_SUBJECTS : OF_SUBJECT;
+    return names.map(function (name) { return t("assist.example." + name, { name: named(others) }); });
+  }
+
+  function renderTranscript() {
+    if (!dom.log) { return; }
+    QM.clear(dom.log);
+    var turns = s.data ? s.data.turns : [];
+    if (turns.length && !s.verified) {
+      /* Until the mark is confirmed, nothing of an old answer is drawn. */
+      dom.log.appendChild(el("div.assist-checking", { "aria-busy": "true" }, QM.skeletonLines(2)));
+      return;
+    }
+    if (!turns.length) {
+      dom.log.appendChild(el("div.assist-empty",
+        el("p.assist-empty-title", { text: !s.context ? t("assist.empty_title") : s.context.memory_id ? t("assist.empty_memory")
+          : t("assist.empty_subject", { name: contextLabel(s.context) }) }),
+        el("p.small.muted", { text: t("assist.empty_line") }),
+        el("div.assist-examples", examples().map(function (words) {
+          return el("button.assist-example", { type: "button", on: { click: function () {
+            dom.input.value = words; dom.input.focus();
+          } } }, el("span", { text: words }));
+        }))));
+      return;
+    }
+    turns.forEach(function (turn) { dom.log.appendChild(turnNode(turn)); });
+    showLastTurn();
+  }
+
+  /* The latest question at the top and its answer from its first line: a long answer is read from
+     its beginning, not from its last lines. A short one leaves the log at its end, as before. */
+  function showLastTurn() {
+    dom.log.scrollTop = dom.log.scrollHeight;
+    var asked = dom.log.querySelectorAll ? dom.log.querySelectorAll(".assist-q") : [];
+    var last = asked.length ? asked[asked.length - 1] : null;
+    if (!last || !last.getBoundingClientRect) { return; }
+    var above = dom.log.getBoundingClientRect().top + 12 - last.getBoundingClientRect().top;
+    if (above > 0) { dom.log.scrollTop -= above; }
+  }
+
+  function showNote(text, tone) {
+    if (!dom.note) { return; }
+    QM.clear(dom.note);
+    if (!text) { dom.note.hidden = true; return; }
+    dom.note.hidden = false;
+    dom.note.appendChild(el("div.note" + (tone === "danger" ? ".note-danger" : ""),
+      icon(tone === "danger" ? "alert" : "info"), el("span", { text: text }),
+      el("button.icon-btn.tiny", { type: "button", "aria-label": t("common.close"),
+        on: { click: function () { showNote(null); } } }, icon("close", "icon-sm"))));
+  }
+
+  function renderContext() {
+    if (!dom.context) { return; }
+    QM.clear(dom.context);
+    dom.context.hidden = !s.context;
+    if (!s.context) { return; }
+    dom.context.appendChild(el("span.assist-context-label", { text: t("assist.context") }));
+    dom.context.appendChild(el("span.assist-context-text", { text: contextLabel(s.context) }));
+    dom.context.appendChild(el("button.icon-btn.tiny", { type: "button", "aria-label": t("assist.context_clear"),
+      on: { click: function () { select(null); dom.input.focus(); } } }, icon("close", "icon-sm")));
+  }
+  /* What the chip and the suggestions call the selection: the memory's statement or the names. */
+  function contextLabel(c) {
+    return c.memory_id ? String(c.label || c.memory_id) : named(c.subjects);
+  }
+  function named(subjects) {
+    var names = subjects.map(function (x) { return x.id === "user" ? t("assist.you") : x.name || x.id; });
+    var last = names.pop() || "";
+    return names.length ? names.join(QM.i18n.lang === "zh" ? "、" : ", ") + t("assist.and") + last : last;
+  }
+
+  /* The one-time notice that questions and memories go to the configured provider. */
+  function noticeAccepted() {
+    try { return window.localStorage.getItem(NOTICE_STORE) === "1"; } catch (e) { return false; }
+  }
+  function renderGate() {
+    QM.clear(dom.gate);
+    var status = s.status;
+    var ready = status && status.available;
+    dom.gate.hidden = !!(ready && noticeAccepted());
+    dom.form.hidden = !dom.gate.hidden;
+    dom.model.textContent = ready && status.model ? status.model : "";
+    if (!status) { dom.gate.appendChild(QM.skeletonLines(2)); return; }
+    if (!ready) {
+      dom.gate.appendChild(el("div.assist-gate",
+        el("p", { text: t(status.reason === "starting" ? "assist.starting" : "assist.no_provider") }),
+        status.reason === "starting" ? null : el("a.btn.btn-secondary", { href: QM.assistEmbed ? "./#settings" : "#settings",
+          target: QM.assistEmbed ? "_top" : null, on: { click: close } },
+          icon("settings"), el("span", { text: t("assist.open_settings") }))));
+      return;
+    }
+    if (!noticeAccepted()) {
+      dom.gate.appendChild(el("div.assist-gate",
+        el("h3", icon("shield"), el("span", { text: t("assist.notice_title") })),
+        el("p", { text: t("assist.notice_line", { model: status.model || "", host: status.host || "" }) }),
+        el("p.small.muted", { text: t("assist.notice_local") }),
+        el("button.btn.btn-primary", { type: "button", on: { click: function () {
+          try { window.localStorage.setItem(NOTICE_STORE, "1"); } catch (e) { /* kept for this page */ }
+          renderGate();
+          dom.input.focus();
+        } } }, el("span", { text: t("assist.notice_ok") }))));
+    }
+  }
+
+  function build() {
+    if (dom.panel) { return; }
+    dom.model = el("span.assist-model");
+    dom.log = el("div.assist-log", { "aria-live": "polite" });
+    dom.note = el("div.assist-note", { hidden: true });
+    dom.gate = el("div.assist-gate-wrap");
+    dom.context = el("div.assist-context", { hidden: true });
+    dom.input = el("textarea.input.assist-input", { rows: "2", maxlength: "4000",
+      placeholder: t("assist.placeholder"), "aria-label": t("assist.placeholder"),
+      on: { keydown: function (e) {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(); }
+      } } });
+    dom.send = el("button.btn.btn-primary.assist-send", { type: "submit" }, el("span", { text: t("assist.send") }));
+    dom.form = el("form.assist-form", { on: { submit: function (e) { e.preventDefault(); ask(); } } },
+      dom.context, el("div.assist-compose", dom.input, dom.send));
+    dom.head = el("div.assist-head", { on: { pointerdown: headDown, pointermove: headMove, pointerup: headUp, pointercancel: headUp } },
+      el("div.assist-title", icon("ask"), el("h2", { text: t("assist.title") }), dom.model),
+      el("button.icon-btn", { type: "button", title: t("assist.clear"), "aria-label": t("assist.clear"),
+        on: { click: function () { clearTranscript(false); } } }, icon("trash")),
+      el("button.icon-btn", { type: "button", "aria-label": t("common.close"), on: { click: close } }, icon("close")));
+    dom.panel = el("aside.assist-panel", { role: "complementary", "aria-label": t("assist.title"), hidden: true },
+      dom.head, dom.note, dom.log, dom.gate, dom.form);
+    document.body.appendChild(dom.panel);
+    listen();
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && s.open && !document.body.classList.contains("has-overlay")) { close(); }
+    });
+  }
+
+  function rebuild() {
+    if (!dom.panel) { return; }
+    var wasOpen = s.open;
+    dom.panel.parentNode.removeChild(dom.panel);
+    dom = {};
+    build();
+    if (wasOpen) { s.open = false; open(null, s.want); }
+    labelButton();
+  }
+
+  function useUser() {
+    var user = QM.state && QM.state.user;
+    if (user === s.user && s.data) { return; }
+    s.user = user || null;
+    s.data = user ? load(user) : { mark: null, turns: [] };
+    s.verified = false;
+    s.seenMark = undefined;
+    s.context = null;
+    renderContext();
+    renderTranscript();
+  }
+
+  /* The selection hook: a page calls QM.assistSelect({ memory_id, subjects: [{ id, name }], label, view })
+     when the owner opens a memory or picks subjects (null when the selection is gone), and the
+     panel follows it live. Only the ids go to the service, which reads their text from the
+     listing itself; the label is what the page already shows, for the "Talking about" chip. */
+  function select(selection) {
+    var memoryId = selection && typeof selection.memory_id === "string" ? selection.memory_id : null;
+    var subjects = !memoryId && selection && Array.isArray(selection.subjects) ? selection.subjects.filter(function (x) {
+      return x && typeof x.id === "string" && x.id;
+    }).slice(0, 8).map(function (x) { return { id: x.id, name: x.name ? String(x.name) : null }; }) : [];
+    s.context = memoryId || subjects.length ? {
+      memory_id: memoryId, subjects: subjects,
+      label: selection.label ? String(selection.label) : null,
+      view: typeof selection.view === "string" ? selection.view : null,
+      page: typeof selection.page === "string" ? selection.page : null,
+      said_ms: typeof selection.said_ms === "number" && isFinite(selection.said_ms) ? selection.said_ms : null } : null;
+    // A page names it now, from what it shows now: the next mark seen is the one it stands under.
+    if (s.context) { s.seenMark = undefined; }
+    renderContext();
+    if (dom.log && (!s.data || !s.data.turns.length)) { renderTranscript(); }
+  }
+
+  /* Its two shapes ----------------------------------------------------------------------
+     side: the full-height panel at the right; float: the small window over the floating button.
+     On a phone either one is the whole screen. */
+  function shape(name) {
+    var floating = name === "float" && !!s.button && window.innerWidth >= s.button.phone;
+    s.want = name === "float" ? "float" : "side";
+    s.shape = floating ? "float" : "side";
+    dom.panel.classList.toggle("is-float", floating);
+    document.body.classList.toggle("assist-open", s.open && !floating);
+    if (floating) { s.box = s.button.box(FLOAT); }
+    ["left", "top", "width", "height"].forEach(function (side, i) {
+      dom.panel.style[side] = floating ? [s.box.x, s.box.y, s.box.w, s.box.h][i] + "px" : "";
+    });
+  }
+  /* The window follows its heading, and keeps all of itself on the screen. */
+  var grip = null;
+  function headDown(e) {
+    var framed = !!QM.assistEmbed && document.body.classList.contains("is-float");
+    if ((s.shape !== "float" && !framed) || e.button > 0 || (e.target.closest && e.target.closest("button"))) { return; }
+    if (framed) { // the page around this one moves the frame, by how far the pointer went on the screen
+      grip = { id: e.pointerId, x: e.screenX, y: e.screenY, framed: true };
+      QM.assistEmbed.drag(0, 0);
+      try { dom.head.setPointerCapture(e.pointerId); } catch (err) { /* the pointer is already gone */ }
+      return;
+    }
+    grip = { id: e.pointerId, dx: e.clientX - s.box.x, dy: e.clientY - s.box.y };
+    try { dom.head.setPointerCapture(e.pointerId); } catch (err) { /* the pointer is already gone */ }
+  }
+  function headMove(e) {
+    if (!grip || e.pointerId !== grip.id) { return; }
+    if (grip.framed) { QM.assistEmbed.drag(e.screenX - grip.x, e.screenY - grip.y); return; }
+    moveWindow(e.clientX - grip.dx, e.clientY - grip.dy);
+  }
+  function headUp(e) { if (grip && e.pointerId === grip.id) { grip = null; } }
+  function moveWindow(x, y) {
+    s.box.x = Math.round(Math.max(8, Math.min(x, document.documentElement.clientWidth - s.box.w - 8)));
+    s.box.y = Math.round(Math.max(8, Math.min(y, window.innerHeight - s.box.h - 8)));
+    dom.panel.style.left = s.box.x + "px";
+    dom.panel.style.top = s.box.y + "px";
+  }
+
+  /* The floating button, on every page of the console (not in the universe's frame, which has
+     its own). It steps aside while the assistant is open. */
+  function labelButton() {
+    if (!s.node) { return; }
+    s.node.setAttribute("aria-label", t("assist.title"));
+    s.node.title = t("assist.float_hint");
+  }
+  function showButton() {
+    if (!s.node) { return; }
+    s.node.hidden = s.open;
+    if (!s.open) { s.button.refresh(); }
+  }
+  function room() {
+    var phone = window.innerWidth < 760;
+    var rail = document.querySelector(".rail");
+    var bar = phone && rail ? rail.offsetHeight : 0;
+    var left = phone || !rail ? 0 : rail.getBoundingClientRect().right;
+    return { left: left + (phone ? 12 : 20), right: phone ? 12 : 24, top: 72, bottom: bar + (phone ? 12 : 24) };
+  }
+  function addButton() {
+    var host = document.getElementById("app");
+    if (s.node || QM.assistEmbed || !host) { return; }
+    var module = import("./universe/assist-float.js");
+    module.then(function (float) {
+      s.node = el("button.assist-fab", { type: "button" }, icon("ask"));
+      labelButton();
+      host.appendChild(s.node);
+      s.button = float.floatButton({ button: s.node, inset: room, onOpen: function () { open(null, "float"); } });
+      s.button.phone = float.PHONE;
+      // The page shows itself after this: its rail and tab bar have a size only then.
+      if (window.ResizeObserver) { new ResizeObserver(showButton).observe(host); }
+      showButton();
+    }, function () { /* the Memories page's own button still opens it */ });
+  }
+
+  function open(options, as) {
+    build();
+    useUser();
+    if (options && (options.memoryId || options.subjects)) {
+      select({ memory_id: options.memoryId, subjects: options.subjects, label: options.statement || null, said_ms: options.saidMs,
+        page: options.page, view: options.view });
+      if (options.question) { dom.input.value = options.question; }
+    }
+    renderContext();
+    if (!s.open) {
+      s.open = true;
+      dom.panel.hidden = false;
+      renderTranscript();
+      clearInterval(s.markTimer);
+      s.markTimer = setInterval(checkMark, MARK_EVERY_MS);
+    }
+    shape(as);
+    showButton();
+    checkMark();
+    getJson("assist/status").then(function (status) { s.status = status; renderGate(); },
+      function () { s.status = { available: false, reason: "starting" }; renderGate(); });
+    renderGate();
+    setTimeout(function () { if (!dom.form.hidden) { dom.input.focus(); } }, 0);
+  }
+
+  function close() {
+    if (!s.open) { return; }
+    s.open = false;
+    dom.panel.hidden = true;
+    document.body.classList.remove("assist-open");
+    grip = null;
+    showButton();
+    if (s.shape === "float" && s.node) { s.node.focus(); }
+    clearInterval(s.markTimer);
+    if (QM.assistEmbed) { QM.assistEmbed.closed(); }
+  }
+
+  /* The viewer's clock: this browser's UTC offset at the selected memory's said time (so "that
+     day" is its own day, across a daylight-saving change), else now. */
+  function offsetAt(ms) {
+    var offset = -new Date(typeof ms === "number" ? ms : Date.now()).getTimezoneOffset();
+    return isFinite(offset) && Math.abs(offset) <= 1080 ? Math.round(offset) : 0;
+  }
+
+  function history() {
+    return (s.data ? s.data.turns : []).slice(-MAX_TURNS).map(function (turn) {
+      return { role: turn.role, content: String(turn.content).slice(0, 8000) };
+    });
+  }
+
+  function ask() {
+    var question = dom.input.value.trim();
+    if (!question || s.busy || !s.user) { return; }
+    var user = s.user;
+    s.busy = true;
+    dom.send.disabled = true;
+    showNote(null);
+    checkMark().then(function () {
+      if (user !== s.user) { return null; }
+      var body = { user_id: user, question: question, history: history(), forget_mark: s.data.mark,
+        context: { page: s.context && s.context.page ? s.context.page : QM.state.section === "source" ? "source" : "memories",
+          utc_offset_minutes: offsetAt(s.context && s.context.said_ms),
+          view: s.context && s.context.view ? s.context.view : null,
+          memory_id: s.context ? s.context.memory_id : null,
+          subject_ids: s.context ? s.context.subjects.map(function (x) { return x.id; }) : [] } };
+      s.data.turns.push({ role: "user", content: question });
+      dom.input.value = "";
+      renderTranscript();
+      var live = { steps: [], started: Date.now() };
+      var pending = el("div.assist-turn.assist-a.is-pending",
+        el("div.assist-thinking", el("span.assist-dots"), el("span", { text: t("assist.thinking") })),
+        el("ol.assist-steps"));
+      dom.log.appendChild(pending);
+      dom.log.scrollTop = dom.log.scrollHeight;
+      var result = { answer: null, meta: null, error: null };
+      function onEvent(event) {
+        if (event.type === "step") {
+          live.steps.push(event);
+          pending.querySelector(".assist-steps").appendChild(el("li", el("span.assist-step-tool", { text: toolName(event.tool) })));
+          dom.log.scrollTop = dom.log.scrollHeight;
+        } else if (event.type === "answer") { result.answer = event.text; }
+        else if (event.type === "done") { result.meta = event; }
+        else if (event.type === "error") { result.error = new QM.ApiError(0, event.code, event.message); }
+      }
+      return stream(body, onEvent).then(null, function (error) {
+        if (error && error.beforeStart && error.status === 0) {
+          return postJson("assist", body).then(function (doc) { result.answer = doc.answer; result.meta = doc; });
+        }
+        throw error;
+      }).then(function () {
+        if (result.error) { throw result.error; }
+        if (user !== s.user) { return; }
+        var meta = result.meta || {};
+        /* Turns made under an older mark were not sent: they go from this browser too. */
+        if (meta.history_dropped === true) { s.data.turns = s.data.turns.slice(-1); }
+        s.data.turns.push({ role: "assistant", content: String(result.answer || ""), meta: {
+          model: meta.model || null, calls: meta.calls || null, steps: meta.steps || live.steps,
+          elapsed_ms: meta.elapsed_ms || Date.now() - live.started, memories: meta.memories || {} } });
+        if (typeof meta.forget_mark === "string") { s.data.mark = meta.forget_mark; }
+        s.verified = true;
+        save();
+      }).then(null, function (error) {
+        if (user === s.user && s.data.turns.length && s.data.turns[s.data.turns.length - 1].role === "user") {
+          s.data.turns.pop();
+          dom.input.value = question;
+        }
+        showNote(QM.i18n.has("code." + error.code) ? t("code." + error.code) + " (" + error.code + ")" : QM.describeError(error), "danger");
+      }).then(function () {
+        renderTranscript();
+      });
+    }).then(function () {
+      s.busy = false;
+      dom.send.disabled = false;
+    });
+  }
+
+  /* Hooks the Memories page and the memory drawer call -------------------------- */
+  QM.pageActions = function (page) {
+    if (page !== "memories" && page !== "source") { return []; }
+    return [el("button.btn.btn-secondary.assist-open-btn", { type: "button", on: { click: function () { open(); } } },
+      icon("ask"), el("span", { text: t("assist.button") }))];
+  };
+  QM.drawerActions = function (memoryId, memory, entry) {
+    if (!memoryId) { return []; }
+    return [el("button.btn.btn-secondary.assist-related-btn", { type: "button", on: { click: function () {
+      entry.close();
+      open({ memoryId: memoryId, statement: memory && memory.statement, saidMs: saidMs(memory),
+        question: t("assist.example.related") });
+    } } }, icon("ask"), el("span", { text: t("assist.ask_related") }))];
+  };
+  /* When a memory was said: its first quote's time, as the list shows it. */
+  function saidMs(memory) {
+    var quote = memory && Array.isArray(memory.quotes) && memory.quotes.length ? memory.quotes[0] : null;
+    var told = memory && typeof memory.told_at_ms === "number" ? memory.told_at_ms : null;
+    var said = quote && typeof quote.said_at_ms === "number" ? quote.said_at_ms : null;
+    return told !== null ? told : said;
+  }
+  QM.assistSaidMs = saidMs;
+  QM.assist = { open: open, close: close };
+  QM.assistSelect = function (selection) { build(); useUser(); select(selection); };
+
+  /* The bus (app.js) loads after this file: listen once the panel is first built. */
+  var listening = false;
+  function listen() {
+    if (listening || !QM.on) { return; }
+    listening = true;
+    QM.on("user", function () {
+      useUser();
+      showButton(); // the page is shown by now: the button can take its place
+      if (s.open) { checkMark(); }
+      if (!swept) { sweep(); }
+    });
+    QM.on("memories-changed", function () { sweep(); if (s.open) { checkMark(); } });
+    QM.on("lang", rebuild);
+  }
+  document.addEventListener("DOMContentLoaded", function () { listen(); addButton(); });
+  window.addEventListener("resize", function () { if (s.open) { shape(s.want); } });
+  /* A deleted user's transcript goes at once (the sweep would also find its mark changed). */
+  QM.assistDrop = function (user) {
+    try { window.localStorage.removeItem(storeKey(user)); } catch (e) { /* storage may be off */ }
+    if (user === s.user) { s.data = { mark: null, turns: [] }; renderTranscript(); }
+  };
+  window.addEventListener("storage", function (event) {
+    if (event.key === CHANGED_STORE) { sweep(); if (s.open) { checkMark(); } }
+  });
+})();

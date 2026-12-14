@@ -2,6 +2,7 @@
 // QuoteMem; every route answers through a handler and the server records the
 // requests and the most requests it had in flight at once.
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -229,6 +230,25 @@ export function forgetTargetRefusal(route, body) {
   return { status: 422, body: { code: 'invalid_request', retryable: false, detail: 'invalid_request' } };
 }
 
+
+// What the service's parse reads in the test messages that ask to forget
+// (forget-reads.json): POST /memory/forget/read answers its statements, each
+// with a key of the service's; any other message asks none.
+const READS = JSON.parse(fs.readFileSync(path.join(CORE, 'test', 'forget-reads.json'), 'utf8')).reads;
+
+/** The service's answer to a read body (`{text, previous}`), as {body}. */
+export function serviceRead(body) {
+  const text = String(body?.text ?? '').trim();
+  const previous = String(body?.previous ?? '').trim();
+  const hit = READS.find(([said, before]) => said.trim() === text && (before === null || before.trim() === previous));
+  if (!hit) return { body: { schema_version: 1, status: 'no', requests: [], hide_until: null } };
+  const requests = hit[2].map((statement) => ({
+    statement, request_key: `k-${createHash('sha256').update(statement).digest('hex').slice(0, 16)}`, kind: null,
+    sentence: { start: 0, end: Buffer.byteLength(text) }, refers_back: false, keeps_rest: false,
+  }));
+  return { body: { schema_version: 1, status: 'yes', requests, hide_until: null } };
+}
+
 export async function stubServer(handlers = {}, port = 0, { token = TOKEN } = {}) {
   // The token whose proof the stub gives (setToken: the service of another token).
   let proofToken = token;
@@ -245,6 +265,17 @@ export async function stubServer(handlers = {}, port = 0, { token = TOKEN } = {}
       // recorded, unless a test gives the route a handler of its own.
       if (listenerCheck(req, res, handlers, proofToken)) {
         inflight -= 1;
+        return;
+      }
+      // Nor is a plugin's read of a message's forget requests (core/forget.mjs
+      // FORGET_READ_ROUTE), unless a test gives the route a handler of its
+      // own: the stub then answers as the service's parse would (serviceRead).
+      if (req.url === '/memory/forget/read' && !handlers[req.url]) {
+        inflight -= 1;
+        let read = null;
+        try { read = JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'); } catch { read = null; }
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+        res.end(JSON.stringify(serviceRead(read).body));
         return;
       }
       let body = null;

@@ -85,6 +85,13 @@ INTENT_TTL_MS = 10 * 60 * 1000
 _Local = Annotated[ULID, OpaqueIdSpec("local")]
 
 
+class ReplyEchoV1(StrictModel):
+    """The exact sentence and forgotten fact paired by the Add's relearn review."""
+
+    span: QuoteSpanV1
+    tombstone: _Local
+
+
 class ForgetSeedV1(StrictModel):
     """The tombstone a forget of sentences writes: what the user asked to
     forget, in the user's words, and its vector in the workspace's embedding space.
@@ -94,6 +101,8 @@ class ForgetSeedV1(StrictModel):
     """
 
     model_config = ConfigDict(frozen=True)
+    echoes: Annotated[tuple[ReplyEchoV1, ...], BeforeValidator(_array),
+                      Field(exclude_if=lambda value: not value)] = ()
     statement: Annotated[str, Field(min_length=1, max_length=MAX_STATEMENT_CHARS)]
     embedding: EmbeddingVector
     embedding_space: Annotated[str, Field(min_length=1, max_length=1024)]
@@ -186,6 +195,8 @@ class ForgetIntentV1(StrictModel):
     """The selected memory; None for a forget of sentences."""
     expected_revision_id: _Local | None
     selection_digest: ContentDigest
+    local_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """The caller chose a by-ID check without provider calls, including on a retry."""
     erase_epoch: NonNegativeInt
     read_seq: Annotated[NonNegativeInt | None,
                         Field(exclude_if=lambda value: value is None)] = None
@@ -210,6 +221,15 @@ class ForgetIntentV1(StrictModel):
     bundled memory is forgotten for; None, and left out, otherwise. A consumed
     intent drops it: the fence carries it on, the intent keeps only the
     ``selection_digest`` that binds it. An expired one drops it too."""
+    naming: Annotated[ForgetSeedV1 | None, Field(exclude_if=lambda value: value is None)] = None
+    """The name a request for all of who or what a name names asked ("A thing is named
+    Ruijin Hospital.", under an entity of its own, with the request's vector): admission
+    writes it as one more tombstone, counted and listed nowhere (``ForgetOwner._naming_row``),
+    so a later Add withholds the name (``core/forgotten_names``). Only a version the forget
+    tombstones (its own, or the present wording of one it rewords) showing the name makes it
+    written, and not when one of the forget's own or a stored tombstone gives the name already
+    or an entity bears it. None, and left out, for every other forget; a consumed or expired
+    intent drops it as it drops ``seed``."""
 
     enforces: Annotated[Timestamp | None, Field(exclude_if=lambda value: value is None)] = None
     """When the forget this one enforces was admitted (the ``agent`` mode): the
@@ -229,6 +249,12 @@ class ForgetIntentV1(StrictModel):
         BeforeValidator(_optional_array)] = None
     """What the prepare named it takes or changes: an admission whose chain takes a memory
     outside it refuses (``operation_conflict``); None, and left out, when unbounded."""
+    deletes: Annotated[tuple[_Local, ...] | None, Field(
+        max_length=MAX_FORGET_CHAIN, exclude_if=lambda value: value is None),
+        BeforeValidator(_optional_array)] = None
+    """A user deletion's page (``agent.admin``'s ``delete_user``): the other memories of the
+    user this forget takes with its memory, as its chain, in place of the chain its links and
+    replacers give; None, and left out, for every other forget."""
     support_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     """A forget of a memory only for its support, which other forgets withheld (a complete
     forget's cascade): it takes its base links and no replacer, since its own value is
@@ -285,7 +311,7 @@ class ForgetIntentV1(StrictModel):
                 self.seed_only and self.memory_id is not None) or (
                 bool(self.sources) != self.seed_only):
             raise ValueError("An intent selects an Item at its head, or sentences with a seed")
-        if self.state == "expired" and self.seed is not None:
+        if self.state == "expired" and (self.seed is not None or self.naming is not None):
             raise ValueError("An expired intent keeps no seed")
         if self.expires_at <= self.issued_at:
             raise ValueError("A forget intent must expire after it is issued")
@@ -391,6 +417,8 @@ class ErasureFenceV1(StrictModel):
     scope_seq: NonNegativeInt
     commit_seq: NonNegativeInt
     counts: ForgetCountsV1
+    replay_at: Annotated[Timestamp | None, Field(exclude_if=lambda value: value is None)] = None
+    """Original cutoff for tombstones, including after a resumed rebuild."""
     spans_done: NonNegativeInt = 0
     dependents_after: _Local | None = None
     expired_after: _Local | None = None
@@ -416,6 +444,13 @@ class ErasureFenceV1(StrictModel):
     seed: Annotated[ForgetSeedV1 | None, Field(exclude_if=lambda value: value is None)] = None
     """A forget of sentences' tombstone (``ForgetIntentV1.seed``), or a bundled memory's:
     its tombstone stands for the head's statement; None, and left out, otherwise."""
+    naming: Annotated[ForgetSeedV1 | None, Field(exclude_if=lambda value: value is None)] = None
+    """``ForgetIntentV1.naming``: the name the forget's request asked, written as a tombstone
+    of its own at admission (``ForgetOwner._naming_row``); None, and left out, otherwise."""
+    deleting: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """A page of a user deletion (``ForgetIntentV1.deletes``): every memory of the scope goes
+    in the same deletion, so none survives to settle as a dependent (`ForgetOwner._dependents`
+    finds none); left out when False."""
     any_script: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     """Whether the clause keeper cut quotes in any script (``plan_stating_spans``) and the
     trim does (``trimmed_support``): a complete forget's; left out when False."""

@@ -1122,6 +1122,10 @@ class HistoryImports:
             return True
         if status == 200:
             agent = document.get("agent")
+            if isinstance(agent, dict) and cast(dict[str, object], agent).get("refused_units"):
+                await asyncio.to_thread(self._settle, job_id, host, user, item, "failed",
+                                        {"status": status, "code": "extraction_refused"}, used)
+                return True
             added = cast(dict[str, object], agent).get("added") if isinstance(
                 agent, dict) else None
             await asyncio.to_thread(self._settle, job_id, host, user, item, "stored", {

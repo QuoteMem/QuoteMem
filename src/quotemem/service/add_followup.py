@@ -94,6 +94,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Final, Literal, Protocol
 
+import anyio
+
 from quotemem.api.bench import AcceptingAddDispatch
 from quotemem.core.add_outcome import AddOutcomeV1
 from quotemem.core.errors import QuoteMemError
@@ -130,6 +132,11 @@ _LOG = logging.getLogger(__name__)
 type FollowupKey = tuple[str, str, str, str]
 """``(scope_id, session_id, request_id, body digest)``: one exact request. Another body
 under the same identity is no resend of it; the core answers that conflict itself."""
+
+
+_IN_RUN: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "quotemem_add_followup_run", default=False)
+"""True inside a background run's own thread (`AddFollowups._run`)."""
 
 
 def followup_key(request: AddRequestV1) -> FollowupKey:
@@ -284,6 +291,17 @@ class AddFollowups:
         with self._lock:
             run = self._runs.get(followup_key(request))
             return None if run is None or run.state != "done" else run.outcome
+
+    def reads(self, request: AddRequestV1) -> bool:
+        """Whether an Add received now only reads this Add's background run: a resend of
+        it while the run runs or after it ended, never the run itself (`ReadingDispatch`)."""
+        return not _IN_RUN.get() and self.known(request)
+
+    def runs(self, request: AddRequestV1) -> bool:
+        """Whether a background run of this Add runs now."""
+        with self._lock:
+            run = self._runs.get(followup_key(request))
+            return run is not None and not run.ended.is_set()
 
     def known(self, request: AddRequestV1) -> bool:
         """Whether a background run of this Add runs or finished (a failure not yet told),
@@ -537,6 +555,7 @@ class AddFollowups:
             return not self._stopped
 
     def _run(self, key: FollowupKey, request: AddRequestV1, run: _Run) -> None:
+        _IN_RUN.set(True)
         try:
             outcome = self._completed(key, request, run)
         except QuoteMemError as error:
@@ -617,6 +636,45 @@ class AddFollowups:
             return not any(thread.is_alive() for thread in self._threads)
 
 
+class ReadingDispatch:
+    """The dispatch of a resend of an Add whose background run runs or ended.
+
+    It reads that run (``completed``, then the synchronous Add's `AddFollowups.wait`) and
+    holds no place in the scope's admission queue. A place reserved for the resend would be
+    a placeholder that is never saved, ordered by the Add's original message time: before
+    the run's own re-admission of the same messages, so the scope's queue waited behind it
+    until the resend's budget ran out (about 600 s), and every Add of the user with it.
+    """
+
+    def __init__(self, followups: AddFollowups, request: AddRequestV1) -> None:
+        self._followups, self._request = followups, request
+
+    def step(self) -> bool:
+        return True
+
+    def completion_ready(self) -> bool:
+        """Whether the run ended: the resend waits for it here, without a thread, and the
+        synchronous Add then reads its end at once. Waiting in the synchronous Add held one
+        of the server's few worker threads for the whole run: forty resends of overtaken
+        Adds held them all, and the Add whose first step needed one, the queue's head,
+        never took its place (stress adds_during_confirm, three cases at once)."""
+        return not self._followups.runs(self._request)
+
+    async def wait_for_change(self) -> None:
+        await anyio.sleep(WAIT_POLL_SECONDS)
+
+    def in_background(self) -> bool:
+        return True
+
+    @property
+    def accepted(self) -> bool:
+        return True
+
+    def completed(self) -> bool:
+        """Whether the background run finished (`AddFollowups.finished`)."""
+        return self._followups.finished(self._request)
+
+
 class FollowedDispatch:
     """An accepting Add dispatch whose result waits for its background completion.
 
@@ -626,8 +684,11 @@ class FollowedDispatch:
     """
 
     def __init__(self, inner: AcceptingAddDispatch, followups: AddFollowups,
-                 request: AddRequestV1) -> None:
+                 request: AddRequestV1, *, leave: Callable[[], None] | None = None) -> None:
         self._inner, self._followups, self._request = inner, followups, request
+        self._leave = leave
+        """Gives up the attempt's place in the admission queue once a background run
+        re-admits the Add."""
 
     def step(self) -> bool:
         """The inner step; an Add a forget overtook is completed by its background run.
@@ -653,16 +714,35 @@ class FollowedDispatch:
             if not followups.start(self._request):
                 raise QuoteMemError("delivery_busy",
                                     "The Add awaits its re-admission; retry") from None
+            self._left()
             return True
 
+    def _left(self) -> None:
+        """Give up the attempt's place: the run re-admits the Add, and this attempt only
+        reads its result. The place of an attempt that shares its Add's reception with
+        the overtaken one (a resend received meanwhile) is unsaved as well, and held the
+        scope's queue in front of the run's own re-admission until its budget ran out."""
+        leave, self._leave = self._leave, None
+        if leave is not None:
+            leave()
+
+    def _reads(self) -> bool:
+        if not self._followups.known(self._request):
+            return False
+        self._left()
+        return True
+
     def completion_ready(self) -> bool:
-        # A background run waits for the owner; the Add reads (or waits for) its result.
-        return self._followups.known(self._request) or self._inner.completion_ready()
+        # A background run waits for the owner; the Add reads its result once it ended
+        # (`ReadingDispatch.completion_ready`).
+        if self._reads():
+            return not self._followups.runs(self._request)
+        return self._inner.completion_ready()
 
     def in_background(self) -> bool:
         """Whether a background run of this Add runs or ended, so a resend reads it,
         with or without ``Prefer: respond-async``, instead of ordering it again."""
-        return self._followups.known(self._request)
+        return self._reads()
 
     async def wait_for_change(self) -> None:
         await self._inner.wait_for_change()

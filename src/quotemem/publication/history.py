@@ -45,6 +45,7 @@ from pydantic import (
     model_validator,
 )
 
+from quotemem.core.delivery import diary_date
 from quotemem.core.entities import (
     REVISION_REASONS,
     MemoryKind,
@@ -164,6 +165,7 @@ class MemoryQuoteV1(WireValue):
     source_time: HistoricalTimestamp | None
     time_granularity: TimeGranularity
     group: Annotated[int, Field(ge=0)] | None
+    diary_date: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def check_bytes(self) -> Self:
@@ -255,6 +257,13 @@ class HistoryVersionV3(WireValue):
         return self
 
 
+class PossibleMemoryV1(WireValue):
+    """A separate, current memory with an unsettled identity, outside the timeline."""
+
+    memory_id: ULID
+    statement: str
+
+
 class MemoryHistoryV3(WireValue):
     """One memory's History (``data``).
 
@@ -273,6 +282,8 @@ class MemoryHistoryV3(WireValue):
     status: Literal["found", "not_recorded", "truncated"] | None
     successors: _ChainLinks
     entries: Annotated[tuple[HistoryVersionV3, ...], BeforeValidator(json_tuple)]
+    possible_matches: Annotated[tuple[PossibleMemoryV1, ...], BeforeValidator(json_tuple),
+                                Field(exclude_if=lambda value: not value)] = ()
     completeness: Literal["complete", "truncated"]
 
     @model_validator(mode="after")
@@ -341,9 +352,13 @@ class MemoryRows:
     def __init__(
         self, writer: Writer, scope: ScopeV1, grant: PrincipalGrant,
         guard: SnapshotReadGuard, clock: Callable[[], int],
+        hidden: frozenset[str] = frozenset(),
     ) -> None:
         self.writer, self.scope, self.grant, self.guard = writer, scope, grant, guard
         self.clock = clock
+        # The memories an agent read never shows (``MemoryReads``' ``hidden``): each reads
+        # as one an accepted forget takes.
+        self._hidden = hidden
         self._indexed = writer.indexed_reader()
         self._rows: dict[tuple[str, str], tuple[str | None, dict[str, Any] | None]] = {}
         self._pages: dict[str, tuple[_Lookup, list[dict[str, Any]]]] = {}
@@ -449,8 +464,9 @@ class MemoryRows:
         return self.held_memory(item.object_id)
 
     def held_memory(self, memory_id: str) -> bool:
-        """Whether an accepted forget takes the memory ``memory_id`` (`withheld`)."""
-        return memory_id in self._held.memory_ids
+        """Whether an accepted forget takes the memory ``memory_id`` (`withheld`), or an
+        agent read never shows it (the forget shadow, ``MemoryReads``)."""
+        return memory_id in self._held.memory_ids or memory_id in self._hidden
 
     def quotes_withheld(self, spans: Sequence[QuoteSpanV1]) -> bool:
         """Whether an accepted forget withholds any of ``spans`` from reads now."""
@@ -668,6 +684,9 @@ def span_quote(
         quote=quote, role=evidence.role, speaker=speakers.speaker(rows, span),
         source_time=evidence.source_observed_at, time_granularity=evidence.time_granularity,
         group=group,
+        diary_date=diary_date(
+            evidence.kind, evidence.session_id, evidence.source_observed_at,
+            evidence.source_descriptor.utc_offset_minutes if evidence.source_descriptor else None),
     )
 
 
@@ -1006,6 +1025,21 @@ def read_memory_history(
     ][:1]
     builder = _Builder(rows, speakers)
     builder.prepare(memory_id, shown)
+    possible: list[RevisionRowV2] = []
+    if recorded_as_of is None and item.retired_at is None:
+        for other_id in rows.guard.possible_heads(rows.scope, rows.head(item).snapshot.anchors):
+            if other_id == memory_id or rows.held_memory(other_id):
+                continue
+            other = rows.memory(other_id)
+            if other is None or other.retired_at is not None:
+                continue
+            version = rows.head(other)
+            if not rows.quotes_withheld(version.snapshot.quote_spans):
+                for span in version.snapshot.quote_spans:
+                    rows.evidence(span.evidence_id)
+                possible.append(version)
+            if len(possible) >= limit:
+                break
     rows.finish()
     now = rows.clock()
     read = rows.readability(now)
@@ -1017,6 +1051,10 @@ def read_memory_history(
             "found" if shown else "not_recorded" if complete else "truncated"
         ),
         successors=builder.successors(read, recorded_as_of),
+        possible_matches=tuple(PossibleMemoryV1(
+            memory_id=version.memory_id, statement=version.snapshot.statement)
+            for version in possible if read.p_ver(version.snapshot)
+            and read.p_ver(rows.head(item).snapshot)),
         entries=tuple(builder.version(reached, read, recorded_as_of) for reached in shown),
         completeness="complete" if complete else "truncated",
     )
@@ -1039,13 +1077,18 @@ class MemoryReads:
         auth (AuthProvider): Resolves the caller's exact scope.
         publisher (StoreReadModel): The read model registered for ``writer``.
         clock (Callable[[], int]): Trusted wall clock in epoch milliseconds.
+        hidden (Callable[[ScopeV1], frozenset[str]] | None): The memories of a scope an
+            agent read never shows (``api/memory_list.MemoryListing.hidden``: the forget
+            shadow and requests, as Search and the listing drop them); History and Why read
+            each as one a forget takes. None hides nothing (the bench profile).
     """
 
     def __init__(
         self, writer: Writer, auth: AuthProvider, publisher: StoreReadModel,
-        *, clock: Callable[[], int],
+        *, clock: Callable[[], int], hidden: Callable[[ScopeV1], frozenset[str]] | None = None,
     ) -> None:
         self.writer, self.auth, self.publisher, self.clock = writer, auth, publisher, clock
+        self.hidden = hidden
 
     def consume[T](
         self, scope: ScopeV1, read: Callable[[MemoryRows], T], consumer: Callable[[T], None],
@@ -1076,6 +1119,10 @@ class MemoryReads:
             )
         grant = self.auth.resolve(AuthRequest(requested_scope=exact, now_ms=self.clock()))
         check_add_grant(grant, exact, self.clock())
+        # What an agent read never shows, read before the pin (it reads through a Search pin
+        # of its own); a forget accepted after it fails the read (``delivery_busy``).
+        shown_at = hold_generation(self.writer, exact.scope_id)
+        hidden: frozenset[str] = frozenset() if self.hidden is None else self.hidden(exact)
         with self.publisher.pin([exact], completions=completions) as guard:
 
             def deliver() -> None:
@@ -1083,7 +1130,10 @@ class MemoryReads:
                 # result never shows what a forget accepted before its delivery withholds.
                 for _ in range(_READ_ATTEMPTS):
                     holds = hold_generation(self.writer, exact.scope_id)
-                    result = read(MemoryRows(self.writer, exact, grant, guard, self.clock))
+                    if self.hidden is not None and holds != shown_at:
+                        raise QuoteMemError("delivery_busy", "A forget changed the read")
+                    result = read(MemoryRows(self.writer, exact, grant, guard, self.clock,
+                                             hidden))
                     if hold_generation(self.writer, exact.scope_id) == holds:
                         consumer(result)
                         check_add_grant(grant, exact, self.clock())

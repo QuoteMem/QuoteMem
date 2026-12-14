@@ -35,6 +35,9 @@ const BASE_URL = new RegExp(String.raw`\bconst (\w+) = fileURLToPath\(\s*new URL
 // table of hook scripts, in a command that runs the file.
 const PATH_HELPER = new RegExp(String.raw`\bconst (\w+) = \(\s*\.\.\.(\w+)\s*\) => path\.(?:join|resolve)\(\s*(\w+)${SEGMENTS}\s*,\s*\.\.\.\2\s*\)`, 'g');
 
+// CommonJS bundle paths relative to the entry point (scripts and other assets).
+const DIRNAME_JOINED = new RegExp(String.raw`\bpath\.join\(\s*__dirname${SEGMENTS}\s*\)`, 'g');
+
 const segments = (text) => [...text.matchAll(new RegExp(LITERAL, 'g'))].map(([part]) => part.slice(1, -1));
 const joined = (parts) => (parts[0] === '.' || parts[0] === '..' ? parts.join('/') : `./${parts.join('/')}`);
 
@@ -64,9 +67,9 @@ function baseFolders(source) {
  * forms, and each script a path helper built on the script's folder names
  * (`integration('hooks', 'env.mjs')`). Each is a path relative to the script's own folder
  * (`./x.mjs`, `../core/y.mjs`), marked `require` when Node resolves it as CommonJS does
- * (extension and index added).
+ * (extension and index added). CommonJS bundle paths can also name a directory.
  * @param {string} source - the text of a .mjs, .cjs or .js file.
- * @returns {{spec: string, require: boolean}[]}
+ * @returns {{spec: string, require: boolean, bundlePath?: boolean}[]}
  */
 export function loadedModules(source) {
   const found = [];
@@ -79,6 +82,10 @@ export function loadedModules(source) {
       const call = new RegExp(String.raw`(?<![\w$.])${name}\(\s*(${LITERAL})\s*\)`, 'g');
       for (const [, file] of source.matchAll(call)) found.push({ spec: joined([...segments(parts), ...segments(file)]), require: false });
     }
+  }
+  for (const [, parts] of source.matchAll(DIRNAME_JOINED)) {
+    const files = segments(parts);
+    if (files.length > 0) found.push({ spec: joined(files), require: false, bundlePath: true });
   }
   const bases = baseFolders(source);
   for (const [, name, , base, parts] of source.matchAll(PATH_HELPER)) {
@@ -104,12 +111,13 @@ export function unshippedModules(dir, packed) {
   const problems = [];
   for (const file of [...files].sort()) {
     if (!SCRIPT.test(file)) continue;
-    for (const { spec, require } of loadedModules(fs.readFileSync(path.join(dir, file), 'utf8'))) {
+    for (const { spec, require, bundlePath } of loadedModules(fs.readFileSync(path.join(dir, file), 'utf8'))) {
       const target = path.posix.normalize(path.posix.join(path.posix.dirname(file), spec));
       const candidates = require
         ? [target, `${target}.js`, `${target}.cjs`, `${target}.json`, `${target}/index.js`]
         : [target];
-      if (!candidates.some((name) => files.has(name))) problems.push(`${file} loads ${spec}, which npm pack leaves out`);
+      const packedDirectory = bundlePath && [...files].some((name) => name.startsWith(target + '/'));
+      if (!packedDirectory && !candidates.some((name) => files.has(name))) problems.push(`${file} loads ${spec}, which npm pack leaves out`);
     }
   }
   return problems;

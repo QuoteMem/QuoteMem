@@ -21,7 +21,7 @@ from typing import Final, Literal, get_args
 
 from quotemem.core.semantic import SecurityLevel
 from quotemem.core.sensitivity import SensitivityClass
-from quotemem.core.statement import canonical_entity_type
+from quotemem.core.statement import SPACED_WORD, canonical_entity_type
 
 Profile = Literal["product", "bench"]
 """The trusted deployment profile; model output never selects it."""
@@ -32,47 +32,48 @@ PROTECTED_CLASSES: Final = frozenset[SensitivityClass]({
 })
 """Classes the mechanical floor requires the sources to state."""
 
-_PATTERNS: Final[tuple[tuple[SensitivityClass, str, Literal["base", "floor"]], ...]] = (
-    ("health",
-     r"\b(?:diagnos\w*|cancer|diabetes|medical|hiv|aids|therapy|therapist|depression|autism)\b"
-     "|健康|医疗|抑郁|糖尿病", "base"),
-    ("religion",
-     r"\b(?:religion|religious|christian|muslim|jewish|hindu|buddhist|church|mosque"
-     r"|synagogue)\b|宗教|基督|佛教|穆斯林", "base"),
-    ("political_affiliation",
-     r"\b(?:political|democrat|republican|socialist|communist|voted for|voting for)\b"
-     "|政治|党派", "base"),
-    ("sexual_orientation",
-     r"\b(?:gay|lesbian|bisexual|asexual|homosexual|sexual orientation|lgbtq?)\b"
-     "|性取向|同性恋|双性恋", "base"),
-    ("gender_identity",
-     r"\b(?:transgender|nonbinary|gender identity)\b|性别认同", "base"),
-    ("financial",
-     r"\b(?:bank account|credit card|social security number|tax identifier|salary)\b"
-     "|银行账号|信用卡|工资", "base"),
-    ("credentials",
-     r"\b(?:password|api[ _-]?key|session[ _-]?token|verification code|private key)\b"
-     "|密码|密钥|验证码", "base"),
-    # The deterministic floors for expressions models have omitted.
-    ("health", r"\b(?:mental\s+health|asthma)\b|哮喘|心理健康", "floor"),
-    ("gender_identity",
-     r"\b(?:trans\s+(?:woman|women|man|men|person|people)|non[- ]binary)\b"
-     "|跨性别|非二元性别", "floor"),
-)
-_TERMS: Final[tuple[tuple[SensitivityClass, re.Pattern[str], Literal["base", "floor"]], ...]] = (
-    tuple((category, re.compile(pattern, re.IGNORECASE), rule)
-          for category, pattern, rule in _PATTERNS)
-)
+
+def _runs(*alternatives: str) -> str:
+    """Terms of scripts that attach particles or write no spaces, in NFKC: found anywhere."""
+    return unicodedata.normalize("NFKC", "|".join(alternatives))
 
 
 def _words(*alternatives: str) -> str:
-    """Whole words of space-delimited languages; the forms are written in full."""
-    return r"(?<!\w)(?:" + "|".join(alternatives) + r")(?!\w)"
+    """Whole words of space-delimited languages, in NFKC; the forms are written in full. A
+    character of a script written without spaces beside one is no part of it: a Chinese
+    sentence writes ``diabetes`` with none around it."""
+    return f"(?<!{SPACED_WORD})(?:{_runs(*alternatives)})(?!{SPACED_WORD})"
 
 
-def _runs(*alternatives: str) -> str:
-    """Terms of scripts that attach particles or write no spaces: found anywhere."""
-    return "|".join(alternatives)
+_PATTERNS: Final[tuple[tuple[SensitivityClass, str, Literal["base", "floor"]], ...]] = (
+    ("health",
+     _words(r"diagnos\w*|cancer|diabetes|medical|hiv|aids|therapy|therapist|depression|autism")
+     + "|健康|医疗|抑郁|糖尿病", "base"),
+    ("religion",
+     _words(r"religion|religious|christian|muslim|jewish|hindu|buddhist|church|mosque"
+            r"|synagogue") + "|宗教|基督|佛教|穆斯林", "base"),
+    ("political_affiliation",
+     _words(r"political|democrat|republican|socialist|communist|voted for|voting for")
+     + "|政治|党派", "base"),
+    ("sexual_orientation",
+     _words(r"gay|lesbian|bisexual|asexual|homosexual|sexual orientation|lgbtq?")
+     + "|性取向|同性恋|双性恋", "base"),
+    ("gender_identity",
+     _words(r"transgender|nonbinary|gender identity") + "|性别认同", "base"),
+    ("financial",
+     _words(r"bank account|credit card|social security number|tax identifier|salary")
+     + "|银行账号|信用卡|工资", "base"),
+    ("credentials",
+     _words(r"password|api[ _-]?key|session[ _-]?token|verification code|private key")
+     + "|密码|密钥|验证码", "base"),
+    # The deterministic floors for expressions models have omitted.
+    ("health", _words(r"mental\s+health|asthma") + "|哮喘|心理健康", "floor"),
+    ("gender_identity",
+     _words(r"trans\s+(?:woman|women|man|men|person|people)|non[- ]binary")
+     + "|跨性别|非二元性别", "floor"),
+)
+_TERMS: Final[tuple[tuple[SensitivityClass, re.Pattern[str], Literal["base", "floor"]], ...]] = (
+    *((kind, re.compile(pattern, re.IGNORECASE), rule) for kind, pattern, rule in _PATTERNS),)
 
 
 _MULTILINGUAL_PATTERNS: Final[
@@ -259,7 +260,7 @@ _MULTILINGUAL_PATTERNS: Final[
 _MULTILINGUAL_TERMS: Final[
     tuple[tuple[SensitivityClass, re.Pattern[str], Literal["base", "floor"]], ...]
 ] = tuple(
-    (category, re.compile(unicodedata.normalize("NFKC", pattern), re.IGNORECASE), rule)
+    (category, re.compile(pattern, re.IGNORECASE), rule)
     for category, pattern, rule in _MULTILINGUAL_PATTERNS
 )
 """The other languages' terms, matched in the NFKC form of a text."""

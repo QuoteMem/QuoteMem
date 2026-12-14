@@ -3,7 +3,7 @@
   "use strict";
   var QM = window.QM;
   var el = QM.el, icon = QM.icon, t = QM.t;
-  var SECTIONS = ["overview", "agents", "memories", "activity", "cloud", "settings"];
+  var SECTIONS = ["overview", "agents", "memories", "source", "activity", "cloud", "settings"];
 
   var state = QM.state = {
     section: null,
@@ -101,14 +101,7 @@
     if (state.section === name) { return; }
     var previous = state.section;
     state.section = name;
-    Array.prototype.forEach.call(document.querySelectorAll(".nav-item"), function (a) {
-      var active = a.getAttribute("data-section") === name;
-      a.classList.toggle("active", active);
-      if (active) { a.setAttribute("aria-current", "page"); } else { a.removeAttribute("aria-current"); }
-    });
-    SECTIONS.forEach(function (s) {
-      document.getElementById("view-" + s).hidden = s !== name;
-    });
+    markSection(name);
     updateTitle();
     if (previous && QM.views[previous] && QM.views[previous].hide) { QM.views[previous].hide(); }
     var view = QM.views[name];
@@ -121,8 +114,22 @@
     tick(true);
   }
 
-  function updateTitle() {
-    var name = state.section || "overview";
+  /* The section shown: its rail item, its view, and body[data-section] (the Memories page's
+     top bar holds the view switch; app.css). */
+  function markSection(name) {
+    document.body.dataset.section = name;
+    Array.prototype.forEach.call(document.querySelectorAll(".nav-item"), function (a) {
+      var active = a.getAttribute("data-section") === name;
+      a.classList.toggle("active", active);
+      if (active) { a.setAttribute("aria-current", "page"); } else { a.removeAttribute("aria-current"); }
+    });
+    SECTIONS.forEach(function (s) {
+      document.getElementById("view-" + s).hidden = s !== name;
+    });
+  }
+
+  function updateTitle(section) {
+    var name = section || state.section || "overview";
     document.getElementById("page-title").textContent = t("nav." + name);
     document.getElementById("page-sub").textContent = t("sub." + name);
     document.title = t("nav." + name) + " · QuoteMem";
@@ -153,15 +160,16 @@
     QM.clear(select);
     var listed = pickerUsers();
     if (listed.def) {
-      select.appendChild(el("option", { value: listed.def, text: listed.def + " · " + t("user.default") }));
+      var shown = (state.users || []).filter(function (u) { return u.user_id === listed.def; })[0];
+      select.appendChild(el("option", { value: listed.def, text: ((shown && shown.label) || listed.def) + " · " + t("user.default") }));
       if (listed.others.length) {
         select.appendChild(el("optgroup", { label: t("user.others") }, listed.others.map(function (u) {
           var n = listed.counts[u.user_id];
-          return el("option", { value: u.user_id, text: u.user_id + (n > 0 ? " · " + QM.tn("user.n_memories", n) : "") });
+          return el("option", { value: u.user_id, text: (u.label || u.user_id) + (n > 0 ? " · " + QM.tn("user.n_memories", n) : "") });
         })));
       }
     } else {
-      listed.others.forEach(function (u) { select.appendChild(el("option", { value: u.user_id, text: u.user_id })); });
+      listed.others.forEach(function (u) { select.appendChild(el("option", { value: u.user_id, text: u.label || u.user_id })); });
     }
     if (state.user) { select.value = state.user; }
     updatePicker();
@@ -396,12 +404,55 @@
     if (document.visibilityState === "visible") { tick(true); }
   });
 
+  /* Coming back --------------------------------------------------------------- */
+
+  /* A tab that already holds a page key (back from the memory universe page, or a reload) draws
+     the shell and the section's skeleton in its first frame instead of the full-screen opening
+     screen. It shows no data: every read still needs the cookie and the key, and a 401 still
+     ends the session (sessionEnded replaces the shell). Only sections with a skeleton do this. */
+  function warmShell() {
+    if (!QM.api.hasKey() || codeFromHash()) { return; }
+    var name = (location.hash || "").replace(/^#/, "").split(/[?&/]/)[0];
+    var view = QM.views[name];
+    if (SECTIONS.indexOf(name) < 0 || !view || !view.skeleton) { return; }
+    showApp();
+    markSection(name);
+    updateTitle(name);
+    view.skeleton(document.getElementById("view-" + name));
+  }
+
+  /* The page is shown again from the back/forward cache: nothing it holds may be older than
+     the store (a memory forgotten meanwhile leaves at once), so open overlays close and every
+     view reads again. */
+  function onPageShow(e) {
+    if (!e.persisted || state.ended) { return; }
+    QM.closeAllOverlays();
+    tick(true);
+    QM.emit("page-restored");
+  }
+
+  /* A cross-document view transition (app.css) lasts about 250 ms; a page that is slow to draw
+     its first frame cuts it short instead of holding the old picture. */
+  var TRANSITION_MAX_MS = 600;
+  function onPageReveal(e) {
+    var transition = e.viewTransition;
+    if (!transition) { return; }
+    var timer = window.setTimeout(function () { transition.skipTransition(); }, TRANSITION_MAX_MS);
+    transition.finished.then(function () { window.clearTimeout(timer); }, function () { window.clearTimeout(timer); });
+  }
+
   /* Boot ---------------------------------------------------------------------- */
   function boot() {
+    /* route() owns the scroll position; the memories list restores its own (views-memories.js) */
+    if ("scrollRestoration" in history) { history.scrollRestoration = "manual"; }
+    window.addEventListener("pagereveal", onPageReveal);
+    window.addEventListener("pageshow", onPageShow);
     QM.i18n.init(pref("lang"));
     applyTheme(pref("theme") || "auto");
     QM.loadIcons();
+    warmShell();
     QM.api.on("session", sessionEnded);
+    if (QM.memoryPhotos) { QM.memoryPhotos.wire(); }
     QM.api.on("starting", function () {
       if (!state.starting) { state.starting = true; renderBanner(); }
     });
@@ -410,6 +461,15 @@
       var onChange = function () { QM.emit("prefs"); };
       if (mq.addEventListener) { mq.addEventListener("change", onChange); }
     }
+
+    /* A sign-in link opened again in this tab changes only its fragment, which loads nothing:
+       the tab, even on the ended screen, would keep its old state until a reload. Only boot
+       trades a code, so a fragment that brings one loads the page again (boot then removes the
+       code from the address, which fires no hashchange). Listening from here covers the ended
+       screen, which the shell's own listener below is never added for. */
+    window.addEventListener("hashchange", function () {
+      if (codeFromHash()) { location.reload(); }
+    });
 
     var code = codeFromHash();
     var redeem = code ? QM.api.session(code).then(null, function (error) {

@@ -1,4 +1,4 @@
-"""Kept values found by their own characters (``QUOTEMEM_KEEP_SECRETS``).
+"""Kept values found by their own characters (``QUOTEMEM_PRIVACY_DATA``).
 
 A registered value that is not short (``secrets.is_short``) is found wherever its own
 characters stand, with no rule about what stands next to it: a plain substring search of

@@ -20,6 +20,7 @@ from typing import Any, Literal, Self, cast
 
 from pydantic import ValidationError
 
+from quotemem.core import privacy_epoch
 from quotemem.core.add_read_view import AddReadView, TombstoneSource
 from quotemem.core.admission import admission_identity, finalize_admission
 from quotemem.core.controls import (
@@ -36,6 +37,7 @@ from quotemem.core.controls import (
 from quotemem.core.delivery import DeliveryProjection, MemoryMode, QuoteKey, recheck_delivery
 from quotemem.core.embedding import embedding_state_token
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget_state import ErasureFenceV1
 from quotemem.core.identity import (
     ArtifactId,
     ContentBindingDigest,
@@ -78,11 +80,18 @@ from quotemem.store.domain import (
     DOMAIN_ADAPTERS,
     EvidenceRowV1,
 )
-from quotemem.store.erasure_gate import READ_WAIT_SECONDS, gate_for, on_event_loop, wait_deadline
+from quotemem.store.erasure_gate import (
+    READ_WAIT_SECONDS,
+    Withheld,
+    gate_for,
+    known_gate,
+    on_event_loop,
+    wait_deadline,
+)
 from quotemem.store.failures import is_runtime_failure
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.indexed import IndexedReader
-from quotemem.store.snapshot_rows import cold_projections, commit_delta
+from quotemem.store.snapshot_rows import ColdRevisions, cold_projections, commit_delta
 from quotemem.store.withheld_bytes import restored_row
 from quotemem.store.writer import CommittedRows, Writer
 
@@ -749,6 +758,24 @@ class SnapshotReadGuard:
                         self._state.buffers.pop(index)
                         break
 
+    def possible_heads(self, scope: ScopeV1, anchors: Sequence[str]) -> tuple[str, ...]:
+        """Return candidate ids only. History rechecks each head with its own read predicates."""
+        with self._readers.condition:
+            root = self._live_root(scope)
+            if threading.get_ident() not in self._state.executing:
+                raise QuoteMemError("reader_busy", "History requires an executing callback")
+        entities = root.entity_rows(scope.scope_id)
+        if not any(row.possible_from for row in entities):
+            return ()
+        links = root.possible_matches(scope.scope_id, (row.object_id for row in entities))
+        possible = {other for entity in anchors for other in links.get(entity, ())}
+        if not possible:
+            return ()
+        return tuple(row.object_id for row in root.memory_rows(scope.scope_id)
+                     if row.retired_at is None and (
+                         row.entity_id in possible or any(link.link_type == "about_entity"
+                             and link.target_key in possible for link in row.links)))
+
     def consume_operation(self, scope: ScopeV1, consumer: Callable[[], None]) -> None:
         """Register a scoped workflow's hydrated content until its callback returns.
 
@@ -1233,6 +1260,7 @@ class StoreReadModel:
         writer: The sole initialized owner; cold reconstruction occurs before consumers start.
     """
 
+    _audited: ColdRevisions | None = None
     _closed: bool = False
     _withdrawn: bool = False
     _failed_at: tuple[int | None] | None = None
@@ -1365,7 +1393,9 @@ class StoreReadModel:
         return publisher
 
     @classmethod
-    def build_cold_root(cls, writer: Writer, *, retain: bool = False) -> RecallSnapshot:
+    def build_cold_root(
+        cls, writer: Writer, *, retain: bool = False, audited: ColdRevisions | None = None,
+    ) -> RecallSnapshot:
         """Build a complete root from committed rows without registering a publisher.
 
         This is the root a new publisher builds at construction: no previous
@@ -1375,6 +1405,7 @@ class StoreReadModel:
 
         Args:
             writer: The initialized sole owner.
+            audited: The revision scan of the preceding name audit.
             retain: Leave the root for the Writer's first ordinary publisher,
                 which adopts it while no row has changed since;
                 any later root, or a changed row, makes that publisher rebuild.
@@ -1393,6 +1424,7 @@ class StoreReadModel:
         builder._publisher = None
         with writer.mutex:
             token = writer.storage_epoch
+            builder._audited = audited
             root = builder._rebuild()
             with _BOOT_ROOTS_LOCK:
                 if retain:
@@ -2930,6 +2962,30 @@ class StoreReadModel:
         finally:
             self.writer.mutex.release()
 
+    def _attended(self, fence: ErasureFenceV1) -> bool:
+        """Whether an erasure fence waits for repair: its controller Run is
+        ``manual_attention`` (`forget_run._attend`)."""
+        run = self.writer.get_row("run", fence.controller_run_id)
+        return run is not None and run["status"] == "manual_attention"
+
+    def publish_scope_fence(self, scope: ScopeV1) -> None:
+        """Publish one scope's fence rebuilt from durable state: a forget refused for good
+        lifts its read barrier (`forget_run._attend`), and its repair raises it again before
+        the forget resumes (`forget_run.resume_attended`), so the privacy drain and
+        verification of the resumed forget read a published barrier.
+
+        The caller holds the Writer mutex after the Runs' write. No content is rebuilt.
+        """
+        if not self.writer.mutex._is_owned():  # pyright: ignore[reportPrivateUsage]
+            raise QuoteMemError("reader_busy", "Fence publication requires Writer exclusion")
+        fence = self._scope(scope.scope_kind, scope.scope_id)
+        with self._readers.condition:
+            root = self._live_publisher().current
+            if root.scope_fence(scope.scope_id).scope_kind != scope.scope_kind:
+                raise QuoteMemError("scope_denied", "Fence publication changed its scope")
+            self._publish(root.apply(generation=root.generation, scope_changes=(fence,)),
+                          (scope.scope_id,))
+
     def publish_scope_quarantine(self, scope: ScopeV1) -> None:
         """Publish the Writer's durable scoped refusal and revoke its readers.
 
@@ -3165,6 +3221,7 @@ class StoreReadModel:
                     scope_changes=[fence],
                 ).compact()
                 self._publish(following, [scope.scope_id])
+                privacy_epoch.advance()
                 self._privacy_cutoff[scope.scope_id] = self._readers.publication
                 self._quiesced.pop(scope.scope_id, None)
             except Exception:
@@ -3449,7 +3506,20 @@ class StoreReadModel:
         maintenance = bool(pending) or any(
             row["key"].startswith("maintenance:") for row in fences
         )
-        erasure = any(row["key"].startswith("erasure:") for row in fences)
+        # A forget refused for good (its Runs ``manual_attention``, `forget_run._attend`) keeps
+        # its fence for the repair path but no longer bars reads: what it withholds is read
+        # by every reader as withheld (`erasure_gate.ErasureGate.attend`); writes stay fenced.
+        attended = [fence for fence in (
+            ErasureFenceV1.model_validate(row["value"]) for row in fences
+            if row["key"].startswith("erasure:")) if self._attended(fence)]
+        erasure = sum(row["key"].startswith("erasure:") for row in fences) > len(attended)
+        # A store that never attended a forget makes no gate here: its reads pay nothing.
+        gate = gate_for(self.writer) if attended else known_gate(self.writer)
+        if gate is not None:
+            gate.attend(scope_id, Withheld(
+                frozenset(memory_id for fence in attended for memory_id in (
+                    fence.memory_id, *fence.chain_ids, *fence.reworded_ids) if memory_id),
+                tuple(span for fence in attended for span in fence.spans[fence.spans_done:])))
         baseline = self._readers.finalize_baselines.get(scope_id)
         publisher = getattr(self, "_publisher", None)
         previous = None
@@ -3722,7 +3792,10 @@ class StoreReadModel:
                     "service_unhealthy", "Cold source projection crosses workspace binding"
                 )
             sources.append(_source_projection(evidence, writer))
-        projected = cold_projections(writer.iter_rows)
+        audited = self._audited
+        if audited is not None and not audited.current(writer):
+            audited = None
+        projected = cold_projections(writer.iter_rows, audited)
         return RecallSnapshot.rebuild(
             generation=writer.get_counter("commit_seq"),
             scopes=scopes,

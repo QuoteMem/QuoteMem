@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Final, Protocol, cast
 
 from quotemem.core.controls import ForgetRewordPlanV1
-from quotemem.core.entities import MemorySnapshotV2, NamingAnnotationV1, QuoteSpanV1
+from quotemem.core.entities import MemorySnapshotV2, NamingAnnotationV1, QuoteSpanV1, given_naming
 from quotemem.core.statement import folded, name_norm
 from quotemem.decide.book import ACTIVE, KeptBook
 from quotemem.decide.records import DecisionRecordV1, VoteV1
@@ -150,7 +150,7 @@ class ScopeView:
         return ()
 
     def held_apart(self, entity_id: str) -> frozenset[str]:
-        return self._identity.held_apart(entity_id)
+        return self._identity.confirmed_links(entity_id)
 
     def value_key(self, text: str) -> str:
         """The keyed digest of a value's bytes, as the value slots are keyed."""
@@ -218,7 +218,7 @@ class ScopeView:
         snapshot = head.snapshot
         anchors = frozenset({snapshot.entity_id, *snapshot.about_entity_ids}
                             if snapshot.entity_id else ())
-        names = frozenset(entry.entity_id for entry in snapshot.naming)
+        names = frozenset(entry.entity_id for entry in given_naming(snapshot.naming))
         quotes = tuple(QuoteSpan(q.evidence_id, q.byte_start, q.byte_end)
                        for q in snapshot.quote_spans)
         found = structure_of(snapshot)

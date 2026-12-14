@@ -47,6 +47,9 @@ EntityKey = str
 or for an entity the commit will get-or-create a caller-chosen key that names
 it, such as its ``mint_key``."""
 
+type NamingLinks = Mapping[PositionKey | str, Set[PositionKey | str]]
+"""Standalone namings mapped to the issued relationships they also state."""
+
 ChangeRelation = Literal["update", "correct", "retract"]
 WriteForm = Literal["create", "merge", "revise", "annotate"]
 WriteReason = Literal[
@@ -67,6 +70,11 @@ MAX_GROUPS = 8
 """Support groups per memory (``support_limit``)."""
 MAX_SPANS = 256
 """Distinct located spans per memory."""
+
+_EVENT_KIND: Final[MemoryKind] = "event"
+_STATE_KIND: Final[MemoryKind] = "state"
+_UPDATE: Final = "update"
+_SUPPLEMENT: Final = "supplement"
 
 _SUPERSEDE: frozenset[str] = frozenset({"update", "correct", "retract", "supplement"})
 _KIND_BOUND: frozenset[str] = frozenset({"same", "supplement", "update", "correct", "retract"})
@@ -104,12 +112,14 @@ class QuoteV1(StrictModel):
         span: Its location.
         sigma: Its σ, which the change test compares when it is the change span.
         user_message: Whether the cited Evidence is a ``user_message``.
+        fresh_self: Whether the quote is fresh Evidence of the authenticated user.
     """
 
     handle: str
     span: QuoteSpanV1
     sigma: Sigma
     user_message: bool
+    fresh_self: bool = False
 
 
 class CandidateV1(StrictModel):
@@ -208,6 +218,7 @@ class HeadTargetV1(StrictModel):
     aliases: tuple[EntityKey, ...] = ()
     period: tuple[int | None, int | None] = (None, None)
     dated: bool = True
+    memory_kind: MemoryKind | None = None
 
     @model_validator(mode="after")
     def aliases_named(self) -> Self:
@@ -335,6 +346,7 @@ class ResolutionMemberV1(StrictModel):
     period: tuple[int | None, int | None] = (None, None)
     revised: tuple[str, ...] = ()
     settle: bool = False
+    memory_kind: MemoryKind | None = None
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
@@ -404,10 +416,18 @@ class MemoryRefV1(StrictModel):
 
 
 class EndedTargetV1(StrictModel):
-    """A head the write ends, with the ``supersedes`` relation that ends it."""
+    """A head the write ends, with the ``supersedes`` relation that ends it.
+
+    ``expected_revision`` pins a required end to the issued active head.
+    ``required_group`` is the carrier support that the end also requires at commit.
+    """
 
     memory_id: str
     relation: ChangeRelation
+    expected_revision: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    required_group: tuple[QuoteSpanV1, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class WriteV1(StrictModel):
@@ -613,6 +633,7 @@ class _Member:
     effective: dict[_Key, tuple[str, _Committed]] = field(
         default_factory=dict[_Key, tuple[str, _Committed]],
     )
+    grounded_end: EndedTargetV1 | None = None
     write: WriteV1 | None = None
     memory: MemoryRefV1 | None = None
     withheld: tuple[_Span, ...] = ()
@@ -770,6 +791,8 @@ class _Round:
                  held: Mapping[tuple[PositionKey, int], frozenset[EntityKey]] | None = None,
                  kept: Mapping[PositionKey, frozenset[str]] | None = None,
                  carried: Mapping[PositionKey, frozenset[str]] | None = None,
+                 stale: Mapping[PositionKey, frozenset[str]] | None = None,
+                 namings: NamingLinks | None = None,
                  ) -> None:
         self.kinds = kinds
         self.written = written or {}
@@ -777,6 +800,8 @@ class _Round:
         self.held = held or {}
         self.kept = kept or {}
         self.carried = carried or {}
+        self.stale = stale or {}
+        self.namings = namings or {}
         self.replaced = replaced or {}
         self.requested = requested
         keys = [member.position_key for member in members]
@@ -804,15 +829,23 @@ class _Round:
 
     # Gates ----------------------------------------------------------
 
+    def protects_fact(self, position: PositionKey, other: PositionKey | str,
+                      relation: str) -> bool:
+        """A naming may only fold a separate fact when it entails that exact relationship."""
+        implied = self.namings.get(position)
+        return (implied is not None and other not in self.namings and relation in _KIND_BOUND
+                and not (relation == _SUPPLEMENT and other in implied))
+
     def gate(self, state: _Member, disputed: set[EntityKey]) -> None:
         """Apply the verdict gates in order; a member that passes them all is writing."""
         verdict = state.verdict
         if any(entry.verdict == "restates" for entry in verdict.tombstones):
-            if verdict.support == "contradicted":
-                return state.done("unsupported_by_source")
-            # Only a group the judge found to state the member carries the forgotten
-            # statement; a quote that does not state it stays readable for its siblings.
-            state.withheld = tuple(sorted(frozenset[_Span]().union(*state.supported)))
+            # Only a group the judge found to speak of the member, stating it or contradicting
+            # it ("Like I still work at Northwind Bank, ha."), carries the forgotten
+            # statement's words; an insufficient one stays readable for its siblings.
+            speaking = [group for group, support in zip(
+                state.groups, verdict.group_support, strict=True) if support != "insufficient"]
+            state.withheld = tuple(sorted(frozenset[_Span]().union(*speaking)))
             return state.done("denied_by_forget")
         # A slot the judge found ambiguous is stored as written where the round allows it
         # (``resolve``'s ``written``): on its own entity, changing no stored memory.
@@ -893,7 +926,7 @@ class _Round:
                     if isinstance(t, SiblingTargetV1)}
         relations = state.relations
         for handle in [handle for handle, relation in relations.items()
-                       if relation == "supplement"]:
+                       if relation == _SUPPLEMENT]:
             named = (set(heads[handle].naming) if handle in heads
                      else _named(siblings[handle]) if handle in siblings else set[EntityKey]())
             if named and not named & _named(state):
@@ -901,7 +934,7 @@ class _Round:
                 # supplement that does not is another fact (as the other-anchor one).
                 relations[handle] = "independent"
         for handle in [handle for handle, relation in relations.items()
-                       if relation == "supplement" and handle in heads]:
+                       if relation == _SUPPLEMENT and handle in heads]:
             if _other_occurrence(state, heads[handle]):
                 # A supplement of another occurrence is another fact.
                 relations[handle] = "independent"
@@ -913,6 +946,14 @@ class _Round:
                 # naming head gives, so the member is another fact beside the head.
                 relations[handle] = "independent"
                 state.alias_added = True
+        stale = self.stale.get(state.m.position_key, frozenset[str]())
+        for handle in [handle for handle, relation in relations.items()
+                       if relation == "independent" and handle in heads
+                       and heads[handle].memory_id in stale]:
+            # A rename that gives its old name as a former one ends a naming head that states
+            # nothing but that old name ("The user's sister is named Clara." beside "named
+            # Clare, formerly Clara"), whichever head the judge read it against.
+            relations[handle] = "update"
         keeps = self.kept.get(state.m.position_key, frozenset[str]())
         for handle in [handle for handle, relation in relations.items()
                        if relation in ("update", "correct") and handle in heads
@@ -940,6 +981,19 @@ class _Round:
             # The alias rule above ended the update the compound verdict was read through: the
             # statement would stand beside the value it names as replaced, so it is refused.
             return state.done("not_atomic")
+        if position in self.namings:
+            # A name is a separate fact even when the judge picked the job as its target.
+            for handle, target in heads.items():
+                if self.protects_fact(position, target.memory_id, relations[handle]):
+                    # A correction on a different bearer is still unclear. Turning it into
+                    # an independent write here would create a second person.
+                    if _violates_naming(state, relations[handle], target):
+                        continue
+                    relations[handle] = "independent"
+                    state.name_kept = True
+            for handle, sibling in siblings.items():
+                if self.protects_fact(position, sibling.m.position_key, relations[handle]):
+                    relations[handle] = "independent"
         if state.m.position_key in self.requested:
             # Told with a forget request (``resolve``'s ``requested``): a new fact beside the
             # stored ones, never a change of one, so the request turn corrects nothing the
@@ -948,7 +1002,7 @@ class _Round:
                            if relation in _ENDS and handle in heads]:
                 relations[handle] = "independent"
         if "unclear" in relations.values() or sum(
-            relation == "supplement" for handle, relation in relations.items()
+            relation == _SUPPLEMENT for handle, relation in relations.items()
             if handle not in siblings  # sibling supplements count once voided
         ) >= 2 or any(
             _violates_naming(state, relation, heads[handle])
@@ -1002,7 +1056,34 @@ class _Round:
         return relation in ("same", "supplement") or bool(
             evidence & {quote.span.evidence_id for quote in state.m.quotes})
 
-    def siblings(self, state: _Member) -> None:
+    @staticmethod
+    def relies_on_rejected_group(state: _Member, sibling: _Member) -> bool:
+        """Whether the relation only quotes spans rejected as support for the sibling."""
+        if not sibling.verdict.has_independent_support:
+            return False
+        accepted = frozenset[_Span]().union(*sibling.supported)
+        rejected = frozenset[_Span]().union(*sibling.groups) - accepted
+        return bool(state.supported) and all(group <= rejected for group in state.supported)
+
+    @staticmethod
+    def separate_change(state: _Member, sibling: _Member) -> bool:
+        """One clause changes a head, another names a different secondary entity."""
+        if (state.primary != sibling.primary or set(state.anchors) != {0, 1}
+                or set(sibling.anchors) != {0, 1} or state.m.naming != (1,)
+                or None in state.anchors.values() or None in sibling.anchors.values()
+                or state.anchors[1] in sibling.anchors.values()
+                or len(state.m.quotes) != 1 or len(sibling.m.quotes) != 1
+                or not any(relation in _ENDS and isinstance(target, HeadTargetV1)
+                           and target.handle in state.relations
+                           and not _effective(state.relations[target.handle], target)
+                           for relation, target in sibling.effective.values())):
+            return False
+        mine, other = state.m.quotes[0], sibling.m.quotes[0]
+        a, b = mine.span, other.span
+        return (mine.user_message and other.user_message and a.evidence_id == b.evidence_id
+                and (a.byte_end <= b.byte_start or b.byte_end <= a.byte_start))
+
+    def siblings(self, state: _Member, separate: Set[tuple[PositionKey, PositionKey]]) -> None:
         """Settle the member's sibling relations, then compose its committed relations."""
         same: list[_Member] = []
         superseded: list[tuple[str, _Member]] = []
@@ -1015,9 +1096,17 @@ class _Round:
             if self.kind_bound(state, sibling.m.position_key, relation,
                                {quote.span.evidence_id for quote in sibling.m.quotes}):
                 continue  # a state and an event are two memories (``resolve``'s ``kinds``)
+            if relation in _KIND_BOUND and self.relies_on_rejected_group(state, sibling):
+                return state.done("relation_unclear")
+            if (relation in _KIND_BOUND and state.primary == sibling.primary
+                    and (state.m.position_key, sibling.m.position_key) in separate):
+                continue
             if relation == "same":
-                same.append(sibling)
+                if not self.separate_change(state, sibling):
+                    same.append(sibling)
             elif relation in _SUPERSEDE:
+                if sibling.grounded_end is not None:
+                    return state.done("relation_unclear")
                 superseded.append((relation, sibling))
             elif relation == "contradicts":
                 state.contradicted.append(sibling)
@@ -1027,9 +1116,11 @@ class _Round:
                 {span.evidence_id for group in target.groups for span in group})
             else state.relations[target.handle], target)
             for target in state.m.targets if not isinstance(target, SiblingTargetV1)}
-        folded = sum(relation == "supplement" for relation, _sibling in superseded)
+        if not same and not superseded:
+            self.ground_event_update(state, own)
+        folded = sum(relation == _SUPPLEMENT for relation, _sibling in superseded)
         if folded and folded + sum(
-            relation == "supplement" for relation, _target in own.values()
+            relation == _SUPPLEMENT for relation, _target in own.values()
         ) >= 2:
             return state.done("relation_unclear")  # again over the relations left standing
         if same:
@@ -1071,6 +1162,52 @@ class _Round:
             return self.defer(state, gaps)
         return None
 
+    def ground_event_update(
+        self, state: _Member, own: dict[_Key, tuple[str, _Committed]],
+    ) -> None:
+        """Bind a standalone event's direct state update to the event's own support."""
+        if (
+            state.m.memory_kind != _EVENT_KIND
+            or state.primary != entities.USER
+            or state.m.correction_requested
+            or state.m.history_correction_requested
+            or state.m.naming
+            or state.m.position_key in self.requested
+            or state.verdict.sensitive_attribution is not None
+        ):
+            return
+        effects = [(key, relation, target) for key, (relation, target) in own.items()
+                   if _effective(relation, target)]
+        if len(effects) != 1:
+            return
+        key, relation, target = effects[0]
+        if (
+            relation != _UPDATE
+            or not isinstance(target, HeadTargetV1)
+            or target.memory_kind != _STATE_KIND
+            or target.naming
+            or not any(entry.target == target.handle and entry.relation == _UPDATE
+                       for entry in state.verdict.relations)
+        ):
+            return
+        quote = next((quote for quote in state.m.quotes
+                      if quote.handle == state.verdict.change_span and quote.fresh_self), None)
+        group = next((group for group in state.supported
+                      if quote is not None and group == frozenset((_span(quote.span),))), None)
+        head_evidence = {span.evidence_id for group in target.groups for span in group}
+        # Keep the independently supported event when its end has no usable witness.
+        if (
+            group is None
+            or target.primary != state.primary
+            or any(quote.span.evidence_id in head_evidence for quote in state.m.quotes)
+        ):
+            del own[key]
+            return
+        state.grounded_end = EndedTargetV1(
+            memory_id=target.memory_id, relation=_UPDATE, expected_revision=target.revision_id,
+            required_group=_spans_out(group),
+        )
+
     def defer(self, state: _Member, gaps: list[_Committed]) -> None:
         """An inheritance ``?`` on an unissued target: round 2 with it issued, else incomplete.
 
@@ -1096,10 +1233,12 @@ class _Round:
     def settle(self, state: _Member) -> None:
         """Decide one writing member's disposition and write."""
         heads = [(r, t) for r, t in state.effective.values() if isinstance(t, HeadTargetV1)]
-        if sum(relation == "supplement" for relation, _target in heads) >= 2 or any(
+        if sum(relation == _SUPPLEMENT for relation, _target in heads) >= 2 or any(
             _violates_naming(state, relation, target) for relation, target in heads
         ):
             return state.done("relation_unclear")  # both gates also bind inherited relations
+        if any(self.protects_fact(state.m.position_key, t.memory_id, r) for r, t in heads):
+            return state.done("relation_unclear")  # inherited through a superseded sibling
         changes = [(r, t) for r, t in heads if r in _ENDS]
         history = [t for _r, t in state.effective.values() if isinstance(t, RetiredTargetV1)]
         if changes and history:
@@ -1272,8 +1411,12 @@ class _Round:
         state.write = WriteV1(
             form=form, reason=reason, target=target,
             groups=tuple(_spans_out(group) for group in written),
-            ended=tuple(EndedTargetV1(memory_id=memory, relation=relation)
-                        for memory, relation in sorted(ended.items())),
+            ended=tuple(
+                state.grounded_end if state.grounded_end is not None
+                and state.grounded_end.memory_id == memory
+                else EndedTargetV1(memory_id=memory, relation=relation)
+                for memory, relation in sorted(ended.items())
+            ),
             contradicts=tuple(links), corrects=(), fence=tuple(fence),
         )
         state.memory = MemoryRefV1(
@@ -1421,6 +1564,7 @@ class _Round:
 def resolve(
     members: Sequence[ResolutionMemberV1], round_no: RoundNo, *,
     kinds: Mapping[PositionKey | str, MemoryKind] | None = None,
+    separate: Set[tuple[PositionKey, PositionKey]] = frozenset(),
     replaced: Mapping[PositionKey, frozenset[str]] | None = None,
     requested: Set[PositionKey] = frozenset(),
     written: Mapping[tuple[PositionKey, int], EntityKey] | None = None,
@@ -1428,6 +1572,8 @@ def resolve(
     held: Mapping[tuple[PositionKey, int], frozenset[EntityKey]] | None = None,
     kept: Mapping[PositionKey, frozenset[str]] | None = None,
     carried: Mapping[PositionKey, frozenset[str]] | None = None,
+    stale: Mapping[PositionKey, frozenset[str]] | None = None,
+    namings: NamingLinks | None = None,
 ) -> ResolutionPlanV1:
     """Resolve one owner's round into dispositions, writes and re-review requests.
 
@@ -1458,6 +1604,8 @@ def resolve(
             or ended in the Add, leaving no current residence. An event of
             another message still ends a state ("moved to Berlin" ends "lives in Paris").
             None (the benchmark modes) keeps the judged relations unchanged.
+        separate: Sibling pairs giving distinct current and retired values of one
+            field in separate clauses. Neither takes the other's write or support.
         replaced (Mapping[PositionKey, frozenset[str]] | None): By position, the issued
             heads (memory ids) whose value the member's statement names as the one it
             replaces with one new value (``judge_structure.one_replacement``), given only
@@ -1517,6 +1665,14 @@ def resolve(
             the old value ends while the names stay. Otherwise the change is
             ``relation_unclear``, as for any member that names none of a naming head's ones.
             None carries nothing.
+        stale (Mapping[PositionKey, frozenset[str]] | None): By position, the issued naming
+            heads (memory ids) that state nothing but a name the member's own annotations give
+            its anchor as a former name beside a new one (``review_round._stale_namings``):
+            the member's ``independent`` reading of such a head is an ``update``, which ends
+            it. None ends nothing.
+        namings: Positions and issued memory ids stating only a name, each
+            mapped to the relationship facts it may supplement. A naming
+            never replaces a separate fact.
 
     Returns:
         ResolutionPlanV1: One final disposition per position not deferred to
@@ -1529,7 +1685,7 @@ def resolve(
             issued.
     """
     resolution = _Round(members, round_no, kinds, replaced, requested, written, spelled, held,
-                        kept, carried)
+                        kept, carried, stale, namings)
     referents: dict[EntityKey, set[EntityKey]] = {}
     for state in resolution.order:
         if state.m.settled is None:
@@ -1543,7 +1699,7 @@ def resolve(
             resolution.gate(state, disputed)
     for state in resolution.order:
         if state.writing:
-            resolution.siblings(state)
+            resolution.siblings(state, separate)
     for state in resolution.order:
         if state.writing and state.superseder is None:
             resolution.settle(state)

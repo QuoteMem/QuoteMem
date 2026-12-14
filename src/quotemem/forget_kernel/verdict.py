@@ -26,10 +26,12 @@ from quotemem.forget_kernel.api import (
     Remain,
     RemainKind,
     Surface,
+    ValueType,
     Verdict,
 )
 from quotemem.forget_kernel.matcher import Matcher
-from quotemem.forget_kernel.surfaces import ENFORCED, StoreSurfaces
+from quotemem.forget_kernel.needles import MIN_S_SPAN
+from quotemem.forget_kernel.surfaces import ENFORCED, Row, StoreSurfaces
 from quotemem.forget_kernel.views import View
 
 
@@ -86,6 +88,30 @@ def decide(hits: Iterable[Hit], needles: Mapping[str, Needle], *,
     return Verdict(clear=not remains and not missing, remains=remains, unchecked=missing)
 
 
+def kept_read(row: Row, hit: Hit, needles: Mapping[str, Needle]) -> bool:
+    """Whether ``hit`` is a value, a name or a short span inside what a memory the prepare's
+    judge kept reads (`Row.kept`): the judge found that memory states another fact, so the
+    same date, number or name there is that fact's (a namesake, a same-day event, a date with
+    a code's digits), not the forgotten one left readable. A span of `MIN_S_SPAN` characters
+    or a statement found there still counts. A complete currency amount also counts
+    when the currency and full numeric value agree.
+
+    The kernel's needle classifier defines the boundary between strict and general spans
+    (`needles.needle_class`, docs/forgetting.md). Below the bound, only a run of `MIN_S_RUN`
+    digits can be strict. A hit on such a run, such as "120719" inside a kept "12-07-19",
+    is ignored inside the kept span. A span of `MIN_S_SPAN` characters or more still
+    counts wherever it is read."""
+    needle = needles.get(hit.needle_id)
+    if needle is None or needle.value_type is ValueType.CURRENCY_AMOUNT or not row.kept:
+        return False
+    if not (
+            needle.kind in _SHORT_KINDS or needle.parent_id is not None or (
+                needle.kind is NeedleKind.SPAN and len(needle.text) < MIN_S_SPAN)):
+        return False
+    return any(start <= hit.start and hit.end <= end for start, end in row.kept)
+
+
+_SHORT_KINDS: Final = frozenset({NeedleKind.VALUE, NeedleKind.NAME})
 MAX_PROBES: Final = 3
 
 
@@ -105,7 +131,7 @@ def check_plan(ctx: ConfirmContext, needles: Sequence[Needle], surfaces: StoreSu
     hits it read."""
     matcher = Matcher(needles, map_g=g_policy is GPolicy.ENFORCE)
     hits = [hit for row in surfaces.rows(scope_kind, ctx.scope, search_probes(needles))
-            for hit in matcher.scan(row)]
+            for hit in matcher.scan(row) if not kept_read(row, hit, matcher.needles)]
     verdict = decide(hits, matcher.needles, enforced_surfaces=ENFORCED, forced=forced,
                      unchecked=surfaces.unchecked, g_policy=g_policy,
                      plan_ref=ctx.plan_ref)

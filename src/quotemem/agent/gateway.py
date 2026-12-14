@@ -30,13 +30,20 @@ turn as having no memory and carries on. It always answers:
   store binding and details (users, quarantined users, active Add owners, Adds in
   flight and deferred, the embedding canary state, the log checkpoint), the day's
   spend, provider call records and request counters, and the default user
-  (``default_user_id``), never content or keys.
+  (``default_user_id``), never content or keys; ``controls`` carries the privacy-data
+  setting (``privacy_data``, its ``privacy_data_source`` and whether it is pinned);
+- ``POST /agent/privacy`` ``{"privacy_data": "off"}`` or ``{"privacy_data": "keep", "confirm":
+  "keep"}``: authenticated with the service token; changes the privacy-data setting, saved
+  in the data folder and applied to the next request (keeping needs ``confirm``, which the
+  console sends once its dialog was accepted); 409 ``operation_conflict`` while
+  ``--privacy-data`` or ``QUOTEMEM_PRIVACY_DATA`` pins it.
 
 Once serving it also answers two operator routes, authenticated with the token:
 
 - ``POST /agent/admin/delete-user`` ``{"user_id": X, "confirm": X}``: erase one
-  user's memories and sources (``AgentStore.delete_user``); ``confirm`` must
-  repeat the user id;
+  user's memories and sources (``AgentStore.delete_user``) and, with subject photos
+  (``photos``), shred the user's photos and models, reported as ``photos_removed`` and
+  ``models_removed``; ``confirm`` must repeat the user id;
 - ``POST /agent/admin/repair`` ``{"user_id": X, "action": "inspect"|"resume"|"skip"}``:
   the existing explicit recovery of a stopped or quarantined Add owner.
 
@@ -47,8 +54,21 @@ change first (``quotemem.api.memory_list``); a user the store never saw gets an 
 ``POST /memory/graph`` ``{"schema_version": 1, "user_id": X, "limit": 1..5000,
 "before_ms": T}`` gives the console's universe views the graph of the user's memories, their
 entities and status times, at one pin (``quotemem.api.memory_graph``), and
-``POST /memory/graph/mark`` ``{"schema_version": 1, "user_id": X}`` a digest that every
-committed forget of the user changes, so an open view can reload.
+``POST /memory/graph/mark`` ``{"schema_version": 1, "user_id": X}`` a digest of the user's
+view mark, which every forget of the user changes when it is accepted, released, expired or
+committed, so an open view can reload. ``POST /memory/system/tables``,
+``/memory/system/rows`` and ``/memory/system/stats`` give the console's system data view each
+store of the user: rows of the stores a pinned read holds, through the same forget rules as the
+list, and only counts of the others (``quotemem.api.memory_system``).
+``POST /memory/sessions`` ``{"schema_version": 1, "user_id": X, "limit", "cursor", "query"}``
+lists the user's conversations (``query``: only those whose shown text holds it), each with
+its opaque handle (``conversation``), its first words (``preview``) and the tools that saved
+the memories quoting it, and says ``pending_forget`` while a forget withholds every message;
+``POST /memory/messages`` (one of ``conversation``, ``memory_id`` or ``evidence_id``; never the
+session id a tool sent) gives one conversation's messages, for the console's original-text
+view (``quotemem.api.memory_source``). Both are masked inside the read by the stored-text rule
+of the answers' projection and carry the view mark they were read under (``view_mark``),
+never the session id a tool sent.
 
 With a cloud copy (``cloud``, ``quotemem.cloud.service.CloudService``) it also answers
 ``/agent/cloud/<action>`` (``quotemem.cloud.routes``): authenticated with the token and only
@@ -138,30 +158,39 @@ message there is the authenticated user's own words: its ``speaker`` and
 line's counts and in ``/agent/status`` ``ingest``), so "I" in it is the user. A ``full``
 or ``lean-local`` store receives the speaker metadata of every message as sent.
 
-Secrets (``quotemem.agent.secrets``). A service that keeps secrets
-(``QUOTEMEM_KEEP_SECRETS``) stores them as sent, registers their values, and marks every
-successful answer of ``/memory/add``, ``/memory/search``, the forget routes and
-``/agent/status`` with ``x-quotemem-secrets: kept``, which tells the plugins to stop
-redacting. A request whose client did not redact declares it with the same header; a
-service that does not keep secrets hides every secret either detector finds in it, and
-refuses such a request too large to read (``invalid_request``, 413). A service that does
-not keep secrets hides the values in a Search's query and answer choices and in a forget's
-statement, from every client, before the Search ranks them or anything is sent to a model
-provider, as the Search's ``recall`` row keeps them (``ingest.SearchQueries``), and refuses
-a Search body too large to read the same way. In a folder that kept secrets with the switch
-now off, every stored text an answer carries has the kept values hidden
-(``quotemem.agent.secret_reads``; an answer too large to read is refused,
-``response_too_large``). In a folder that kept secrets, a forget's answers never show a
-value. A confirmed forget, and an in-chat forget an Add carries, also remove each kept
-value they took from everything the user said before the forget (``agent.value_sweeps``):
-the confirmation's sweep is planned before it runs and marked once it has run; the answer
-of the confirmation, or of the Add, waits for it (``value_sweeps.SWEEP_WAIT_SECONDS``) and
-reports it in ``secrets`` and, for a client that sent ``x-quotemem-value-salt``, in
-``forgotten_value_digests`` and ``forgotten_value_windows``. With the switch on, every
-answer that carries stored text hides the values a forget marked in the last days. An Add
-asking to forget something runs to its end when its client stops waiting. In a folder that
-kept secrets, an Add's normalization and the hiding of an answer run off the event loop, and
-a user's Adds are still handed to the store in the order they were received.
+Privacy data (``quotemem.agent.secrets``). One setting (``QUOTEMEM_PRIVACY_DATA``,
+``--privacy-data``, ``POST /agent/privacy``, the console's switch) decides whether the
+secrets and the email addresses and phone numbers users write are kept; it is read for each
+request, so a change applies to the next one. A service that keeps privacy data stores secrets
+as sent, registers their values, and marks every successful answer of ``/memory/add``,
+``/memory/search``, the forget routes and ``/agent/status`` with ``x-quotemem-secrets: kept``,
+which tells the plugins to stop redacting. A request whose client did not redact declares it
+with the same header. A service that does not keep privacy data hides every secret either
+detector finds, and every value the folder registered, in every Add whatever its client
+declared, redacts every email address and phone number of an Add (``ingest.normalize_add``),
+and refuses such a request, or any Add, too large to read (``invalid_request``, 413). It
+also hides the values in a Search's query and answer choices and in a forget's statement,
+from every client, before the Search ranks them or anything is sent to a model provider, as
+the Search's ``recall`` row keeps them (``ingest.SearchQueries``), and refuses a Search body
+too large to read the same way.
+
+Every answer passes one projection at its delivery (``quotemem.agent.privacy_projection``,
+`_delivered`), under one snapshot of the setting (`privacy_view`): with the setting off it
+hides every email address and phone number and, in a folder that kept privacy data, every
+kept secret value; whatever the setting, the values a forget has not settled. With the
+setting off every answer is read whole first, and an answer too large to hold is refused
+(``response_too_large``) whenever the projection could change it. In a folder that kept
+privacy data, a forget's answers never show a value. A confirmed forget, and an in-chat
+forget an Add carries, also remove each kept value they took from everything the user said
+before the forget (``agent.value_sweeps``): the confirmation's sweep is planned before it runs
+and marked once it has run; the answer of the confirmation, or of the Add, waits for it
+(``value_sweeps.SWEEP_WAIT_SECONDS``) and reports it in ``secrets`` and, for a client that sent
+``x-quotemem-value-salt``, in ``forgotten_value_digests`` and ``forgotten_value_windows``. An
+Add asking to forget something runs to its end when its client stops waiting. In a folder that
+kept privacy data, or for a client that declares its content unredacted, an Add's
+normalization runs off the event loop, and a user's Adds are still handed to the store in the
+order they were received; in a folder that kept privacy data every projection runs off the
+loop too.
 """
 
 from __future__ import annotations
@@ -172,6 +201,7 @@ import hmac
 import ipaddress
 import json
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -179,13 +209,13 @@ import urllib.parse
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from importlib.metadata import PackageNotFoundError, version
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from quotemem.adapters.http.auth import HTTPCredentials
 from quotemem.adapters.http.errors import public_error
-from quotemem.agent import secret_reads
+from quotemem.agent import privacy_projection, secret_reads
 from quotemem.agent.address import address_proof
 from quotemem.agent.console.clients import (
     CONSOLE_SCOPE,
@@ -199,11 +229,24 @@ from quotemem.agent.ingest import (
     IngestNotes,
     SearchQueries,
     normalize_add,
+    normalize_read,
     normalize_search,
     normalize_statement,
 )
+from quotemem.agent.photo_copies import copy_notice
+from quotemem.agent.photo_forget import PhotoCheck, PhotoForgets
+from quotemem.agent.privacy_projection import NOTHING, PII_ONLY, Disclosure, PrivacySnapshot
 from quotemem.agent.routing import ProviderHealth
-from quotemem.agent.secrets import KEPT, SALT_HEADER, SECRETS_HEADER, Registered, SecretMatcher
+from quotemem.agent.secrets import (
+    KEEP,
+    KEPT,
+    OFF,
+    SALT_HEADER,
+    SECRETS_HEADER,
+    Registered,
+    SecretMatcher,
+    SecretsSetting,
+)
 from quotemem.agent.value_sweeps import SweepReport, client_digests, client_windows
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import SelfIdentityRule
@@ -213,6 +256,7 @@ if TYPE_CHECKING:
     from quotemem.agent.admin import AgentStore
     from quotemem.agent.console.app import ConsoleApp
     from quotemem.agent.history_import import HistoryImports
+    from quotemem.agent.photos import SubjectPhotos
     from quotemem.agent.secret_registry import KeptSecrets
     from quotemem.agent.sources import MemorySources, Pending
     from quotemem.agent.spend import SpendGuard
@@ -220,13 +264,20 @@ if TYPE_CHECKING:
     from quotemem.cloud.service import CloudService
 
 type Phase = Literal["probing", "opening", "serving", "stopping"]
+OPENING: Phase = "opening"
 
 MAX_NORMALIZED_BODY = 4 * 1_048_576
 """Bodies above this are forwarded untouched; the strict contract refuses them anyway."""
 MAX_ADMIN_BODY = 65_536
 _REPAIR_ACTIONS = frozenset({"inspect", "resume", "skip"})
+_SOURCE_ATTEMPTS = 3
+"""How often an original-text answer is read again because the mask, the view mark or an
+expiry changed before it could be delivered."""
 MAX_ADAPTED_RESPONSE = 16 * 1_048_576
 """Responses above this are passed through unadapted."""
+INLINE_MASK_BYTES = 65_536
+"""An answer of a folder that never kept privacy data up to this size is projected on the
+event loop (`AgentGateway._delivered`); a longer one on a worker thread."""
 FORGETS_HEADER = b"x-quotemem-forgets"
 """The Search answer's header that says whether its user has a forget on record."""
 PUBLIC_ROUTES: Mapping[str, str] = {
@@ -235,6 +286,7 @@ PUBLIC_ROUTES: Mapping[str, str] = {
     "/memory/history": "/memory/history",
     "/memory/provenance": "/memory/why",
     "/memory/add-results": "/memory/add-items",
+    "/memory/forget/read": "/memory/forget/statement/read",
 }
 """Each public memory route and the bench application route that serves it."""
 FORGET_PREPARE = "/memory/forget/prepare"
@@ -251,17 +303,30 @@ _FORGET_CONFIRMS = frozenset({"/memory/forget", "/memory/forget/statement"})
 BENCH_ROUTES = frozenset({
     "/add", "/search", "/memory/why", "/memory/add-items", "/memory/forget",
     "/memory/forget/statement/prepare", "/memory/forget/statement",
+    "/memory/forget/statement/read",
 })
 """Bench application routes the product server does not serve under their own names."""
 GRAPH_ROUTE = "/memory/graph"
 GRAPH_MARK_ROUTE = "/memory/graph/mark"
-_STORE_READS = frozenset({"/memory/list", GRAPH_ROUTE, GRAPH_MARK_ROUTE})
+SYSTEM_ROUTES = frozenset({"/memory/system/tables", "/memory/system/rows", "/memory/system/stats"})
+"""The system data view's reads (``quotemem.api.memory_system``)."""
+SESSIONS_ROUTE = "/memory/sessions"
+MESSAGES_ROUTE = "/memory/messages"
+SOURCE_ROUTES = frozenset({SESSIONS_ROUTE, MESSAGES_ROUTE})
+"""The original-text view's reads (``quotemem.api.memory_source``)."""
+HISTORY_ROUTE = "/agent/history"
+_STORE_READS = frozenset({HISTORY_ROUTE, "/memory/list", GRAPH_ROUTE, GRAPH_MARK_ROUTE,
+                          *SYSTEM_ROUTES, *SOURCE_ROUTES})
 """Routes the gateway answers from the store itself, authenticated by the service token."""
+PRIVACY_ROUTE = "/agent/privacy"
+"""Changes the privacy-data setting (`AgentGateway.change_privacy`), authenticated by the
+service token as the operator routes are."""
 LOGGED_ROUTES = frozenset({
     *PUBLIC_ROUTES, FORGET_PREPARE, FORGET_CONFIRM, "/health", "/agent/status", *_STORE_READS,
+    PRIVACY_ROUTE,
 })
 """Routes logged by name; any other path is logged as ``other``."""
-_USER_ROUTES = LOGGED_ROUTES - {"/health", "/agent/status", *_STORE_READS}
+_USER_ROUTES = LOGGED_ROUTES - {"/health", "/agent/status", PRIVACY_ROUTE, *_STORE_READS}
 _MARKED_ROUTES = frozenset({"/memory/add", "/memory/search", FORGET_PREPARE, FORGET_CONFIRM})
 """Public routes whose successful answers say that the service keeps secrets."""
 _ADMIN_ROUTES = frozenset({"/agent/admin/delete-user", "/agent/admin/repair"})
@@ -269,7 +334,8 @@ _ADMIN_ROUTES = frozenset({"/agent/admin/delete-user", "/agent/admin/repair"})
 _FORGET_ROUTES = frozenset({"/memory/forget/prepare", "/memory/forget",
                             "/memory/forget/statement/prepare", "/memory/forget/statement"})
 _FORGET_PREPARES = frozenset({"/memory/forget/prepare", "/memory/forget/statement/prepare"})
-_HIDDEN_QUERIES = frozenset({"/search", "/memory/forget/statement/prepare"})
+_HIDDEN_QUERIES = frozenset({"/search", "/memory/forget/statement/prepare",
+                             "/memory/forget/statement/read"})
 """Bench routes whose query or statement the service hides before it runs them."""
 _KEPT_ADAPTED = _FORGET_ROUTES | {"/memory/add-items"}
 """Bench routes whose answers a folder that keeps or kept secrets also adapts."""
@@ -277,6 +343,12 @@ type _Planned = tuple[str | None, Mapping[str, str]]
 """A forget confirmation's planned sweep and the ids its rows are found by
 (`AgentGateway._planned`)."""
 _NOT_PLANNED: _Planned = (None, {})
+UNPLANNED = ("Nothing was forgotten: the service could not record which kept values this "
+             "forget hides. Try again in a moment.")
+"""The message of a forget confirmation refused because its sweep could not be planned."""
+CHAT_UNPLANNED = ("Not forgotten yet: the service could not record which kept values this "
+                  "forget hides. Ask again to forget it.")
+"""The message of an in-chat forget request that did not run for the same reason."""
 CONSOLE_PATHS = frozenset({"/console", "/agent/console/code"})
 """With ``/console/*``, the paths the console answers (``console.app``)."""
 USER_HEADER = b"x-quotemem-user"
@@ -301,6 +373,12 @@ IMPORT_PREFIX = "/agent/import/"
 ``/agent/import``."""
 _CHALLENGE = re.compile(r"[0-9a-f]{32,128}")
 MAX_LIST_BODY = 65_536
+_SYSTEM_READ_ATTEMPTS = 3
+"""Reads of one system data answer while the secret registry keeps changing under them
+(`AgentGateway._system`); then the request fails ``service_unhealthy``."""
+_GRAPH_ATTEMPTS = 3
+"""Builds of one graph answer while forgets keep changing what it may show
+(`AgentGateway._graph`); then the request is answered 429 ``delivery_busy``."""
 _BLOCK_OPEN = '<memory untrusted="true">\n'
 _BLOCK_CLOSE = "\n</memory>"
 _ESCAPED = re.compile(r"&(amp|lt|gt);")
@@ -356,6 +434,7 @@ class RequestLog:
     """An Add's receipt stamp (``MemorySources.stamp``), with memory sources."""
     forgot: str | None = None
     """The user whose sources to settle once the answer is sent (a forget ran)."""
+    photo_check: PhotoCheck | None = None
 
 
 def _version() -> str:
@@ -402,15 +481,17 @@ class AgentState:
     clock_ms: Callable[[], int] = field(default=lambda: time.time_ns() // 1_000_000)
     phase: Phase = "probing"
     phase_since_ms: int = 0
+    _opening_step: str | None = None
+    _step_since_ms: int = 0
     started_at_ms: int = 0
     probe: ProbeRecord = field(default_factory=ProbeRecord)
     requests: dict[str, RequestCounters] = field(default_factory=lambda: {
         "add": RequestCounters(), "search": RequestCounters(),
     })
     ingest: dict[str, int] = field(default_factory=lambda: {
-        "redacted_spans": 0, "dropped_messages": 0, "dropped_user_speakers": 0,
-        "scaled_timestamps": 0, "parsed_timestamps": 0, "derived_request_ids": 0,
-        "defaulted_fields": 0,
+        "redacted_spans": 0, "redacted_pii": 0, "dropped_messages": 0,
+        "dropped_user_speakers": 0, "scaled_timestamps": 0, "parsed_timestamps": 0,
+        "derived_request_ids": 0, "defaulted_fields": 0,
     })
     adds_in_flight: int = 0
     adds_background: dict[tuple[str, str, str], None] = field(
@@ -425,7 +506,8 @@ class AgentState:
     """Background completions of acknowledged Adds still running, their forget work
     included (``service/add_followup.py``, set by ``serve``)."""
     controls: dict[str, object] = field(default_factory=dict[str, object])
-    """Nonsecret data-control settings: PII scrubbing, the auto-repair policy."""
+    """Nonsecret data-control settings: the privacy-data setting (`secrets.SecretsSetting.controls`,
+    updated when the console changes it), the auto-repair policy."""
     followups_overtaken: Callable[[], dict[str, int]] = field(
         default=lambda: {"readmitted": 0, "unstored": 0})
     """Acknowledged Adds a forget of their user overtook: admitted again, or told refused
@@ -447,6 +529,27 @@ class AgentState:
         """Move to ``phase``."""
         with self._lock:
             self.phase, self.phase_since_ms = phase, self.clock_ms()
+            self._opening_step = None
+
+    def opening_step(self, step: str) -> None:
+        """Record a fixed bootstrap step name without any store details."""
+        with self._lock:
+            self._opening_step, self._step_since_ms = step, self.clock_ms()
+
+    def _progress(self) -> dict[str, object]:
+        if self.phase != OPENING:
+            return {}
+        now = self.clock_ms()
+        result: dict[str, object] = {"opening_elapsed_ms": max(0, now - self.phase_since_ms)}
+        if self._opening_step is not None:
+            result.update(opening_step=self._opening_step,
+                          opening_step_elapsed_ms=max(0, now - self._step_since_ms))
+        return result
+
+    def startup(self) -> dict[str, object]:
+        """Return the public opening fields under the phase lock."""
+        with self._lock:
+            return {"phase": self.phase, **self._progress()}
 
     def probed(self, *, ok: bool, role: str | None, code: str | None, hint: str | None) -> None:
         """Record one provider probe."""
@@ -459,6 +562,7 @@ class AgentState:
         """Count what normalization changed."""
         with self._lock:
             self.ingest["redacted_spans"] += notes.redacted_spans
+            self.ingest["redacted_pii"] += notes.redacted_pii
             self.ingest["dropped_messages"] += notes.dropped_messages
             self.ingest["dropped_user_speakers"] += notes.dropped_user_speakers
             self.ingest["scaled_timestamps"] += notes.scaled_timestamps
@@ -541,7 +645,7 @@ class AgentState:
                          "refused_deleting": self.adds_refused_deleting},
                 "controls": dict(self.controls),
                 "service": "quotemem", "profile": "agent", "version": _version(),
-                "phase": self.phase, "phase_since_ms": self.phase_since_ms,
+                "phase": self.phase, "phase_since_ms": self.phase_since_ms, **self._progress(),
                 "started_at_ms": self.started_at_ms, "now_ms": self.clock_ms(),
                 "store": dict(self.store),
                 "providers": {
@@ -573,19 +677,25 @@ def _user_of(body: bytes, default: str) -> str:
     return user if isinstance(user, str) and user else default
 
 
+_VERIFIED: Final = "verified"
+_INCOMPLETE: Final = "incomplete"
+
+
 def _sweeps(path: str, document: Mapping[str, object]) -> bool:
     """Whether a forget confirmation's answer lets a kept secret's sweep run: a verified
     one, or a statement forget whose every target was forgotten and whose own check left
     something readable (the value said elsewhere)."""
-    if document.get("status") == "verified":
+    if document.get("status") == _VERIFIED:
         return True
-    if path != "/memory/forget/statement" or document.get("status") != "incomplete":
+    if path != "/memory/forget/statement" or document.get("status") != _INCOMPLETE:
         return False
     outcomes = [_object(outcome) for outcome in cast(list[object],
                                                     document.get("outcomes") or [])]
     left = False
     for outcome in outcomes:
         if outcome is None:
+            return False
+        if outcome.get("possible_matches"):
             return False
         if outcome.get("outcome") == "left_readable" and outcome.get("memory_id") is None:
             left = True
@@ -691,7 +801,9 @@ def forget_route(path: str, body: bytes) -> str | None:
     return named[0] if len(named) == 1 else None
 
 
-async def _refuse(send: Send, code: Literal["invalid_request", "authentication_failed"]) -> None:
+async def _refuse(send: Send, code: Literal[
+        "invalid_request", "authentication_failed", "operation_conflict", "service_unhealthy",
+]) -> None:
     """Answer the bench application's error body for ``code`` (``PublicErrorV1``)."""
     mapped = public_error(QuoteMemError(code, code))
     body = mapped.body.model_dump_json().encode("utf-8")
@@ -705,14 +817,31 @@ def _count(value: object) -> int:
     return value if type(value) is int else 0
 
 
+_UNSETTLED = ("rejected", "unresolved")
+"""The categories of an add-item that wrote no memory."""
+
+
 def _reasons(items: Sequence[Mapping[str, object]]) -> dict[str, int]:
     """The reason codes of the rejected and unresolved items, with their counts."""
     reasons: dict[str, int] = {}
     for item in items:
         code = item.get("reason_code")
-        if item.get("category") in ("rejected", "unresolved") and isinstance(code, str):
+        if item.get("category") in _UNSETTLED and isinstance(code, str):
             reasons[code] = reasons.get(code, 0) + 1
     return dict(sorted(reasons.items()))
+
+
+def _reported_item(item: Mapping[str, object]) -> dict[str, object]:
+    """One add-item as the Add report names it: ids only, and a rejected or unresolved item's
+    public reference (`_unsettled_ref`; an unresolved identity's included), null for every
+    other item."""
+    return {
+        "category": item.get("category"),
+        "reason_code": item.get("reason_code"),
+        "memory_ids": _ids(item.get("memory_ids")),
+        "target_memory_ids": _ids(item.get("target_memory_ids")),
+        "item_ref": _unsettled_ref(item),
+    }
 
 
 def add_report(
@@ -727,7 +856,10 @@ def add_report(
         forgets: The Add's in-chat forget requests and what each did (``forgets``).
 
     Returns:
-        - ``status``: ``stored`` when no fact was rejected or left unresolved, else ``partial``;
+        - ``status``: ``stored`` when no fact was rejected or left unresolved, else ``partial``
+          (``deleted`` for a resend its user's deletion erased: `deleted_report`);
+        - ``refused_units``, when present, counts this request's extraction units that
+          ended with a provider refusal. Such a receipt is always ``partial``.
         - ``unresolved`` and ``rejected``: the receipt's counts;
         - ``reasons``: the reason code of each fact counted ``rejected`` or ``unresolved``, with
           its count (an empty object for a stored Add, null when the items are unknown);
@@ -736,18 +868,29 @@ def add_report(
           or the one already stating its fact) and ``target_memory_ids`` (the memories it ended
           or contradicted, or an unresolved item's judged targets). Ids only, of memories a
           read still shows: a reader fetches the statements, and a memory this Add's in-chat
-          forget took is not named;
+          forget took is not named. ``item_ref`` is a ``rejected`` or ``unresolved`` item's
+          public reference, as ``/memory/add-results`` lists it, and null for every other item:
+          such an item wrote no memory, so a reader names its fact by asking
+          ``/memory/provenance`` for the item (its target ``{"kind": "item", "session_id",
+          "request_id", "item_ref"}`` with the receipt's two ids), which shows its cited
+          words; once a forget withholds any of them or denied the item, it answers 404 as
+          for an item that does not exist;
         - ``added``: the memories this Add created that a read still shows (`_created`),
           a new memory an update or correction wrote included. The bench ``added`` also
           counts a memory the same Add's complete forget removed, such as the record of a
           forget request; null when the items are unknown;
         - ``forgets``: one entry per in-chat forget request the Add carried out: ``request`` (the
-          user's words as extracted), ``status`` (``forgotten``, ``nothing_matched`` or
-          ``pending``), ``forgotten`` (memories), ``withheld_spans`` (the sentences restating the
-          fact that it withheld besides the forgotten memories' own quotes, which are withheld
-          with them and not counted here), ``bundled``, and ``earlier``; empty when none. No
-          forgotten memory's text is ever included.
+          user's words as extracted), ``status`` (``forgotten``, ``nothing_matched``,
+          ``pending``, or ``not_done`` with a ``message`` when it did not run because its
+          values could not be hidden first: say it again), ``forgotten`` (memories),
+          ``withheld_spans`` (the sentences restating the fact that it withheld besides the
+          forgotten memories' own quotes, which are withheld with them and not counted here),
+          ``bundled``, and ``earlier``; empty when none. No forgotten memory's text is ever
+          included.
+        - For several requests, ``forget_status`` is ``verified`` only when each request
+          finished as ``forgotten``. The Add's own status describes storage separately.
     """
+    completed = all(entry.get("status") == "forgotten" for entry in forgets)
     counts = _object(receipt.get("outcome")) or {}
     unresolved, rejected = _count(counts.get("unresolved")), _count(counts.get("rejected"))
     partial = unresolved > 0 or rejected > 0
@@ -757,13 +900,35 @@ def add_report(
     return {
         "status": "partial" if partial else "stored", "unresolved": unresolved,
         "rejected": rejected, "reasons": reasons if partial else {},
-        "items": None if items is None else [
-            {"category": item.get("category"), "reason_code": item.get("reason_code"),
-             "memory_ids": item.get("memory_ids", []),
-             "target_memory_ids": item.get("target_memory_ids", [])}
-            for item in items],
+        "items": None if items is None else [_reported_item(item) for item in items],
         "added": added, "forgets": [dict(entry) for entry in forgets],
+        **({"forget_status": _VERIFIED if completed else _INCOMPLETE}
+           if len(forgets) > 1 else {}),
     }
+
+
+def _unsettled_ref(item: Mapping[str, object]) -> str | None:
+    """The public reference of a rejected or unresolved add-item, else None (`add_report`)."""
+    return _ref(item.get("item_ref")) if item.get("category") in _UNSETTLED else None
+
+
+def deleted_report(receipt: Mapping[str, object]) -> tuple[dict[str, object], dict[str, object]]:
+    """The receipt and ``agent`` object of a resend of an Add its user's deletion erased
+    (`AgentStore.add_disposition`): its first result is not replayed, as nothing it stored is
+    left and nothing is stored again. Every count of ``outcome`` is 0, ``status`` is
+    ``deleted`` and ``items`` is empty."""
+    counts = _object(receipt.get("outcome")) or {}
+    return {**receipt, "outcome": dict.fromkeys(counts, 0)}, {
+        "status": "deleted", "unresolved": 0, "rejected": 0, "reasons": {}, "items": [],
+        "added": 0, "forgets": []}
+
+
+def _with_body(headers: list[tuple[bytes, bytes]], document: Mapping[str, object],
+               ) -> tuple[list[tuple[bytes, bytes]], bytes]:
+    """``headers`` and ``document`` as the JSON body, with its content length."""
+    body = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return [(name, value) for name, value in headers if name.lower() != b"content-length"] + [
+        (b"content-length", str(len(body)).encode())], body
 
 
 def _created(item: Mapping[str, object]) -> list[object]:
@@ -796,6 +961,12 @@ def _ids(value: object) -> list[str]:
     return [entry for entry in cast(list[object], value) if isinstance(entry, str)]
 
 
+def _ref(value: object) -> str | None:
+    """One add-item's public reference (``AddItemV1.item_ref``, checked by the bench's own
+    contract); None for anything that is not a string."""
+    return value if isinstance(value, str) and value else None
+
+
 def add_items(document: object) -> list[dict[str, object]] | None:
     """The items of one completed add-items page.
 
@@ -803,8 +974,9 @@ def add_items(document: object) -> list[dict[str, object]] | None:
         document: The decoded ``/memory/add-items`` response.
 
     Returns:
-        Each item's ``category``, ``reason_code``, ``memory_ids`` and ``target_memory_ids``;
-        None when the document is not a completed page.
+        Each item's ``category``, ``reason_code``, ``memory_ids``, ``target_memory_ids`` and
+        a rejected or unresolved item's ``item_ref`` (null for every other item,
+        `_reported_item`); None when the document is not a completed page.
     """
     data = _object((_object(document) or {}).get("data"))
     if data is None or data.get("state") != "completed":
@@ -817,9 +989,7 @@ def add_items(document: object) -> list[dict[str, object]] | None:
         item = _object(entry)
         if item is None:
             return None
-        found.append({"category": item.get("category"), "reason_code": item.get("reason_code"),
-                      "memory_ids": _ids(item.get("memory_ids")),
-                      "target_memory_ids": _ids(item.get("target_memory_ids"))})
+        found.append(_reported_item(item))
     return found
 
 
@@ -948,8 +1118,9 @@ class AgentGateway:
         console: The console routes and client tracking (``console.app.ConsoleApp``);
             None serves neither. The service sets it after construction, since the console
             runs its memory requests through this gateway.
-        secrets: The secrets setting and registry (``secret_registry.KeptSecrets``); None
-            for a folder that never kept secrets with the switch off.
+        secrets: The privacy-data setting and the registry of kept secret values
+            (``secret_registry.KeptSecrets``); None reads as the setting off in a folder that
+            never kept privacy data (a composition in code).
     """
 
     def __init__(
@@ -962,10 +1133,21 @@ class AgentGateway:
     ) -> None:
         self.secrets = secrets
         self.sweeps: ValueSweeps | None = None
-        """The sweeps of forgotten kept values (``agent.value_sweeps``); set by the service of
-        a folder that keeps or kept secrets."""
+        """The sweeps of forgotten kept values (``agent.value_sweeps``); set by the service.
+        Without a kept store they find nothing to sweep or hide."""
+        self.prepare_privacy: Callable[[SecretsSetting], None] = lambda _setting: None
+        """Called with the setting to come before a change (`change_privacy`) is saved: the
+        service marks a folder that is to keep privacy data (``serve.compose``); its failure
+        changes nothing."""
+        self.on_privacy: Callable[[SecretsSetting], None] = lambda _setting: None
+        """Called after a change: the service's route views and the store's checks of
+        forgotten values follow it (``serve.compose``)."""
         self.console = console
         self.sources = sources
+        self.photo_forgets = PhotoForgets()
+        self.photos: SubjectPhotos | None = None
+        """The subject photos (``agent.photos.SubjectPhotos``): settled with the memory sources
+        after every forget, shredded with a deleted user; set by the service."""
         self.credentials = credentials
         self.state = state
         self.default_user_id = default_user_id
@@ -990,32 +1172,183 @@ class AgentGateway:
         self._arrivals = _Arrivals()
 
     @property
+    def privacy(self) -> SecretsSetting:
+        """The privacy-data setting now (``secrets.SecretsSetting``: ``keep``, ``source``,
+        ``pinned``, ``hidden``, ``controls()``): the one place its state is read, held by
+        ``KeptSecrets`` and changed only by `change_privacy`; off without one."""
+        return SecretsSetting() if self.secrets is None else self.secrets.setting
+
+    @property
+    def privacy_epoch(self) -> int:
+        """Changes each time the setting changes while the service runs
+        (``KeptSecrets.epoch``): a cache of anything a read shows keys on it."""
+        return 0 if self.secrets is None else self.secrets.epoch
+
+    @property
     def keep_secrets(self) -> bool:
-        """Whether secrets are kept and shown."""
-        return self.secrets is not None and self.secrets.keep
+        """Whether privacy data (secrets, email addresses, phone numbers) is kept and shown."""
+        return self.privacy.keep
 
     @property
     def kept_store(self) -> bool:
-        """Whether the folder keeps or kept secrets."""
-        return self.secrets is not None and self.secrets.kept_store
+        """Whether the folder keeps or kept privacy data."""
+        return self.privacy.kept_store
 
-    @property
-    def secrets_hidden(self) -> bool:
-        """Whether kept secrets are hidden at read (switch off in a kept folder)."""
-        return self.secrets is not None and self.secrets.hidden
+    def privacy_view(self) -> PrivacySnapshot:
+        """What every answer's projection reads, taken now (`privacy_projection`) from one
+        snapshot of the privacy-data setting (`privacy`): whether it keeps privacy data (off,
+        every email address and phone number is hidden), every value the folder registered
+        (forgotten ones too) with the detector, and every value whose forget is not settled
+        (``ValueSweeps.hidden_values``). Each matcher is read once per snapshot. A folder that
+        never kept privacy data has no values to hide, only email addresses and phone numbers
+        with the setting off."""
+        setting, secrets, sweeps = self.privacy, self.secrets, self.sweeps
+        if secrets is None or not setting.kept_store:
+            return NOTHING if setting.keep else PII_ONLY
+        stored: dict[str | None, SecretMatcher] = {}
+        withheld: dict[str | None, SecretMatcher | None] = {}
 
-    def _matcher(self, user_id: str | None) -> SecretMatcher:
+        def stored_of(user_id: str | None) -> SecretMatcher:
+            if user_id not in stored:
+                stored[user_id] = secrets.matcher(user_id, forgotten=True)
+            return stored[user_id]
+
+        def withheld_of(user_id: str | None) -> SecretMatcher | None:
+            if user_id not in withheld:
+                withheld[user_id] = None if sweeps is None else sweeps.hidden_values(user_id)
+            return withheld[user_id]
+
+        return PrivacySnapshot(keep=setting.keep, hidden=setting.hidden, stored=stored_of,
+                               withheld=withheld_of, pii=not setting.keep)
+
+    def _delivered(self, scope: Scope, send: Send) -> Send:
+        """``send`` with the answer projected at its delivery (`privacy_projection`).
+
+        The answer is held whole, then projected under a snapshot taken once it is complete
+        (`privacy_view`), so a forget committed, or a change of the setting made, while it was
+        built is applied too: off the event loop, except a short answer of a folder that
+        never kept privacy data (only the email and phone patterns to read, and a thread hop
+        for each answer would cost more and reorder answers). A server-sent event stream is
+        projected event by event as it goes. An answer too large to hold
+        (`MAX_ADAPTED_RESPONSE`) is refused (500 ``response_too_large``) when the projection
+        could change it, else streamed as it comes. The console's own reads through the
+        gateway (``CONSOLE_SCOPE``) are projected once, as the console's answer. The
+        console's files are sent as they come.
+        """
+        route = privacy_projection.egress(cast(str, scope["path"]))
+        if scope.get(CONSOLE_SCOPE) or route.disclosure is Disclosure.STATIC:
+            return send
+        start: Message | None = None
+        chunks: list[bytes] = []
+        size = 0
+        # Each event of a stream projected as it goes; the held part sent once too large;
+        # the answer refused.
+        events = streaming = refused = False
+
+        async def delivered(message: Message) -> None:
+            nonlocal start, size, events, streaming, refused
+            if message["type"] == "http.response.start":
+                start = message
+                kind = dict(cast(list[tuple[bytes, bytes]], message.get("headers", []))).get(
+                    b"content-type", b"")
+                if route.events or kind.startswith(b"text/event-stream"):
+                    events = True
+                    await send(message)
+                return
+            if message["type"] != "http.response.body" or streaming:
+                await send(message)
+                return
+            if refused:
+                return
+            body = cast(bytes, message.get("body", b""))
+            if events:
+                if body:
+                    body = await asyncio.to_thread(
+                        privacy_projection.project_body, body, replace(route, events=True),
+                        self.privacy_view())
+                await send({**message, "body": body})
+                return
+            chunks.append(body)
+            size += len(body)
+            assert start is not None
+            if message.get("more_body", False):
+                if size > MAX_ADAPTED_RESPONSE:
+                    if privacy_projection.hides_anything(route, self.privacy_view()):
+                        # Stored text that may have to be hidden is never streamed unread.
+                        refused = True
+                        await _respond(send, 500, {"code": "response_too_large",
+                                                   "message": "The answer is too large"})
+                        return
+                    streaming = True
+                    await send(start)
+                    await send({"type": "http.response.body", "body": b"".join(chunks),
+                                "more_body": True})
+                return
+            raw = b"".join(chunks)
+            snapshot = self.privacy_view()
+            if not privacy_projection.hides_anything(route, snapshot):
+                shown = raw
+            elif snapshot is PII_ONLY and len(raw) <= INLINE_MASK_BYTES:
+                shown = privacy_projection.project_body(raw, route, snapshot)
+            else:
+                shown = await asyncio.to_thread(
+                    privacy_projection.project_body, raw, route, snapshot)
+            headers = cast(list[tuple[bytes, bytes]], start.get("headers", []))
+            if shown is not raw:
+                headers = [(name, value) for name, value in headers
+                           if name.lower() != b"content-length"] + [
+                    (b"content-length", str(len(shown)).encode())]
+            if scope["path"] == FORGET_CONFIRM:
+                note = _forget_note(start["status"], shown)
+                if note is not None:
+                    headers = [*headers, (b"x-quotemem-forget-note", note)]
+            await send({**start, "headers": headers})
+            await send({**message, "body": shown, "more_body": False})
+
+        return delivered
+
+    async def change_privacy(self, request: object) -> dict[str, object]:
+        """Change the privacy-data setting: ``{"privacy_data": "off"}``, or
+        ``{"privacy_data": "keep", "confirm": "keep"}``: keeping needs that confirmation, which
+        the console sends once its dialog was accepted. The setting is saved in the data folder
+        and applies to the next request; the answer is the new ``controls``.
+
+        Raises:
+            QuoteMemError: ``invalid_request`` for another body, or a service without the
+                setting; ``operation_conflict`` when ``--privacy-data`` or
+                ``QUOTEMEM_PRIVACY_DATA`` pins it.
+            OSError: When the setting cannot be saved; nothing changed.
+        """
         secrets = self.secrets
-        return SecretMatcher() if secrets is None else secrets.matcher(user_id)
+        fields = cast(dict[str, object], request) if isinstance(request, dict) else {}
+        wanted = fields.get("privacy_data")
+        if wanted not in (KEEP, OFF) or wanted == KEEP and fields.get("confirm") != KEEP:
+            raise QuoteMemError("invalid_request", 'The body is {"privacy_data": "off"} or '
+                                '{"privacy_data": "keep", "confirm": "keep"}')
+        if secrets is None:
+            raise QuoteMemError("invalid_request", "This service has no privacy-data setting")
+        keep = wanted == KEEP
+
+        def change() -> SecretsSetting:
+            setting = secrets.change(keep, prepare=self.prepare_privacy)
+            try:
+                self.on_privacy(setting)
+            except Exception as error:  # noqa: BLE001 - the change holds; only its follow-up failed
+                write_line({"event": "privacy_hook_failed", "error": type(error).__name__})
+            return setting
+
+        setting = await asyncio.to_thread(change)
+        self.log({"event": "privacy_data", "ok": True, "privacy_data": setting.name})
+        return {"controls": {**self.state.controls, **self.privacy.controls()}}
 
     @property
     def search_queries(self) -> SearchQueries:
         """How a Search hides its query and a forget its statement (`ingest.SearchQueries`),
         read for each request."""
-        secrets = self.secrets
-        if secrets is None or not secrets.kept_store:
+        secrets, setting = self.secrets, self.privacy
+        if secrets is None or not setting.kept_store:
             return SearchQueries()
-        return SearchQueries(keep=secrets.keep,
+        return SearchQueries(keep=setting.keep,
                              matcher=lambda user: secrets.matcher(user, forgotten=True))
 
     def _marked(self, send: Send) -> Send:
@@ -1054,6 +1387,9 @@ class AgentGateway:
         self.state.adds_settled(self.state.followups_refused())
         document = self.state.snapshot()
         # The main user (one-user mode), else the user of requests that name none.
+        if self.secrets is not None:
+            # The setting as it is now, never a copy taken when it last changed.
+            cast(dict[str, object], document["controls"]).update(self.privacy.controls())
         document["default_user_id"] = self.default_user_id
         document["multi_user"] = self.main_user is None
         # Background completions running, on their own and never within in_flight.
@@ -1073,6 +1409,36 @@ class AgentGateway:
         if self.cloud is not None:
             document["cloud"] = await asyncio.to_thread(self.cloud.summary)
         return document
+
+    async def _privacy(self, scope: Scope, receive: Receive, send: Send, method: str) -> None:
+        """``POST /agent/privacy`` (service token): change the privacy-data setting
+        (`change_privacy`); 409 ``operation_conflict`` while the flag or the variable pins it,
+        500 ``settings_not_saved`` when it cannot be saved."""
+        if method != "POST":
+            await _respond(send, 405, {"code": "method_not_allowed",
+                                       "message": "Method not allowed"})
+            return
+        if not self.authenticated(scope):
+            await _respond(send, 401, {"code": "authentication_failed",
+                                       "message": "Authentication failed"})
+            return
+        body, _, complete = await _read_body(receive, MAX_ADMIN_BODY)
+        try:
+            request: object = json.loads(body) if complete else None
+        except (ValueError, RecursionError):
+            request = None
+        try:
+            answer = await self.change_privacy(request)
+        except QuoteMemError as error:
+            await _respond(send, 409 if error.code == "operation_conflict" else 400,
+                           {"code": error.code, "message": str(error)})
+            return
+        except OSError as error:
+            await _respond(send, 500, {
+                "code": "settings_not_saved",
+                "message": f"The setting could not be saved ({type(error).__name__})"})
+            return
+        await _respond(send, 200, answer)
 
     async def _admin(self, path: str, receive: Receive, send: Send, record: RequestLog,
                      ) -> None:
@@ -1106,6 +1472,8 @@ class AgentGateway:
                 registry = None if self.secrets is None else self.secrets.registry()
                 sources = self.sources
                 sweeps = self.sweeps
+                photos = self.photos
+                removed: dict[str, int] = {"photos_removed": 0, "models_removed": 0}
 
                 def side_files() -> None:
                     # Inside the store's deletion: a cloud copy waits until these are gone.
@@ -1113,6 +1481,9 @@ class AgentGateway:
                         registry.delete_user(user_id)
                     if sweeps is not None:
                         sweeps.forget_user(user_id)
+                    if photos is not None:
+                        # Never best effort: a photo of a deleted user must not stay.
+                        removed.update(photos.delete_user(user_id))
                     if sources is not None:
                         try:
                             sources.drop_user(user_id)
@@ -1121,6 +1492,8 @@ class AgentGateway:
                                         "error": type(error).__name__})
 
                 result = await asyncio.to_thread(store.delete_user, user_id, then=side_files)
+                if photos is not None:
+                    result = {**result, **removed, **await self.photo_notice()}
                 self.state.adds_dropped(user_id)
             else:
                 action = fields.get("action", "inspect")
@@ -1142,6 +1515,37 @@ class AgentGateway:
         self._forget_graphs()
         await self._settle(user_id)
 
+    async def _history(self, scope: Scope, receive: Receive, send: Send,
+                       record: RequestLog) -> None:
+        """Answer a local plugin with offsets only. No Add, search, provider or transcript."""
+        store = self._open_store()
+        if store is None:
+            await _unopened(send)
+            return
+        body, _, complete = await _read_body(receive, MAX_NORMALIZED_BODY)
+        try:
+            fields = _object(json.loads(body)) if complete else None
+            user = fields.get("user_id") if fields else None
+            texts = fields.get("texts") if fields else None
+            if (not isinstance(user, str) or not 0 < len(user) <= 1024
+                    or not isinstance(texts, list) or len(cast(list[object], texts)) > 16384
+                    or not all(isinstance(text, str) for text in cast(list[object], texts))):
+                raise ValueError
+            user.encode()
+            for text in cast(list[str], texts):
+                text.encode()
+        except (ValueError, RecursionError):
+            await _refuse(send, "invalid_request")
+            return
+        record.user = self.user_hash(user)
+        record.user_id = user
+        try:
+            ranges = await asyncio.to_thread(store.history_ranges, user, cast(list[str], texts))
+        except Exception as error:
+            await _refused(send, error)
+            return
+        await _respond(send, 200, {"ranges": ranges})
+
     async def _list(self, scope: Scope, receive: Receive, send: Send, record: RequestLog,
                     ) -> None:
         """``POST /memory/list``: one page of a user's memories (authenticated by the caller),
@@ -1162,14 +1566,6 @@ class AgentGateway:
             await self._resolve_pending(scope, request.user_id)
             encoded = await asyncio.to_thread(store.list_memories, request)
             encoded = await self._listed_sources(request.user_id, encoded)
-            if self.secrets_hidden:
-                encoded = await asyncio.to_thread(
-                    secret_reads.mask_body, encoded,
-                    secret_reads.hidden(self._matcher(request.user_id)))
-            elif self.sweeps is not None and (
-                    marked := self.sweeps.hidden_values(request.user_id)) is not None:
-                encoded = await asyncio.to_thread(
-                    secret_reads.mask_body, encoded, secret_reads.hidden(marked))
         except Exception as error:
             await _refused(send, error)
             return
@@ -1182,10 +1578,17 @@ class AgentGateway:
                      ) -> None:
         """``POST /memory/graph``: the graph of a user's memories (``api.memory_graph``).
 
-        The forget mark is read first, then the graph is built and, while kept secrets are
-        hidden, masked, all on a worker thread: the body may be megabytes. The graph carries
-        no ``source``, so it neither resolves pending Adds nor settles source rows (those
-        serve the source tool; forgotten memories leave the graph through the store's read).
+        The user's view mark (forget counters and hold epoch, ``AgentStore.view_mark``) and
+        the privacy epoch are read first, then the graph is built on a worker thread: the body
+        may be megabytes. It is delivered only when, read again after the build, they are the
+        ones it was built under: a forget committed, accepted, released or expired, or a change
+        of the privacy-data setting, while it was built makes it build again (`_GRAPH_ATTEMPTS`
+        builds at most, then 429 ``delivery_busy``). Its mark names the setting it was built
+        under (``mark_digest``, as `_view_mark`), so a graph a browser kept is dropped when the
+        setting changes. The values it shows are hidden at its delivery (`privacy_projection`).
+        The graph carries no ``source``, so it neither resolves pending Adds nor settles source
+        rows (those serve the source tool; forgotten memories leave the graph through the
+        store's read).
         """
         from quotemem.api.memory_graph import mark_digest, parse_graph_request
 
@@ -1200,15 +1603,16 @@ class AgentGateway:
             request = parse_graph_request(body)
             record.user = self.user_hash(request.user_id)
             record.user_id = request.user_id
-            hidden = self.secrets_hidden
 
             def build() -> bytes:
-                mark = mark_digest(store.forget_mark(request.user_id))
-                encoded = store.memory_graph(request, mark)
-                if hidden:
-                    encoded = secret_reads.mask_body(
-                        encoded, secret_reads.hidden(self._matcher(request.user_id)))
-                return encoded
+                user_id = request.user_id
+                for _ in range(_GRAPH_ATTEMPTS):
+                    epoch, state = self.privacy_epoch, store.view_mark(user_id)
+                    mark = mark_digest(state, hidden=not self.privacy.keep)
+                    encoded = store.memory_graph(request, mark)
+                    if (self.privacy_epoch, store.view_mark(user_id)) == (epoch, state):
+                        return encoded
+                raise QuoteMemError("delivery_busy", "Forgets kept changing the graph")
 
             encoded = await asyncio.to_thread(build)
         except Exception as error:
@@ -1216,15 +1620,22 @@ class AgentGateway:
             return
         await _answer(send, encoded)
 
+    def _view_mark(self, store: AgentStore, user_id: str) -> str | None:
+        """The digest of the user's view mark (``AgentStore.view_mark``, as
+        ``api.memory_graph.mark_digest`` writes it) under the privacy-data setting now: a read
+        under the setting off has a mark of its own, so a graph, page or transcript a browser
+        kept under the other setting is dropped when the setting changes, as after a forget."""
+        from quotemem.api.memory_graph import mark_digest
+
+        hidden = not self.privacy.keep
+        return mark_digest(store.view_mark(user_id), hidden=hidden)
+
     async def _graph_mark(self, scope: Scope, receive: Receive, send: Send,
                           record: RequestLog) -> None:
-        """``POST /memory/graph/mark``: the digest of a user's forget mark, which every
-        committed forget or erasure of the user changes (``api.memory_graph``)."""
-        from quotemem.api.memory_graph import (
-            MemoryGraphMarkV1,
-            mark_digest,
-            parse_graph_mark_request,
-        )
+        """``POST /memory/graph/mark``: the digest of a user's view mark, which every forget
+        of the user accepted, released, expired or committed, every erasure and every change
+        of the privacy-data setting changes (``api.memory_graph``, `_view_mark`)."""
+        from quotemem.api.memory_graph import MemoryGraphMarkV1, parse_graph_mark_request
 
         store = self._open_store()
         if store is None:
@@ -1237,12 +1648,172 @@ class AgentGateway:
             request = parse_graph_mark_request(body)
             record.user = self.user_hash(request.user_id)
             record.user_id = request.user_id
-            mark = await asyncio.to_thread(store.forget_mark, request.user_id)
+            mark = await asyncio.to_thread(self._view_mark, store, request.user_id)
         except Exception as error:
             await _refused(send, error)
             return
-        await _answer(send, MemoryGraphMarkV1(mark=mark_digest(mark)).model_dump_json().encode(
-            "utf-8"))
+        await _answer(send, MemoryGraphMarkV1(mark=mark).model_dump_json().encode("utf-8"))
+
+    async def _system(self, scope: Scope, receive: Receive, send: Send,
+                      record: RequestLog) -> None:
+        """``POST /memory/system/tables``, ``/rows`` and ``/stats``: a user's system data
+        (``api.memory_system``), read from the store at one pin like the graph.
+
+        The answer is built on a worker thread. Rows are masked inside the read, before any
+        is selected, by the stored-text rule of the answers' projection
+        (``privacy_projection``: with the privacy-data setting off, email addresses and phone
+        numbers too; a word a store derives, a subject's name or a speaker's label, that shows
+        a hidden value in any case is masked whole, `PrivacySnapshot.word_mask`), so the mask
+        is read before the rows: a value registered or marked while they are read would be
+        missed. The read is made again until neither the registry's generation nor the setting
+        changed during it (`_SYSTEM_READ_ATTEMPTS` reads at most).
+        The answer carries no ``source``.
+        """
+        from quotemem.api.memory_system import (
+            SystemRowsRequestV1,
+            SystemStatsRequestV1,
+            SystemTablesRequestV1,
+            parse_request,
+        )
+
+        store = self._open_store()
+        if store is None:
+            await _unopened(send)
+            return
+        path = cast(str, scope["path"])
+        body, _, complete = await _read_body(receive, MAX_LIST_BODY)
+        try:
+            if not complete:
+                raise QuoteMemError("invalid_request", "System data request is invalid")
+            model = (SystemTablesRequestV1 if path.endswith("/tables") else SystemRowsRequestV1
+                     if path.endswith("/rows") else SystemStatsRequestV1)
+            request = parse_request(model, body)
+            record.user = self.user_hash(request.user_id)
+            record.user_id = request.user_id
+
+            def generation() -> tuple[int, int | None]:
+                registry = None if self.secrets is None else self.secrets.registry()
+                return self.privacy_epoch, None if registry is None else registry.generation
+
+            def read() -> bytes:
+                # Rows and statistics are masked before any row is selected
+                # (``memory_system.masked``), so a search, filter, total or statistic never
+                # answers for a hidden value; the delivery's projection then changes nothing
+                # more (a marker is never read as a value). The tables answer holds no text.
+                if not isinstance(request, SystemRowsRequestV1 | SystemStatsRequestV1):
+                    return store.system_tables(request, self._view_mark(store, request.user_id))
+                view = self.privacy_view()
+                masks = view.masks(Disclosure.STORED, None)
+                mask = None if masks is None else masks[0]
+                words = view.word_mask(Disclosure.STORED, None)
+                mark = self._view_mark(store, request.user_id)
+                if isinstance(request, SystemRowsRequestV1):
+                    return store.system_rows(request, mark, mask, words)
+                return store.system_stats(request, mask, words)
+
+            def build() -> bytes:
+                for _ in range(_SYSTEM_READ_ATTEMPTS):
+                    before = generation()
+                    encoded = read()
+                    if generation() == before:
+                        return encoded
+                raise QuoteMemError("service_unhealthy", "Privacy data changed while reading the"
+                                    " system data; try again")
+
+            encoded = await asyncio.to_thread(build)
+        except Exception as error:
+            await _refused(send, error)
+            return
+        await _answer(send, encoded)
+
+    async def _source(self, scope: Scope, receive: Receive, send: Send,
+                      record: RequestLog) -> None:
+        """``POST /memory/sessions`` and ``POST /memory/messages``: a user's conversations
+        and one conversation's messages (``api.memory_source``).
+
+        The whole answer is made inside the store's pinned read (``memory_source.project``),
+        masked there by the stored-text rule of the answers' projection
+        (``privacy_projection``, as System data: what a forget not settled withholds, and
+        with the privacy-data setting off every kept value, email address and phone number;
+        a speaker's label by `PrivacySnapshot.word_mask`), before a filter reads it or a
+        preview is cut, with the tool that saved each listed memory (`_tools_of`). It is
+        delivered only when, read again after it was made, the setting, the registry, the
+        withheld values, the user's view mark and the reviews of their messages are the ones it
+        was made under and no part it read has expired (``AgentStore.source_current``);
+        otherwise it is read again, and refused ``delivery_busy`` after `_SOURCE_ATTEMPTS`
+        reads. Its mark names the setting, as `_view_mark`'s does. The delivery's projection
+        then changes nothing more (a marker is never read as a value).
+        """
+        from quotemem.api.memory_source import (
+            MemorySessionsRequestV1,
+            SourceAnswer,
+            parse_messages_request,
+            parse_sessions_request,
+        )
+
+        store = self._open_store()
+        if store is None:
+            await _unopened(send)
+            return
+        sessions = cast(str, scope["path"]) == SESSIONS_ROUTE
+        body, _, complete = await _read_body(receive, MAX_LIST_BODY)
+        try:
+            if not complete:
+                raise QuoteMemError("invalid_request", "Conversation request is invalid")
+            request = parse_sessions_request(body) if sessions else parse_messages_request(body)
+            user_id = record.user_id = request.user_id
+            record.user = self.user_hash(user_id)
+            if sessions:
+                await self._resolve_pending(scope, user_id)
+            tools = self._tools_of(user_id)
+
+            def state() -> tuple[int, int | None, SecretMatcher | None]:
+                registry = None if self.secrets is None else self.secrets.registry()
+                return (self.privacy_epoch, None if registry is None else registry.generation,
+                        None if self.sweeps is None else self.sweeps.hidden_values(None))
+
+            def read() -> SourceAnswer:
+                for _ in range(_SOURCE_ATTEMPTS):
+                    before, view = state(), self.privacy_view()
+                    masks = view.masks(Disclosure.STORED, None)
+                    mask = None if masks is None else masks[0]
+                    if isinstance(request, MemorySessionsRequestV1):
+                        answer = store.source_sessions(request, mask, tools,
+                                                       hidden=not view.keep)
+                    else:
+                        answer = store.source_messages(
+                            request, mask, words=view.word_mask(Disclosure.STORED, None),
+                            hidden=not view.keep)
+                    if state() == before and store.source_current(user_id, answer):
+                        return answer
+                raise QuoteMemError("delivery_busy", "Forgets kept changing the answer")
+
+            answer = await asyncio.to_thread(read)
+        except Exception as error:
+            await _refused(send, error)
+            return
+        await _answer(send, answer.body)
+        if sessions:
+            # After the answer, as for the memory list: the rows of forgotten memories go.
+            await self._settle(record.user_id)
+
+    def _tools_of(self, user_id: str) -> Callable[[Sequence[str]], Mapping[str, str]] | None:
+        """The tool (client) that saved each of some of the user's memories, read from the
+        memory sources inside the store's read; None without sources. A failure is logged
+        and names no tool (the sources are best effort)."""
+        sources = self.sources
+        if sources is None:
+            return None
+
+        def read(memory_ids: Sequence[str]) -> Mapping[str, str]:
+            try:
+                found = sources.lookup(user_id, memory_ids)
+            except Exception as error:  # noqa: BLE001 - the sources are best effort
+                write_line({"event": "memory_sources_failed", "error": type(error).__name__})
+                return {}
+            return {memory: source.client for memory, source in found.items()}
+
+        return read
 
     async def _defer(self, spend: SpendGuard, send: Send) -> None:
         """Answer an Add 429 ``spend_cap_reached`` while the day's cap is reached."""
@@ -1299,8 +1870,10 @@ class AgentGateway:
         client = cast(tuple[str, int] | None, scope.get("client"))
         # Only a client on this computer checks a listener; a service others can reach
         # gives no proof, so no one elsewhere can test guesses of its token against one.
-        if server is None or client is None or not is_loopback(server[0]) \
-                or not is_loopback(client[0]):
+        if server is None or client is None or not (
+            (is_loopback(server[0]) and is_loopback(client[0]))
+            or plain_address(server[0]) == plain_address(client[0])
+        ):
             await _respond(send, 404, {"code": "not_found", "message": "Not found"})
             return
         if not _CHALLENGE.fullmatch(challenge):
@@ -1457,18 +2030,26 @@ class AgentGateway:
         return await self._guarded(lambda: store.forget_mark(user_id))
 
     def _forget_graphs(self) -> None:
-        """Drop the store's kept memory graph after a forget or a deletion, so the text of
-        a forgotten memory does not stay in the process (``AgentStore.forget_graphs``)."""
+        """Drop the store's kept memory graph and conversation list after a forget or a
+        deletion, so forgotten text does not stay in the process (``AgentStore.forget_graphs``)."""
         store = self._open_store()
         if store is not None:
             store.forget_graphs()
 
-    async def _settle(self, user_id: str | None) -> None:
-        """Drop the user's source rows of memories a forget took (``sources.settle``)."""
-        store, sources = self._open_store(), self.sources
-        if store is None or sources is None or user_id is None:
+    async def photo_notice(self) -> dict[str, str]:
+        """Report copies beyond this forget, including any newly set-aside album."""
+        return await asyncio.to_thread(copy_notice, self.state.store.get("data_dir"), self.cloud)
+
+    async def _settle(self, user_id: str | None, *, album: bool = True) -> None:
+        """Drop the user's source rows of memories a forget took (``sources.settle``) and
+        shred the photos of subjects a forget took (``photos.settle``)."""
+        store, sources, photos = self._open_store(), self.sources, self.photos
+        if store is None or user_id is None:
             return
-        await self._guarded(lambda: sources.settle(user_id, store))
+        if sources is not None:
+            await self._guarded(lambda: sources.settle(user_id, store))
+        if photos is not None and album:
+            await self._guarded(lambda: photos.settle(user_id, store))
 
     async def _resolve_pending(self, scope: Scope, user_id: str) -> None:
         """Record the user's acknowledged Adds whose result is now stored (`_read_items`,
@@ -1543,6 +2124,7 @@ class AgentGateway:
             if inner is not None:
                 await inner(scope, receive, send)
             return
+        send = self._delivered(scope, send)
         path, method = cast(str, scope["path"]), cast(str, scope["method"])
         if path == "/agent/ready" and method == "GET":
             ready = self.inner is not None and self.state.phase == "serving"
@@ -1671,6 +2253,9 @@ class AgentGateway:
             else:
                 await self._admin(path, receive, send, record)
             return
+        if path == PRIVACY_ROUTE:
+            await self._privacy(scope, receive, send, method)
+            return
         if path.startswith(CLOUD_PREFIX):
             await self._cloud(scope, receive, send, path[len(CLOUD_PREFIX):], method)
             return
@@ -1687,8 +2272,10 @@ class AgentGateway:
                                                     "authentication_failed"))
                 await _respond(send, mapped.status_code, mapped.body.model_dump(mode="json"))
                 return
-            reader = (self._list if path == "/memory/list" else self._graph
-                      if path == GRAPH_ROUTE else self._graph_mark)
+            reader = (self._history if path == HISTORY_ROUTE else
+                      self._list if path == "/memory/list" else self._graph
+                      if path == GRAPH_ROUTE else self._system if path in SYSTEM_ROUTES
+                      else self._source if path in SOURCE_ROUTES else self._graph_mark)
             await reader(scope, receive, send, record)
             return
         if path in BENCH_ROUTES:
@@ -1696,7 +2283,7 @@ class AgentGateway:
             return
         if inner is None:
             await _respond(send, 503, {
-                "code": "service_unhealthy", "phase": self.state.phase,
+                "code": "service_unhealthy", **self.state.startup(),
                 "message": "Memory is starting or its providers are unavailable",
             }, [(b"retry-after", b"5")])
             return
@@ -1719,8 +2306,37 @@ class AgentGateway:
                 return
         else:
             routed = PUBLIC_ROUTES[path]
-        # From here on the request is the bench route's: the public name is only logged.
-        path = routed
+        photos, store = self.photos, self._open_store()
+        if routed in _FORGET_CONFIRMS and photos and store and self.authenticated(scope):
+            owner = _user_of(body, self.default_user_id)
+
+            async def confirm() -> None:
+                try:
+                    record.photo_check = await self.photo_forgets.check(
+                        photos, store, owner, body, console=bool(scope.get(CONSOLE_SCOPE)))
+                except QuoteMemError as error:
+                    await _refuse(send, "operation_conflict" if error.code == "operation_conflict"
+                                  else "service_unhealthy")
+                    return
+                except (OSError, ValueError, sqlite3.Error):
+                    await _refuse(send, "service_unhealthy")
+                    return
+                try:
+                    await self._forward(scope, receive, send, record, inner, routed,
+                                        body, messages, complete)
+                finally:
+                    if record.photo_check.before:
+                        await asyncio.to_thread(photos.release_forget, owner)
+
+            await self.photo_forgets.fenced(owner, confirm)
+            return
+        await self._forward(scope, receive, send, record, inner, routed, body, messages, complete)
+
+    async def _forward(self, scope: Scope, receive: Receive, send: Send, record: RequestLog,
+                       inner: ASGIApp, path: str, body: bytes, messages: list[Message],
+                       complete: bool) -> None:
+        """Forward one routed request. A photo check stays fenced through settlement."""
+        declared = secret_reads.header(scope, SECRETS_HEADER) == KEPT
         scope = {**scope, "path": path, "raw_path": path.encode("ascii")}
         # Normalized off the event loop, a user's Adds still reach the store in the order
         # they were received (`_Arrivals`).
@@ -1730,12 +2346,16 @@ class AgentGateway:
         shielded = False
         try:
             if complete:
+                imported = path == "/add" and self._client(scope)[0].startswith("import:")
                 if self.kept_store or declared or path in _HIDDEN_QUERIES:
-                    # Matching values reads every token: never on the event loop.
+                    # Matching registered values reads every token: never on the event loop.
+                    # An Add of a folder that never kept privacy data is masked with the
+                    # detectors alone, on the loop, as it always was, so it keeps its place.
                     body = await asyncio.to_thread(self._normalized, path, body, record,
-                                                   declared=declared)
+                                                   imported=imported)
                 else:
-                    body = self._normalized(path, body, record, declared=declared)
+                    body = self._normalized(path, body, record,
+                                            imported=imported)
                 if path == "/add" and await self._refuse_add(scope, body, send):
                     return
                 replay: list[Message] = [
@@ -1750,6 +2370,12 @@ class AgentGateway:
                         and self.spend is not None and self.spend.exhausted()):
                     # Too long to normalize and read: it can only be a new Add.
                     await self._defer(self.spend, send)
+                    return
+                if path == "/add" and not self.keep_secrets:
+                    # An Add whose messages this service would have to hide, too large to
+                    # read: never stored unread.
+                    await _respond(send, 413, {"code": "invalid_request",
+                                               "message": "The request is too large"})
                     return
                 replay = messages
 
@@ -1766,18 +2392,26 @@ class AgentGateway:
                     status.append(cast(int, message["status"]))
                 await send(message)
 
-            adapted = path in {"/search", "/add", "/memory/history", "/memory/why"} or (
-                self.kept_store and path in _KEPT_ADAPTED)
+            adapted = (path in {"/search", "/add", "/memory/history", "/memory/why"}
+                       or self.kept_store and path in _KEPT_ADAPTED
+                       or record.photo_check is not None
+                       or self.photos is not None and path in _FORGET_PREPARES
+                       and not scope.get(CONSOLE_SCOPE))
             planned: _Planned = _NOT_PLANNED
             if self.kept_store and complete and path in _FORGET_CONFIRMS:
-                planned = await self._planned(path, body)
+                try:
+                    planned = await self._planned(path, body)
+                except QuoteMemError as error:
+                    await _respond(send, 503, {"code": error.code, "retryable": True,
+                                               "message": str(error)}, [(b"retry-after", b"5")])
+                    return
             request = add_request(body) if counted == "add" and complete else None
             if arrival is not None:
                 await arrival.turn()
             # In a folder that keeps or kept secrets, an Add asking to forget something runs
             # to its end when its client stops waiting, as a forget confirmation does: its
             # forget runs, and so does the sweep of what it took.
-            shielded = (self.sweeps is not None and request is not None
+            shielded = (self.kept_store and self.sweeps is not None and request is not None
                         and await asyncio.to_thread(asks_to_forget, body))
             sources = self.sources
             if sources is not None and request is not None:
@@ -1820,27 +2454,33 @@ class AgentGateway:
             # saved, then drop the rows of the memories the forget took.
             self._forget_graphs()
             await self._resolve_pending(scope, record.forgot)
-            await self._settle(record.forgot)
+            await self._settle(record.forgot, album=record.photo_check is None)
 
-    def _add_secrets(self, body: bytes, declared: bool) -> AddSecrets | None:
-        """How one Add treats secrets (`ingest.AddSecrets`); None as never kept."""
-        secrets = self.secrets
-        if secrets is None or not secrets.kept_store:
-            return AddSecrets(mask=SecretMatcher()) if declared else None
-        if secrets.keep:
+    def _add_secrets(self, body: bytes, setting: SecretsSetting) -> AddSecrets:
+        """How one Add treats secrets (`ingest.AddSecrets`) under one snapshot of the setting:
+        kept as sent with the setting keep; else every value either detector finds hidden
+        across the messages, and in a folder that kept privacy data every value it registered,
+        whatever the client declared. So an unlabelled card, ID or social security number, or
+        a kept value said again without its label, is never stored."""
+        if setting.keep:
             return AddSecrets(keep=True)
-        return AddSecrets(
-            mask=secrets.matcher(_user_of(body, self.default_user_id)) if declared else None)
+        secrets = self.secrets
+        if secrets is None or not setting.kept_store:
+            return AddSecrets(mask=SecretMatcher())
+        return AddSecrets(mask=secrets.matcher(_user_of(body, self.default_user_id)))
 
     def _normalized(self, path: str, body: bytes, record: RequestLog, *,
-                    declared: bool = False) -> bytes:
-        """Normalize an Add or Search body and note its user and counts."""
+                    imported: bool = False) -> bytes:
+        """Normalize an Add or Search body and note its user and counts; an Add reads the
+        privacy-data setting once (`privacy`)."""
         if path == "/add":
-            add_secrets = self._add_secrets(body, declared)
+            setting = self.privacy
+            add_secrets = self._add_secrets(body, setting)
             registered: list[Registered] = []
             body, notes = normalize_add(body, default_user_id=self.default_user_id,
                                         self_identity=self.self_identity,
-                                        secrets=add_secrets, registered=registered)
+                                        secrets=add_secrets, registered=registered,
+                                        pii=not setting.keep, imported=imported)
             if registered:
                 ids = add_request(body)
                 self._register(_user_of(body, self.default_user_id), registered,
@@ -1850,6 +2490,7 @@ class AgentGateway:
                 "dropped_messages": notes.dropped_messages,
                 "dropped_user_speakers": notes.dropped_user_speakers,
                 "redacted_spans": notes.redacted_spans,
+                "redacted_pii": notes.redacted_pii,
             })
         elif path == "/search":
             body = normalize_search(body, default_user_id=self.default_user_id,
@@ -1857,6 +2498,8 @@ class AgentGateway:
                                     queries=self.search_queries)
         elif path == "/memory/forget/statement/prepare":
             body = normalize_statement(body, queries=self.search_queries)
+        elif path == "/memory/forget/statement/read":
+            body = normalize_read(body, queries=self.search_queries)
         try:
             raw: object = json.loads(body)
         except (ValueError, RecursionError):
@@ -1894,7 +2537,11 @@ class AgentGateway:
         """A forget confirmation's user, the kept values its targets hold and those that
         stand in its sentences (each read in its whole message), read before it runs, and
         each target memory with the revision it expects and the digests of its values; None
-        when there are none or on failure."""
+        for a body that names no user.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` when the values cannot be read.
+        """
         store, sweeps = self.store, self.sweeps
         try:
             fields = _object(json.loads(body))
@@ -1919,7 +2566,7 @@ class AgentGateway:
         try:
             kept = await asyncio.to_thread(sweeps.finder, user)
             if kept is None:
-                return None
+                raise QuoteMemError("service_unhealthy", "The kept values cannot be read")
             spans = [QuoteSpanV1.model_validate(span)
                      for span in cast(list[object], fields.get("spans") or [])]
             values = await asyncio.to_thread(store.secret_values, user,
@@ -1930,14 +2577,20 @@ class AgentGateway:
                 held = await asyncio.to_thread(store.memory_values, user, revision, kept)
                 preread[memory] = [revision, sorted(
                     {registry.key.digest(value) for value in held}) if registry else []]
-        except Exception as error:  # noqa: BLE001 - the forget goes on without the sweep
+        except Exception as error:  # noqa: BLE001 - answered as one refusal
             write_line({"event": "secret_values_unread", "error": type(error).__name__})
-            return None
+            raise QuoteMemError("service_unhealthy", UNPLANNED) from error
         return user, values, preread
 
     async def _planned(self, path: str, body: bytes) -> _Planned:
         """Before a forget confirmation runs: its sweep, ``planned`` with what its targets
-        hold (``agent.value_sweeps``); none when they hold no kept value."""
+        hold (``agent.value_sweeps``); none when they hold no kept value. The planned row is
+        what hides those values from every answer (``privacy_projection``), so a forget whose
+        plan cannot be read or written does not run: no answer may see it commit unhidden.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` (retryable) when the plan cannot be made.
+        """
         sweeps = self.sweeps
         found = await self._targets(body)
         if sweeps is None or found is None or not found[1]:
@@ -1947,9 +2600,9 @@ class AgentGateway:
             fields = cast(dict[str, object], json.loads(body))
             ids = _confirm_ids(path, fields)
             sweep_id = await asyncio.to_thread(sweeps.plan, user, "route", ids, values, preread)
-        except Exception as error:  # noqa: BLE001 - the forget goes on without the sweep
+        except Exception as error:  # noqa: BLE001 - answered as one refusal
             write_line({"event": "secret_sweep_unplanned", "error": type(error).__name__})
-            return _NOT_PLANNED
+            raise QuoteMemError("service_unhealthy", UNPLANNED) from error
         return sweep_id, ids
 
     async def _also_forgotten(self, user: str | None,
@@ -1961,7 +2614,10 @@ class AgentGateway:
         confirmation = _object(document.get("confirmation"))
         if store is None or sweeps is None or user is None or confirmation is None:
             return document
-        found = await self._targets(json.dumps(confirmation).encode("utf-8"))
+        try:
+            found = await self._targets(json.dumps(confirmation).encode("utf-8"))
+        except QuoteMemError:
+            return document  # Answered without the list; its confirmation refuses to run.
         if found is None or not found[1]:
             return document
         _, values, preread = found
@@ -2021,39 +2677,6 @@ class AgentGateway:
             report = replace(report, swept=False)
         return self._with_report(scope, document, report)
 
-    def _shown(self, path: str, user_id: str | None, body: bytes) -> bytes:
-        """An answer body as a folder that kept secrets shows it (`secret_reads`): with the
-        switch on, the values whose forget is not a week old are hidden too, so a sweep
-        still running never shows one."""
-        matcher = self._matcher(user_id)
-        if path in _FORGET_ROUTES:
-            mask = (secret_reads.described(matcher)
-                    if self.keep_secrets and path == "/memory/forget/statement/prepare"
-                    or self.keep_secrets and path == "/memory/forget/prepare"
-                    else secret_reads.hidden(matcher))
-            return secret_reads.mask_body(body, mask)
-        if self.secrets_hidden:
-            return secret_reads.mask_body(body, secret_reads.hidden(matcher))
-        marked = None if self.sweeps is None else self.sweeps.hidden_values(user_id)
-        if marked is not None:
-            body = secret_reads.mask_body(body, secret_reads.hidden(marked))
-        if path == "/add":
-            # In-chat forget outcomes never show a value.
-            try:
-                document = _object(json.loads(body))
-            except (ValueError, RecursionError):
-                return body
-            report = None if document is None else _object(document.get("agent"))
-            if document is None or report is None or not report.get("forgets"):
-                return body
-            forgets, changed = secret_reads.mask_leaves(report["forgets"],
-                                                        secret_reads.hidden(matcher))
-            if not changed:
-                return body
-            return json.dumps({**document, "agent": {**report, "forgets": forgets}},
-                              ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return body
-
     async def _adapted(
         self, scope: Scope, receive: Receive, send: Send, path: str, record: RequestLog,
         request: bytes | None, *, planned: _Planned = _NOT_PLANNED, shielded: bool = False,
@@ -2075,9 +2698,6 @@ class AgentGateway:
         passing = False
 
         kept = self.kept_store
-        hiding = kept and (self.secrets_hidden or path in _FORGET_ROUTES or (
-            self.sweeps is not None and self.sweeps.hidden_values(None) is not None))
-        refused = False
         answered = asyncio.Event()
 
         async def heard() -> Message:
@@ -2086,10 +2706,10 @@ class AgentGateway:
                 await answered.wait()
             return message
 
+        held: tuple[Message, bytes] | None = None
+
         async def captured(message: Message) -> None:
-            nonlocal start, size, passing, refused
-            if refused:
-                return
+            nonlocal start, size, passing, held
             if passing:
                 await send(message)
             elif message["type"] == "http.response.start":
@@ -2100,12 +2720,6 @@ class AgentGateway:
                 size += len(chunk)
                 if size > MAX_ADAPTED_RESPONSE and message.get("more_body", False):
                     passing = True
-                    if hiding:
-                        # Stored text that must be hidden is never streamed unread.
-                        await _respond(send, 500, {"code": "response_too_large",
-                                                   "message": "The answer is too large"})
-                        refused = True
-                        return
                     # Too large to adapt: send what is held and stream the rest.
                     assert start is not None
                     await send(start)
@@ -2113,38 +2727,84 @@ class AgentGateway:
                                 "more_body": True})
                 elif not message.get("more_body", False):
                     assert start is not None
-                    status, headers, body = _adapt(
-                        path, cast(int, start["status"]),
-                        cast(list[tuple[bytes, bytes]], start.get("headers", [])),
-                        b"".join(chunks), record,
-                    )
-                    if path == "/add" and status == 200 and request is not None:
-                        headers, body = await self._reported(scope, request, headers, body,
-                                                             record)
-                    if path == "/search" and status == 200 and request is not None:
-                        headers = await self._with_forgets(request, headers)
-                    if kept:
-                        body = await self._kept_answer(scope, path, status, record, body,
-                                                       planned, request)
-                        headers = [(name, value) for name, value in headers
-                                   if name.lower() != b"content-length"] + [
-                            (b"content-length", str(len(body)).encode())]
-                    await send({**start, "status": status, "headers": headers})
-                    await send({"type": "http.response.body", "body": body,
-                                "more_body": False})
+                    # Adapted once the inner application ended: its send returns at once.
+                    # Adapting here (an Add's report reads the store) ran inside the inner
+                    # request's bounded send, so a slow report expired that request's
+                    # budget after its response had started, which ended as an HTTP 500.
+                    held = (start, b"".join(chunks))
             else:
                 await send(message)
 
+        async def deliver(start: Message, raw: bytes) -> None:
+            status, headers, body = _adapt(
+                path, cast(int, start["status"]),
+                cast(list[tuple[bytes, bytes]], start.get("headers", [])), raw, record,
+            )
+            if path == "/add" and status == 200 and request is not None:
+                headers, body = await self._reported(scope, request, headers, body, record)
+            if path == "/search" and status == 200 and request is not None:
+                headers = await self._with_forgets(request, headers)
+            if kept:
+                body = await self._kept_answer(scope, path, status, record, body,
+                                               planned, request)
+                headers = [(name, value) for name, value in headers
+                           if name.lower() != b"content-length"] + [
+                    (b"content-length", str(len(body)).encode())]
+            photos, store, user = self.photos, self._open_store(), record.user_id
+            preparing = path in _FORGET_PREPARES
+            if status == 200 and photos and store and user and (record.photo_check or preparing):
+                try:
+                    document = _object(json.loads(body))
+                    check = record.photo_check
+                    if document and check is not None:
+                        verified = document.get("status") == _VERIFIED
+                        removed = await self.photo_forgets.finish(
+                            photos, store, user, check, verified=verified)
+                        if removed:
+                            document["photos_removed"] = removed
+                    elif document and document.get("receipt"):
+                        # A keyed prepare can replay a committed statement without
+                        # a second confirm. Its receipt has the same settlement rule.
+                        await asyncio.to_thread(photos.recover, user, store)
+                    elif document and document.get("confirmation") and not scope.get(CONSOLE_SCOPE):
+                        document["photo_fates"] = await self.photo_forgets.prepare(
+                            photos, store, user, document, console=False)
+                    if document:
+                        document.update(await self.photo_notice())
+                        headers, body = _with_body(headers, document)
+                except (OSError, QuoteMemError, sqlite3.Error, ValueError):
+                    if record.photo_check is not None:
+                        # The memory commit succeeded. Do not expose a verified
+                        # receipt until the durable photo work has finished.
+                        await _respond(send, 200, {"status": "incomplete",
+                                                    "photos_pending": True, "retryable": True})
+                    else:
+                        await _refuse(send, "service_unhealthy")
+                    return
+            await send({**start, "status": status, "headers": headers})
+            await send({"type": "http.response.body", "body": body, "more_body": False})
+
+        failure: Exception | None = None
         try:
             await inner(scope, heard, captured)
+        except Exception as error:
+            # A failure after the complete response was held still delivers that response,
+            # as it did when the response was sent from inside the inner send.
+            if held is None:
+                raise
+            failure = error
         finally:
             answered.set()
+        if held is not None:
+            await deliver(*held)
+        if failure is not None:
+            raise failure
 
     async def _kept_answer(self, scope: Scope, path: str, status: int, record: RequestLog,
                            body: bytes, planned: _Planned, request: bytes | None) -> bytes:
         """One answer of a folder that keeps or kept secrets: a forget's sweep (`_swept`,
-        `_sweeps`), an Add's in-chat forget's sweeps (`_chat_swept`), then what may be shown
-        (`_shown`, off the event loop).
+        `_sweeps`) or an Add's in-chat forget's sweeps (`_chat_swept`); what it may show is
+        decided at its delivery (`privacy_projection`).
 
         A statement forget's own check answers ``incomplete`` (a ``left_readable`` outcome)
         when a value it forgot is still said elsewhere, which is what the sweep then takes.
@@ -2159,7 +2819,7 @@ class AgentGateway:
                 document = None
             if document is not None and _sweeps(path, document):
                 document = await self._swept(scope, record, planned, document)
-                if document.get("status") != "verified" and request is not None:
+                if document.get("status") != _VERIFIED and request is not None:
                     document = await self._rechecked(request, document)
                 body = json.dumps(document, ensure_ascii=False,
                                   separators=(",", ":")).encode("utf-8")
@@ -2184,7 +2844,7 @@ class AgentGateway:
                 if listed is not document:
                     body = json.dumps(listed, ensure_ascii=False,
                                       separators=(",", ":")).encode("utf-8")
-        return await asyncio.to_thread(self._shown, path, record.user_id, body)
+        return body
 
     async def _chat_swept(self, scope: Scope, request: bytes, body: bytes) -> bytes:
         """An Add's answer with the sweeps of what its in-chat forgets took, once they ran
@@ -2226,10 +2886,7 @@ class AgentGateway:
         except Exception as error:  # noqa: BLE001 - the first answer stands
             write_line({"event": "secret_recheck_failed", "error": type(error).__name__})
             return document
-        if again.get("status") != "verified":
-            return document
-        if (HOOKS.verdict_veto or HOOKS.verdict_authority) and not verdict(VerdictInput(
-                "agent_rechecked", "statement", None, None, ()), True).clear:
+        if again.get("status") != _VERIFIED:
             return document
         outcomes: list[object] = [
             outcome for outcome in cast(list[object], document.get("outcomes") or [])
@@ -2254,12 +2911,36 @@ class AgentGateway:
         if receipt is None or receipt.get("success") is not True:
             return headers, body
         ids = add_request(request)
+        store = self.store
+        deleted, refused = (False, 0) if store is None or ids is None else (
+            await asyncio.to_thread(store.add_disposition, *ids))
+        if deleted:
+            # A resend of an Add its user's deletion erased: nothing is stored again.
+            receipt, report = deleted_report(receipt)
+            record.outcome = cast(str, report["status"])
+            return _with_body(headers, {**receipt, "agent": report})
         sources = self.sources
         # Read before the items: a forget committed after it makes the next settle check again.
         mark = await self._mark(ids[0]) if sources is not None and ids is not None else None
         items = await self._items(scope, request)
         forgets = await self._forgets(request)
+        if forgets and ids is not None and self.sweeps is not None and self.sweeps.unplanned(
+                *ids):
+            # Its in-chat forget did not run (its values could not be hidden first), so no
+            # request of it has an outcome on record.
+            forgets = [{**entry, "status": "not_done", "message": CHAT_UNPLANNED}
+                       for entry in forgets]
+        photos = self.photos
+        if forgets and ids and photos and store:
+            # An in-chat Add has no confirmation round trip. Report the batch once.
+            removed = await self._guarded(lambda: photos.settle(ids[0], store))
+            notice = await self.photo_notice()
+            if removed or notice:
+                count = {"photos_removed": removed} if removed else {}
+                forgets = [{**forgets[0], **count, **notice}, *forgets[1:]]
         report = add_report(receipt, items, forgets)
+        if refused:
+            report.update(status="partial", refused_units=refused)
         record.outcome = cast(str, report["status"])
         if report["status"] == "partial":
             self.state.partial_add()
@@ -2274,11 +2955,7 @@ class AgentGateway:
             # The Add's in-chat forget may have taken memories that have a row: settled once
             # the answer is sent.
             record.forgot = ids[0]
-        reported = json.dumps({**receipt, "agent": report}, ensure_ascii=False,
-                              separators=(",", ":")).encode("utf-8")
-        return [
-            (name, value) for name, value in headers if name.lower() != b"content-length"
-        ] + [(b"content-length", str(len(reported)).encode())], reported
+        return _with_body(headers, {**receipt, "agent": report})
 
     async def _forgets(self, request: bytes) -> list[dict[str, object]]:
         """The Add's in-chat forget report (``AgentState.add_forgets``); empty on failure."""
@@ -2382,6 +3059,33 @@ class AgentGateway:
             return add_items(json.loads(data))
         except ValueError:
             return None
+
+
+def _forget_note(status: int, body: bytes) -> bytes | None:
+    """Guidance alongside the final receipt, including after a kept-value sweep.
+
+    A busy confirmation can stop before its first write or after several. Neither its
+    plan nor the number of reported surfaces counts all the remaining matches.
+    """
+    if status not in (200, 429):
+        return None
+    try:
+        answer = _object(json.loads(body))
+    except (ValueError, RecursionError):
+        return None
+    if answer is None:
+        return None
+    if status == 429 and answer.get("code") == "delivery_busy":
+        progress = b"Some matches may already be gone. Progress is unconfirmed."
+    elif status == 200 and answer.get("status") == _INCOMPLETE:
+        removed = answer.get("forgotten")
+        if type(removed) is int and removed > 0:
+            progress = b"Some memories were forgotten. The request is incomplete."
+        else:
+            progress = b"The request is incomplete. Some matches may remain."
+    else:
+        return None
+    return progress + b" Prepare the same request again to see what remains before confirming."
 
 
 def _adapt(

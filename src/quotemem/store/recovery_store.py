@@ -104,6 +104,7 @@ class WriterRecoveryStore:
 
     def commit_provider_resume(
         self, scope: ScopeV1, selection: ProviderFailureV1, joined: RetiredOwnerJoined,
+        *, request: CompletionResumeRequestV3 | None = None,
     ) -> None:
         """Resume the paused owner on its next attempt in one Writer transaction."""
         writer = self._writer
@@ -115,11 +116,17 @@ class WriterRecoveryStore:
             if not isinstance(budget.value, FinalizeBudgetV2):
                 raise QuoteMemError("operation_conflict", "A provider pause keeps a live budget")
             value = budget.value
+            if request is not None and (
+                selection.owner_run_id, budget.version, value.recovery_count,
+            ) != (request.owner_run_id, request.budget_version, request.recovery_count):
+                raise QuoteMemError("operation_conflict", "The observed provider budget changed")
             allowance = explicit_resume_allowance(
                 recovery_count=value.recovery_count,
                 admitted_epochs=(value.erase_epoch, value.consent_epoch),
                 current_epochs=self._epochs(scope), heartbeat_at=self._heartbeat(scope, owner),
-                now=now, allowance_ms=self._allowance(scope),
+                now=now, allowance_ms=self._allowance(
+                    scope, None if request is None else request.work_budget_ms,
+                ),
             )
             active = FinalizeBudgetV2.model_validate({
                 **value.model_dump(mode="json"), "state": "active",

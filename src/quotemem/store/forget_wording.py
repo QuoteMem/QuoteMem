@@ -7,24 +7,47 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from quotemem.core.entities import MemorySnapshotV2, QuoteSpanV1
+from quotemem.core import controls
+from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.forget_detail import (
     DetailRequest,
     attribute_reworded,
     breed_remainder,
+    detail_request,
     existence_leads,
     names_only,
+    owned,
     quote_ranges,
 )
-from quotemem.core.forget_reword import keeps_predicate, left_out, value_pattern
+from quotemem.core.forget_reword import (
+    code_forms,
+    forgotten_values,
+    keeps_predicate,
+    left_out,
+    member_removed,
+    reworded_statement,
+    shows,
+    value_pattern,
+)
 from quotemem.core.forget_state import ForgetRewordV1
+from quotemem.core.identity import ContentBindingDigest
 from quotemem.core.privacy import clause_words, english, shown_terms, support_words, unshown_names
 from quotemem.core.readability import Readability
-from quotemem.core.statement import own_token, token_seq
+from quotemem.core.run_inputs import MESSAGE_ROLE_USER
+from quotemem.core.statement import canonical_statement, own_token, token_seq
+from quotemem.forget.remainders import shared_role_terms
 from quotemem.forget.substitute import Replace, substituted
 from quotemem.store.entity_ops import TxnRows
 from quotemem.store.forget_admission import forgotten_keywords, possession_entailed
 from quotemem.store.forget_owner_base import ForgetOwnerBase
+from quotemem.store.indexed import EvidenceRows
+from quotemem.store.withheld_bytes import original_row, original_rows
+from quotemem.store.writer import Writer
+
+
+def add_report_digest(writer: Writer, scope_id: str, request_id: str) -> ContentBindingDigest:
+    """Bind the request ranges the service and the writer use for the same Add."""
+    return writer.bind_content(controls.HANDLED_PURPOSE, {"scope": scope_id, "add": request_id})
 
 
 class OwnerWording(ForgetOwnerBase):
@@ -42,7 +65,10 @@ class OwnerWording(ForgetOwnerBase):
         * the memory's head still states what the rewording was planned from, no
           ``corrects_history`` row targets it, it has no sensitivity class and the new
           statement's vector is in its embedding space;
-        * every span of the support is readable and lies in a quote of one of its versions;
+        * every span of the support is readable and lies in a quote of one of its versions,
+          or in the readable bytes such a quote reaches in its Evidence sentence (`_reach`:
+          "in Lisbon" of "My friend Marcus is a chef in Lisbon." past the quote "Marcus is a
+          chef");
         * the new statement shows no word of what the forget withholds or of what its
           tombstones say of it (``_forgotten_terms``), but the tie it names the bearer by,
           which no forgotten statement but one tying the name states ("Sofia is the user's
@@ -59,18 +85,32 @@ class OwnerWording(ForgetOwnerBase):
         if item is None or head is None or txn.links_to("corrects_history", head["object_id"]):
             return None
         snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
-        if (snapshot.erased or snapshot.sensitivity_classes
+        # A memory with a sensitivity class is reworded only by leaving one person out of a
+        # list, recomputed here from the head: it adds nothing the class was not given for.
+        if (snapshot.erased or snapshot.sensitivity_classes and member_removed(
+                    snapshot.statement, wording.statement) is None
                 or snapshot.statement_digest != wording.base_digest
                 or snapshot.embedding_space != wording.embedding_space
                 or len(snapshot.embedding) != len(wording.embedding) or not wording.support):
             return None
         quotes = [span for revision in self._revisions(txn, wording.memory_id)
                   for span in MemorySnapshotV2.model_validate(revision["snapshot"]).quote_spans]
-        if not all(read.p_span(span) and any(
-                span.evidence_id == quote.evidence_id and quote.byte_start <= span.byte_start
-                and span.byte_end <= quote.byte_end for quote in quotes)
+        def inside(span: QuoteSpanV1, within: Sequence[QuoteSpanV1]) -> bool:
+            return any(span.evidence_id == quote.evidence_id and quote.byte_start
+                       <= span.byte_start and span.byte_end <= quote.byte_end
+                       for quote in within)
+
+        # What the quotes reach is read only for a span past them (a substitution has none).
+        if not all(read.p_span(span) and (inside(span, quotes) or inside(span, [
+                piece for quote in quotes for piece in _reach(txn, read, quote)]))
                 for group in wording.support for span in group):
             return None
+        if independent_support(txn, snapshot, wording, forgotten):
+            return tuple(word for word in snapshot.keywords if word in wording.keywords
+                         and shows(wording.statement, word))
+        if wording.statement == snapshot.statement:
+            return _unchanged_support(
+                txn, snapshot, wording, forgotten, statements, quotes)
         if wording.substitution is not None:
             # A rewording by span substitution is the head less recorded spans, each replaced
             # by a placeholder of the closed table: it is recomputed from the head and admitted
@@ -82,6 +122,9 @@ class OwnerWording(ForgetOwnerBase):
         words = self._wording_words(snapshot.statement, wording, forgotten)
         if words is None:
             return None
+        words -= shared_role_terms(snapshot, wording.statement, read,
+                                   lambda span: _quoted_text(txn, span),
+                                   any_script=forgotten.any_script, support=wording.support)
         # Besides what it leaves out by rule, it drops only words the forget withholds (a
         # lowercase name: "bob" of "The user took the user's cat bob to the vet yesterday."),
         # or a phrase naming forgotten values as replaced, whole (`_contrast_values`).
@@ -133,7 +176,129 @@ class OwnerWording(ForgetOwnerBase):
 
 # The module's own helpers, imported after the class: the module imports this one
 # just before it defines its class (an import cycle that runs in either order).
-from quotemem.store.forget_run import _contrast_values, _Forgotten, _probe, _quoted_text
+from quotemem.store.forget_run import _contrast_values, _Forgotten, _probe, _quoted_text, _reach
+
+
+def independent_support(
+    txn: TxnRows, snapshot: MemorySnapshotV2, wording: ForgetRewordV1, forgotten: _Forgotten,
+    planned: Sequence[QuoteSpanV1] = (),
+) -> bool:
+    """Recheck the Add's independent quote at preview and at write.
+
+    The old and new assertions can share every predicate word. Require the
+    actual request in this quote's Add, its asked bytes withheld,
+    and either the admitted statement, its checked cut or the quote itself.
+    """
+    if len(wording.support) != 1 or len(wording.support[0]) != 1:
+        return False
+    span = wording.support[0][0]
+    if not any(q.evidence_id == span.evidence_id and q.byte_start <= span.byte_start
+               and span.byte_end <= q.byte_end for q in snapshot.quote_spans):
+        return False
+    row = original_row(lambda: txn.writer, txn.get("evidence", span.evidence_id))
+    if (row is None or row["role"] != MESSAGE_ROLE_USER
+            or row["speaker_entity"] not in (None, USER) or row["kind"] != "user_message"
+            or row["scope_id"] != txn.scope_id):
+        return False
+    stored = txn.writer.get_control(f"forget_add:{txn.scope_id}")
+    if stored is None:
+        return False
+    key = add_report_digest(txn.writer, txn.scope_id, row["request_id"])
+    entry = next((e for e in controls.ForgetAddV1.model_validate(stored["value"]).entries
+                  if e.add == key), None)
+    if entry is None:
+        return False
+    ranges = {part.ordinal: part.requests for part in entry.parts}
+    if row["ordinal"] not in ranges or any(
+            request.start < span.byte_end and span.byte_start < request.end
+            for request in ranges[row["ordinal"]]):
+        return False
+    # The request and its replacement can be separate messages. Resolve
+    # message-relative offsets on the request's own evidence, including
+    # pending withholdings in the preview transaction.
+    targets: list[str] = []
+    query = EvidenceRows(scope_kind=txn.scope_kind, scope_id=txn.scope_id,
+                         session_id=row["session_id"], request_id=row["request_id"])
+    for source in original_rows(txn.writer, txn.pages(query)):
+        requests = ranges.get(source["ordinal"])
+        if (not requests or source["role"] != MESSAGE_ROLE_USER
+                or source["speaker_entity"] not in (None, USER)
+                or source["kind"] != "user_message"):
+            continue
+        key_id = source["object_id"]
+        current = original_row(lambda: txn.writer, txn.get("evidence", key_id))
+        if current is None:
+            continue
+        for request in requests:
+            for start, end in request.asked:
+                value = _quoted_text(txn, QuoteSpanV1(
+                    evidence_id=key_id, byte_start=start, byte_end=end))
+                if not value:
+                    continue
+                if not (any(q.evidence_id == key_id and q.byte_start <= start
+                            and end <= q.byte_end for q in planned)
+                        if planned else any(s["byte_start"] <= start and end <= s["byte_end"]
+                                           for s in current["withheld_spans"])):
+                    return False
+                targets.append(value)
+    text = _quoted_text(txn, span)
+    if not targets or not text:
+        return False
+    values = {*targets, *forgotten_values(snapshot.statement, targets)}
+    if any(shows(piece, value) or code_forms(value, piece)
+           for piece in (text, wording.statement) for value in values):
+        return False
+    if not any(shows(source, value) or code_forms(value, source)
+               for value in values for source in (*forgotten.statements, *forgotten.said)):
+        return False
+    try:
+        if wording.statement == canonical_statement(text):
+            return True
+    except ValueError:
+        return False
+    if wording.statement != snapshot.statement:
+        cut = reworded_statement(snapshot.statement, names={}, values=values)
+        if cut is None or cut[0] != wording.statement:
+            return False
+    original = " ".join(_quoted_text(txn, q) or "" for q in snapshot.quote_spans)
+    return _carried(wording.statement, [text], any_script=forgotten.any_script,
+                    given=snapshot.statement, ever=original)
+
+
+def _unchanged_support(
+    txn: TxnRows, snapshot: MemorySnapshotV2, wording: ForgetRewordV1,
+    forgotten: _Forgotten, statements: Sequence[str], quotes: Sequence[QuoteSpanV1],
+) -> tuple[str, ...] | None:
+    """Validate an unchanged successor on its independently bound readable support."""
+    forms = [value_pattern(value) for old in forgotten.statements
+             for value in left_out(old, snapshot.statement)]
+    if not forms:
+        explicit = [value_pattern(value) for old in forgotten.statements
+                    if (detail := detail_request(old)) is not None
+                    and owned(snapshot.statement, detail) for value in detail.claimed]
+        forms = [form for form in explicit
+                 if any(form.fullmatch(piece.strip()) for piece in forgotten.said)]
+    if not forms:
+        return None
+    shown = shown_terms if forgotten.any_script else support_words
+    held = forgotten.terms if forgotten.any_script else forgotten.words
+    if shown(snapshot.statement) & held:
+        return None
+    original = " ".join(text for span in quotes if (text := _quoted_text(txn, span)) is not None)
+    texts: list[str] = []
+    for group in wording.support:
+        parts: list[str] = []
+        for span in group:
+            piece = _quoted_text(txn, span)
+            if piece is None or shown(piece) & held or any(form.search(piece) for form in forms):
+                return None
+            parts.append(piece)
+        if not _carried(snapshot.statement, parts, any_script=forgotten.any_script,
+                        given=snapshot.statement, ever=original):
+            return None
+        texts.extend(parts)
+    dropped = forgotten_keywords(snapshot.statement, snapshot.keywords, statements, texts)
+    return tuple(keyword for keyword in snapshot.keywords if keyword not in dropped)
 
 
 def _carried(statement: str, quoted: Sequence[str], *, any_script: bool,

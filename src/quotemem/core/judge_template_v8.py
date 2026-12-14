@@ -27,7 +27,8 @@ MEMORY_JUDGE_PROMPT_V8 = (
     "sensitivity_classes, correction_requested with revises and corrects_text (repair "
     "hints, not evidence), "
     "entity_partition_complete, external_only_allowed, and the handles to judge: targets, "
-    "history and tombstones. catalog maps every other handle to its entry: memory (M, "
+    "history and tombstones; told_after: tombstones forgotten before the user's quoted "
+    "words. catalog maps every other handle to its entry: memory (M, "
     "current), history (H, an earlier version), sibling (S, proposed from the same input), "
     "forgotten (T, deleted by the user), entity (E), new_entity (N, created by this input), "
     "message (Q). Statement entries carry status, kind, time, said_at and about (their "
@@ -140,7 +141,10 @@ MEMORY_JUDGE_PROMPT_V8 = (
     "translated, implied or presupposed; revises when it updates, corrects, negates or "
     "withdraws it; other when it concerns another entity, occurrence or period, only "
     "asks, plans, wishes, quotes or supposes it without taking it as true, or is another "
-    "fact. A member stating the state a forgotten event began, or the event that began a "
+    "fact. told_again, only for a told_after handle: restates it, but its quotes are the "
+    "user's own sincere words that it holds now (any wording); a joke, sarcasm or someone "
+    "else's words is restates. "
+    "A member stating the state a forgotten event began, or the event that began a "
     "forgotten state, restates it. Being from a place is the state a birth there began. A "
     "forget may erase an entity's names and facts, so a member may anchor a new one. "
     "Compare each statement's own fact, not its subject's identifying description, unless "
@@ -182,6 +186,6 @@ MEMORY_JUDGE_PROMPT_V8 = (
 )
 
 MEMORY_JUDGE_PROMPT_V8_DIGEST = IntegrityDigest(
-    "0db0af651ee732d545756a69255c25abb61b7f7c852784650eb6cf208aa8aade"
+    "599e34ea7955d32ce8de50e31123e5043dab8fea7c484d8bbb42b3a6f2ea8738"
 )
 """SHA-256 of ``MEMORY_JUDGE_PROMPT_V8`` in UTF-8, pinned; part of the judge binding."""

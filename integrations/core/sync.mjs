@@ -17,9 +17,11 @@ const integrations = path.dirname(here);
 /** Adapter folders that ship a copy, relative to integrations/. */
 export const TARGETS = ['claude-code/core', 'codex/core', 'hooks/core', 'gemini-cli/core', 'openclaw/core', 'opencode/core'];
 
-/** The core files that are shipped: every .mjs module except this script. */
+const ships = (name) => (name.endsWith('.mjs') && name !== 'sync.mjs') || name === 'capture-notices.json';
+
+/** The core files that are shipped, including the native notice translations. */
 export function coreFiles() {
-  return fs.readdirSync(here).filter((name) => name.endsWith('.mjs') && name !== 'sync.mjs').sort();
+  return fs.readdirSync(here).filter(ships).sort();
 }
 
 /** The differences between the core and its copies: ["dsh/core/http.mjs differs", …]. */
@@ -30,7 +32,7 @@ export function check() {
     const dir = path.join(integrations, target);
     let present = [];
     try {
-      present = fs.readdirSync(dir).filter((name) => name.endsWith('.mjs')).sort();
+      present = fs.readdirSync(dir).filter(ships).sort();
     } catch {
       problems.push(`${target} is missing`);
       continue;
@@ -51,7 +53,7 @@ function write() {
     const dir = path.join(integrations, target);
     fs.mkdirSync(dir, { recursive: true });
     for (const name of fs.readdirSync(dir)) {
-      if (name.endsWith('.mjs') && !files.includes(name)) fs.unlinkSync(path.join(dir, name));
+      if (ships(name) && !files.includes(name)) fs.unlinkSync(path.join(dir, name));
     }
     for (const name of files) fs.copyFileSync(path.join(here, name), path.join(dir, name));
   }

@@ -500,6 +500,46 @@ def _message_ranges(scope_id: str, message: FilterMessage,
     return found
 
 
+def tool_repetitions(
+    writer: Writer, scope_id: str, messages: Sequence[FilterMessage],
+) -> dict[str, tuple[tuple[int, int], ...]]:
+    """Withhold an external result repeating a forgotten value, never a user's restatement.
+
+    A tool cannot reassert a fact on the user's behalf. Check the whole message
+    before storing any part, using the same written forms as the forget verdict.
+    The matching result stays sealed through ordinary Evidence withholding, including
+    in exports and after restart. Other results in the Add stay independent.
+    """
+    from quotemem.forget_kernel.api import NeedleClass, Surface
+    from quotemem.forget_kernel.matcher import Matcher as ValueMatcher
+    from quotemem.forget_kernel.needles import short_values, text_values
+    from quotemem.forget_kernel.surfaces import Row
+    from quotemem.store.entity_ops import TxnRows
+    from quotemem.store.indexed import TombstoneRows
+    from quotemem.store.withheld_bytes import opened_tombstones
+
+    query = TombstoneRows(scope_kind="user", scope_id=scope_id, after_tombstone_seq=0)
+    rows = TxnRows(writer, query.scope_kind, scope_id, 0, 0, "").pages(query)
+    builder = NeedleBuilder(scope_id, scope_id, 0)
+    for stone in opened_tombstones(writer, rows):
+        ref, statement = stone["object_id"], stone["statement"]
+        builder.add(statement, NeedleKind.STATEMENT, ref, strict=True)
+        for kind, value in text_values(statement):
+            builder.add(value, kind, ref)
+        for value in short_values(stone):
+            builder.add(value, NeedleKind.VALUE, ref, strict=True)
+    if not builder.needles:
+        return {}
+    matcher = ValueMatcher(builder.needles)
+    found: dict[str, tuple[tuple[int, int], ...]] = {}
+    for message in messages:
+        row = Row(Surface.EVIDENCE, message.row_refs[0], 0, message.text)
+        if any(hit.needle_class is NeedleClass.S for hit in matcher.scan(row)):
+            for key, span in zip(message.row_refs, message.part_bytes, strict=True):
+                found[key] = (span,)
+    return found
+
+
 def withheld_ranges(request: CommitFilterInput) -> dict[str, list[tuple[int, int]]]:
     """By Evidence row, the message-coordinate byte ranges of armed values to withhold in a
     commit of user text (``commit_filters``): each message whole, its parts joined."""

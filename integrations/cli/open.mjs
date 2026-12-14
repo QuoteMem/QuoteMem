@@ -22,6 +22,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name)).href);
+const { powershellEnv, powershellPath } = await core('proc.mjs');
 
 /** How long `quotemem open` waits for the service to serve (a first start downloads it). */
 export const READY_WAIT_MS = 90_000;
@@ -102,22 +103,26 @@ function isDirectory(dir) {
 
 /**
  * The program an App Paths record of the registry names (HKCU, then HKLM),
- * read with reg.exe; [] when there is none.
+ * with no result for a missing key or default value.
  */
-function appPathsOf(name) {
-  const out = [];
-  for (const hive of ['HKCU', 'HKLM']) {
-    try {
-      const text = execFileSync('reg', ['query', `${hive}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${name}`, '/ve'], {
-        encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      const match = /\sREG_(?:EXPAND_)?SZ\s+(.+?)\s*$/m.exec(text);
-      if (match) out.push(match[1].replace(/^"(.*)"$/, '$1'));
-    } catch {
-      // no record in this hive
-    }
-  }
-  return out;
+function appPathsOf(name, env) {
+  const script = String.raw`$ErrorActionPreference = 'Stop'
+    foreach ($hive in @([Microsoft.Win32.Registry]::CurrentUser, [Microsoft.Win32.Registry]::LocalMachine)) {
+      $key = $hive.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\' + $env:QM_APP_PATH)
+      if ($null -eq $key) { continue }
+      try {
+        $value = $key.GetValue('', $null)
+        if ($value -is [string] -and $value.Length -gt 0) {
+          [Console]::Out.WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($value)))
+        }
+      } finally { $key.Dispose() }
+    }`;
+  const text = execFileSync(powershellPath(env), ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: { ...powershellEnv(env), QM_APP_PATH: name }, encoding: 'utf8', timeout: 5000,
+    windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return text.trim().split(/\r?\n/).filter(Boolean)
+    .map((line) => Buffer.from(line, 'base64').toString('utf8').replace(/^"(.*)"$/, '$1'));
 }
 
 /** The first of `names` on PATH that `isFile` accepts, or null. */
@@ -143,12 +148,18 @@ function onPath(names, env, isFile, platform) {
  *   `isDir(path)` (a macOS app bundle), `appPaths(name)` (Windows App Paths).
  * @returns {{name: string, argv: string[]}|null}
  */
-export function appWindowCommand(url, { platform = process.platform, env = process.env, isFile = executable, isDir = isDirectory, appPaths = appPathsOf } = {}) {
+export function appWindowCommand(url, { platform = process.platform, env = process.env, isFile = executable, isDir = isDirectory, appPaths = appPathsOf, warn = () => {} } = {}) {
   const args = [`--app=${url}`, `--window-size=${WINDOW_SIZE}`];
   for (const browser of BROWSERS) {
     if (platform === 'win32') {
       const { appPath, exe, dirs } = browser.windows;
-      const candidates = appPath ? appPaths(appPath).filter((file) => path.win32.basename(file).toLowerCase() === exe) : [];
+      let candidates = [];
+      try {
+        if (appPath) candidates = appPaths(appPath, env).filter((file) => path.win32.basename(file).toLowerCase() === exe);
+      } catch (error) {
+        const reason = String(error?.stderr ?? '').trim().split(/\r?\n/, 1)[0] || error?.message || 'error';
+        warn(`Could not read the Windows App Paths entry for ${appPath} (${reason}).`);
+      }
       for (const [base, ...rest] of dirs) {
         const root = envValue(env, base);
         if (root) candidates.push(path.win32.join(root, ...rest, exe));
@@ -282,19 +293,17 @@ export async function cmdStart(env = process.env, {
     return code;
   };
   const runtime = bundle === undefined ? auto.bundledRuntime() : bundle;
-  if (runtime) {
-    try {
-      auto.writeRuntimeRecord(runtime, full);
-    } catch (error) {
-      err.write(`quotemem start: could not record the app's runtime in ${auto.servicePaths(full).dir} (${error?.code ?? 'error'})\n`);
-    }
-  }
   const settings = resolveSettings({}, full, { client: CLI_CLIENT, version: release });
   if (!settings.url) return fail(settings.problem ?? 'QUOTEMEM_URL is not a valid URL');
   const local = settings.localService;
   if (!local) return fail(`QUOTEMEM_URL (${settings.url}) is another computer's; start the memory service there`);
   if (!local.configured) return fail('QuoteMem is not set up yet: run `quotemem setup` once', NOT_SET_UP);
   if (!local.enabled) return fail('automatic start is off (QUOTEMEM_AUTOSTART=0); start the service with `quotemem serve`');
+  try {
+    if (!auto.resumeService(full, runtime)) return fail('this copy is uninstalled or QuoteMem is still being stopped');
+  } catch (error) {
+    return fail(`could not record the app's start in ${auto.servicePaths(full).dir} (${error?.code ?? 'error'})`);
+  }
   const log = { warn() {}, warnOnce() {}, debug() {} };
   const base = pinnedUrl(settings.url);
   const logFile = auto.servicePaths(full).log;
@@ -309,9 +318,10 @@ export async function cmdStart(env = process.env, {
     if (state === 'other') return fail(`a program that is not the current QuoteMem memory service answers at ${settings.url}; run \`quotemem doctor\``);
     if (state === 'down') {
       if (!started) {
-        const result = (autostart ?? ((s, e) => auto.ensureService(s, { env: e, log })))(settings, full);
+        const result = (autostart ?? ((s, e) => auto.ensureService(s, { env: e, log, retryAfterCrash: true })))(settings, full);
         started = true;
         if (result?.state === 'backoff') return fail(`the memory service stopped soon after its last start; see ${logFile}`);
+        if (result?.state === 'paused') return fail('QuoteMem is being stopped or uninstalled');
         if (!['started', 'starting'].includes(result?.state)) return fail(auto.setupNote(result?.state) ?? `the memory service could not be started (${result?.state ?? 'unknown'}); see ${logFile}`);
         if (result.state === 'started') out.write('Starting the memory service...\n');
       } else if (!auto.serviceState(full, { checkCommand: false }).running) {
@@ -382,6 +392,7 @@ export async function cmdOpen(env = process.env, {
         }
         const result = (autostart ?? ((s, e) => auto.ensureService(s, { env: e, log })))(settings, full);
         started = true;
+        if (result?.state === 'paused') return 'the memory service is stopped. Run `quotemem start` to start it again.';
         if (!['started', 'starting', 'backoff'].includes(result?.state)) {
           return auto.setupNote(result?.state) ?? `the memory service could not be started (${result?.state ?? 'unknown'}); see ${logFile}`;
         }
@@ -422,7 +433,7 @@ export async function cmdOpen(env = process.env, {
   const code = answer.status === 200 && typeof answer.data?.code === 'string' && CODE.test(answer.data.code) ? answer.data.code : null;
   if (!code) {
     if (answer.status === 404) {
-      return fail(`the memory service at ${settings.url} has no console: it is an older release, or it does not listen on this computer's loopback address. Restart it with the current release (\`quotemem stop\` stops a service the plugins started; the next \`quotemem open\` starts the current one)`);
+      return fail(`the memory service at ${settings.url} has no console: it is an older release, or it does not listen on this computer's loopback address. Run \`quotemem stop\` and \`quotemem start\` with the current release.`);
     }
     if (answer.status === 401) return fail('the memory service refused the token; run `quotemem doctor`');
     return fail(`the memory service answered ${answer.status} ${codeOf(answer)}`);
@@ -430,7 +441,7 @@ export async function cmdOpen(env = process.env, {
   // The link is built here, on the address the listener check proved.
   const url = `${base}/console/#code=${code}`;
   if (canShowWindow(platform, full)) {
-    const app = appWindowCommand(url, { platform, env: full, ...browser });
+    const app = appWindowCommand(url, { platform, env: full, warn: (line) => err.write(`${line}\n`), ...browser });
     if (app && await launch(app.argv)) {
       out.write(`Opened the QuoteMem console in ${app.name}.\n`);
       return 0;

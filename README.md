@@ -1,5 +1,13 @@
 # QuoteMem
 
+**0.6.0 starts with an empty folder. Import your conversations.**
+
+Stop the old service and keep its data folder separate. QuoteMem 0.6.0
+cannot open data from earlier versions. After [setup](#quick-start), run
+`quotemem import claude-code`, `quotemem import codex` or
+`quotemem import cursor`. Review the preview before confirming.
+[Import reads the chats your tool saved](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#import-past-conversations).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/logo-dark.svg">
@@ -10,6 +18,18 @@
 [![Website](https://img.shields.io/badge/website-quotemem.github.io-1f4e5f)](https://quotemem.github.io/QuoteMem/) [![npm](https://img.shields.io/npm/v/quotemem)](https://www.npmjs.com/package/quotemem) [![PyPI](https://img.shields.io/pypi/v/quotemem)](https://pypi.org/project/quotemem/) [![CI](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml) [![QuoteMem MCP server](https://glama.ai/mcp/servers/QuoteMem/QuoteMem/badges/score.svg)](https://glama.ai/mcp/servers/QuoteMem/QuoteMem)
 
 <p align="center">
+  <a href="https://quotemem.github.io/QuoteMem/"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/assistant-memories-en.webp" width="900" alt="The assistant cites the kickoff and launch dates for Project Harbor."></a>
+  <br>
+  Open a memory and ask how long the project took from kickoff to launch.
+</p>
+
+<p align="center">
+  <a href="https://quotemem.github.io/QuoteMem/"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/memory-web-real.webp" width="900" alt="Nine friends stand around you on Place Bellecour in Lyon. Then Emma and Noah meet, and the assistant says what you did together."></a>
+  <br>
+  Parallel City in Lyon, an optional 50 MB download. Pick two people and ask what you did together the last time they visited.
+</p>
+
+<p align="center">
   <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-cosmos-play.gif"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/memory-universe-cosmos-play.webp" width="49%" alt="The same Memory universe in the Cosmos look, in 3D: lanes of light around the user's planet, with new people joining as time plays"></a>
   <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-universe-play.gif"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/memory-universe-play.webp" width="49%" alt="The Memory universe in the Comic look, playing time: the user's trace runs through the middle, each person is a lane beside it, each memory a notch, and new people rise from the memories that brought them in"></a>
   <br>
@@ -17,22 +37,56 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-play.gif"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/memory-web-play.webp" width="49%" alt="The Memory web in the Cosmos look, playing time: the user is the star at the centre, people and projects join as planets, and the links of shared memories grow between them"></a>
+  <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-play.gif"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/memory-web-play.webp" width="49%" alt="The Memory web in the Cosmos look, playing time: the user is the home planet at the centre, people and projects join as planets, and the links of shared memories grow between them"></a>
   <a href="https://github.com/QuoteMem/QuoteMem/releases/download/v0.5.0/screenshot-memory-web-comic-play.gif"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/memory-web-comic-play.webp" width="49%" alt="The same Memory web in the Comic look: the user's sun at the centre, planets with name plates, and ink links growing as time plays"></a>
   <br>
-  <sub><b>Memory web</b>, Cosmos and Comic looks: who is connected to whom, growing as time plays. Click any clip for the full run.</sub>
+  <sub><b>Memory web</b>, Cosmos and Comic looks: who is connected to whom, growing as time plays. Click a clip for the full run.</sub>
 </p>
 
 QuoteMem is a long-term memory service for AI agents that keeps the exact words behind every memory.
 
-- **Every memory keeps its exact quote.** Each memory is a short statement
-  tied by byte range to the words it came from.
+- **Every memory keeps its exact quote.** QuoteMem stores memories in
+  English, whatever language you write in. Names and quotes stay as you
+  wrote them. Each statement links to its source by byte range.
 - **Updates keep the old memory.** When a fact changes, a new memory replaces
   the old one. The old one is kept, marked `past`, and linked to the new one.
 - **"Forget" withholds the fact and checks what comes later.** The memories
   the request matches are taken out of reads, and the words of their quotes
   that the forget removes are withheld. A tombstone of the fact is kept, and
   every later Add is checked against it.
+
+## What's new in 0.6.0
+
+Here are the biggest changes since 0.5.0.
+
+- **No terminal needed.** The desktop app for Windows and Macs with Apple
+  silicon sets up your models, connects your apps and can start at sign-in.
+  WorkBuddy, Claude Desktop and Cherry Studio can now share your memories.
+- **Bring your past chats.** `quotemem import` previews the size, time and
+  cost of importing conversations from Claude Code, Codex and Cursor.
+  QuoteMem filters recognised forgotten details from old imports and late
+  messages, and supported chat hooks can mask them when you resume a chat.
+- **Ask your memories.** Pick a memory or two people and ask the console
+  assistant, which shows the memories behind its answer. **Original text**
+  links a memory to the passage it quotes and back.
+- **Photos and diaries.** Add pictures to memories, give people and pets a
+  portrait, and write dated diary entries. Before you forget someone, you see
+  which photos go with them.
+- **Walk through your memories.** Cloud Isles, Pixel and Parallel City join
+  Cosmos and Comic, with a choice of the waterfront or Lyon's Place Bellecour
+  in Parallel City. Choose your own figure on the **You** card in each new look.
+- **Keep the new value.** Give a new value and ask QuoteMem to forget the old
+  one in the same message. QuoteMem keeps the new value and checks what you
+  can still read before saying it has forgotten the old one.
+- **Tell people apart.** QuoteMem can tell who did what when you mention
+  several people in one message. Correct a name without losing the person's
+  other facts.
+- **Forget by ID.** Use `local_only` to forget a memory by ID without calling
+  a model. In our scripted test on a large store, a standard forget by ID
+  took a few minutes, down from over a quarter of an hour.
+- **Your choice of models.** Chat, review and embeddings can each use a
+  different service with an OpenAI-compatible API. You can change the chat
+  and review models in the console.
 
 <p align="center"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/how-quotemem-works.svg" width="900" alt="Conversation, extraction with a byte-range quote, review against the nearby memories, memory with versions, then recall with the quote, or forget with a tombstone"></p>
 
@@ -43,9 +97,9 @@ what happens inside, step by step.
 
 ## How it works
 
-QuoteMem is one local service with one data folder. Every tool and every
-user goes through it, and each user's memories are kept apart. This section
-shows what happens inside the store, for one user's story. The values come
+QuoteMem runs one local service. By default, connected tools share one
+main user. Multi-user mode keeps different users' memories separate.
+This section shows what happens inside the store, for one user's story. The values come
 from real runs of `quotemem serve` with its defaults: the `agent` Add mode
 and the `standard` review (output shortened). The user said:
 
@@ -62,8 +116,8 @@ and the `standard` review (output shortened). The user said:
 | later | "Thanks for the help today." The assistant answered: "You're welcome! Good luck at Ruijin Hospital." |
 | later | "I still work at Ruijin Hospital." |
 
-Two words come up below. A forget *withholds* the words it removes, so no read
-shows them again. It also writes a *tombstone*, a record of the forgotten fact
+Two words come up below. A forget *withholds* the words it removes from
+the quoted passage. It also writes a *tombstone*, a record of the forgotten fact
 that later Adds are checked against.
 
 ### One Add, step by step
@@ -102,11 +156,12 @@ Take the message of 20 November, "I moved from Beijing to Shanghai last month."
 5. **The judge reviews.** With the default `standard` review, a fact that may
    repeat, update or correct a stored memory goes to a judge model; local rules
    review the other facts ([review](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#review)).
-   The judge answered `update` for the Beijing memory and `independent` for the
-   rest: "The quote states a move from Beijing to Shanghai last month, replacing
-   the Beijing residence." When an answer would replace or correct a stored
-   memory, the judge is asked again, and the change is made only when two
-   answers agree. Here it was asked three times, and all three said `update`.
+   The judge answered `update` for the Beijing memory because the move to
+   Shanghai last month ended the Beijing residence. It answered `independent`
+   for the other memories because they concern unrelated facts. When an answer
+   would replace or correct a stored memory, the judge is asked again, and the
+   change is made only when two answers agree. Here it was asked three times,
+   and the three answers were `update`.
 6. **Write.** The new memory supersedes the old one, which stays as a past
    memory. The link between them records that the change took effect in
    October 2026. The Add's reply counts this update under `corrected`, which
@@ -134,14 +189,29 @@ Ask in chat, choose a memory in the console, or use the HTTP prepare and confirm
 For example, "Forget my cat's name" can remove the name and keep the fact that you
 have a cat.
 
-A forget reports `verified` when its checks pass. An `incomplete` result with
-`remains` tells you what the checks found. If a memory went whole because it held
-other facts too, the result lists it as `bundled`. QuoteMem protects your own name
-unless you ask to forget it.
+Check the preview for other facts and photos. If you forget a person,
+QuoteMem deletes the whole photo when that person is tagged, even if the
+picture also shows someone else. When several past values match, QuoteMem
+can ask which one you mean. A receipt can flag another spelling for review.
 
-Search withholds forgotten facts from recall. In the `agent` Add mode, review can
-consider a fact you state again in a new, dated message. See [Forgetting](https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md)
-for how to make a request and read the result.
+A forget reports `verified` when its checks pass. Read an `incomplete`
+answer to see what needs attention. For one memory ID, the API also
+offers [a local check](https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md#forget-one-memory-by-id)
+with `"local_only": true`. It uses stored text and vectors without a model call.
+In a scripted test with 18,000 memories, a standard forget by ID took
+about 3½ minutes, down from about 17½ minutes.
+
+**Known issues**
+
+- Forgetting one detail can hide or remove other facts in the same memory.
+  The answer identifies affected memories. Check replacement values too.
+- A request covering several hundred memories can pause partway through.
+  Choose **Continue** and review the next plan before confirming it.
+- QuoteMem usually filters forgotten facts out of imports and late
+  messages. They can still come back in other words, especially in
+  another language. Check after import.
+- MCP-only tools keep their own chat history. Start a new chat to leave
+  the old conversation behind.
 
 ### What Search returns
 
@@ -199,6 +269,7 @@ data folder, with the service stopped.
 | `agent_memory_recall` | one Search answer: which memories and message parts it returned |
 | `hb-system.db` | the registry of HeavenBase, the included storage engine; no user data |
 | `console/sources.sqlite3`, beside `workspace/` | which tool saved each memory: ids, tools, versions, times and actions; no words |
+| `console/photos.sqlite3`, beside `workspace/` | photos you attached to yourself, a person or a pet, encrypted, each with its own key |
 | `console/clients.json`, beside `workspace/` | the tools that used the service: ids, versions, counts, times |
 | RAM, not a file | a read copy of each user's memories and messages, for Search and the list |
 | an export, outside the store | the messages, and the forgotten statements encrypted |
@@ -208,8 +279,8 @@ versions and review records are made from them. A store's Add mode, review
 and embedding model are fixed when it is created. `quotemem export` writes
 the messages and the forgets as a journal. `quotemem rebuild` replays it
 with the current code into a new, empty data folder
-(`--from <old dir> --to <new dir>`). That is how a store takes other
-settings or a newer release.
+(`--from <old dir> --to <new dir>`). Use a store from the same release
+to change its fixed settings.
 
 [How QuoteMem works](https://github.com/QuoteMem/QuoteMem/blob/main/docs/architecture.md)
 follows a message in nine steps, from the Add to reads and forgets, and
@@ -226,9 +297,10 @@ or terminal. Download one file from the
   app is not signed, so Windows says "Windows protected your PC": click More
   info, then Run anyway.
 - **Mac with Apple silicon (M1 or later):** `QuoteMem-<version>-macos-arm64.dmg`.
-  Drag QuoteMem to Applications and open it. The first time, macOS cannot
-  verify the developer: click Done, then in System Settings > Privacy &
-  Security click Open Anyway.
+  Drag QuoteMem and QuoteMem Settings to Applications. Open QuoteMem and
+  click Done or Cancel if macOS offers to move it to the Trash. Then open
+  System Settings > Privacy & Security and click Open Anyway. The first
+  time you open QuoteMem Settings, allow it separately the same way.
 
 The first time, a setup page opens. Enter your Model Studio key and click
 Check key, tick the apps to connect (the ones found on your computer are
@@ -280,10 +352,28 @@ Alibaba Cloud Model Studio (DashScope). Both roles can use the same credential.
 5. Say "Forget my cat's name." The plugin reports the result to the agent.
    Use `quotemem memories` to see the memories you kept.
 
-`quotemem open` shows your memories. `quotemem status` shows the service;
-`quotemem stop` stops it.
+`quotemem open` shows your memories. `quotemem status` shows the service.
+If a plugin says “memory is stopped”, run `quotemem start`. A plugin with
+automatic capture can keep unsent turns locally during a stop. On Windows
+the uninstaller waits for background senders and names programs still open.
 
 ## See and manage your memories
+
+Follow a memory back to its conversation in **Original text**. Ask the
+assistant about the people you selected. When one message names several
+people, QuoteMem can keep their activities separate and correct a name
+without losing the person's other facts.
+
+In **Add**, choose **Save as a diary entry**, pick a date and put the title
+on the first line. Attach photos to selected memories and check who is
+tagged. QuoteMem encrypts photos on disk and keeps the images out of model
+requests. An optional encrypted cloud copy includes the photos.
+
+In the Memory web, choose **Parallel City** and open **Place**. The
+waterfront comes with QuoteMem. On supported screens you can switch to
+**Lyon, Place Bellecour** (50 MB download, 94 MB on disk). QuoteMem
+[downloads and unpacks the map](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#manage-parallel-city-places).
+Map data comes from Métropole de Lyon, 2018 to 2023.
 
 `quotemem open` opens the memory console, a page the memory service serves
 on your computer, in its own window. It shows:
@@ -314,10 +404,18 @@ app asks whether to start QuoteMem when you sign in.
 
 ## Works with your tools, and they share one memory
 
-Every tool's plugin talks to one local service, so what you tell one tool is
-recalled in the others, and a forget you ask for in one tool acts on the
-memory they all share. They all use one memory: `QUOTEMEM_USER_ID`, the memory name
-`npx quotemem setup` saves (your OS user name unless you give another).
+When you resume a chat, OpenCode, DSH, Gemini CLI and OpenClaw can mask
+matching history on its way to the model. This requires the relevant hooks,
+permissions and a working local check. Other supported hooks can suggest
+starting a new chat. [What stays in your tool](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#resuming-a-chat-after-a-forget).
+
+**Privacy data** starts off. QuoteMem masks recognised secrets, email
+addresses and phone numbers in requests to its model providers. If you
+choose **Keep**, recall can pass those details to your agent and its model.
+An encrypted cloud copy includes the stored data.
+
+By default, plugins use the main user that `quotemem setup` saves. A
+forget changes what the connected tools can recall from that shared store.
 
 | Tool | Set it up |
 |---|---|
@@ -339,8 +437,7 @@ environment Claude Code, Codex and DSH start in. The service keeps the proxy set
 or shell that starts it; if your proxy is only for downloads, add the model
 host to `NO_PROXY` (`.aliyuncs.com` for the default preset). On Windows, with
 no proxy variable set, the service uses the system proxy only when that proxy
-is running, and never for hosts in the system's bypass list or for this
-computer. More tools and details:
+is running. It skips this computer and hosts on the system's bypass list. More tools and details:
 [Use with your agents](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md).
 
 ## Use it from code
@@ -359,7 +456,7 @@ curl -s http://127.0.0.1:28765/memory/search \
   -d '{"user_id": "u1", "query": "Where do I live?"}'
 ```
 
-Any MCP client can use the memory tools (search, add, history, forget):
+An MCP client can use the memory tools (search, add, history, forget):
 
 ```json
 {

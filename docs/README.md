@@ -1,8 +1,16 @@
 # QuoteMem documentation
 
+**0.6.0 starts with an empty folder. Import your conversations.**
+
+[Start fresh](service.md#start-fresh) before replacing an earlier installation.
+Read [how to import saved chats](service.md#import-past-conversations)
+and [what to check after a forget](forgetting.md#before-you-confirm).
+
 QuoteMem is an auditable long-term memory service for conversational agents.
-Each memory is a short statement tied to the exact words it came from. When a
-fact changes, the old version is kept and marked as replaced. A user can ask the
+QuoteMem stores memories in English, whatever language you write in.
+Names and quotes stay as you wrote them. Each memory links to the exact
+words it came from. When a fact changes, the old version is kept and
+marked as replaced. A user can ask the
 agent to forget something: the memories the request matches are taken out of
 reads, the words the forget removes are withheld, and later Adds are checked
 against a tombstone of the fact.
@@ -15,11 +23,10 @@ against a tombstone of the fact.
 - **Versioned supersession.** An update or correction writes a new version and
   closes the old one. History stays readable through `/memory/history`.
 - **Forgetting with tombstones.** Forgetting is a two-step prepare/confirm
-  call. A forgotten fact leaves a tombstone that every later Add is checked
-  against: a restatement with the same words is refused, and a close one goes
-  to review beside the forgotten statement. In the `agent` Add mode the
-  user's own later, dated statement of it, when it shows no name a forget
-  took, is judged as a new fact (see [Forgetting](forgetting.md)).
+  call. A forgotten fact leaves a record for checking later Adds. The
+  review model can compare a new statement with the forgotten one. A
+  direct statement by the user after the forget can count as a new fact.
+  See [Forgetting](forgetting.md) for the limits of these checks.
 - **Recorded review decisions.** Before a new memory is written, a review step
   compares it with the existing memories it may update. Each decision is
   stored with a record of the neighbours it was made against (their ids and

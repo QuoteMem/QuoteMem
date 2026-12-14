@@ -18,7 +18,7 @@ from typing import Annotated, Final, Literal, Self
 
 from pydantic import Field, model_validator
 
-from quotemem.core.entities import EntityRef
+from quotemem.core.entities import USER, EntityRef
 from quotemem.core.identity import ULID
 from quotemem.core.name_check import Current, Verdict
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
@@ -38,6 +38,7 @@ open among stored entities, or a name check that could not tell."""
 ReplacedRelation = Literal["update", "correct", "retract"]
 """How a fact anchored on the entity replaced an earlier memory (its ``supersedes`` link)."""
 
+AMBIGUOUS: Final[HeldReason] = "ambiguous"
 MAX_HELD_APART: Final = 32
 MAX_SPANS: Final = 16
 MAX_REPLACED: Final = 32
@@ -51,7 +52,8 @@ class WrittenSpanV1(StrictModel):
     """Half-open byte coordinates of a written spelling inside one Evidence part.
 
     The Evidence id is a locator only: the span keeps no Evidence alive and blocks no
-    forget or erasure of it. A span whose bytes are withheld or erased reads as nothing.
+    forget or erasure of it. A span preserves the source's spelling and case. Its bytes
+    read as nothing once withheld or erased.
     """
 
     evidence_id: Annotated[ULID, OpaqueIdSpec("local")]
@@ -92,8 +94,10 @@ class IdentityFieldsV1(StrictModel):
         schema_version: The record version.
         state: How much is recorded (`IdentityState`).
         held_apart_from: The stored entities the Add held this one apart from, sorted and
-            unique, never ``user``. Empty for an entity no Add held apart.
+            unique, never ``user``. These are read-only possibilities. A merge-back
+            replaces them with a confirmed link to the surviving entity.
         held_reason: Why it was held apart; None exactly when nothing is held apart.
+        same_as: A confirmed merge's target. Only this link permits a forget to cross.
         as_written: Where the sources write the spelling the entity was stored under.
         not_names: Where a name check found that a spelling written for the entity is not
             one of its names (verdict ``other``).
@@ -107,6 +111,8 @@ class IdentityFieldsV1(StrictModel):
         list[EntityRef], Field(max_length=MAX_HELD_APART), OpaqueIdSpec("local"),
     ] = Field(default_factory=lambda: [])
     held_reason: HeldReason | None = None
+    same_as: Annotated[EntityRef | None, OpaqueIdSpec("local"),
+                       Field(exclude_if=lambda value: value is None)] = None
     as_written: Annotated[list[WrittenSpanV1], Field(max_length=MAX_SPANS)] = Field(
         default_factory=lambda: [])
     not_names: Annotated[list[WrittenSpanV1], Field(max_length=MAX_SPANS)] = Field(
@@ -114,18 +120,28 @@ class IdentityFieldsV1(StrictModel):
     replaced: Annotated[list[ReplacedRefV1], Field(max_length=MAX_REPLACED)] = Field(
         default_factory=lambda: [])
 
+    def confirmed_links(self) -> frozenset[str]:
+        """Only a settled identity grants permission to follow a link for a write."""
+        return frozenset() if self.same_as is None else frozenset({self.same_as})
+
+    def possible_links(self) -> frozenset[str]:
+        """Direct, unsettled matches for reads. They grant no authority over another row."""
+        return frozenset(self.held_apart_from)
+
     @model_validator(mode="after")
     def check_fields(self) -> Self:
         """Apply the state, order and held-apart rules."""
         if self.state != "complete" and (
             self.held_apart_from or self.held_reason is not None or self.as_written
-            or self.not_names or self.replaced
+            or self.not_names or self.replaced or self.same_as is not None
         ):
             raise ValueError("Only a complete identity record holds fields")
         if not _sorted_unique(self.held_apart_from) or "user" in self.held_apart_from:
             raise ValueError("held_apart_from is sorted, unique and excludes the user")
         if (self.held_reason is None) != (not self.held_apart_from):
             raise ValueError("A held-apart reason is given exactly when something is held apart")
+        if self.same_as == USER or self.same_as is not None and self.held_apart_from:
+            raise ValueError("A confirmed identity cannot also have possible matches")
         for spans in (self.as_written, self.not_names):
             keys = [(span.evidence_id, span.byte_start, span.byte_end) for span in spans]
             if keys != sorted(set(keys)):

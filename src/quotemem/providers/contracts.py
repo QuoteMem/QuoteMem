@@ -92,7 +92,14 @@ from quotemem.core.source_labels import (
     SourceLabelsOutputV1,
 )
 from quotemem.forget.ask import ASK_SCHEMA_ID, AskReplyV1, advertise_forget_ask
-from quotemem.forget.parse_reply import PARSE_SCHEMA_ID, ParseReplyV1, advertise_forget_parse
+from quotemem.forget.parse_reply import (
+    PARSE_SCHEMA_ID,
+    SCREEN_SCHEMA_ID,
+    ParseReplyV1,
+    ScreenReplyV1,
+    advertise_forget_parse,
+    advertise_forget_screen,
+)
 from quotemem.store.metadata import OpaqueIdSpec, RefSpec, StrictModel
 
 Purpose = Literal["extract", "judge"]
@@ -177,7 +184,7 @@ class InferenceRequest(StrictModel):
                                     FORGET_PICK_REMAINDERS_SCHEMA_ID,
                                     FORGET_PICK_TELLS_SCHEMA_ID, EARLY_CHECK_SCHEMA_ID,
                                     EARLY_WORD_SCHEMA_ID, NAME_CHECK_SCHEMA_ID,
-                                    ASK_SCHEMA_ID, PARSE_SCHEMA_ID})
+                                    ASK_SCHEMA_ID, PARSE_SCHEMA_ID, SCREEN_SCHEMA_ID})
             or (self.purpose == "extract"
                 and self.schema_id in {EXTRACT_V12_SCHEMA_ID, ROLLUP_SCHEMA_ID})
         ):
@@ -755,6 +762,13 @@ register_output(
 register_output(
     "judge", PARSE_SCHEMA_ID, ParseReplyV1, advertise_forget_parse,
     json_decoder(ParseReplyV1, distinct_keys=True),
+)
+
+# The forget request screen (quotemem.forget.parse.screen): which sentences of a message the
+# parse reads.
+register_output(
+    "judge", SCREEN_SCHEMA_ID, ScreenReplyV1, advertise_forget_screen,
+    json_decoder(ScreenReplyV1, distinct_keys=True),
 )
 
 # The lean Add's session rollup (core/session_rollup): one strict rollup text per call.

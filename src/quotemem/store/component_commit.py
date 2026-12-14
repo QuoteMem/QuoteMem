@@ -68,7 +68,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 
 from pydantic import ValidationError
@@ -77,12 +77,20 @@ from quotemem.core.add_read_view import AddReadView, ReadPin
 from quotemem.core.commit_plan import CommitJournalV1
 from quotemem.core.descriptor_repair import HeadRepairV1
 from quotemem.core.entities import (
+    DESCRIPTIVE,
+    GIVEN_KINDS,
+    NAME,
     USER,
+    ExistingChoiceV1,
     MemorySnapshotV2,
     NameKind,
+    NamingAnnotationV1,
+    NewEntityChoiceV1,
     PositionKey,
     QuoteSpanV1,
     ReasonCode,
+    StoredNameKind,
+    UnresolvedChoiceV1,
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forgotten_names import (
@@ -93,6 +101,9 @@ from quotemem.core.forgotten_names import (
     touching,
 )
 from quotemem.core.identity import IntegrityDigest, integrity_digest, new_ulid
+from quotemem.core.privacy import naming_value
+from quotemem.core.proposal import ProposalNamingV1, ProposalV2
+from quotemem.core.readability import SpanRef
 from quotemem.core.replaced_names import (
     shows_whom,
     supports,
@@ -102,6 +113,7 @@ from quotemem.core.replaced_names import (
     whom,
 )
 from quotemem.core.resolution import (
+    EndedTargetV1,
     MemberResolutionV1,
     MemoryRefV1,
     ResolutionPlanV1,
@@ -113,13 +125,19 @@ from quotemem.core.semantic import ScopeKind
 from quotemem.core.statement import (
     MAX_GROUP_SPANS,
     MAX_MEMORY_SPANS,
+    MAX_NAMING,
     MAX_SUPPORT_GROUPS,
+    is_name,
     name_norm,
     statement_digest,
     token_contained,
 )
+from quotemem.core.written_names import fold, name_words, spelled_apart, written_name
+from quotemem.identity.ownership import resolve_ownership
+from quotemem.identity.records import AMBIGUOUS, IdentityFieldsV1
 from quotemem.ingestion.reentry import ReentryTouchV1
 from quotemem.service.forget_hooks import HOOKS, CandidateSlots, component_slots
+from quotemem.service.forget_switches import switches
 from quotemem.store.commit_fence import (
     ComponentFence,
     FenceCause,
@@ -140,13 +158,14 @@ from quotemem.store.entity_ops import (
     head_memory,
     link_row,
     project_about,
+    rebind_head,
     rederive_entity_names,
     requote_on,
     revision_row,
     support_union,
 )
 from quotemem.store.forget_admission import forgotten_keywords
-from quotemem.store.indexed import EntityNameRows, EvidenceRows, TombstoneRows
+from quotemem.store.indexed import EntityNameRows, EntityRows, EvidenceRows, TombstoneRows
 from quotemem.store.memory_commit import (
     Clock,
     DispositionV1,
@@ -166,9 +185,19 @@ from quotemem.store.memory_commit import (
     write_disposition,
 )
 from quotemem.store.withheld_bytes import opened_tombstones, original_row
+from quotemem.structure.read import binding_of, resolve_hits, structure_of
+from quotemem.structure.records import (
+    ADMISSION_SOURCE,
+    MemoryStructureV1,
+    StructureMentionV1,
+    StructureTieV1,
+    TieKind,
+)
 
 if TYPE_CHECKING:
     from quotemem.store.writer import CommittedRows, ExpectedHead, Writer, WriteTicket
+
+_MERGE_OP: Final = "merge"
 
 Row = dict[str, Any]
 ReadAt = Callable[[Callable[[AddReadView], None]], None]
@@ -193,19 +222,23 @@ _FIXED: Final = frozenset({
 _log = logging.getLogger(__name__)
 _ENTITY_ROW: Final = "entity"
 _NAME_ROW: Final = "entity_name"
+_ACTIVE_STATE: Final = "active"
 
 
 @dataclass(frozen=True, slots=True)
 class MintV1:
     """An entity the commit gets or creates for an ``EntityKey``.
 
-    Exactly one of a declaration's ``mint_key`` (with its type) or a
-    ``participant_key`` is set.
+    Exactly one of a declaration's ``mint_key`` (with its type) or a ``participant_key`` is
+    set. ``descriptive`` holds the descriptive names a declaration may be labelled by, best
+    first (``review_round.mints``): the commit gives the entity the first one a fact's
+    statement holds, on every such fact (`given_names`).
     """
 
     mint_key: str | None = None
     entity_type: str | None = None
     participant_key: str | None = None
+    descriptive: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Require exactly one key, and a type for a declaration."""
@@ -259,6 +292,8 @@ class ComponentMemberV1:
     followers: tuple[FollowerV1, ...] = ()
     repairs: tuple[HeadRepairV1, ...] = ()
     renamed: tuple[tuple[str, str], ...] = ()
+    authenticated_quotes: tuple[QuoteSpanV1, ...] = ()
+    ambiguous_near: tuple[tuple[int, str], ...] = ()
 
     def __post_init__(self) -> None:
         """Bind the member's parts to one position."""
@@ -317,7 +352,7 @@ class ComponentFenceEventV1:
         would_be: Each member's would-be test.
         producers: By delta key of any member, the positions of this round whose
             commits produced its memory; a key without producers is never exempt.
-        discarded: A writing member's own target lost its relation (``fence_2``).
+        discarded: A write lost its own relation or a required end head (``fence_2``).
         pre_lock: The pre-lock cause; None when it passed.
         rechecked: The in-lock recheck ran.
         recheck: Its cause; None when it passed or did not run.
@@ -430,9 +465,24 @@ def _pre_read(
         pre.existing[key] = None if record is None else record.entity_id
 
 
-def _discarded(write: WriteV1, findings: MemberFindingsV1) -> bool:
-    """A discarded relation on the written head itself needs re-resolution."""
-    return write.target is not None and write.target in findings.discard
+def _write_target_changed(
+    write: WriteV1, findings: MemberFindingsV1, heads: Mapping[str, ExpectedHead],
+) -> bool:
+    """The write requires its own relation and every pinned end head at s1."""
+    if write.target is not None and write.target in findings.discard:
+        return True
+    for ended in write.ended:
+        revision = ended.expected_revision
+        if revision is None:
+            continue
+        head = heads.get(ended.memory_id)
+        if (
+            head is None
+            or (head.current_revision_id, head.lifecycle_state) != (revision, "active")
+            or ended.memory_id in findings.discard
+        ):
+            return True
+    return False
 
 
 @dataclass
@@ -463,6 +513,13 @@ class _Build:
     cut: bool = False
     """The ``agent`` mode's settlement cut positions around forgotten names
     (``commit_round``'s ``forgotten_names``); only then does `cut_names` withhold any."""
+    stored_descriptive: dict[str, tuple[str, ...]] = field(
+        default_factory=dict[str, tuple[str, ...]])
+    """Each stored entity's descriptive names, read once (`given_names`)."""
+
+    possible: dict[str, tuple[str, str]] = field(default_factory=dict[str, tuple[str, str]])
+    confirmed: dict[str, str] = field(default_factory=dict[str, str])
+    rejected: set[str] = field(default_factory=set[str])
 
     def entity(self, key: str | None, *, mint: bool = True) -> str | None:
         """Resolve an ``EntityKey``: an entity id, or the get-or-create of its key."""
@@ -566,7 +623,7 @@ class _Build:
         return found
 
 
-def _quoted(txn: TxnRows, span: QuoteSpanV1) -> str | None:
+def _quoted(txn: TxnRows, span: SpanRef) -> str | None:
     """The text a span quotes, or None when its Evidence cannot show it."""
     row = original_row(lambda: txn.writer, txn.get("evidence", span.evidence_id))
     if row is None:
@@ -625,6 +682,29 @@ def _kept_period(base: MemorySnapshotV2, body: Row) -> Row:
     return {field: kept[field] for field in _PERIOD_FIELDS}
 
 
+def given_names(build: _Build, key: str | None, entity_id: str, statement: str,
+                ) -> tuple[str, ...]:
+    """The descriptive names a written fact gives an anchor its own naming does not name
+    (``agent`` mode, ``review_round.mints``), each held by its statement: a declaration's
+    first label the statement holds (``MintV1.descriptive``), or, for a stored entity without
+    a proper name, the descriptive names it already has. The user and a stored entity with a
+    proper name get none. A fact keeps such a name only while its statement holds it, so a
+    forget or rewording that takes the words takes the name, as for any name."""
+    if entity_id == USER:
+        return ()
+    spec = None if key is None else build.mints.get(key)
+    if spec is not None and spec.descriptive:
+        return next(((label,) for label in spec.descriptive
+                     if is_name(label) and token_contained(label, statement)), ())
+    if entity_id not in build.stored_descriptive:
+        rows = build.txn.names_of(entity_id)
+        build.stored_descriptive[entity_id] = () if any(
+            row["name_kind"] in GIVEN_KINDS for row in rows) else tuple(dict.fromkeys(
+                str(row["name"]) for row in rows if row["name_kind"] == DESCRIPTIVE))
+    return tuple(name for name in build.stored_descriptive[entity_id]
+                 if is_name(name) and token_contained(name, statement))
+
+
 def _snapshot(build: _Build, member: ComponentMemberV1, write: WriteV1,
               groups: Sequence[Sequence[QuoteSpanV1]], head: Row | None) -> MemorySnapshotV2:
     txn = build.txn
@@ -646,7 +726,7 @@ def _snapshot(build: _Build, member: ComponentMemberV1, write: WriteV1,
         # The primary first, then about_entity_ids sorted and unique without it,
         # whatever the slot order; two slots may name one entity, named once.
         naming: list[Row] = []
-        named: set[tuple[str, str, NameKind]] = set()
+        named: set[tuple[str, str, StoredNameKind]] = set()
         for slot, name, kind in member.naming:
             if not 0 <= slot < len(anchors):
                 raise QuoteMemError("binding_mismatch", "A naming annotation names a member slot")
@@ -654,6 +734,17 @@ def _snapshot(build: _Build, member: ComponentMemberV1, write: WriteV1,
             if key not in named:
                 named.add(key)
                 naming.append({"entity_id": anchors[slot], "name": name, "name_kind": kind})
+        statement = str(member.content.get("statement", ""))
+        given = {str(row["entity_id"]) for row in naming if row["name_kind"] in GIVEN_KINDS}
+        for anchor_key, entity_id in zip(member.resolution.anchors, anchors, strict=True):
+            for name in () if entity_id in given else given_names(
+                    build, anchor_key, entity_id, statement):
+                found: tuple[str, str, StoredNameKind] = (
+                    entity_id, name_norm(name), DESCRIPTIVE)
+                if found not in named and len(naming) < MAX_NAMING:
+                    named.add(found)
+                    naming.append({"entity_id": entity_id, "name": name,
+                                   "name_kind": DESCRIPTIVE})
         body = {**member.content, "entity_id": anchors[0],
                 "about_entity_ids": sorted(set(anchors[1:]) - {anchors[0]}), "naming": naming}
         if write.reason == "supplement" and head is not None:
@@ -664,6 +755,10 @@ def _snapshot(build: _Build, member: ComponentMemberV1, write: WriteV1,
         verdict_ref=member.judge_result_ref,
         keywords=build.screened(str(body["statement"]), list(body["keywords"]), spans),
     )
+    # What the user told again after a forget stays marked on every later version of it.
+    told = sorted({*cast(list[str], body.get("told_again", [])), *member.fence.told_again})
+    if told:
+        body["told_again"] = told
     return MemorySnapshotV2.model_validate(body)
 
 
@@ -736,9 +831,46 @@ def _refuse(build: _Build, member: ComponentMemberV1) -> None:
                                            hold_evidence=member.hold_evidence)
         return
     groups = [group for index, group in enumerate(write.groups) if index not in found.unusable]
-    if write.groups and not groups:
+    if (write.groups and not groups) or any(
+        ended.required_group is not None and ended.required_group not in groups
+        for ended in write.ended
+    ):
         build.refused[key] = DispositionV1("evidence_invalidated", primary,
                                            judge_result_ref=member.judge_result_ref)
+
+
+def _retired_name_heads(
+    build: _Build, member: ComponentMemberV1, write: WriteV1,
+) -> list[EndedTargetV1]:
+    """End the directly cited naming facts an accepted external rename replaces."""
+    if write.reason != "external_correction" or not member.renamed:
+        return []
+    renamed = {(entity, name_norm(name)) for key, name in member.renamed
+               if (entity := build.entity(key, mint=False)) is not None}
+    txn = build.txn
+    read = readability(txn)
+    ended: list[EndedTargetV1] = []
+    for ref in write.contradicts:
+        memory_id = ref.memory_id
+        if memory_id is None or memory_id not in write.fence:
+            continue
+        item = txn.get("item", memory_id)
+        if item is None or item["lifecycle_state"] != "active":
+            continue
+        head = txn.get("revision", item["current_revision_id"])
+        if head is None:
+            continue
+        snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+        if len(snapshot.naming) != 1 or snapshot.sensitivity_classes:
+            continue
+        name = snapshot.naming[0]
+        if name.name_kind != "name" or (name.entity_id, name_norm(name.name)) not in renamed:
+            continue
+        if ({*snapshot.anchors, *snapshot.about_entity_ids} - {name.entity_id, USER}
+                or naming_value(snapshot.statement) != name.name or not read.p_ver(snapshot)):
+            continue
+        ended.append(EndedTargetV1(memory_id=memory_id, relation="correct"))
+    return ended
 
 
 def _apply_write(build: _Build, member: ComponentMemberV1) -> None:
@@ -793,7 +925,9 @@ def _apply_write(build: _Build, member: ComponentMemberV1) -> None:
                    for row in carry_links(txn, head, revision, _CARRY[write.form])}
     project_about(txn, revision)
     verdict = member.judge_result_ref
-    for ended in write.ended:
+    renamed_heads = {ended.memory_id: ended for ended in _retired_name_heads(build, member, write)}
+    ended_targets = {ended.memory_id: ended for ended in write.ended}
+    for ended in (renamed_heads | ended_targets).values():
         if ended.memory_id in found.discard:
             continue
         target = txn.get("item", ended.memory_id)
@@ -812,7 +946,7 @@ def _apply_write(build: _Build, member: ComponentMemberV1) -> None:
     for ref in write.contradicts:
         target_id = build.memory(ref)
         # A merged head may already contradict the target: it keeps its one link.
-        if target_id is None or target_id in found.discard or (
+        if target_id is None or target_id in found.discard or target_id in renamed_heads or (
             ("contradicts", target_id) in carried
         ):
             continue
@@ -868,7 +1002,7 @@ def _repair_heads(build: _Build, member: ComponentMemberV1,
     found = build.findings[member.position.position_key]
     told = [(span, text) for span in correction.quote_spans
             if (text := _quoted(txn, span)) is not None]
-    given = [entry.name for entry in correction.naming if entry.name_kind != "former"]
+    given = [entry.name for entry in correction.naming if entry.name_kind in GIVEN_KINDS]
     for repair in member.repairs:
         if repair.memory_id in found.discard or repair.memory_id in build.changed:
             continue
@@ -989,7 +1123,7 @@ def _unname_siblings(build: _Build, member: ComponentMemberV1) -> None:
     for entity_id, name in sorted(set(_replaced(txn, head)) | renamed):
         others = _bearers(txn, name_norm(name)) - {entity_id}
         given = [entry.name for entry in corrected.naming
-                 if entry.entity_id == entity_id and entry.name_kind != "former"]
+                 if entry.entity_id == entity_id and entry.name_kind in GIVEN_KINDS]
         about = set(_about(txn, entity_id))
         for memory_id in sorted(about | reworded):
             if memory_id == final.memory_id:
@@ -1067,7 +1201,7 @@ def _replaced(txn: TxnRows, head: Row) -> list[tuple[str, str]]:
     gives, or one inside a name it gives ("Bob" of "Bob Smith"), and the user's own names,
     are none."""
     corrected = MemorySnapshotV2.model_validate(head["snapshot"])
-    current = [entry for entry in corrected.naming if entry.name_kind != "former"]
+    current = [entry for entry in corrected.naming if entry.name_kind in GIVEN_KINDS]
     found = {(entry.entity_id, entry.name) for entry in corrected.naming
              if entry.name_kind == "former"}
     previous = head.get("previous_revision_id")
@@ -1075,7 +1209,7 @@ def _replaced(txn: TxnRows, head: Row) -> list[tuple[str, str]]:
     if row is not None:
         before = MemorySnapshotV2.model_validate(row["snapshot"])
         found |= {(entry.entity_id, entry.name) for entry in before.naming
-                  if entry.name_kind != "former" and any(
+                  if entry.name_kind in GIVEN_KINDS and any(
                       own.entity_id == entry.entity_id for own in current)}
     return sorted((entity_id, name) for entity_id, name in found
                   if entity_id != USER and name_norm(name) and not any(
@@ -1215,7 +1349,7 @@ def _unrenamed(txn: TxnRows, memory_id: str, head: Row,
         for entity_id, name in _replaced(txn, source):
             if _shows(txn, target, name):
                 given.update(entry.name for entry in corrected.naming
-                             if entry.entity_id == entity_id and entry.name_kind != "former")
+                             if entry.entity_id == entity_id and entry.name_kind in GIVEN_KINDS)
     if not given:
         return list(groups)
     return [group for group in groups if not any(
@@ -1262,7 +1396,339 @@ def _dependant(build: _Build, member: ComponentMemberV1,
     )
 
 
-def _build(build: _Build) -> None:
+def _near_decisions(build: _Build) -> None:
+    """Keep an unresolved spelling for reads. Require independent ownership for a join."""
+    from quotemem.core.forget_match import direct_user_tie, negated, word_ties
+
+    txn = build.txn
+    offers: dict[str, set[tuple[str, str]]] = {}
+    read = readability(txn)
+    revisited: set[str] = set()
+    denials: set[str] = set()
+    for member in build.members:
+        revision = build.final[member.position.position_key].revision_id
+        if not revision:
+            continue
+        # A denial mentioning two names can be stored on a fresh third anchor.
+        # It can veto a join, never create one or supply a new alias.
+        if build.mints and (version := txn.get("revision", revision)):
+            head = MemorySnapshotV2.model_validate(version["snapshot"])
+            if read.p_ver(head):
+                denials.update(text for span in head.quote_spans if read.p_span(span)
+                               and (text := _quoted(txn, span)) and negated(text))
+        for key in member.resolution.anchors:
+            if not key or key == USER or key in build.mints or key in revisited:
+                continue
+            row = txn.get("entity", key)
+            if not row or not row.get("identity"):
+                continue
+            prior = IdentityFieldsV1.model_validate(row["identity"])
+            if prior.held_reason != AMBIGUOUS or len(prior.possible_links()) != 1:
+                continue
+            (other,) = prior.possible_links()
+            for span in prior.as_written:
+                if read.p_span(span) and (word := _quoted(txn, span)) and is_name(word):
+                    offers.setdefault(key, set()).add((other, word))
+                    revisited.add(key)
+        if not member.ambiguous_near:
+            continue
+        proposal = txn.writer.read_logical(member.position.proposal_ref, "proposal_snapshot")
+        if not isinstance(proposal, ProposalV2):
+            continue
+        for slot, target in member.ambiguous_near:
+            if slot >= min(len(proposal.anchors), len(member.resolution.anchors)):
+                continue
+            choice = proposal.anchors[slot]
+            source = build.entity(member.resolution.anchors[slot], mint=False)
+            if (isinstance(choice, NewEntityChoiceV1) and choice.name and source
+                    and source not in (target, USER) and target not in choice.distinct_from
+                    and target not in member.resolution.anchors
+                    and ("entity", source) in txn.written):
+                offers.setdefault(source, set()).add((target, choice.name))
+    if denials:
+        for row in txn.pages(EntityRows(scope_kind=txn.scope_kind, scope_id=txn.scope_id,
+                                         state=_ACTIVE_STATE)):
+            if not row.get("identity"):
+                continue
+            record = IdentityFieldsV1.model_validate(row["identity"])
+            if record.held_reason != AMBIGUOUS or len(record.possible_links()) != 1:
+                continue
+            (other,) = record.possible_links()
+            if any(token_contained(str(alias["name"]), text) and token_contained(word, text)
+                   for span in record.as_written if read.p_span(span)
+                   if (word := _quoted(txn, span)) and is_name(word)
+                   for text in denials for alias in txn.names_of(other)):
+                key = str(row["object_id"])
+                build.rejected.add(key)
+                if current := txn.get("entity", key):
+                    txn.put("entity", {**current, "commit_seq": txn.commit_seq,
+                                       "updated_at": txn.now})
+    if not offers:
+        return
+
+    def evidence(entity: str, names: Sequence[str]) -> list[tuple[str, str]]:
+        return [(str(item["object_id"]), text)
+                for item, revision in txn.current_about(entity)
+                if (head := MemorySnapshotV2.model_validate(revision["snapshot"]))
+                and read.p_ver(head) and set(head.anchors) - {USER} == {entity}
+                for span in head.quote_spans if read.p_span(span)
+                and (text := _quoted(txn, span)) is not None
+                and any(token_contained(n, text) for n in names)]
+
+    for source, pairs in offers.items():
+        if len(pairs) != 1 or source in build.rejected:
+            continue
+        (target, name), = pairs
+        old = txn.get("entity", target)
+        new = txn.get("entity", source)
+        if (not old or not new or old["state"] != _ACTIVE_STATE
+                or old["scope_id"] != txn.scope_id or old["scope_kind"] != txn.scope_kind
+                or old["entity_type"] != new["entity_type"]):
+            continue
+        names = [str(row["name"]) for row in txn.names_of(target)]
+        quotes = evidence(source, [name])
+        if not quotes or not names:
+            continue
+        # One tie before a name is inconclusive if the rest of that same quote
+        # denies the claim or describes a second tie, even to the same kind.
+        ties = {None if negated(text) or any(word_ties(after)) else direct_user_tie(before)
+                for _, text in quotes for before, found, after in [text.partition(name)] if found}
+        if not ties:
+            continue
+        ties.discard(frozenset())
+        if None in ties or len(ties) > 1 or any(token_contained(n, text)
+                                                for _, text in quotes for n in names):
+            if source in revisited:
+                build.rejected.add(source)
+                txn.put("entity", {**new, "commit_seq": txn.commit_seq, "updated_at": txn.now})
+            continue
+        original = evidence(target, names)
+        if not original:
+            continue
+        if not ties:
+            if source not in revisited:
+                build.possible[source] = (target, name)
+            continue
+        (tie,) = ties
+        matched = {mid for mid, text in original for n in names
+                   if n in text and not negated(text) and not any(word_ties(text.partition(n)[2]))
+                   and direct_user_tie(text.partition(n)[0]) == tie}
+        if not matched:
+            if source in revisited:
+                build.rejected.add(source)
+                txn.put("entity", {**new, "commit_seq": txn.commit_seq, "updated_at": txn.now})
+            continue
+        # Count every current bearer in the scope, including other mints in this commit.
+        active = txn.merged("entity", txn.pages(EntityRows(
+            scope_kind=txn.scope_kind, scope_id=txn.scope_id, state=_ACTIVE_STATE)),
+            lambda row: row["state"] == _ACTIVE_STATE)
+        if any(row["entity_type"] == old["entity_type"]
+               and row["object_id"] not in (source, target)
+               and txn.current_about(row["object_id"]) for row in active):
+            continue
+        if source not in revisited:
+            build.possible[source] = (target, name)
+        _move_current(build, source, target, name, min(matched))
+
+
+def _merge_back(build: _Build, round_no: RoundNo) -> None:
+    """Use an admitted naming or a confirmed repick to join a recorded held-apart person.
+
+    Discover old entities through the stored decision and readable spelling locators. A
+    naming that could refer to multiple held-apart entities does not identify any of them.
+    A repick that is confirmed in the next round identifies the original slot directly.
+    """
+    txn = build.txn
+    explicit: dict[tuple[str, str], tuple[str, str]] = {}
+    repicked: dict[tuple[str, str], str] = {}
+    for member in build.members:
+        disposition = build.final[member.position.position_key]
+        if disposition.revision_id is None or disposition.memory_id is None:
+            continue
+        # A declaration, participant mint or user slot cannot confirm a stored identity.
+        stored_slots = {slot for slot, key in enumerate(member.resolution.anchors)
+                        if key is not None and key != USER and key not in build.mints}
+        if not stored_slots:
+            continue
+        names_stored = any(slot in stored_slots and kind in GIVEN_KINDS
+                           for slot, _, kind in member.naming)
+        reviewed_repick = round_no > 1 and member.judge_result_ref is not None
+        if not names_stored and not reviewed_repick:
+            continue
+        proposal = txn.writer.read_logical(member.position.proposal_ref, "proposal_snapshot")
+        if not isinstance(proposal, ProposalV2):
+            continue
+        anchors = tuple(build.entity(key, mint=False) for key in member.resolution.anchors)
+        for annotation in proposal.naming:
+            slot, name, kind = annotation.anchor_index, annotation.name, annotation.name_kind
+            choice = proposal.anchors[slot]
+            if (isinstance(choice, ExistingChoiceV1) and slot < len(anchors)
+                    and anchors[slot] == choice.entity_id and kind in GIVEN_KINDS
+                    and (slot, name, kind) in member.naming):
+                explicit[(choice.entity_id, name_norm(name))] = (disposition.memory_id, name)
+        if not reviewed_repick:
+            continue
+        for choice, anchor in zip(proposal.anchors, anchors, strict=False):
+            if (isinstance(choice, ExistingChoiceV1) and anchor is not None and anchor != USER
+                    and choice.entity_id != anchor):
+                repicked[(choice.entity_id, anchor)] = disposition.memory_id
+    if not explicit and not repicked:
+        return
+
+    read = readability(txn)
+    rows = txn.pages(EntityRows(scope_kind=txn.scope_kind, scope_id=txn.scope_id,
+                                state=_ACTIVE_STATE)) if explicit else (
+        row for source, _ in repicked if (row := txn.get("entity", source)) is not None)
+    matches: dict[tuple[str, str], set[str]] = {}
+    joins: dict[str, set[tuple[str, str, str]]] = {}
+    for row in rows:
+        if row["state"] != _ACTIVE_STATE or row.get("identity") is None:
+            continue
+        source = str(row["object_id"])
+        record = IdentityFieldsV1.model_validate(row["identity"])
+        if source in build.rejected or not record.possible_links():
+            continue
+        spellings = {name_norm(text): text for span in record.as_written if read.p_span(span)
+                     and (text := _quoted(txn, span)) is not None and is_name(text)}
+        for target in record.possible_links():
+            for norm in spellings:
+                if (target, norm) in explicit:
+                    matches.setdefault((target, norm), set()).add(source)
+            if (memory_id := repicked.get((source, target))) is not None and len(spellings) == 1:
+                (name,) = spellings.values()
+                joins.setdefault(source, set()).add((target, memory_id, name))
+    for key, sources in matches.items():
+        if len(sources) == 1:
+            (source,) = sources
+            memory_id, name = explicit[key]
+            joins.setdefault(source, set()).add((key[0], memory_id, name))
+    for source, confirmed in sorted(joins.items()):
+        if len({(target, name_norm(name)) for target, _, name in confirmed}) == 1:
+            target, memory_id, name = min(confirmed)
+            if target not in joins:
+                _move_current(build, source, target, name, memory_id)
+
+
+def _move_current(build: _Build, source: str, target: str, name: str,
+                  confirming_memory: str) -> None:
+    """Move the supported heads together and keep a source-grounded alias."""
+    txn = build.txn
+    read = readability(txn)
+    heads: list[tuple[Row, Row, MemorySnapshotV2]] = []
+    for item, head in txn.current_about(source):
+        snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+        if read.p_ver(snapshot):
+            heads.append((item, head, snapshot))
+    if not heads:
+        return
+
+    confirming = txn.get("item", confirming_memory)
+    if confirming is None or confirming["lifecycle_state"] != _ACTIVE_STATE:
+        return
+    version = txn.get("revision", confirming["current_revision_id"])
+    if version is None:
+        return
+    confirmation = MemorySnapshotV2.model_validate(version["snapshot"])
+    if target not in confirmation.anchors or not read.p_ver(confirmation):
+        return
+
+    # A name row is derived from an active head. Prefer the confirming source for the
+    # alias, falling back to a moved head that writes and quotes the same spelling.
+    norm = name_norm(name)
+    alias_head: str | None = None
+    for item, _, snapshot in [(confirming, version, confirmation), *heads]:
+        if not token_contained(name, snapshot.statement) or not any(
+            token_contained(name, text) for group in snapshot.support_groups
+            if read.p_group(snapshot.quote_spans, group)
+            for index in group if (text := _quoted(txn, snapshot.quote_spans[index])) is not None
+        ):
+            continue
+        if len(snapshot.naming) < MAX_NAMING or any(
+            (entry.name_kind == "alias" or entry.name_kind == DESCRIPTIVE
+             or entry.entity_id == source and entry.name_kind == NAME)
+            and entry.entity_id in (source, target) and name_norm(entry.name) == norm
+            for entry in snapshot.naming
+        ):
+            alias_head = str(item["object_id"])
+            break
+    if alias_head is None:
+        return
+
+    if confirming_memory == alias_head and all(
+        item["object_id"] != confirming_memory for item, _, _ in heads
+    ):
+        heads.append((confirming, version, confirmation))
+    prior = txn.get("entity", source)
+    if prior is None:
+        return
+    txn.put("entity", {**prior, "commit_seq": txn.commit_seq, "updated_at": txn.now})
+    build.confirmed[source] = target
+    for item, head, snapshot in heads:
+        memory_id = str(item["object_id"])
+        rebound = _rebound(snapshot, source, target, name if memory_id == alias_head else None)
+        if rebound == snapshot:
+            continue
+        build.touch_memory(memory_id)
+        rebind_head(txn, item, head, rebound, policy_release_ref=build.policy_release_ref)
+        if snapshot.entity_id != rebound.entity_id:
+            for key, disposition in build.final.items():
+                if disposition.revision_id == head["object_id"]:
+                    build.final[key] = replace(disposition, entity_id=rebound.entity_id)
+
+
+def _rebound(snapshot: MemorySnapshotV2, source: str, target: str,
+             alias: str | None) -> MemorySnapshotV2:
+    """Replace every occurrence of the anchor, maintaining the derived name keys."""
+    primary = target if snapshot.entity_id == source else snapshot.entity_id
+    about = {target if entity == source else entity for entity in snapshot.about_entity_ids}
+    names: dict[tuple[str, str, StoredNameKind], NamingAnnotationV1] = {}
+    alias_norm = name_norm(alias) if alias is not None else None
+    for entry in snapshot.naming:
+        entity = target if entry.entity_id == source else entry.entity_id
+        norm = name_norm(entry.name)
+        kind = entry.name_kind
+        if (entry.entity_id == source and kind == NAME) or (
+            entity == target and norm == alias_norm and kind == DESCRIPTIVE
+        ):
+            kind = "alias"
+        names[(entity, norm, kind)] = NamingAnnotationV1(
+            entity_id=entity, name=entry.name, name_kind=kind)
+    if alias is not None and alias_norm is not None:
+        names[(target, alias_norm, "alias")] = NamingAnnotationV1(
+            entity_id=target, name=alias, name_kind="alias")
+    rebound = MemorySnapshotV2.model_validate({
+        **snapshot.model_dump(mode="python"), "entity_id": primary,
+        "about_entity_ids": sorted(about - {primary}), "naming": list(names.values()),
+    })
+    structure = structure_of(snapshot)
+    if not isinstance(structure, MemoryStructureV1) or rebound == snapshot:
+        return rebound
+
+    # The source bytes and their offsets did not change. Rebind ownership to the new
+    # anchors, and flag competing records that collapse onto the same key.
+    mentions: dict[tuple[str, tuple[int, ...], tuple[int, ...]], StructureMentionV1 | None] = {}
+    for mention in structure.mentions:
+        if mention.entity_id == source:
+            mention = mention.model_copy(update={"entity_id": target})
+        if mentions.setdefault(mention.order_key, mention) != mention:
+            mentions[mention.order_key] = None
+    ties: dict[str, StructureTieV1 | None] = {}
+    for tie in structure.ties:
+        if tie.entity_id == source:
+            tie = tie.model_copy(update={"entity_id": target})
+        if ties.setdefault(tie.entity_id, tie) != tie:
+            ties[tie.entity_id] = None
+    kept_mentions = [mention for _, mention in sorted(mentions.items()) if mention is not None]
+    kept_ties = [tie for _, tie in sorted(ties.items()) if tie is not None]
+    dropped = len(mentions) - len(kept_mentions) + len(ties) - len(kept_ties)
+    rebound_structure = structure.model_copy(update={
+        "binding": binding_of(rebound), "mentions": kept_mentions, "ties": kept_ties,
+        "dropped": structure.dropped + dropped,
+    })
+    return rebound.model_copy(update={"structure": rebound_structure})
+
+
+def _build(build: _Build, round_no: RoundNo) -> None:
     for member in build.members:
         position = member.position
         build.candidates[position.position_key] = position.candidate_id or new_ulid()
@@ -1288,6 +1754,8 @@ def _build(build: _Build) -> None:
             build.final[key] = build.refused[key]
         elif member.resolution.write is None:
             build.final[key] = _dependant(build, member, merges)
+    _near_decisions(build)
+    _merge_back(build, round_no)
     for member in build.members:
         key = member.position.position_key
         write_disposition(build.txn, member.position, build.final[key], touch=member.touch,
@@ -1297,22 +1765,86 @@ def _build(build: _Build) -> None:
         rederive_entity_names(build.txn, memory_id, before=before)
 
 
+def _record_quote_ownership(
+    txn: TxnRows, revision_id: str, proposal: ProposalV2, resolved: Sequence[str | None],
+    authenticated_quotes: Sequence[QuoteSpanV1],
+) -> None:
+    """Bind occurrences from admitted naming and as-written slots to the written revision."""
+    revision = txn.get("revision", revision_id)
+    if revision is None:
+        return
+    snapshot = MemorySnapshotV2.model_validate(revision["snapshot"])
+    if snapshot.erased or snapshot.sensitivity_classes:
+        return
+    read = readability(txn)
+    readable_indices = {index for group in snapshot.support_groups
+                        if read.p_group(snapshot.quote_spans, group) for index in group}
+    readable = tuple(snapshot.quote_spans[index] for index in sorted(readable_indices))
+    scopes = tuple(span for span in proposal.quote_spans if span in readable)
+    carried = {(entry.entity_id, entry.name, entry.name_kind) for entry in snapshot.naming}
+    proof: list[tuple[str, str, Sequence[QuoteSpanV1]]] = []
+    for naming in proposal.naming:
+        anchor = resolved[naming.anchor_index] if naming.anchor_index < len(resolved) else None
+        if anchor is not None and (anchor, naming.name, naming.name_kind) in carried:
+            proof.append((anchor, naming.name, scopes))
+    for choice, anchor in zip(proposal.anchors, resolved, strict=False):
+        if anchor is None or anchor not in snapshot.anchors:
+            continue
+        if (isinstance(choice, UnresolvedChoiceV1) and choice.reason == "as_written"
+                and (spelling := written_name(choice.mention)) is not None):
+            proof.append((anchor, spelling, scopes))
+        if (isinstance(choice, NewEntityChoiceV1) and choice.name is not None and anchor != USER
+                and anchor == snapshot.entity_id
+                and not ({*snapshot.anchors, *snapshot.about_entity_ids} - {USER, anchor})):
+            # A declaration can lack a naming fact. Only its own single-bearer fact's
+            # admitted support groups can establish where its written name occurs.
+            proof.append((anchor, choice.name, scopes))
+
+    def quote(span: QuoteSpanV1) -> str | None:
+        return _quoted(txn, span) if read.p_span(span) else None
+
+    carried_ties: list[tuple[str, TieKind, QuoteSpanV1]] = []
+    previous_id = revision["previous_revision_id"]
+    previous = None if previous_id is None else txn.get("revision", previous_id)
+    if previous is not None and revision["op"] == _MERGE_OP:
+        before = MemorySnapshotV2.model_validate(previous["snapshot"])
+        structure = structure_of(before)
+        if isinstance(structure, MemoryStructureV1) and structure.source == ADMISSION_SOURCE:
+            carried_ties.extend(
+                (tie.entity_id, tie.tie, span)
+                for tie in structure.ties for span in resolve_hits(before, tie.quotes)
+                if span in readable)
+            for mention in structure.mentions:
+                for hit in resolve_hits(before, mention.quotes):
+                    if any(span.evidence_id == hit.evidence_id
+                           and span.byte_start <= hit.byte_start < hit.byte_end <= span.byte_end
+                           for span in readable) and (said := quote(hit)):
+                        proof.append((mention.entity_id, said, (hit,)))
+
+    ownership = resolve_ownership(
+        snapshot, names=proof, quote=quote, authenticated_quotes=authenticated_quotes,
+        carried_ties=carried_ties)
+    if ownership is not None:
+        snapshot = snapshot.model_copy(update={"structure": ownership})
+        txn.put("revision", {**revision, "snapshot": snapshot.model_dump(mode="json"),
+                             "content_hash": str(integrity_digest(snapshot))})
+
+
 def identity_fields(writer: Writer, build: _Build) -> None:
-    """Give the entity and name rows this commit writes their identity records.
+    """Give the rows this commit writes their identity records and quote ownership.
 
     The records come from what the commit already holds (`identity.fields.build`): each
     written position's proposal, the entity each anchor slot resolved to, the entities it
     minted and the versions it ended. They are built before the transaction; a failure gives
     every such row a ``partial`` record and never stops the commit.
     """
-    from quotemem.core.proposal import ProposalV2
-    from quotemem.core.written_names import spelled_apart
-    from quotemem.identity.fields import NameRowInputV1, WrittenPositionV1
+    from quotemem.identity.fields import NameRowInputV1, WrittenPositionV1, locate
     from quotemem.identity.fields import build as build_fields
     from quotemem.identity.records import (
         PARTIAL_ENTITY,
         PARTIAL_NAME,
-        IdentityFieldsV1,
+        NameIdentityV1,
+        NameRefV1,
         ReplacedRefV1,
         ReplacedRelation,
     )
@@ -1322,20 +1854,41 @@ def identity_fields(writer: Writer, build: _Build) -> None:
                 if kind == _ENTITY_ROW}
     names = {identity: row for (kind, identity), row in txn.written.items()
              if kind == _NAME_ROW}
-    if not entities and not names:
+    admit_ownership = not switches().structure
+    if not entities and not names and not admit_ownership:
         return
     try:
         positions: list[WrittenPositionV1] = []
         spellings: dict[str, list[str]] = {}
+        renamed: dict[tuple[str, str], set[str]] = {}
+        checked: dict[tuple[str, str, str, str], ProposalNamingV1] = {}
         for member in build.members:
             disposition = build.final.get(member.position.position_key)
             if member.resolution.write is None or disposition is None \
                     or disposition.revision_id is None:
                 continue
+            if not entities and not names and not any(
+                    anchor is not None and anchor != USER for anchor in member.resolution.anchors):
+                continue
             proposal = writer.read_logical(member.position.proposal_ref, "proposal_snapshot")
             if not isinstance(proposal, ProposalV2):
                 continue
             resolved = tuple(build.entity(key, mint=False) for key in member.resolution.anchors)
+            if admit_ownership:
+                _record_quote_ownership(txn, disposition.revision_id, proposal, resolved,
+                                    member.authenticated_quotes)
+            for annotation in proposal.naming:
+                slot = annotation.anchor_index
+                if annotation.check is not None and slot < len(resolved) and (
+                    entity := resolved[slot]
+                ) is not None:
+                    checked[disposition.revision_id, entity, annotation.name,
+                            annotation.name_kind] = annotation
+            for key, old_name in member.renamed:
+                entity = build.entity(key, mint=False)
+                if entity is not None:
+                    renamed.setdefault((disposition.revision_id, entity), set()).add(
+                        name_norm(old_name))
             replaced: list[ReplacedRefV1] = []
             for ended in member.resolution.write.ended:
                 stored = writer.get_row("item", ended.memory_id)
@@ -1350,8 +1903,9 @@ def identity_fields(writer: Writer, build: _Build) -> None:
                     texts = [proposal.statement, *(
                         text for span in proposal.quote_spans
                         if (text := _quoted(txn, span)) is not None)]
-                    spellings.setdefault(bound, []).extend(sorted(spelled_apart(
-                        texts, [row["name"] for row in txn.names_of(bound)])))
+                    found = spelled_apart(texts, [row["name"] for row in txn.names_of(bound)])
+                    spellings.setdefault(bound, []).extend(
+                        word for text in texts for word in name_words(text) if fold(word) in found)
             positions.append(WrittenPositionV1(
                 anchors=tuple(proposal.anchors), entities=resolved,
                 quote_spans=tuple(proposal.quote_spans),
@@ -1359,6 +1913,8 @@ def identity_fields(writer: Writer, build: _Build) -> None:
                 naming=tuple((annotation.anchor_index, annotation.name)
                              for annotation in proposal.naming),
                 replaced=tuple(replaced)))
+        if not entities and not names:
+            return
         existing = {identity: IdentityFieldsV1.model_validate(stored["identity"])
                     for identity in entities
                     if (stored := writer.get_row("entity", identity)) is not None
@@ -1368,19 +1924,64 @@ def identity_fields(writer: Writer, build: _Build) -> None:
             text = _quoted(txn, span)
             return None if text is None else text.encode("utf-8")
 
+        retired: dict[tuple[str, str], list[NameRefV1]] = {}
+        inherited: dict[tuple[str, str, str], list[NameRefV1]] = {}
+        for (kind, _), row in txn.deleted.items():
+            if kind != _NAME_ROW or row["name_kind"] != NAME:
+                continue
+            entity, name = row["entity_id"], row["name_norm"]
+            old = NameRefV1(naming_revision_id=row["naming_revision_id"],
+                            annotation_index=row["annotation_index"])
+            retired.setdefault((entity, name), []).append(old)
+            data = row.get("identity")
+            if data is not None:
+                former = NameIdentityV1.model_validate(data).former
+                retired[entity, name].extend(former)
+                inherited.setdefault((row["naming_memory_id"], entity, name), []).extend(former)
+        former_by_name_row: dict[str, list[NameRefV1]] = {}
+        for identity, row in names.items():
+            if row["name_kind"] != NAME:
+                continue
+            entity, name = row["entity_id"], row["name_norm"]
+            old = renamed.get((row["naming_revision_id"], entity), ())
+            refs = [*inherited.get((row["naming_memory_id"], entity, name), ())]
+            refs.extend(ref for prior in sorted(set(old) - {name})
+                        for ref in retired.get((entity, prior), ()))
+            if refs:
+                former_by_name_row[identity] = refs
+        rows: list[NameRowInputV1] = []
+        for identity, row in names.items():
+            annotation = checked.get((row["naming_revision_id"], row["entity_id"], row["name"],
+                                      row["name_kind"]))
+            rows.append(NameRowInputV1(
+                object_id=identity, entity_id=row["entity_id"], name=row["name"],
+                naming_revision_id=row["naming_revision_id"],
+                annotation_index=row["annotation_index"],
+                check=None if annotation is None else annotation.check,
+                check_current=None if annotation is None else annotation.check_current,
+            ))
         values = build_fields(
             positions=positions, written=list(entities),
             minted=[identity for identity, row in entities.items()
                     if row["mint_key"] is not None and identity not in existing
                     and writer.get_row("entity", identity) is None],
-            names=[NameRowInputV1(object_id=identity, entity_id=row["entity_id"],
-                                  name=row["name"],
-                                  naming_revision_id=row["naming_revision_id"],
-                                  annotation_index=row["annotation_index"])
-                   for identity, row in names.items()],
-            spellings=spellings, quote=quote, existing=existing)
+            names=rows,
+            spellings=spellings, quote=quote, existing=existing,
+            former_by_name_row=former_by_name_row)
         built_entities = {identity: values.entities[identity].model_dump(mode="json")
                           for identity in entities}
+        for entity, (target, name) in build.possible.items():
+            if entity not in built_entities or entity in build.confirmed:
+                continue
+            found = locate(name, [span for pos in positions if entity in pos.entities
+                                  for span in pos.quote_spans], quote)
+            if found:
+                built_entities[entity].update(held_apart_from=[target], held_reason=AMBIGUOUS,
+                                              as_written=[s.model_dump(mode="json") for s in found])
+        for entity in build.rejected:
+            built_entities[entity].update(held_apart_from=[], held_reason=None)
+        for entity, target in build.confirmed.items():
+            built_entities[entity].update(same_as=target, held_apart_from=[], held_reason=None)
         built_names = {identity: values.names[identity].model_dump(mode="json")
                        for identity in names}
     except Exception:  # noqa: BLE001 - a record never stops a commit
@@ -1506,7 +2107,7 @@ def _commit_component(
     journaled: Callable[[], set[PositionKey]] | None, forgotten_names: bool = False,
 ) -> ComponentResultV1:
     """`commit_component`'s body; each decision is also kept in ``trace``."""
-    from quotemem.store.writer import MAX_TX_ROWS
+    from quotemem.store.writer import MAX_TX_ROWS, ExpectedHead
 
     if not members or not any(member.resolution.write is not None for member in members):
         raise QuoteMemError("binding_mismatch", "A component holds at least one formal write")
@@ -1540,8 +2141,11 @@ def _commit_component(
     causes: set[FenceCause] = {cause for found in findings.values() for cause in found.causes}
     trace.discarded = any(
         member.resolution.write is not None
-        and _discarded(member.resolution.write, findings[member.position.position_key])
-        for member in members)
+        and _write_target_changed(
+            member.resolution.write, findings[member.position.position_key], pre.heads,
+        )
+        for member in members
+    )
     if trace.discarded:
         causes.add("fence_2")
     def changed(cause: FenceCause) -> ComponentResultV1:
@@ -1576,12 +2180,16 @@ def _commit_component(
         build = _new_build(writer, scope_kind, scope_id, run_id, updated_at, members, findings,
                            mints, pre, owner_run_id, policy_release_ref)
         build.cut = forgotten_names
-        _build(build)
+        _build(build, round_no)
         expire_unusable(build.txn, build.withheld, groups_of=groups_of)
         identity_fields(writer, build)
         journal = _component_journal(writer, build, owner_run_id, round_no, positions, members)
-        heads = sorted({head.memory_id: head for head in pre.heads.values()}.values(),
-                       key=lambda head: head.memory_id)
+        heads = dict(pre.heads)
+        for memory_id, before in build.changed.items():
+            if before is not None:
+                heads.setdefault(memory_id, ExpectedHead(
+                    memory_id, before["current_revision_id"], before["lifecycle_state"]))
+        expected_heads = [heads[identity] for identity in sorted(heads)]
         # One preparation measures the component and writes it when it fits; one that
         # cannot fit (the Writer's capacity refusal included) commits uniformly, and so
         # does one whose transaction a storage constraint refused: that refusal wrote
@@ -1594,7 +2202,8 @@ def _commit_component(
                 with component_slots(_slots(build, members) if HOOKS.commit_fields else ()):
                     written = writer.commit_rows_within(
                         ticket, build.txn.row_writes(), deletes=build.txn.row_deletes(),
-                        heads=heads, journal=journal, updated_at=updated_at, publish=publish,
+                        heads=expected_heads, journal=journal, updated_at=updated_at,
+                        publish=publish,
                         before_write=lambda: owner_budget(writer, owner_run_id, clock),
                         limit=limit, capacity_refusal=limit is not None,
                     )

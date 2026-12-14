@@ -43,6 +43,7 @@ from quotemem.core.judge_output import (
     JUDGE_BATCH_V8_SCHEMA_ID,
     JUDGE_V8_SCHEMA_ID,
     JudgeBatchOutputV8,
+    JudgeFault,
     JudgeMemberAcceptanceV8,
     accept_judge_batch,
     judge_messages,
@@ -56,6 +57,8 @@ from quotemem.ingestion.judge_input import (
     MemberInputV1,
     physical_request,
     request_input_bytes,
+    request_texts,
+    sent_request,
 )
 from quotemem.ingestion.nomination import ContentBinder
 from quotemem.providers.adapters import ProviderError
@@ -71,6 +74,7 @@ from quotemem.providers.contracts import (
     StructuredInferenceProvider,
     validate_binding,
 )
+from quotemem.store.forget_admission import carries_forgotten
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,10 +99,30 @@ class JudgeReplyV1:
     refused: tuple[JudgeMemberAcceptanceV8, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ForgottenReads:
+    """What the acceptance reads, in the process, of a nominated tombstone beside a member
+    (``forget_admission.carries_forgotten``).
+
+    Attributes:
+        close: For a member's statement and a tombstone's, whether the member's vector lies
+            within the relearn floor of the tombstone's stored one (``DENSE_FLOOR``, as its
+            nomination scored them): how a member in another script than the tombstone, or a
+            value word in one, is read.
+        near: For a tombstone's statement, whether what a member says instead of its value
+            lies near one of the values it keeps (``forget_admission.value_near``), or None
+            without an embedder.
+    """
+
+    close: Callable[[str, str], bool]
+    near: Callable[[str], Callable[[str], bool] | None]
+
+
 def prepare_member_outputs(
     plan: JudgeRequestPlanV1, result: InferenceResult, *, binding: InferenceBindingV1,
     request_digest: IntegrityDigest, timeout_ms: int | None = None,
-    fallback: Container[PositionKey] = (),
+    fallback: Container[PositionKey] = (), slips: Container[PositionKey] = (),
+    forgotten: ForgottenReads | None = None,
 ) -> JudgeReplyV1:
     """Validate one reply and materialize accepted stored member outputs.
 
@@ -116,6 +140,13 @@ def prepare_member_outputs(
             ``unavailable`` for how it named an entity. Any other member, and a
             confirmation vote, keeps such a reply refused, so it is reviewed again later
             and never counts toward ending a memory.
+        slips: Every member whose last first-review phase this is: one refused only for its
+            ``external_only`` is accepted on that fallback.
+        forgotten: What the acceptance reads of a nominated tombstone beside a member
+            (`ForgottenReads`): its closeness by vector, and the nearness of the member's other
+            words to its stored values, the one embedding call this makes, of the member's own
+            words, when the judge found it restates a tombstone whose value it did not read.
+            Without it, a member in another script is read as close.
 
     Returns:
         All accepted outputs and refusals. The output identity uses each member's
@@ -134,15 +165,23 @@ def prepare_member_outputs(
         or plan.request != physical_request(plan.members)
     ):
         raise QuoteMemError("binding_mismatch", "Judge reply differs from its physical request")
-    acceptances = accept_judge_batch(plan.request, result.output)
+    shown = [request_texts(plan.request)]
+    acceptances = accept_judge_batch(
+        plan.request, result.output,
+        carries=lambda member, statement: carries_forgotten(
+            statement, shown, member,
+            close=forgotten is None or forgotten.close(member, statement),
+            near=None if forgotten is None else forgotten.near(statement)))
     accepted: list[AcceptedJudgeMemberV8] = []
     refused: list[JudgeMemberAcceptanceV8] = []
     for member, acceptance in zip(plan.members, acceptances, strict=True):
         if (acceptance.verdict is None and acceptance.fallback is not None
-                and member.position_key in fallback):
+                # Only an ``entities`` refusal carries a shape (``JudgeMemberAcceptanceV8``).
+                and member.position_key in (fallback if acceptance.shape is not None
+                                            else slips)):
             owner, unit_no, position = member.position_key
-            _LOG.warning("Judge reply accepted with every entity ambiguous: member=%s.%d.%d "
-                         "fault=entities entities_fallback", owner, unit_no, position)
+            _LOG.warning("Judge reply accepted on its fallback: member=%s.%d.%d fault=%s",
+                         owner, unit_no, position, acceptance.fault)
             acceptance = replace(acceptance, verdict=acceptance.fallback, fault=None)
         if acceptance.verdict is None:
             refused.append(acceptance)
@@ -180,6 +219,8 @@ REQUEST_PURPOSE: Final = "judge-batch-v8-request"
 
 
 _LOG = logging.getLogger(__name__)
+_WHOLE_REPLY: Final[JudgeFault] = "envelope"
+"""The fault that refuses a whole reply: a duplicate or unknown member id."""
 
 
 def adapter_refusal(members: int, error: ProviderError) -> JudgeReplyRefusalV1:
@@ -333,7 +374,7 @@ def judge_request(
     policy_timeout = binding.timeout_ms if attempt == 1 else binding.judge_second_timeout_ms
     if policy_timeout is None:
         raise QuoteMemError("binding_mismatch", "The judge binding lost its second attempt timeout")
-    system, user = judge_messages(plan.request)
+    system, user = judge_messages(sent_request(plan.request))
     digest = bind(REQUEST_PURPOSE, [member.digest for member in plan.members])
     request = InferenceRequest.model_validate({
         "purpose": "judge", "provider": binding.provider,
@@ -499,10 +540,13 @@ class _Round:
                  binding: InferenceBindingV1, bind: ContentBinder, owner: str,
                  after: AcceptedHook | None = None, halving: bool = False,
                  output_bound: OutputBound = BATCHED_OUTPUT_TOKENS, vote: int = 1,
-                 fallback: frozenset[PositionKey] = frozenset()) -> None:
+                 fallback: frozenset[PositionKey] = frozenset(),
+                 slips: frozenset[PositionKey] = frozenset(),
+                 forgotten: ForgottenReads | None = None) -> None:
         self.provider, self.carrier, self.binding = provider, carrier, binding
         self.bind, self.owner, self.after, self.halving = bind, owner, after, halving
         self.output_bound, self.vote, self.fallback = output_bound, vote, fallback
+        self.slips, self.forgotten = slips, forgotten
         self.cancelled: list[tuple[PositionKey, ...]] = []
         self.accepted: dict[PositionKey, AcceptedJudgeMemberV8] = {}
         self.unavailable: set[PositionKey] = set()
@@ -557,7 +601,9 @@ class _Round:
                                        timeout_ms=request.timeout_ms,
                                        fallback=self.fallback if (
                                            request.judge_attempt == 2 and self.vote == 1
-                                       ) else ())
+                                       ) else (), slips=self.slips if (
+                                           request.judge_attempt == 2 and self.vote == 1
+                                       ) else (), forgotten=self.forgotten)
         if reply.accepted:
             self.carrier.persist(plan, request, reply)
             with self.lock:
@@ -771,10 +817,14 @@ class _Round:
                                          halve=True))
         else:
             unaccepted = [member for member in fresh if member.digest in refused]
+            # An envelope fault (a duplicate or unknown member id) refuses the whole reply, as
+            # a timeout does: resending the same members together repeats it.
+            whole = len(unaccepted) == len(fresh) and all(
+                refused[member.digest].fault == _WHOLE_REPLY for member in unaccepted)
             following.extend(self.second(
                 index, unaccepted, positions,
                 {member.digest: (refused[member.digest],) for member in unaccepted},
-                halve=False))
+                halve=whole))
         return tuple(following)
 
 
@@ -873,6 +923,7 @@ def plan_of(members: Sequence[MemberInputV1]) -> JudgeRequestPlanV1:
 def send_alone(
     member: MemberInputV1, provider: StructuredInferenceProvider, carrier: JudgeCarrier, *,
     binding: InferenceBindingV1, bind: ContentBinder, owner: str, vote: int = 1,
+    forgotten: ForgottenReads | None = None,
 ) -> None:
     """Send one member alone through its safe phases, as a round's solo step does.
 
@@ -887,12 +938,14 @@ def send_alone(
         bind: The workspace's keyed content binder.
         owner: The reviewing owner run.
         vote: The confirmation vote it sends (1 for a review).
+        forgotten: As `execute_round`'s.
 
     Raises:
         ProviderError: A stopping provider failure.
         QuoteMemError: Revoked authority, exhausted allowance or a binding mismatch.
     """
-    state = _Round(provider, carrier, binding=binding, bind=bind, owner=owner, vote=vote)
+    state = _Round(provider, carrier, binding=binding, bind=bind, owner=owner, vote=vote,
+                   forgotten=forgotten)
     steps = list(state.group(0, [member]))
     while steps:
         steps.extend(steps.pop(0).run())
@@ -904,6 +957,7 @@ def execute_round(
     after: AcceptedHook | None = None, halving: bool = False,
     output_bound: OutputBound = BATCHED_OUTPUT_TOKENS, vote: int = 1,
     fallback: frozenset[PositionKey] = frozenset(),
+    slips: frozenset[PositionKey] = frozenset(), forgotten: ForgottenReads | None = None,
 ) -> RoundResultV1:
     """Run one owner's round of packed requests.
 
@@ -943,6 +997,10 @@ def execute_round(
             in-flight requests (`IN_FLIGHT`).
         fallback: The members whose last reply may be read with its entity slips unsure
             (`prepare_member_outputs`).
+        slips: The members whose last reply may be read with an ``external_only`` slip as
+            claiming no external-only repair (`prepare_member_outputs`).
+        forgotten: What the acceptance reads of a nominated tombstone beside a member
+            (`prepare_member_outputs`).
 
     Returns:
         The persisted accepted members and the settled unavailable members.
@@ -954,7 +1012,8 @@ def execute_round(
     if binding.concurrency is None:
         raise QuoteMemError("binding_mismatch", "A judge round requires its frozen concurrency")
     state = _Round(provider, carrier, binding=binding, bind=bind, owner=owner, after=after,
-                   halving=halving, output_bound=output_bound, vote=vote, fallback=fallback)
+                   halving=halving, output_bound=output_bound, vote=vote, fallback=fallback,
+                   slips=slips, forgotten=forgotten)
     failures = _run([_Lane(state, plans, contextvars.copy_context())], binding.concurrency)
     if failures:
         raise failures[0].error  # a lane without ``needed``: every failure stopped it
@@ -1023,6 +1082,7 @@ def execute_votes(
     needed: Callable[[int, PositionKey], bool] | None = None,
     start: Callable[[int, Sequence[MemberInputV1]], None] | None = None,
     pack: Callable[[Sequence[MemberInputV1]], Sequence[JudgeRequestPlanV1]] | None = None,
+    forgotten: ForgottenReads | None = None,
 ) -> VotesResultV1:
     """Run several confirmation votes' requests as one round.
 
@@ -1059,6 +1119,7 @@ def execute_votes(
         needed: Whether a position may still need a vote; None keeps every request.
         start: Called with each planned request's members as it starts.
         pack: Packs a vote's still-needed members into its requests.
+        forgotten: As `execute_round`'s.
 
     Returns:
         The round's failures and closed requests.
@@ -1070,7 +1131,7 @@ def execute_votes(
     ordered = sorted(votes, key=lambda vote: vote.number)
     lanes = [_Lane(
         _Round(provider, vote.carrier, binding=binding, bind=bind, owner=owner,
-               halving=halving, output_bound=output_bound, vote=vote.number),
+               halving=halving, output_bound=output_bound, vote=vote.number, forgotten=forgotten),
         vote.plans, vote.context,
         None if needed is None else partial(needed, vote.number),
         None if start is None else partial(start, vote.number),

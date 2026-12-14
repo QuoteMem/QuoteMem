@@ -23,6 +23,9 @@ MAX_PENDING_REQUESTS = 128
 """Bound on preparing and saved descriptors in each scope's scheduling directory."""
 MAX_REMEMBERED_REFUSALS = 4096
 """Epoch refusals of retired receptions remembered, oldest forgotten first."""
+TURN_RECHECK_SECONDS = 5.0
+"""Longest wait of an input for its ordering turn between two checks of its own receiver
+(cancellation, refusal) and the Writer's fence, when no change of the queue concerned it."""
 
 type EpochRefusal = Literal["erase_fenced", "consent_fenced"]
 _REFUSAL_MESSAGES: dict[EpochRefusal, str] = {
@@ -62,6 +65,15 @@ class _Reception:
         return None if self.identity is None else message_chunk_index(self.identity[1])
 
 
+@dataclass(eq=False, slots=True)
+class _TurnWaiter:
+    """One input blocked in `AddAdmissionQueue.wait_turn`, woken by the changes that can
+    give it its turn or end its wait."""
+
+    run_id: str
+    condition: threading.Condition
+
+
 @dataclass(slots=True)
 class _Scope:
     receptions: dict[str, _Reception] = field(default_factory=dict[str, _Reception])
@@ -81,11 +93,13 @@ class AddAdmissionQueue:
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        self._condition = threading.Condition()
+        self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
+        self._turn_waiters: dict[str, set[_TurnWaiter]] = {}
         self._scopes: dict[str, _Scope] = {}
         self._sequence = 0
         self._generation = 0
-        self._notifications: set[Callable[[], None]] = set()
+        self._notifications: dict[Callable[[], None], tuple[str, str] | None] = {}
         self._on_change: Callable[[], None] | None = None
         self._refused: OrderedDict[tuple[str, str], EpochRefusal] = OrderedDict()
 
@@ -106,18 +120,47 @@ class AddAdmissionQueue:
         with self._condition:
             self._on_change = callback
 
-    def _wake(self) -> None:
+    def _wake(self, *, every: bool = False) -> None:
         self._generation += 1
         self._condition.notify_all()
-        for notify in self._notifications:
-            notify()
+        heads: dict[str, _Reception | None] = {}
+        self._wake_turns(every=every, heads=heads)
+        for notify, turn in self._notifications.items():
+            if every or turn is None or self._concerns(*turn, heads):
+                notify()
         if self._on_change is not None:
             self._on_change()
+
+    def _wake_turns(self, *, every: bool, heads: dict[str, _Reception | None]) -> None:
+        """Wake each input waiting for its turn that this change concerns: the one whose
+        turn it may be (selected, or the ready head) and one whose reception was retired or
+        unsaved. Every change of the queue woke every waiting input, a hundred and more
+        behind a forget, each taking the queue lock twice under the interpreter lock for
+        nothing. The others wait on, rechecking their receiver at least each
+        ``TURN_RECHECK_SECONDS``; ``every`` (a receiver's cancellation) wakes them all."""
+        for scope_id, waiters in self._turn_waiters.items():
+            for waiter in waiters:
+                if every or self._concerns(scope_id, waiter.run_id, heads):
+                    waiter.condition.notify()
+
+    def _concerns(self, scope_id: str, run_id: str,
+                  heads: dict[str, _Reception | None]) -> bool:
+        """Whether the queue's state now can give ``run_id`` its turn or end its wait.
+        ``heads`` keeps each scope's ready head for the rest of one change."""
+        scope = self._scopes.get(scope_id)
+        if scope is None:
+            return True
+        reception = scope.receptions.get(run_id)
+        if reception is None or not reception.saved or scope.selected == run_id:
+            return True
+        if scope_id not in heads:
+            heads[scope_id] = self._ready_head(scope)
+        return heads[scope_id] is reception
 
     def wake(self) -> None:
         """Wake receivers after cancellation without changing accepted work."""
         with self._condition:
-            self._wake()
+            self._wake(every=True)
 
     @property
     def generation(self) -> int:
@@ -127,8 +170,14 @@ class AddAdmissionQueue:
 
     async def wait_for_notification(
         self, generation: int, *, deadline: float, check: Callable[[], None],
+        turn: tuple[str, str] | None = None,
     ) -> None:
-        """Wait without borrowing a worker, retaining races and cancellation."""
+        """Wait without borrowing a worker, retaining races and cancellation.
+
+        ``turn`` (scope, Run): the caller waits only for that saved input's ordering turn,
+        so only a change that concerns it wakes it (`_concerns`), and it rechecks at least
+        each ``TURN_RECHECK_SECONDS``; otherwise every change wakes it, and it rechecks each
+        0.25 s."""
         check()
         loop = asyncio.get_running_loop()
         changed = asyncio.Event()
@@ -142,15 +191,16 @@ class AddAdmissionQueue:
             remaining = deadline - self._clock()
             if remaining <= 0:
                 raise QuoteMemError("delivery_busy", "The scope's admission queue is busy; retry")
-            self._notifications.add(notify)
+            self._notifications[notify] = turn
         try:
             try:
-                await asyncio.wait_for(changed.wait(), min(remaining, 0.25))
+                await asyncio.wait_for(changed.wait(), min(
+                    remaining, 0.25 if turn is None else TURN_RECHECK_SECONDS))
             except TimeoutError:
                 pass
         finally:
             with self._condition:
-                self._notifications.remove(notify)
+                del self._notifications[notify]
         check()
 
     def wait_for_change(
@@ -436,7 +486,19 @@ class AddAdmissionQueue:
                     raise QuoteMemError("delivery_busy",
                                         "The scope's admission queue is busy; retry")
                 if generation == self._generation:
-                    self._condition.wait(remaining)
+                    self._wait_turn(scope_id, run_id, min(remaining, TURN_RECHECK_SECONDS))
+
+    def _wait_turn(self, scope_id: str, run_id: str, timeout: float) -> None:
+        """Wait, under the queue lock, until a change concerns this input (`_wake_turns`)."""
+        waiter = _TurnWaiter(run_id, threading.Condition(self._lock))
+        waiters = self._turn_waiters.setdefault(scope_id, set())
+        waiters.add(waiter)
+        try:
+            waiter.condition.wait(timeout)
+        finally:
+            waiters.discard(waiter)
+            if not waiters and self._turn_waiters.get(scope_id) is waiters:
+                del self._turn_waiters[scope_id]
 
     def require_ordering_turn(self, scope_id: str, run_id: str) -> None:
         """Re-prove the selected input under the Writer immediately before commit."""

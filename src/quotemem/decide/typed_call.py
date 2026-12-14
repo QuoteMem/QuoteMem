@@ -16,12 +16,14 @@ are read back and never asked again (`call`'s ``votes``).
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import random
 import time
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -354,9 +356,18 @@ def call(spec: Spec, inputs: Inputs, votes: Sequence[VoteV1] = (), *, send: Send
         more = max((found.more for found in settled.values()), default=0)
         if more == 0:
             break
-        for _ in range(more):
-            vote, made = _ask(spec, inputs, ballot(spec, inputs, digest, len(asked) + 1),
-                              send, bind, keys)
+        ballots = [ballot(spec, inputs, digest, len(asked) + number)
+                   for number in range(1, more + 1)]
+        if more == 1:
+            answers = [_ask(spec, inputs, ballots[0], send, bind, keys)]
+        else:
+            # The votes a rule asks at once are independent: they go out together, each in a
+            # copy of the caller's context (its deadline and budget).
+            with ThreadPoolExecutor(max_workers=more) as pool:
+                futures = [pool.submit(contextvars.copy_context().run, _ask, spec, inputs,
+                                       shown, send, bind, keys) for shown in ballots]
+                answers = [future.result() for future in futures]
+        for vote, made in answers:
             asked.append(vote)
             calls += made
     outcomes = {key: Outcome(found.value, found.reason,

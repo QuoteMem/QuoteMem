@@ -26,7 +26,7 @@ from quotemem.ingestion.inventory import (
 )
 from quotemem.ingestion.receipts import inspect_ledger
 from quotemem.store.domain import SessionTargetRunRowV1
-from quotemem.store.indexed import MAX_PAGE_SIZE, IndexedReader, ScopedRunRows
+from quotemem.store.indexed import IndexedReader
 from quotemem.store.row_cache import (
     MEMBERSHIP_ANY,
     MISSING,
@@ -136,31 +136,21 @@ class _SessionReceipts:
 
 
 def _scope_session_runs(
-    reader: IndexedReader, scope: ScopeV1, check: Callable[[], None],
-) -> dict[str, tuple[tuple[str, str, str | None, str | None], ...]]:
+    writer: Writer, reader: IndexedReader, scope: ScopeV1, check: Callable[[], None],
+) -> Mapping[str, tuple[tuple[str, str, str | None, str | None], ...]]:
     """Enumerate the scope's ingestion Runs by session: identity, commit mode, admission and input.
 
-    One scan of the scope's ``session_ingestion`` Runs, each session's in
-    ascending id order as a scan of that session alone returns them. A census
-    read each session's Runs with its own statement, one per session of the
-    user's history, at every Add.
+    Each session's Runs in ascending id order, as a scan of that session alone returns them.
+    They come from the Writer's per-scope Run index (``store.scope_runs``), which re-reads
+    only the Runs retired since its last read: a census ran again whenever another Add of
+    the scope was received, and scanning every Run of the user's history at each was the
+    largest part of an Add on a busy host.
     """
-    runs: dict[str, list[tuple[str, str, str | None, str | None]]] = {}
-    count = 0
-    after: str | None = None
-    while page := reader.page(ScopedRunRows(
-        scope_kind=scope.scope_kind, scope_id=scope.scope_id, run_kind="session_ingestion",
-    ), after=after, limit=MAX_PAGE_SIZE):
-        check()
-        for raw in page:
-            runs.setdefault(raw["target_id"], []).append((
-                raw["object_id"], raw["commit_mode"], raw["admission_digest"], raw["input_ref"],
-            ))
-        count += len(page)
-        if count > _MAX_RECORDS:
-            raise QuoteMemError("budget_exceeded", "Finalize reception history is too large")
-        after = page[-1]["object_id"]
-    return {target: tuple(values) for target, values in runs.items()}
+    runs = writer.scope_runs().snapshot(writer, reader, scope, check)
+    if len(runs.runs) > _MAX_RECORDS:
+        raise QuoteMemError("budget_exceeded", "Finalize reception history is too large")
+    check()
+    return runs.by_target
 
 
 def _inspect_session(
@@ -389,53 +379,52 @@ def inspect_finalize_receipts(
     accepted_count = 0
     ledger_count = 0
     run_count = 0
-    scope_runs: dict[str, tuple[tuple[str, str, str | None, str | None], ...]] | None = None
-    after = None
-    while page := reader.scoped_request_ledger_headers(scope, after=after):
-        for reference in page:
-            check()
-            ledger_count += 1
-            if ledger_count > _MAX_RECORDS:
-                raise QuoteMemError("budget_exceeded", "Finalize reception directory is too large")
-            session_hash = reference["key"].rsplit(":", 1)[1]
-            if scope_runs is None:
-                scope_runs = _scope_session_runs(reader, scope, check)
-            runs = scope_runs[session_hash] if session_hash in scope_runs else ()
-            run_count += len(runs)
-            if run_count > _MAX_RECORDS:
-                raise QuoteMemError("budget_exceeded", "Finalize reception history is too large")
-            session_key = (
-                "finalize-receipt-session", scope.scope_kind, scope.scope_id,
-                reference["object_id"], reference["version"],
+    scope_runs: Mapping[str, tuple[tuple[str, str, str | None, str | None], ...]] | None = None
+    # The scope's ledgers, re-read only where written since the last census
+    # (``ScopeLedgerIndex``): listing them all cost a freeze about a second at 1k memories.
+    for reference in writer.scope_ledgers().snapshot(writer, reader, scope, check).ordered:
+        check()
+        ledger_count += 1
+        if ledger_count > _MAX_RECORDS:
+            raise QuoteMemError("budget_exceeded", "Finalize reception directory is too large")
+        session_hash = reference["key"].rsplit(":", 1)[1]
+        if scope_runs is None:
+            scope_runs = _scope_session_runs(writer, reader, scope, check)
+        runs = scope_runs[session_hash] if session_hash in scope_runs else ()
+        run_count += len(runs)
+        if run_count > _MAX_RECORDS:
+            raise QuoteMemError("budget_exceeded", "Finalize reception history is too large")
+        session_key = (
+            "finalize-receipt-session", scope.scope_kind, scope.scope_id,
+            reference["object_id"], reference["version"],
+        )
+        cached = session_memo.lookup(session_key)
+        session = None if cached is MISSING else cast(_SessionReceipts, cached)
+        if session is None or session.runs != runs or (
+            session.bound is not None and session.bound != receipt_high_watermark
+        ):
+            session_token = writer.storage_epoch
+            session = _inspect_session(
+                writer, reader, scope, reference, runs, headers, receipt_high_watermark,
+                check,
             )
-            cached = session_memo.lookup(session_key)
-            session = None if cached is MISSING else cast(_SessionReceipts, cached)
-            if session is None or session.runs != runs or (
-                session.bound is not None and session.bound != receipt_high_watermark
-            ):
-                session_token = writer.storage_epoch
-                session = _inspect_session(
-                    writer, reader, scope, reference, runs, headers, receipt_high_watermark,
-                    check,
-                )
-                session_memo.store(
-                    session_key, session_token, session.proof, session,
-                    value_bytes=session.resident_bytes(),
-                )
-            accepted_count += session.accepted
-            if accepted_count > _MAX_RECORDS:
-                raise QuoteMemError("budget_exceeded", "Finalize reception exceeds its Add bound")
-            keys.update(session.keys)
-            for visibility, entry, parts in session.entries:
-                if visibility > receipt_high_watermark:
-                    continue
-                for part in parts:
-                    if part not in headers:
-                        raise QuoteMemError("parity_mismatch",
-                                            "Finalize receipt lost an original part")
-                    covered.add(part)
-                past.append(entry)
-        after = page[-1]["key"].rsplit(":", 1)[1]
+            session_memo.store(
+                session_key, session_token, session.proof, session,
+                value_bytes=session.resident_bytes(),
+            )
+        accepted_count += session.accepted
+        if accepted_count > _MAX_RECORDS:
+            raise QuoteMemError("budget_exceeded", "Finalize reception exceeds its Add bound")
+        keys.update(session.keys)
+        for visibility, entry, parts in session.entries:
+            if visibility > receipt_high_watermark:
+                continue
+            for part in parts:
+                if part not in headers:
+                    raise QuoteMemError("parity_mismatch",
+                                        "Finalize receipt lost an original part")
+                covered.add(part)
+            past.append(entry)
     if covered != {identifier for identifier, header in headers.items()
                    if header.ingested_commit_seq <= receipt_high_watermark}:
         raise QuoteMemError("parity_mismatch",

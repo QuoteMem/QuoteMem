@@ -26,35 +26,115 @@
 .tele-bar { display: block; width: 60px; height: 5px; border: 1px solid rgba(147, 160, 242, 0.7); border-top: 0; }
 .tele-bar-label { opacity: 0.8; }
 
-.web-scan { position: absolute; left: 0; top: 0; width: 200px; height: 200px; opacity: 0.85; }
-.scan-layer { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
-.scan-tick { stroke: rgba(147, 160, 242, 0.3); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.scan-tick.is-long { stroke: rgba(170, 180, 246, 0.4); }
-.scan-arc { fill: none; stroke: rgba(170, 180, 246, 0.32); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.scan-beam { stroke: rgb(170, 180, 246); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.scan-cross-line { fill: none; stroke: rgba(200, 206, 250, 0.5); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.scan-ticks { animation: web-spin 150s linear infinite; }
-.scan-sweep { animation: web-spin 16s linear infinite; opacity: 0.5; }
-@keyframes web-spin { to { transform: rotate(360deg); } }
-
 @media (max-width: 760px) {
   .web-tele { left: 10px; bottom: 8px; min-width: 0; padding: 6px 10px 7px 9px; font-size: 9.5px; }
   .tele-t { font-size: 14px; }
   .tele-counts { gap: 1px 9px; }
   .web-hud.is-card .web-tele { display: none; }
-  .web-scan { opacity: 0.4; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .scan-ticks, .scan-sweep { animation: none; }
-}
-
-/* The scanning dial's ticks, arc and sweep stay hidden (they read as a graph tool's widget, and
-   are too faint to see); the rest of the scan layer is faint. A soft scrim sits behind the telemetry. */
-.scan-ticks .scan-tick, .scan-arc, .scan-sweep { display: none; }
-.web-scan { opacity: 0.45; }
+/* A soft scrim sits behind the telemetry. */
 .web-tele { background: linear-gradient(90deg, rgba(5, 8, 18, 0.82) 0%, rgba(5, 8, 18, 0.55) 60%, rgba(5, 8, 18, 0) 100%); border-radius: 0 10px 10px 0; }
+body.skin-real #view-web .label.is-crowded { opacity: 0.28; }
+/* A fading name must never linger over a different walker. Fade in only. */
+body.skin-real #view-web .label.is-hidden { transition: none; }
+body.skin-real #view-web .web-tele,
+body.skin-real[data-view="web"] .view-caption,
+body.skin-real[data-view="web"] .gesture-hint,
+body.skin-real #view-web .hud-label {
+  text-shadow: 0 1px 2px #151011, 0 0 5px #151011;
+}
+body.skin-real[data-view="web"] .caption-hint { color: var(--text); }
 
 /* The view controls ("2D / 3D" and "Best view") are the Universe's (app.css, .u-controls). On phones the
    telemetry wraps short of them. */
 @media (max-width: 520px) { .web-tele { max-width: calc(100vw - 168px); } }
+
+/* Keep the existing controls and label exclusion box in place, including on phones. */
+.place { position: absolute; right: calc(100% + 8px); bottom: 0; font-size: 13px; }
+.place-toggle, .place-action, .place-pick, .place select {
+  border: 1px solid var(--panel-line-strong); border-radius: var(--r-sm); background: transparent;
+  color: var(--text); cursor: pointer; padding: 7px 10px; min-height: 34px;
+}
+.place-toggle {
+  display: flex; align-items: center; gap: 8px; height: 36px; white-space: nowrap; border-radius: 999px;
+  font-size: 12.5px; font-weight: 600; padding-inline: 13px; background: rgba(5, 8, 18, 0.92);
+}
+.place-toggle span { color: #bdc7de; font-weight: 500; }
+.place-toggle::after {
+  content: ""; width: 6px; height: 6px; border: solid currentColor; border-width: 1.5px 1.5px 0 0;
+  transform: translateY(2px) rotate(-45deg); margin-left: 2px;
+}
+.place-toggle[aria-expanded="true"]::after { transform: translateY(-1px) rotate(135deg); }
+.place-panel, .place-line, .place-dialog {
+  background: var(--panel-solid); color: var(--text); border: 1px solid var(--panel-line-strong);
+  border-radius: var(--r-lg); box-shadow: 0 12px 36px #0005;
+}
+.place-panel, .place-line {
+  position: absolute; right: 0; bottom: calc(100% + 8px); width: min(338px, 100vw - 24px);
+  padding: 6px; max-height: calc(100dvh - var(--top-h) - var(--bar-h) - 105px); overflow: auto;
+}
+.u-controls:has(.place-panel:not([hidden])) { z-index: 15; }
+.place-line { width: max-content; max-width: min(330px, 100vw - 24px); padding: 6px 12px; font-variant-numeric: tabular-nums; }
+.place-row { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 6px; padding: 6px; }
+.place-row + .place-row { border-top: 1px solid var(--panel-line); }
+.place-row strong { padding: 6px; font-weight: 600; }
+.place-pick {
+  flex: auto; display: flex; align-items: center; justify-content: space-between; gap: 6px; text-align: left;
+  padding: 10px; font-weight: 600; border: 0; min-height: 42px;
+}
+.place-pick span, .place-action { font-size: 12px; color: #bdd9df; font-weight: 500; }
+.place-pick[aria-current] { background: var(--amber-soft); color: var(--amber-text); }
+.place-pick[aria-current]::after { content: "✓"; }
+.place-toggle:hover, .place-toggle[aria-expanded="true"] { background: #1c2940; }
+.place-pick:hover, .place-action:hover, .place select:hover { background: #243b43; }
+.place :disabled { cursor: default; }
+.place :focus-visible { outline: 2px solid var(--amber-text); outline-offset: 1px; }
+.place-detail, .place progress { width: 100%; margin: 0 6px; overflow-wrap: anywhere; }
+.place progress { height: 6px; accent-color: var(--amber-text); }
+.place-panel p { margin: 8px 12px; }
+.place-loading { line-height: 39px; }
+.place select { background: var(--panel-solid); }
+.place-dialog { padding: 22px; width: min(390px, 100vw - 32px); font: 14px/1.6 var(--font); }
+.place-dialog::backdrop { background: rgba(3, 8, 14, 0.6); }
+.place-dialog h2 { margin: 0; font-size: 17px; line-height: 1.35; }
+.place-dialog p { margin: 12px 0 20px; }
+.place-buttons { display: flex; justify-content: flex-end; gap: 10px; }
+.place-buttons button { font-size: 14px; padding: 7px 15px; }
+.place-primary, .place-primary:hover { background: var(--ink); color: var(--space); font-weight: 650; }
+.place-primary:hover { background: #a5d7e2; }
+
+@media (max-width: 1239px) {
+  .place { right: 64px; bottom: calc(100% + 6px); }
+  .place-panel, .place-line { max-height: calc(100dvh - var(--top-h) - var(--bar-h) - 170px); }
+}
+body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
+@media (max-width: 760px) {
+  .place-toggle { height: 34px; font-size: 12px; }
+}
+@media (max-width: 520px) {
+  .place { right: 0; bottom: 64px; }
+  .place-panel { bottom: calc(100% + 54px); right: 62px; width: min(310px, 100vw - 82px); }
+}
+/* Keep the attribution on the exposed side of the web when a card or assistant covers the right. */
+.qm-twin-credits {
+  position: absolute; right: 12px; bottom: 128px; z-index: 9; width: max-content;
+  max-width: min(34rem, 80vw); max-height: calc(100% - 140px); overflow: auto;
+  padding: 6px 10px; border-radius: 8px; background: rgba(16, 14, 12, 0.86);
+  color: #fff6e8; font: 12px/1.45 system-ui, sans-serif;
+}
+.stage:has(.card-panel:not([hidden])) .qm-twin-credits, .has-assist .qm-twin-credits {
+  left: 12px; right: auto; max-width: min(34rem, 100vw - 430px);
+}
+@media (max-width: 1239px) {
+  .stage:has(.place-panel:not([hidden])) .qm-twin-credits { left: 12px; right: auto; max-width: calc(100vw - 440px); }
+}
+@media (min-width: 761px) and (max-width: 840px) {
+  .qm-twin-credits { bottom: 154px; max-height: calc(100% - 166px); }
+}
+@media (max-width: 760px), (max-height: 400px) {
+  .qm-twin-credits { top: 8px; bottom: auto; max-height: 45%; }
+}
+@media (max-height: 450px) {
+  .place-panel { position: fixed; right: 76px; bottom: 10px; max-height: calc(100dvh - 20px); width: min(338px, 100vw - 86px); }
+}

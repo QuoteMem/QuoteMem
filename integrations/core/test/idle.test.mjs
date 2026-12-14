@@ -174,7 +174,6 @@ test('idle: one flusher wakes after the idle time and saves exactly the pending 
   assert.deepEqual(users(add), ['My kite is orange.', 'My bike is blue.']);
   assert.equal(add.body.messages.length, 4, 'the two turns with their replies');
   await exited(hooks, pid);
-  await sleep(1300 * SLOW);
   assert.equal(server.of('/memory/add').length, 1, 'nothing is sent twice');
   assert.equal(hooks.queue.entries().length, 0);
   assert.match(hooks.log(), /flusher exit: .*no idle chat left/);
@@ -481,25 +480,29 @@ test('idle: a flusher lives a bounded time past the idle time, then hands a chat
 });
 
 test('idle: the token is in no argument and no log line; a piped caller sees the hook end while the flusher waits', async () => {
-  const server = await serve({ '/memory/add': stored });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const server = await serve({ '/memory/add': async () => { await held; return stored(); } });
   const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1500) });
   await hooks.call('prompt', { session: 'A', turn: 'p1', text: 'My kite is orange.' });
-  const t0 = Date.now();
-  await hooks.call('reply', { session: 'A', turn: 'p1', text: 'Noted.' });
-  const ms = Date.now() - t0;
-  const pid = hooks.lock()?.pid;
-  assert.ok(pid && alive(pid), 'the flusher waits');
-  // On Windows the hook also waits for PowerShell's start of the flusher,
-  // which a busy machine slows: it ended before the idle save.
-  if (!windows) assert.ok(ms < 1500, `the hook's pipes closed before the idle time (${ms} ms)`);
-  if (!windows) {
-    const args = execFileSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8' });
-    assert.match(args, /flusher\.mjs/);
-    assert.ok(!args.includes(TOKEN), 'no token in its arguments');
+  let pid;
+  try {
+    let closed = false;
+    const reply = hooks.call('reply', { session: 'A', turn: 'p1', text: 'Noted.' })
+      .then(() => { closed = true; });
+    await waitFor(() => closed && server.of('/memory/add').length === 1, 8000 * SLOW, 'the hook pipes to close with a save held');
+    await reply;
+    pid = hooks.lock()?.pid;
+    assert.ok(pid && alive(pid), 'the flusher is still waiting for the save');
+    if (!windows) {
+      const args = execFileSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8' });
+      assert.match(args, /flusher\.mjs/);
+      assert.ok(!args.includes(TOKEN), 'no token in its arguments');
+    }
+    assert.equal(server.of('/memory/add')[0].headers.authorization, `Bearer ${TOKEN}`);
+  } finally {
+    release();
   }
-  await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the idle save');
-  assert.ok(t0 + ms < server.of('/memory/add')[0].at, `the hook's pipes closed before the idle save (${ms} ms)`);
-  assert.equal(server.of('/memory/add')[0].headers.authorization, `Bearer ${TOKEN}`);
   await exited(hooks, pid);
   const files = fs.readdirSync(hooks.stateDir, { recursive: true }).map((name) => path.join(hooks.stateDir, String(name))).filter((file) => fs.statSync(file).isFile());
   for (const file of files) assert.ok(!fs.readFileSync(file, 'utf8').includes(TOKEN), `no token in ${path.relative(hooks.stateDir, file)}`);
@@ -507,42 +510,43 @@ test('idle: the token is in no argument and no log line; a piped caller sees the
 
 test('idle: the Windows way of starting is chosen for win32; without PowerShell a direct start does not wait for idle chats', { skip: windows && 'not on Windows (it would start through PowerShell)' }, async () => {
   const server = await serve({ '/memory/add': stored });
-  const stateDir = tempDir();
-  stateDirs.add(stateDir);
-  const IDLE_MS = 3000;
-  const settings = await testSettings(server.url, stateDir, {}, { QUOTEMEM_IDLE_FLUSH_MS: String(IDLE_MS), QUOTEMEM_DEBUG: '1' });
-  const logOf = () => { try { return fs.readFileSync(path.join(stateDir, 'quotemem.log'), 'utf8'); } catch { return ''; } };
   const said = (sync) => `Started ${sync ? 'at once' : 'later'}.`;
   const saved = (text) => server.of('/memory/add').some((r) => users(r)[0] === text);
   for (const sync of [true, false]) {
+    // Each launch needs its own lock and log. The preceding sweep starts
+    // a detached flusher that could otherwise wait for this chat.
+    const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: '30000' });
+    const settings = core.resolveSettings({}, hooks.env);
     const lines = [];
     const log = { warn() {}, warnOnce(_key, message) { lines.push(message); }, debug() {} };
     const memory = new HookMemory({ settings, log, host: 'test-host', idleWait: true });
-    await memory.prompt({ session: `W${sync}`, turn: 'p1', text: said(sync) });
-    await memory.reply({ session: `W${sync}`, turn: 'p1', text: 'Noted.' });
-    const at = Date.now();
-    fs.rmSync(path.join(stateDir, DIRECT_START_FILE), { force: true });
+    const session = `W${sync}`;
+    await memory.prompt({ session, turn: 'p1', text: said(sync) });
+    await memory.reply({ session, turn: 'p1', text: 'Noted.' });
     const missing = path.join(root, 'no-powershell.exe');
     const launch = { platform: 'win32', powershell: missing };
     assert.equal(memory.queue.startFlusher({ env: process.env, sync, idle: 'pending', launch }), true);
     await core.settleLaunches(5000);
     assert.ok(lines.some((line) => /PowerShell could not start a background process/.test(line)), 'PowerShell was tried');
-    assert.ok(fs.existsSync(path.join(stateDir, DIRECT_START_FILE)), 'the direct start is recorded');
-    // It holds this process's handles: it sends the queue and exits, and
-    // gives the idle lock back, long before the idle time is over.
-    const given = () => !fs.existsSync(memory.queue.idleLockFile) && /started directly: sends the queue only/.test(logOf());
-    await waitFor(given, IDLE_MS - 1000, 'the direct start to give the idle wait back');
-    assert.ok(Date.now() - at < IDLE_MS, 'no process waits for the idle time');
+    assert.ok(fs.existsSync(path.join(hooks.stateDir, DIRECT_START_FILE)), 'the direct start is recorded');
+    // The direct child must release the lock and exit while the chat is still pending.
+    await exited(hooks, null);
+    assert.match(hooks.log(), /started directly: sends the queue only/);
+    const due = memory.idleDueAt();
+    assert.ok(due !== null && Date.now() < due, 'no process waits for the idle time');
     assert.equal(saved(said(sync)), false, 'the idle chat is not saved by the direct start');
-    // The next hook after the idle time saves it.
-    await sleep(Math.max(0, at + IDLE_MS + 200 - Date.now()));
+    // Age only this session, then wait for the flusher started by the later hook.
+    const past = new Date(Date.now() - settings.idleFlushMs - 1000);
+    fs.utimesSync(memory.fileOf(memory.sessionId(session)), past, past);
     assert.equal(await memory.sweep(), 1);
-    await core.runFlusher(settings, quiet);
+    await exited(hooks, null, 2);
     assert.equal(saved(said(sync)), true, 'a later hook saves the idle chat');
   }
   // On other platforms the plain detached start is used: no PowerShell, nothing recorded,
   // and the started flusher waits for the idle chat and saves it.
-  fs.rmSync(path.join(stateDir, DIRECT_START_FILE), { force: true });
+  const IDLE_MS = 3000;
+  const { stateDir, env: plainEnv } = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: String(IDLE_MS) });
+  const settings = core.resolveSettings({}, plainEnv);
   const memory = new HookMemory({ settings, log: quiet, host: 'test-host', idleWait: true });
   await memory.prompt({ session: 'P', turn: 'p1', text: 'Started plainly.' });
   await memory.reply({ session: 'P', turn: 'p1', text: 'Noted.' });

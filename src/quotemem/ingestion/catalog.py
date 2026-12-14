@@ -31,13 +31,15 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from quotemem.core.add_read_view import AddReadView, EntityNameRecord, EntityRecord
-from quotemem.core.entities import USER
+from quotemem.core.entities import DESCRIPTIVE, USER
 from quotemem.core.recall_corpora import EntityRetrieval
 from quotemem.core.request_order import entity_order, name_order
 from quotemem.core.statement import (
     MAX_CATALOG_ENTITIES,
     MAX_CATALOG_NAMES,
+    MAX_NAME_CHARS,
     named_participants,
+    token_contained,
 )
 from quotemem.ingestion.sources import RenderedSource
 
@@ -66,6 +68,9 @@ class CatalogEntry:
             label as the sources write it.
         memories (tuple[str, ...]): The M handles of the context memories that
             anchor it.
+        labels (tuple[EntityNameRecord, ...]): Its descriptive names, at most 8, when it
+            has no readable name: the request lists them as names of kind ``label``, which
+            only bind it (`_catalog_labels`).
     """
 
     handle: str
@@ -77,6 +82,7 @@ class CatalogEntry:
     names: tuple[EntityNameRecord, ...]
     speaker_names: tuple[str, ...]
     memories: tuple[str, ...]
+    labels: tuple[EntityNameRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,12 +175,30 @@ class _Draft:
     entity_type: str
     names: tuple[EntityNameRecord, ...]
     speaker_names: list[str] = field(default_factory=list[str])
+    labels: tuple[EntityNameRecord, ...] = ()
 
 
 def _catalog_names(names: Sequence[EntityNameRecord]) -> tuple[EntityNameRecord, ...]:
+    """The names a catalog entry lists: never a ``descriptive`` one, which is no proper name, so
+    no extraction binding, name check or holding apart reads it (``StoredNameKind``)."""
     kept: dict[tuple[str, str], EntityNameRecord] = {}
     for row in sorted(names, key=name_order):
+        if row.name_kind == DESCRIPTIVE:
+            continue
         kept.setdefault((row.name_norm, row.name_kind), row)
+    return tuple(kept.values())[:MAX_CATALOG_NAMES]
+
+
+def _catalog_labels(record: EntityRecord) -> tuple[EntityNameRecord, ...]:
+    """The descriptive names of an entity with no readable name ("Karen", "the user's
+    neighbor"), so a later Add binds the subject its memories already call so instead of
+    declaring it again; they stay out of the entry's names (`_catalog_names`)."""
+    if record.names:
+        return ()
+    kept: dict[str, EntityNameRecord] = {}
+    for row in record.labels:
+        if len(row.name) <= MAX_NAME_CHARS:
+            kept.setdefault(row.name_norm, row)
     return tuple(kept.values())[:MAX_CATALOG_NAMES]
 
 
@@ -217,6 +241,7 @@ def build_catalog(
             add(_Draft(
                 route, "participant" if record.participant_key else "entity", record.entity_id,
                 record.participant_key, record.entity_type, _catalog_names(record.names),
+                labels=_catalog_labels(record),
             ))
 
     for kind in ("tuple", "label"):
@@ -236,6 +261,7 @@ def build_catalog(
                         None if record is None else record.entity_id, key,
                         "person" if record is None else record.entity_type,
                         () if record is None else _catalog_names(record.names),
+                        labels=() if record is None else _catalog_labels(record),
                     ))
             for name in attribution.names:
                 if name not in draft.speaker_names:
@@ -256,11 +282,18 @@ def build_catalog(
     }
     mentions = speaker_mentions(view.scope_id, sources, participants, view.speakers())
     hits: Counter[str] = Counter()
+    # A subject with only descriptive names is found by them as written ("Karen" of a
+    # labelled Karen); retrieval reads proper names only.
+    labelled = {entity_id: labels for entity_id, record in retrieval_record.items()
+                if (labels := _catalog_labels(record))}
     for source, named in zip(sources, mentions.by_source, strict=True):
+        texts = tuple(source.readable_texts())
         hits.update({
-            entity_id for text in source.readable_texts()
+            entity_id for text in texts
             for entity_id in retrieval.exact(text)
-        } | {participants[key] for key in named})
+        } | {participants[key] for key in named} | {
+            entity_id for entity_id, labels in labelled.items()
+            if any(token_contained(label.name, text) for label in labels for text in texts)})
     # The id is the last key: entities equal in hits, commit, names and type are
     # otherwise ordered by the set the hits came from, which follows the hash seed.
     for entity_id in sorted(hits, key=lambda identity: (
@@ -294,6 +327,7 @@ def build_catalog(
             entity_id=draft.entity_id, participant_key=draft.participant_key,
             entity_type=draft.entity_type, names=draft.names,
             speaker_names=tuple(draft.speaker_names), memories=memories(draft.entity_id),
+            labels=draft.labels,
         )
         for number, draft in enumerate(listed, start=1)
     ]

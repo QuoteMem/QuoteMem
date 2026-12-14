@@ -9,7 +9,7 @@ mutation that had not finished its Catalog step, or of a failed one.
 
 The ledger records exactly that, cheaply. Its file holds this lifetime's header (the
 workspace, its Writer lease, the kernel boot and the database files' device and inode)
-and one state record, rewritten in place with a single ``pwrite`` (the file is
+and one state record, rewritten in place with a single binary write (the file is
 opened for each write and never held open): ``dirty`` before the
 first storage mutation of a Writer critical section, ``clean`` when that section ends
 (``WriterMutex`` outermost release) with every mutation finished, and ``unproven``,
@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import struct
+import sys
 import threading
 import zlib
 from pathlib import Path
@@ -61,6 +62,7 @@ _HEADER_LIMIT = 4096
 _BODY = struct.Struct("<8sB32s")
 _RECORD_SIZE = _BODY.size + 4
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_WINDOWS = sys.platform == "win32"
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
@@ -86,11 +88,45 @@ class CatalogLedgerV1(StrictModel):
 
 def current_boot_id() -> str | None:
     """Return the kernel's current boot id, or None where the system has none."""
+    if _WINDOWS:
+        import ctypes
+
+        # SystemBootEnvironmentInformation starts with the boot GUID. Refuse an
+        # unavailable query or an empty GUID rather than guessing from uptime.
+        data = ctypes.create_string_buffer(32)
+        try:
+            load = getattr(ctypes, "WinDLL", None)
+            if load is None:
+                return None
+            native = load("ntdll")
+            status = native.NtQuerySystemInformation(90, data, len(data), None)
+        except (AttributeError, OSError):
+            return None
+        guid = data.raw[:16]
+        return "win-" + guid.hex() if status == 0 and any(guid) else None
     try:
         value = BOOT_ID.read_text(encoding="ascii").strip()
     except (OSError, UnicodeDecodeError):
         return None
     return value or None
+
+
+def _write_at(fd: int, data: bytes, offset: int) -> None:
+    # Every descriptor belongs to one operation, so no other thread can seek it.
+    if _WINDOWS:
+        os.lseek(fd, offset, os.SEEK_SET)
+        count = os.write(fd, data)
+    else:
+        count = os.pwrite(fd, data, offset)
+    if count != len(data):
+        raise OSError("Incomplete Catalog ledger write")
+
+
+def _read_at(fd: int, size: int, offset: int) -> bytes:
+    if _WINDOWS:
+        os.lseek(fd, offset, os.SEEK_SET)
+        return os.read(fd, size)
+    return os.pread(fd, size, offset)
 
 
 def _record(state: int, digest: bytes) -> bytes:
@@ -132,9 +168,10 @@ class CatalogLedger:
             if state == self.state or self.state == UNPROVEN or self._path is None:
                 return
             try:
-                descriptor = os.open(self._path, os.O_WRONLY | _NOFOLLOW | _CLOEXEC)
+                descriptor = os.open(self._path, os.O_WRONLY | _NOFOLLOW | _CLOEXEC
+                                     | getattr(os, "O_BINARY", 0))
                 try:
-                    os.pwrite(descriptor, _record(state, self._digest), 0)
+                    _write_at(descriptor, _record(state, self._digest), 0)
                 finally:
                     os.close(descriptor)
             except FileNotFoundError:
@@ -204,14 +241,15 @@ def start_catalog_ledger(
     except (OSError, QuoteMemError):
         return None
     try:
-        os.pwrite(descriptor, header, _HEADER_OFFSET)
-        os.pwrite(descriptor, _record(CLEAN, digest), 0)
+        try:
+            _write_at(descriptor, header, _HEADER_OFFSET)
+            _write_at(descriptor, _record(CLEAN, digest), 0)
+        finally:
+            os.close(descriptor)
     except OSError:
         with contextlib.suppress(OSError):
             path.unlink()
         return None
-    finally:
-        os.close(descriptor)
     return CatalogLedger(path, digest)
 
 
@@ -243,8 +281,8 @@ def take_catalog_ledger(root: Path, workspace_id: str) -> CatalogLedgerV1 | None
     if descriptor is not None:
         try:
             written = os.fstat(descriptor).st_mtime_ns
-            raw = os.pread(descriptor, _RECORD_SIZE, 0)
-            header = os.pread(descriptor, _HEADER_LIMIT, _HEADER_OFFSET)
+            raw = _read_at(descriptor, _RECORD_SIZE, 0)
+            header = _read_at(descriptor, _HEADER_LIMIT, _HEADER_OFFSET)
         except OSError:
             raw = b""
         finally:

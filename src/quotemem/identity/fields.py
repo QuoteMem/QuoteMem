@@ -2,9 +2,10 @@
 
 The commit already holds what the Add decided: each written position's proposal (its anchor
 choices and quote spans), the entity each anchor slot resolved to, the entities it minted, the
-name rows it derives and the name checks the extraction recorded. `build` turns that into the
-records the entity and name rows carry. It reads nothing but its inputs and decides nothing a
-commit does: a commit whose build fails writes its rows with a ``partial`` record.
+name rows it derives, any accepted former name refs and the name checks the extraction recorded.
+`build` turns that into the records the entity and name rows carry. It reads nothing but its
+inputs and decides nothing a commit does: a commit whose build fails writes its rows with a
+``partial`` record.
 """
 
 from __future__ import annotations
@@ -73,6 +74,8 @@ class NameRowInputV1:
     name: str
     naming_revision_id: str
     annotation_index: int
+    check: Verdict | None = None
+    check_current: Current | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +137,7 @@ def build(
     minted: Collection[str],
     names: Sequence[NameRowInputV1] = (),
     spellings: Mapping[str, Sequence[str]] | None = None,
-    prior_names: Mapping[str, Sequence[NameRefV1]] | None = None,
+    former_by_name_row: Mapping[str, Sequence[NameRefV1]] | None = None,
     mentions: Mapping[tuple[int, int], str] | None = None,
     quote: QuoteBytes = lambda _span: None,
     existing: Mapping[str, IdentityFieldsV1] | None = None,
@@ -148,7 +151,7 @@ def build(
         names: The name rows the commit writes.
         spellings: For a stored entity a review held a fact apart from, the spellings the
             fact writes for it (``written_names.spelled_apart``, as the Add read them).
-        prior_names: Each entity's name rows before the commit, for a rename's ``former``.
+        former_by_name_row: Accepted former name refs by new written name row object id.
         mentions: The mention text of an unresolved slot kept as written, by
             ``(position index, slot)``; the choice's own mention when absent.
         quote: The readable bytes of a quote span.
@@ -197,12 +200,15 @@ def build(
         held = sorted(record.held)[:MAX_HELD_APART]
         entities[entity] = IdentityFieldsV1(
             state="complete", held_apart_from=held,
+            same_as=None if before is None else before.same_as,
             held_reason=record.reason if held else None,
             as_written=_spans(record.written),
             not_names=[] if before is None else list(before.not_names),
             replaced=[record.replaced[key] for key in sorted(record.replaced)][:MAX_REPLACED],
         )
-    return FieldValuesV1(entities=entities, names=_names(positions, names, prior_names, quote))
+    return FieldValuesV1(
+        entities=entities, names=_names(positions, names, former_by_name_row or {}, quote),
+    )
 
 
 def _mention(choice: EntityChoiceV1) -> str | None:
@@ -216,27 +222,28 @@ def _candidates(choice: EntityChoiceV1) -> list[str]:
 
 
 def _names(positions: Sequence[WrittenPositionV1], names: Sequence[NameRowInputV1],
-           prior: Mapping[str, Sequence[NameRefV1]] | None, quote: QuoteBytes,
+           former_by_name_row: Mapping[str, Sequence[NameRefV1]], quote: QuoteBytes,
            ) -> dict[str, NameIdentityV1]:
     by_revision = {position.revision_id: position for position in positions}
     result: dict[str, NameIdentityV1] = {}
     for row in names:
         position = by_revision.get(row.naming_revision_id)
-        if position is None:
-            result[row.object_id] = NameIdentityV1(state="complete")
-            continue
-        found = locate(row.name, position.quote_spans, quote)
-        verdict, current = _check(position, row.annotation_index)
-        former: list[NameRefV1] = []
-        if verdict == "renames":
-            former = sorted(
-                (ref for ref in (prior or {}).get(row.entity_id, ())
-                 if ref.naming_revision_id != row.naming_revision_id),
-                key=lambda ref: (ref.naming_revision_id, ref.annotation_index))[:MAX_FORMER]
+        found: list[WrittenSpanV1] = []
+        verdict: Verdict | None = None
+        current: Current | None = None
+        if position is not None:
+            found = locate(row.name, position.quote_spans, quote)
+            verdict, current = _check(position, row.annotation_index)
+        if row.check is not None:
+            verdict, current = row.check, row.check_current
+        former = {
+            (ref.naming_revision_id, ref.annotation_index): ref
+            for ref in former_by_name_row.get(row.object_id, ())
+        }
         result[row.object_id] = NameIdentityV1(
             state="complete", as_written=found[0] if found else None,
-            check=verdict, check_current=current if verdict is not None else None,
-            former=former,
+            check=verdict, check_current=current,
+            former=[former[key] for key in sorted(former)[:MAX_FORMER]],
         )
     return result
 

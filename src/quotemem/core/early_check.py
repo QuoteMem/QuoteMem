@@ -29,6 +29,7 @@ import random
 import re
 import secrets
 import unicodedata
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Final, Literal
@@ -513,6 +514,16 @@ def _script(character: str) -> str:
     return "other"
 
 
+def letter_scripts(text: str) -> Counter[str]:
+    """How many of the letters of ``text`` each script (`_script`) writes."""
+    return Counter(_script(character) for character in text if character.isalpha())
+
+
+def beyond_latin(text: str) -> bool:
+    """Whether ``text`` holds a letter of a script other than Latin (`letter_scripts`)."""
+    return any(script != _SCRIPTS[0] for script in letter_scripts(text))
+
+
 def _fold(word: str) -> str:
     out: list[str] = []
     for character in unicodedata.normalize("NFKD", unicodedata.normalize("NFC", word)):
@@ -606,30 +617,26 @@ def _sentences(text: str) -> Iterator[tuple[int, str]]:
 def _marked_spans(text: str) -> list[tuple[int, int]]:
     found: list[tuple[int, int]] = []
     for base, sentence in _sentences(text):
-        counts: dict[str, int] = {}
-        for character in sentence:
-            if character.isalpha():
-                counts[_script(character)] = counts.get(_script(character), 0) + 1
+        counts = letter_scripts(sentence)
         major = max(counts, key=lambda key: counts[key]) if counts else None
         initial = True
         for raw, start, end in _tokens(sentence):
             before = sentence[start - 1:start] if start else ""
             joined = (before != "" and before in "#@_") or sentence[end:end + 1] == "_"
-            letters = [character for character in raw if character.isalpha()]
-            scripts = {_script(character) for character in letters}
+            scripts = set(letter_scripts(raw))
             marked = False
-            if letters and scripts <= {"LATIN"}:
+            if scripts and scripts <= {"LATIN"}:
                 if joined or (any(character.isupper() for character in raw[1:])
                               and not raw.isupper()):
                     marked = _joined_mark(raw)
                 else:
                     marked = _latin_mark(raw, initial) or major not in (None, "LATIN")
-            elif letters:
+            elif scripts:
                 script = next(iter(scripts)) if len(scripts) == 1 else "mixed"
                 marked = major is not None and script != major
             if marked:
                 found.append((base + start, base + end))
-            if letters or any(character.isdigit() for character in raw):
+            if scripts or any(character.isdigit() for character in raw):
                 initial = False
     return found
 

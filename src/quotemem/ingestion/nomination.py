@@ -65,6 +65,7 @@ from typing import Annotated, Final, Literal, Self
 import numpy as np
 from pydantic import ConfigDict, Field, model_validator
 
+from quotemem.core import privacy_epoch
 from quotemem.core.add_read_view import (
     AddReadView,
     EndedBy,
@@ -92,6 +93,7 @@ from quotemem.core.entities import (
     ReasonCode,
     UnresolvedChoiceV1,
     UserChoiceV1,
+    given_naming,
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import canonical_json
@@ -164,6 +166,7 @@ from quotemem.core.statement import (
     name_norm,
     named_participants,
     statement_digest,
+    token_contained,
     token_seq,
 )
 from quotemem.core.vector_score import UnitRows, UnitVector, cosine, unit_vector
@@ -174,7 +177,8 @@ from quotemem.core.written_names import (
     kept_as_written,
     written_name,
 )
-from quotemem.ingestion.relearn import asserts
+from quotemem.ingestion.name_index import NameIndex
+from quotemem.ingestion.relearn import asserts, told_after
 from quotemem.store.metadata import StrictModel
 
 _Floor = Annotated[float, Field(ge=-1.0, le=1.0)]
@@ -565,6 +569,9 @@ class MemberSlotV1:
         mention (str | None): The text an unresolved referent was written as.
         written_key (str | None): The key a referent kept as written is minted under
             (`as_written_slot`); None for any other slot.
+        apart (tuple[str, ...]): The stored entities a new declaration's reply says it is not,
+            though they share its name (``NewEntityChoiceV1.distinct_from``): never its
+            candidates.
     """
 
     slot: int
@@ -577,6 +584,7 @@ class MemberSlotV1:
     entity_type: str | None = None
     mention: str | None = None
     written_key: str | None = None
+    apart: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Check that the binding and the identities agree."""
@@ -591,6 +599,10 @@ class MemberSlotV1:
         }[self.binding]
         if not 0 <= self.slot < MAX_ANCHORS or not valid:
             raise ValueError(f"Slot {self.slot}: binding {self.binding} disagrees with its ids")
+
+    def type_key(self, entity: EntityRecord | None = None) -> str:
+        """The stored or declared type used to compare identity candidates."""
+        return (entity.entity_type if entity is not None else self.entity_type or "").casefold()
 
     @property
     def anchor(self) -> str | None:
@@ -923,6 +935,8 @@ def resolve_slots(
                     number, "nominated", minted.entity_id if minted is not None else None,
                     None if minted is not None else key, name=choice.name,
                     descriptor=choice.descriptor, entity_type=choice.entity_type,
+                    apart=tuple(other for other in choice.distinct_from
+                                if view.entity(other) is not None),
                 )
         elif kept_as_written(choice):
             slot = as_written_slot(view, position_key, number, choice, spellings)
@@ -1093,7 +1107,7 @@ class _ScoredTombstone:
     cross_script: bool
 
 
-@functools.lru_cache(maxsize=4096)
+@privacy_epoch.memo(maxsize=4096)
 def _letter_scripts(text: str) -> frozenset[str]:
     """The writing systems of a text's letters other than Latin.
 
@@ -1239,8 +1253,7 @@ def identity_reach(
             complete_open = complete_open or bool(item.catalog_complete)
         texts = [slot.mention, slot.name, *(entry.name for entry in naming
                                          if entry.slot == slot.slot)]
-        kind = (item.entity.entity_type if item.entity is not None
-                else slot.entity_type or "").casefold()
+        kind = slot.type_key(item.entity)
         if item.entity is not None:
             texts += [row.name for row in item.entity.names]
         if kind:
@@ -1323,9 +1336,9 @@ class NominationV1:
     flags: NominationFlagsV1
     dependencies: NominationDependenciesV1
     relearned: tuple[str, ...] = ()
-    """The tombstones not issued because the member's user stated it again after their
-    forget (the ``agent`` mode's index only); the commit fence's tombstone
-    guard leaves them too."""
+    """The issued tombstones whose forget the member's user's own dated words came after
+    (the ``agent`` mode's index only; ``ingestion/relearn.told_after``): its judge input's
+    ``told_after``, the only tombstones the judge may find ``told_again``."""
 
     @property
     def policy_digest(self) -> str:
@@ -1389,6 +1402,7 @@ class NominationIndex:
         self.entities: Mapping[str, EntityRecord] = {
             record.entity_id: record for record in view.entities()
         }
+        self.name_index = NameIndex(self.entities.values())
         self.user = view.entity(USER)
         self.entity_retrieval = EntityRetrieval.of_view(view, include_user=False)
         self.participants: Mapping[str, str] = {
@@ -1612,12 +1626,15 @@ class _SlotNames:
             speaker name of its readable Evidence, as catalog route 4 lists
             them. A participant has no entity name, so neither
             name source above can offer it.
+        near: Non-exact candidates from Latin edits, folded names or one similar Han
+            character. Only the identity review can settle a candidate.
     """
 
     texts: tuple[str, ...]
     exact: frozenset[str]
     scores: Mapping[str, float]
     speakers: frozenset[str]
+    near: frozenset[str] = frozenset()
 
 
 class _NominationPass:
@@ -2053,7 +2070,7 @@ class _NominationPass:
                 if slot.binding == "nominated" and slot.mint_key is not None and (
                     slot.mint_key not in reach.mint_keys
                 ):
-                    kind = (slot.entity_type or "").casefold()
+                    kind = slot.type_key()
                     hit = hit or reach.complete_open or (kind in reach.complete_types) or (
                         slot.mint_key in reach.candidate_mint_keys)
                 elif slot.binding == "participant" and slot.entity_id is None and (
@@ -2077,24 +2094,26 @@ class _NominationPass:
         but a name, and an equal name never proves that its entity is another
         tombstone's, so a forgotten "The user's spouse is named Rowan." is
         restated by a member that says whose spouse, never by the bare name alone.
+
+        In the ``agent`` mode a tombstone the member's user may have told again is issued all
+        the same, and one the user's later words restate by their terms or their part's vector
+        (``core/relearn.relearned``) is issued even below the floors (route ``told``): the
+        issued ones whose forget a support group's own dated words came after (`told_after`)
+        are its ``relearned``, and the judge decides whether those words tell the fact again
+        (``told_again``) or restate it otherwise. Words and vectors never lift a forget on
+        their own.
         """
         member, policy = self.member, self.policy
         digest, primary = member.statement_digest, member.slots[0].entity_id
         anchors = {slot.entity_id for slot in member.slots if slot.entity_id is not None}
         scripts, bare = _letter_scripts(member.statement), _bare_member(member)
         told = self.told_again() if self.index.relearn and self.index.tombstones else []
-        self.relearned = tuple(
-            record.object_id for record, _ in self.index.tombstones
-            if told and relearned(told, Forgotten(record.statement, record.created_at,
-                                                  record.embedding, record.embedding_space),
-                                  member.statement))
         scored = [
             _ScoredTombstone(record, cosine(self.query, unit),
                              _letter_scripts(record.statement) != scripts)
             for record, unit in self.index.tombstones
             if (not bare or record.entity_id in anchors
                 or bare_naming(record.statement) is not None)
-            and record.object_id not in self.relearned
         ]
         issued: list[NominatedTombstoneV1] = []
 
@@ -2128,6 +2147,17 @@ class _NominationPass:
                                else policy.tombstone_scope_floor)),
             key=ranked,
         ), policy.tombstone_scope_top_k)
+        # What the user's own later words may restate by their terms or their part's vector
+        # (``core/relearn.relearned``) is issued too, so the judge reads it: such a read may
+        # only send a forgotten fact to review, never lift its forget.
+        take("told", sorted(
+            (row for row in open_rows()
+             if told and relearned(told, Forgotten(row.record.statement, row.record.created_at,
+                                                   row.record.embedding,
+                                                   row.record.embedding_space),
+                                   member.statement)),
+            key=ranked,
+        ), policy.tombstone_total)
         self.routes.append(TombstonesRouteV1(
             route="tombstones",
             selected=[TombstoneSelectionV1(tombstone_id=item.record.object_id,
@@ -2139,15 +2169,16 @@ class _NominationPass:
                 cross_script_scope=policy.tombstone_cross_script_scope_floor,
             ),
         ))
+        self.relearned = tuple(item.record.object_id for item in issued
+                               if told_after(told, item.record.created_at))
         return tuple(issued)
 
     def told_again(self) -> list[Told | None]:
         """What each of the member's support groups says as the user's own statement
         (`relearn.group_told`): None for a group that is not only the user's
-        dated statements (the assistant's text, a forget request, a question). A tombstone
-        is lifted only for a group whose own words restate it, or state the member in full
-        while it tells part of the tombstone (`relearn.relearned`), so a later sentence about
-        something else lifts nothing."""
+        dated statements (the assistant's text, a forget request, a question). Only such a
+        group, after a tombstone's forget, may let the judge find it ``told_again``; whether
+        its words tell that fact again or speak of something else is the judge's."""
         view, quotes = self.index.view, self.member.quotes
         return [group_told(
             ((view.evidence(quotes[index].evidence_id), quotes[index].byte_start,
@@ -2170,19 +2201,41 @@ class _NominationPass:
         texts = self.slot_texts(slot, entity)
         index = self.index
         retrieval, participants = index.entity_retrieval, index.participants
-        return _SlotNames(texts, frozenset(entity_id for text in texts
-                                           for entity_id in retrieval.exact(text)),
+        exact = frozenset(entity_id for text in texts for entity_id in retrieval.exact(text))
+        near = index.name_index.near(texts)
+        # Compare whole new names and open mentions only. Do not reopen settled anchors
+        # or offer an entity already named separately in the same fact.
+        if entity is None and (name := slot.name or slot.mention):
+            others = {s.entity_id for s in self.member.slots if s.slot != slot.slot}
+            for key in index.name_index.variants(name):
+                if key in others or (slot.entity_type is not None
+                                     and slot.type_key(index.entities[key]) != slot.type_key()):
+                    near.discard(key)
+                else:
+                    # Width variants already share an exact retrieval key. Send distinct
+                    # written forms through the same review as other folded names.
+                    if key in exact and all(name.casefold() != row.name.casefold()
+                                            for row in index.entities[key].names):
+                        exact = exact - {key}
+                    near.add(key)
+        return _SlotNames(texts, exact,
                           retrieval.scores(query_terms(*texts)),
                           frozenset(participants[key] for text in texts
                                     for key, _ in named_participants(
                                         index.view.scope_id, text, participants, index.speakers,
-                                    )))
+                                    )), frozenset(near - exact))
 
     def declaration_matches(self, slot: MemberSlotV1, declaration: DeclarationV1,
                             texts: Sequence[str]) -> bool:
-        """An equal ``name_norm``, or both unnamed with descriptor-token Jaccard ≥ 0.5."""
+        """An equal ``name_norm`` or a name that writes the other's whole ("Karen Brown" declared
+        in one extraction reply and "Karen" in another of the Add, as one reply joins them,
+        ``extraction_admission._describes``), or both unnamed with descriptor-token Jaccard
+        ≥ 0.5. It only offers the declaration; the judge decides."""
         if declaration.name is not None:
-            return name_norm(declaration.name) in {name_norm(text) for text in texts}
+            name = declaration.name
+            return name_norm(name) in {name_norm(text) for text in texts} or any(
+                token_contained(name, text) or token_contained(text, name)
+                for text in (slot.name, slot.mention) if text)
         described = slot.descriptor or slot.mention
         if slot.name is not None or described is None:
             return False
@@ -2208,7 +2261,7 @@ class _NominationPass:
             return key not in chosen and len(chosen) < limit
 
         def existing(source: CandidateSource, entity_id: str) -> None:
-            if room(entity_id):
+            if room(entity_id) and entity_id not in slot.apart:
                 chosen[entity_id] = EntityCandidateV1(source, index.entities[entity_id], None, None)
 
         # The id is the last key: hits equal in commit, names and type otherwise keep
@@ -2219,6 +2272,12 @@ class _NominationPass:
         for entity_id in sorted(names.speakers,
                                 key=lambda key: (entity_order(index.entities[key]), key)):
             existing("speaker_name", entity_id)
+        # A stored one a slot's name spells a letter or two off ("Maxx" for Max): nominated
+        # only, so the judge decides; a repick onto it never takes the spelling as its name
+        # (``review_round.component_member``).
+        for entity_id in sorted(names.near,
+                                key=lambda key: (entity_order(index.entities[key]), key)):
+            existing("near_name", entity_id)
         own_unit = member.position_key[:2]
         for declaration in sorted(member.declarations,
                                   key=lambda item: (item.order[0], item.order[1][1:],
@@ -2257,12 +2316,13 @@ class _NominationPass:
         if is_as_written(slot, entity):
             return True
         issued = {candidate.key for candidate in candidates if candidate.entity is not None}
-        wanted = entity.entity_type if entity is not None else slot.entity_type
+        wanted = slot.type_key(entity)
         return all(
             entity_id in issued for entity_id, record in self.index.entities.items()
-            if wanted is None or record.entity_type.casefold() == wanted.casefold()
-            or entity_id in names.scores or entity_id in names.exact
-            or entity_id in names.speakers
+            if entity_id not in slot.apart and (
+                not wanted or slot.type_key(record) == wanted
+                or entity_id in names.scores or entity_id in names.exact
+                or entity_id in names.speakers)
         )
 
     def slots(self) -> tuple[SlotNominationV1, ...]:
@@ -2407,7 +2467,8 @@ class _NominationPass:
 
 
 def _named(version: VersionRecord) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(item.entity_id for item in version.snapshot.naming))
+    # A descriptive label makes no memory a naming one (core/entities.StoredNameKind).
+    return tuple(dict.fromkeys(item.entity_id for item in given_naming(version.snapshot.naming)))
 
 
 def _position(position_key: PositionKey) -> str:

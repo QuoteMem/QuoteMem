@@ -169,7 +169,7 @@ it in `core/`.
   prompts that Claude Code submits itself (background task reports and other
   messages wrapped in one element, such as `<task-notification>`). Secrets in
   the formats the core lists are redacted before anything is written or sent,
-  unless the service keeps secrets (`QUOTEMEM_KEEP_SECRETS=on`).
+  unless the service keeps secrets (`QUOTEMEM_PRIVACY_DATA=keep`).
 - **Subagents.** Hooks that fire inside a subagent (their input has an
   `agent_id`) are ignored unless `QUOTEMEM_INCLUDE_SUBAGENTS=1`.
 - **Interrupted turns.** When you interrupt a turn, `Stop` does not run; the
@@ -209,7 +209,7 @@ starts Claude Code. The most useful ones:
 | `QUOTEMEM_RECALL` | `gated` | `gated`, `always` or `off` |
 | `QUOTEMEM_RECALL_TIMEOUT_MS` | `3000` | Recall deadline (at most 10,000 here) |
 | `QUOTEMEM_TOP_K`, `QUOTEMEM_MAX_INJECT_CHARS` | `5`, `4000` | Recall size |
-| `QUOTEMEM_RECALL_MIN_SCORE` | none; `0.3` with `always` | Hits below this relevance (0 to 1) stay out |
+| `QUOTEMEM_RECALL_MIN_SCORE` | none; `0.3` with `always` | Hits below this relevance (from 0 to below 1; another value is not used) stay out |
 | `QUOTEMEM_FORGET` | `auto` | `auto` (silent forget) or `off` |
 | `QUOTEMEM_IDLE_FLUSH_MS` | `300000` | A session idle this long has its pending turns saved |
 | `QUOTEMEM_INCLUDE_SUBAGENTS` | off | Also capture and recall in subagents |

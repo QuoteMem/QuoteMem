@@ -33,7 +33,8 @@ class NeedleClass(StrEnum):
 
 class NeedleKind(StrEnum):
     """Where a needle's bytes come from: a withheld or quoted span, a taken statement, a name
-    row, a registered secret, a typed value, or a part of a name row or secret value."""
+    row, a registered secret, a typed value, a part of a name row or secret value, or the
+    request itself."""
 
     SPAN = auto()
     STATEMENT = auto()
@@ -41,14 +42,18 @@ class NeedleKind(StrEnum):
     SECRET = auto()
     VALUE = auto()
     SUB = auto()
+    REQUEST = auto()
+    """The user's own request text: never looked for."""
 
 
 class ValueType(StrEnum):
-    """How the numeric view reads a needle: only amounts and dates get a canonical value."""
+    """How a matcher reads a value, including a short code or a currency-anchored amount."""
 
     TEXT = auto()
     AMOUNT = auto()
+    CURRENCY_AMOUNT = auto()
     DATE = auto()
+    SHORT_CODE = auto()
 
 
 class Surface(StrEnum):
@@ -176,6 +181,10 @@ class NeedleSetV1(_Frozen):
     read_seq: _Seq
     salt: Annotated[str, Field(min_length=32, max_length=64)]
     needles: list[SealedNeedleV1] = []
+    kept: list[_Id] = []
+    """The memories the prepare's judge kept (ids only)."""
+    referents: list[_Id] = []
+    """The forget's referent entities (ids only)."""
 
 
 @dataclass(frozen=True, slots=True)

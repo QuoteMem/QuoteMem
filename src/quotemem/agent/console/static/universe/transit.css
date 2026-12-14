@@ -41,8 +41,7 @@ body[data-view="transit"] .view-caption,
 body[data-view="transit"] #picks,
 body[data-view="transit"] #legend-toggle,
 body[data-view="transit"] #legend,
-body[data-view="transit"] .gesture-hint,
-body[data-view="transit"] #skin-switch { display: none !important; }
+body[data-view="transit"] .gesture-hint { display: none !important; }
 body[data-view="transit"][data-transit-theme="light"] .topbar {
   background: linear-gradient(180deg, rgba(246, 244, 238, 0.98), rgba(246, 244, 238, 0.9));
 }
@@ -94,7 +93,9 @@ body.has-card #view-transit .transit-pane-system { visibility: hidden; }
 }
 .transit-legend { grid-column: 1 / -1; font-size: 13px; line-height: 21px; color: var(--tm-muted); }
 @media (max-width: 1040px) { .transit-legend { font-size: 12px; line-height: 20px; } }
-.transit-legend-row { margin: 0; display: flex; flex-wrap: wrap; gap: 0 18px; }
+.transit-legend-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 3px 22px; }
+.transit-legend-item { display: inline-flex; align-items: center; gap: 7px; }
+.transit-legend-key { flex: none; overflow: visible; }
 
 /* SVG parts */
 .tm-text { fill: var(--tm-text); }
@@ -154,7 +155,7 @@ body.has-card #view-transit .transit-pane-system { visibility: hidden; }
   .transit-tabs .seg[aria-selected="true"] { color: var(--tm-surface); background: var(--tm-text); }
   .transit[data-tab="line"] .transit-pane-system, .transit[data-tab="system"] .transit-pane-line { display: none; }
   .transit-legend summary { cursor: pointer; color: var(--tm-text); }
-  .transit-legend-row { gap: 0 12px; }
+  .transit-legend-rows { flex-direction: column; gap: 4px; }
 }
 @media (max-width: 760px) {
   /* the card is a bottom sheet: the panes shrink above it, so the chosen station stays in view */

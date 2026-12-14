@@ -17,7 +17,7 @@ import importlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final, cast
 
-from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
+from quotemem.core.entities import DESCRIPTIVE, USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.identity import integrity_digest
 from quotemem.service.forget_hooks import CandidateSlots, CommitFieldsInput, HookStore
 from quotemem.service.forget_switches import switches
@@ -89,18 +89,22 @@ def _signals(request: CommitFieldsInput, store: HookStore, scope_kind: str,
     for anchor in set(snapshot.anchors) - {USER}:
         query = EntityNameRows(scope_kind=cast(Any, scope_kind), scope_id=request.scope_id,
                                entity_id=anchor)
-        norms.update(str(row["name_norm"]) for row in _pages(store, query))
+        # A descriptive name is a label, never a stored name that confirms a binding
+        # (core/entities.StoredNameKind).
+        norms.update(str(row["name_norm"]) for row in _pages(store, query)
+                     if row["name_kind"] != DESCRIPTIVE)
         norms.update(str(row["name_norm"]) for row in written_names
-                     if row.get("entity_id") == anchor)
+                     if row.get("entity_id") == anchor and row.get("name_kind") != DESCRIPTIVE)
     holders: dict[str, set[str]] = {}
     ordered = sorted(norms)
     for start in range(0, len(ordered), 32):
         query = EntityNameRows(scope_kind=cast(Any, scope_kind), scope_id=request.scope_id,
                                name_norms=tuple(ordered[start:start + 32]))
         for row in _pages(store, query):
-            holders.setdefault(str(row["name"]).casefold(), set()).add(str(row["entity_id"]))
+            if row["name_kind"] != DESCRIPTIVE:
+                holders.setdefault(str(row["name"]).casefold(), set()).add(str(row["entity_id"]))
     for row in written_names:
-        if str(row.get("name_norm")) in norms:
+        if str(row.get("name_norm")) in norms and row.get("name_kind") != DESCRIPTIVE:
             holders.setdefault(str(row["name"]).casefold(), set()).add(str(row["entity_id"]))
     ties: dict[str, frozenset[str]] | None = None
     reader = _tie_holders_reader()

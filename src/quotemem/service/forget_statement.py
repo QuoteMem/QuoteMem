@@ -162,11 +162,13 @@ import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from itertools import batched, chain
 from types import MappingProxyType
 from typing import Any, Final, Literal, cast, overload
 
 from quotemem.api.bench import SearchRequest, SearchResult
+from quotemem.api.bench_search import add_parsed
 from quotemem.api.bench_service import SearchOperation
 from quotemem.api.memory_forget import (
     MAX_FORGET_TARGETS,
@@ -185,15 +187,24 @@ from quotemem.api.memory_forget import (
     MemoryForgetStatementRequestV1,
     PickPromptVersion,
 )
+from quotemem.core import privacy_epoch
 from quotemem.core.controls import (
     HANDLED_PURPOSE,
+    MAX_FORGET_ADD_PARTS,
     MAX_FORGET_ADD_REQUESTS,
     MAX_FORGET_ADDS,
+    MAX_FORGET_KEPT,
+    MAX_FORGET_KEPT_HITS,
     MAX_FORGET_MARKS,
     MAX_FORGET_WITHDRAWN,
     ForgetAddEntryV1,
+    ForgetAddPartV1,
+    ForgetAddRangeV1,
     ForgetAddRequestV1,
     ForgetAddV1,
+    ForgetHandledEntryV1,
+    ForgetKeptEntryV1,
+    ForgetKeptPlanV1,
     ForgetKeptV1,
     ForgetMarksV1,
     ForgetPlanWordsV1,
@@ -201,9 +212,10 @@ from quotemem.core.controls import (
     ForgetShadowV1,
     ForgetWithdrawnV1,
 )
-from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
+from quotemem.core.entities import DESCRIPTIVE, USER, MemorySnapshotV2, QuoteSpanV1, given_naming
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import CHAT_FORGET_COMPLETE, extraction_pipeline
+from quotemem.core.forget import ForgetReceiptV3
 from quotemem.core.forget_detail import (
     DetailRequest,
     attribute,
@@ -262,6 +274,7 @@ from quotemem.core.forget_pick import (
     FORGET_PICK_TELLS_SCHEMA_ID,
     FORGET_PICK_TIMEOUT_MS,
     MAX_FORGET_CANDIDATES,
+    MAX_FORGET_STATEMENT_CHARS,
     ForgetPickClassifyV1,
     ForgetPickOutput,
     ForgetPickRemaindersV1,
@@ -284,6 +297,7 @@ from quotemem.core.forget_reword import (
     code_forms,
     code_spans,
     contrasted_values,
+    coordinated_remainder,
     detail_values,
     existence_of,
     forgotten_values,
@@ -292,6 +306,8 @@ from quotemem.core.forget_reword import (
     kind_of,
     kind_word,
     left_out,
+    listed_names,
+    member_removed,
     named_part,
     replaced_values,
     reworded_statement,
@@ -306,8 +322,10 @@ from quotemem.core.forget_state import (
     MAX_RESTATING_SPANS,
     ForgetRewordV1,
     ForgetSeedV1,
+    ReplyEchoV1,
 )
-from quotemem.core.identity import ArtifactId, ContentBindingDigest, IntegrityDigest
+from quotemem.core.forgotten_names import NEUTRAL, asked_name, naming_statement, written_form
+from quotemem.core.identity import ArtifactId, ContentBindingDigest, IntegrityDigest, new_ulid
 from quotemem.core.inference import (
     MAX_JUDGE_CONCURRENCY,
     InferenceBindingV1,
@@ -322,6 +340,7 @@ from quotemem.core.privacy import (
     support_words,
 )
 from quotemem.core.query import ScopeV1
+from quotemem.core.readability import Readability
 from quotemem.core.readmission import admitted_request_ids
 from quotemem.core.recall import SUMMARY_ONLY_ORIGINS
 from quotemem.core.recall_agent import (
@@ -329,9 +348,11 @@ from quotemem.core.recall_agent import (
     SHADOW_PURPOSE,
     ForgetShadow,
     ForgetShadowTerms,
+    ParsedRange,
     content_terms,
     content_words,
     forget_shadowed,
+    may_request,
     replacement_ranges,
     request_sentences,
     shadow_terms,
@@ -342,10 +363,10 @@ from quotemem.core.relearn import Forgotten, Told, group_told, restates
 from quotemem.core.relearn import relearned as relearns
 from quotemem.core.relearn import told as told_quote
 from quotemem.core.retained_policy import read_released_extraction_config
+from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL, MESSAGE_ROLE_USER
 from quotemem.core.session_rollup import RESTATED_SHARE
 from quotemem.core.statement import (
     canonical_statement,
-    declaration_keys,
     name_norm,
     own_token,
     statement_digest,
@@ -353,9 +374,27 @@ from quotemem.core.statement import (
     token_seq,
 )
 from quotemem.core.vector_score import UnitVector, cosine, unit_vector
+from quotemem.forget.effect_target import select_effect_target
+from quotemem.forget.grounded_alias import PlaceAliasProposal, project_place_alias
+from quotemem.forget.past import (
+    PastSupport,
+    PastValue,
+    clock_values,
+    project_clock_successor,
+    project_past_support,
+)
+from quotemem.forget.plan import VALUE
+from quotemem.forget.substitute import deletion
 from quotemem.forget.view import hybrid_plans
+from quotemem.forget_kernel.matcher import MIN_DIGITS
+from quotemem.forget_kernel.needles import copied_identifiers, identifier_spans
+from quotemem.forget_kernel.protect import kept_name_protection
+from quotemem.forget_kernel.views import SEPARATOR, digits_text
+from quotemem.identity.records import IdentityFieldsV1
+from quotemem.ingestion.boundary import AddRequestV1
 from quotemem.ingestion.forget_requests import (
     asked_part,
+    asks_email,
     bears_title,
     is_request,
     lived_value,
@@ -367,6 +406,8 @@ from quotemem.ingestion.forget_requests import (
     titled_as_asked,
     titles_agree,
     whole_referent,
+    whole_statement,
+    whole_words,
     without_title,
 )
 from quotemem.ingestion.relearn import asserts
@@ -379,28 +420,59 @@ from quotemem.providers.contracts import (
     StructuredInferenceProvider,
 )
 from quotemem.service import forget_hooks
+from quotemem.service.forget_evidence import (
+    original_evidence,
+    quote_before,
+    quote_pieces,
+    quote_texts,
+    scoped_quote_texts,
+)
 from quotemem.service.forget_hooks import (
     HOOKS,
+    AddReadSource,
     PlanInput,
+    PrepareFacts,
+    ReadRequest,
     RemainRef,
     VerdictInput,
     Veto,
     parsed,
     verdict,
 )
+from quotemem.service.forget_resume import restore_statement_resume, seal_statement_resume
 from quotemem.service.forget_sequence import WriterStore, apply_plan, arm_in_turn, prepare_facts
+from quotemem.service.forget_spans import merge_sentences
+from quotemem.service.request_key import prepare_binding
 from quotemem.store.entity_ops import TxnRows
 from quotemem.store.erasure_gate import background, gate_for, hold_generation
 from quotemem.store.forget_admission import (
+    CLAUSE_COSINE,
+    DENSE_FLOOR,
     asks_modifier,
+    carries_forgotten,
     echoes,
     forgotten_keywords,
+    masked_forgotten,
     names_another,
+    names_apart,
     names_replaced,
     names_value,
     naming_parts,
     predicate_words,
+    value_near,
     value_terms,
+)
+from quotemem.store.forget_ledger import (
+    NOTHING_MATCHED,
+    WHICH_ONE,
+    ForgetPlanV2,
+    ForgetTurnCoordinate,
+    ForgetTurnRequestsV1,
+    LedgerError,
+    PlanItemV1,
+    PlanReceiptV1,
+    counter,
+    ledger_of,
 )
 from quotemem.store.forget_run import (
     ForgetOutcome,
@@ -410,19 +482,23 @@ from quotemem.store.forget_run import (
     bare_name_stays,
     names_tied,
     naming_only,
+    own_name_terms,
     workspace_embedding,
 )
+from quotemem.store.forget_values import stored_values
+from quotemem.store.forget_wording import add_report_digest
 from quotemem.store.indexed import (
-    CandidateRows,
     EvidenceRows,
-    LinkTargetRows,
+    ForgetTombstoneRows,
     MemoryTableRows,
     RevisionRows,
+    SupersedingRows,
     TombstoneRows,
 )
 from quotemem.store.memory_commit import readability
-from quotemem.store.withheld_bytes import opened_tombstones, original_row, original_rows
+from quotemem.store.withheld_bytes import opened_tombstones, original_rows, original_text
 from quotemem.store.writer import RowWrite, Writer
+from quotemem.structure.records import ValueKind
 
 type TargetState = Literal["pending", "gone", "changed"]
 
@@ -430,8 +506,9 @@ SEARCH_SECONDS = 120.0
 """The statement's own Search budget, queue time included."""
 CHAT_SEARCH_TOP_K = 30
 """An in-chat request's Search depth: its memory and sentence candidates both come from it."""
-_PARTS: frozenset[Role] = frozenset({"same_fact", "part"})
-_TELLING: frozenset[Role] = frozenset({"same_fact", "part", "identity"})
+_PART: Final[Role] = "part"
+_PARTS: frozenset[Role] = frozenset({"same_fact", _PART})
+_TELLING: frozenset[Role] = frozenset[Role]({*_PARTS, "identity"})
 """The roles of a candidate that names or states what the request is about: the memories a
 rewording uses to identify the forgotten values."""
 _SHARED_LIGHT: Final = frozenset({"user", "last", "week", "month", "year", "now", "also"})
@@ -467,10 +544,6 @@ _VOTE_ERRORS = frozenset({"provider_unavailable", "schema_invalid"})
 _SEED_FALLBACK = frozenset({"provider_unavailable", "schema_invalid", "embedding_space_mismatch"})
 """Embedding failures after which a confirmed plan's bundled targets are tombstoned by their
 own statements instead of the user's words (``confirm``)."""
-DENSE_FLOOR = 0.6
-"""The cosine to the statement's vector (or to a tombstone's) at which a memory or an
-Evidence part is a candidate in another language than the request (complete forgets): the
-judge still decides; the floor only bounds what it reads."""
 DENSE_MEMORIES = 4
 """Candidate places a complete prepare keeps for the memories nearest the statement's vector
 that Search did not return."""
@@ -486,6 +559,10 @@ sentences, as only ``DENSE_MEMORIES`` memories are taken this way."""
 AGENT_PICK_TIMEOUT_MS = 20_000
 """A complete forget's vote timeout: a vote is a short classification."""
 AGENT_PICK_HEDGE_SECONDS = 4.0
+WHOLE_PICK_TIMEOUT_MS: Final = 60_000
+"""A whole referent's vote timeout: the vote reasons first."""
+WHOLE_PICK_HEDGE_SECONDS: Final = 20.0
+"""When a whole referent's still unanswered vote is sent again."""
 """When a complete forget sends a still unanswered vote again."""
 PREPARE_ATTEMPTS: Final = 3
 """How often a prepare builds its plan again because a forget of its scope was accepted or
@@ -494,14 +571,37 @@ PHRASE_CACHE = 64
 """Prepared plans whose rewordings' vectors a complete prepare keeps for the confirmation, in
 this process only."""
 
-def _evidence(writer: Writer, evidence_id: str) -> dict[str, Any] | None:
-    """An Evidence part as a forget reads it: its sealed bytes put back
-    (``store.withheld_bytes.original_row``), for reading only."""
-    return original_row(writer, writer.get_row("evidence", evidence_id))
+def _active_evidence(part: Mapping[str, object]) -> bool:
+    """Only active evidence may supply clauses for a plan or a relearn check."""
+    return part["state"] == "active"
+
+
+def _reply_evidence(part: Mapping[str, object]) -> bool:
+    """Assistant and tool evidence may repeat a fact but cannot teach it again."""
+    return part["role"] in (MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL)
+
+
+def _user_evidence(writer: Writer, evidence_id: str) -> dict[str, Any] | None:
+    """Return only the original user part of a quoted correction."""
+    part = original_evidence(writer, evidence_id)
+    return part if part is not None and part["role"] == "user" else None
+
+
+def _read_user_quote(writer: Writer, read: Readability, span: QuoteSpanV1) -> str | None:
+    """The exact bytes of a currently readable user quote in this scope."""
+    part = _user_evidence(writer, span.evidence_id)
+    if part is None or not read.p_span(span):
+        return None
+    start = span.byte_start - part["byte_start"]
+    end = span.byte_end - part["byte_start"]
+    encoded = part["text"].encode("utf-8")
+    if 0 <= start < end <= len(encoded):
+        return encoded[start:end].decode("utf-8")
+    return None
 
 
 def _evidence_pages(txn: TxnRows, query: EvidenceRows) -> Iterator[dict[str, Any]]:
-    """The Evidence parts of ``query`` as a forget reads them (`_evidence`)."""
+    """The Evidence parts of ``query`` as a forget reads them (`original_evidence`)."""
     return original_rows(txn.writer, txn.pages(query))
 
 
@@ -642,6 +742,10 @@ class _Candidate:
     space: str = ""
     keywords: tuple[str, ...] = ()
     groups: tuple[tuple[int, ...], ...] = ()
+    other_only: bool = field(default=False, kw_only=True, compare=False)
+    told_again: frozenset[str] = frozenset()
+    """The tombstones the Add judge found the user told again after their forget
+    (``MemorySnapshotV2.told_again``): a relearn check never takes the memory for them."""
 
 
 @dataclass(frozen=True)
@@ -655,13 +759,15 @@ class _Part:
     text: str
     embedding: tuple[float, ...] = ()
     embedding_space: str = ""
+    clock_ahead_ms: int = 0
 
     @classmethod
     def of(cls, row: Mapping[str, object]) -> _Part:
+        descriptor = cast(Mapping[str, int | None], row.get("source_descriptor") or {})
         return cls(cast(str | None, row["role"]), cast(int | None, row["source_observed_at"]),
                    cast(int, row["ingested_at"]), cast(int, row["byte_start"]),
                    cast(str, row["text"]), tuple(cast(Sequence[float], row["embedding"])),
-                   cast(str, row["embedding_space"]))
+                   cast(str, row["embedding_space"]), descriptor.get("clock_ahead_ms") or 0)
 
 
 @dataclass(frozen=True)
@@ -698,6 +804,13 @@ class _Stone:
     created_at: int = 0
     entity_id: str = USER
     facts: tuple[frozenset[str], ...] = ()
+    scope_id: str = ""
+    object_id: str = ""
+    """The tombstone row, whose value vectors a relearn check reads (``store.forget_values``);
+    empty for the user's words of several facts, which keep none."""
+
+    tombstone_seq: int = 0
+    echoes: tuple[ReplyEchoV1, ...] = ()
 
     @property
     def unit(self) -> UnitVector | None:
@@ -713,7 +826,7 @@ class _Stone:
         enforcing it writes no new one."""
         return ForgetSeedV1(statement=canonical_statement(self.statement),
                             embedding=list(self.raw), embedding_space=self.space,
-                            entity_id=self.entity_id)
+                            entity_id=self.entity_id, echoes=self.echoes)
 
 
 type _Entry = tuple[_Candidate | tuple[QuoteSpanV1, str], str, UnitVector | None, str,
@@ -777,13 +890,18 @@ class StatementConfirmed:
             withheld them.
         forgotten: The memories it removed (``agent`` mode; None otherwise): every memory
             readable before it and not after it that the plan did not keep.
-        withheld: The plan's sentences restating the fact that it withheld, with the first
-            forgotten memory or alone (``agent`` mode; the answer's ``withheld_spans``). Never
-            the targets' own quotes, which each receipt's ``evidence_spans_withheld`` counts
-            with the rest of what that memory's forget withheld.
+        withheld: The sentences it withheld (``agent`` mode; the answer's ``withheld_spans``),
+            each once: the targets' quotes and the plan's sentences no forget had withheld
+            before it, and the sentences saved after the prepare, that it withheld; spans of one
+            message that overlap are one sentence. The outcomes count per target, so two
+            targets quoting one sentence both count it; this does not.
+        restated: The plan's sentences restating the fact among them, never the targets' own
+            quotes (``agent`` mode): what the request's handled record keeps, which an in-chat
+            forget of the same request counts the same way.
         affected: The memories the plan kept that it changed all the same.
         remains: What a verdict hook that stopped the confirmation said remains (with what
             its apply transactions returned, `forget_hooks.verdict`).
+        lost: Other facts the confirmation removed or hid.
     """
 
     outcomes: tuple[ForgetStatementOutcomeV1, ...]
@@ -791,6 +909,41 @@ class StatementConfirmed:
     withheld: int | None = None
     affected: tuple[ForgetStatementAffectedV1, ...] = ()
     remains: tuple[RemainRef, ...] = ()
+    restated: int | None = None
+    lost: frozenset[str] = frozenset()
+
+
+def _unavailable(affected: Sequence[ForgetStatementAffectedV1]) -> set[str]:
+    """Affected memories that did not survive under a new wording."""
+    return {row.memory_id for row in affected if row.effect != "reworded"}
+
+
+def _other_losses(
+    before: Sequence[_Candidate], affected: Sequence[ForgetStatementAffectedV1],
+    taken: Set[str], *, whole: bool,
+) -> frozenset[str]:
+    """Lost neighbours, excluding another statement of the requested fact.
+
+    A second memory can say just what the target says ("the cat is called Bob"
+    beside "the cat is named Bob"). A kept copy of a name alone can also go
+    when a longer statement is reworded. Compare each with one fact at a time.
+    """
+    changed = _unavailable(affected)
+    if not changed:
+        return frozenset()
+    sources = taken | ({row.memory_id for row in affected} - changed)
+    asked = [support_words(row.statement) for row in before if row.memory_id in sources]
+    lost: set[str] = set()
+    for row in before:
+        if row.memory_id not in changed:
+            continue
+        words = support_words(row.statement)
+        if any(words <= fact for fact in asked):
+            continue
+        if whole and any(words & fact for fact in asked):
+            continue
+        lost.add(row.memory_id)
+    return frozenset(lost)
 
 
 @dataclass(frozen=True)
@@ -822,7 +975,10 @@ class ChatForgetOutcome:
     """A verdict hook's veto of what the forget did (``in_chat``): the forget is not complete."""
 
 
-type ChatForgetStatus = Literal["forgotten", "nothing_matched", "pending"]
+_INCOMPLETE: Final = "incomplete"
+
+type ChatForgetStatus = Literal[
+    "forgotten", "nothing_matched", "pending", "incomplete", "which_one"]
 
 
 @dataclass(frozen=True)
@@ -833,14 +989,15 @@ class ChatForgetRequest:
         statement: The request's words as extracted (``forget_requests``); held in memory
             only, never stored.
         status: ``forgotten`` when either path forgot something for it, ``pending`` while
-            the plugin's forget by statement has a plan not yet confirmed, else
-            ``nothing_matched``.
+            the plugin's forget by statement has a plan not yet confirmed,
+            ``which_one`` for multiple possible targets, else ``nothing_matched``.
         forgotten: The memories removed for it (both paths' when ``earlier``).
         withheld: The sentences restating the fact withheld for it besides its forgotten
             memories' own quotes (both paths' when ``earlier``).
         bundled: Its forgotten memories that bundled an unrelated fact.
         earlier: Whether the plugin's prepare and confirmation of the same request had
             forgotten it before this Add's in-chat forget read it.
+        lost: The other memories this request removed or hid, by id.
     """
 
     statement: str
@@ -849,6 +1006,9 @@ class ChatForgetRequest:
     withheld: int
     bundled: int
     earlier: bool
+    unchecked_evidence: int = 0
+    lost: tuple[str, ...] = ()
+    possible_matches: tuple[str, ...] = ()
 
 
 def _sharing(statement: str, rows: Sequence[_Candidate]) -> list[_Candidate]:
@@ -873,6 +1033,26 @@ def _shared_terms(statement: str, rows: Sequence[_Candidate]) -> list[_Candidate
     return [row for _, row in ranked[:MAX_FORGET_CANDIDATES]]
 
 
+def _close(stone: _Stone, unit: UnitVector | None, space: str) -> bool:
+    """Whether a text's vector is within the relearn floor (``DENSE_FLOOR``) of a tombstone's
+    stored one: how a restatement in another script than the tombstone's carries its value."""
+    vector = stone.unit
+    return (vector is not None and unit is not None and space == stone.space
+            and cosine(vector, unit) >= DENSE_FLOOR)
+
+
+def _value_test(words: Sequence[str]) -> Callable[[str], bool]:
+    """Match a bare value or a whole digit run in any script the kernel reads."""
+    codes = {run for word in words for run in digits_text(word).split(SEPARATOR)
+             if len(run) >= MIN_DIGITS}
+
+    def mentions(text: str) -> bool:
+        return names_value(text, words) or bool(
+            codes and not codes.isdisjoint(digits_text(text).split(SEPARATOR)))
+
+    return mentions
+
+
 def _restates(statement: str, forgotten: Sequence[frozenset[str]]) -> bool:
     """Whether a statement holds ``CHAT_SCAN_SHARED`` or more of a forgotten statement's
     `content_terms` and at least ``RESTATED_SHARE`` of them (``session_rollup``'s test, with CJK
@@ -894,7 +1074,7 @@ def _spared(rows: Sequence[_Candidate], roles: Sequence[Role]) -> set[int]:
     unrelated = [span for row, role in zip(rows, roles, strict=True) if role == "unrelated"
                  for span in row.quotes]
     return {index for index, (row, role) in enumerate(zip(rows, roles, strict=True))
-            if role == "part" and any(
+            if role == _PART and any(
                 span.evidence_id == other.evidence_id and other.byte_start <= span.byte_start
                 and span.byte_end <= other.byte_end
                 and (span.byte_start, span.byte_end) != (other.byte_start, other.byte_end)
@@ -926,7 +1106,7 @@ def _about(snapshot: MemorySnapshotV2) -> set[str]:
     the entities its naming annotations name."""
     if snapshot.entity_id != USER:
         return {snapshot.entity_id}
-    return {entry.entity_id for entry in snapshot.naming if entry.entity_id != USER}
+    return {entry.entity_id for entry in given_naming(snapshot.naming) if entry.entity_id != USER}
 
 
 _EX_TIE = r"ex(?:-?(?:boyfriend|girlfriend|husband|wife|partner|fianc[eé]e?))?"
@@ -934,19 +1114,12 @@ _EX = re.compile(
     rf"\b(?:(?P<name>[A-Z][a-z]+) is the user's {_EX_TIE}\b|[Tt]he user's {_EX_TIE},? "
     rf"(?:is named |is called )?(?P<after>[A-Z][a-z]+))")
 _OLD_KINDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({
-    "车": ("car", "车"), "汽车": ("car", "车"), "车子": ("car", "车"),
-    "自行车": ("bike", "bicycle"),
-    "手机": ("phone",), "电脑": ("computer", "laptop"), "笔记本": ("laptop",),
-    "房子": ("house", "home", "apartment"), "公寓": ("apartment",), "学校": ("school",),
-    "公司": ("company", "employer"), "工作": ("job",), "宠物": ("pet",),
-    "car": ("car",), "cars": ("car",), "bike": ("bike", "bicycle"), "phone": ("phone",),
+    "car": ("car", "车"), "cars": ("car",), "bike": ("bike", "bicycle"),
+    "自行车": ("bike", "bicycle"), "电脑": ("computer", "laptop"), "笔记本": ("laptop",),
+    "房子": ("house", "home", "apartment"), "house": ("house", "home"), "宠物": ("pet",),
     "address": ("address", "lives at", "lives in", "lived at", "lived in"),
-    "地址": ("address", "lives at", "lives in", "lived at", "lived in"),
-    "旧地址": ("address", "lives at", "lives in"),
-    "laptop": ("laptop",), "house": ("house", "home"), "apartment": ("apartment",),
-    "school": ("school",), "job": ("job",), "company": ("company", "employer"),
-    "number": ("number",), "phone number": ("number",), "email": ("email",),
-    "email address": ("email",),
+    "旧地址": ("address", "lives at", "lives in"), "company": ("company", "employer"),
+    "phone number": ("number",), "email address": ("email",),
 })
 """The words a past value's statement shows for the kind an old-value request names, when
 the judge takes no past value (`StatementForget._old_values`): "我以前那辆车" finds "The user's
@@ -989,12 +1162,24 @@ user's ex-boyfriend Jordan moved to Seattle.") and of a request ("my ex", "我�
 
 
 
+def _head_bearers(
+    heads: Iterable[MemorySnapshotV2], *, include_user: bool = True,
+) -> dict[str, set[str]]:
+    """Group the given names on the heads by their exact case-folded spelling."""
+    bearers: dict[str, set[str]] = {}
+    for head in heads:
+        for entry in given_naming(head.naming):
+            if include_user or entry.entity_id != USER:
+                bearers.setdefault(entry.name.casefold(), set()).add(entry.entity_id)
+    return bearers
+
+
 def _readable_names(heads: Mapping[str, MemorySnapshotV2]) -> dict[str, list[str]]:
     """Each entity's readable names (``name`` and ``alias``) as the current memories give
     them, each once, in memory order."""
     found: dict[str, list[str]] = {}
     for snapshot in heads.values():
-        for entry in snapshot.naming:
+        for entry in given_naming(snapshot.naming):
             if entry.name_kind in ("name", "alias") and entry.name not in found.setdefault(
                     entry.entity_id, []):
                 found[entry.entity_id].append(entry.name)
@@ -1019,6 +1204,8 @@ def _pick_statement(statement: str, snapshot: MemorySnapshotV2 | None,
     if not linked:
         return statement
     sources, written = held[linked[0]]
+    if not sources:
+        return statement
     parts: list[str] = []
     for other in sorted(sources):
         names = names_of.get(other, ())
@@ -1059,7 +1246,7 @@ def _given_titles(heads: Iterable[MemorySnapshotV2], names: Iterable[tuple[str, 
     found: dict[tuple[str, str], set[str]] = {}
     for snapshot in heads:
         own = {snapshot.entity_id, *snapshot.about_entity_ids,
-               *(entry.entity_id for entry in snapshot.naming)}
+               *(entry.entity_id for entry in given_naming(snapshot.naming))}
         for entity, name in wanted:
             if entity in own:
                 found.setdefault((entity, name), set()).update(
@@ -1150,9 +1337,9 @@ def _whole(name: str, text: str, start: int, end: int, words: Set[str]) -> bool:
         return any(match.start() <= start and end <= match.end() and match.group() == name
                    for match in _HAN_RUN.finditer(text))
     return not any(
-        found.start() <= start and end <= found.end()
+        low <= start and end <= high
         for word in words if len(word) > len(name) and name in word
-        for found in re.finditer(re.escape(word), text))
+        for low, high in written_form(word, text))
 
 
 def _shows(name: str, text: str, words: Set[str] | None = None) -> bool:
@@ -1163,13 +1350,12 @@ def _shows(name: str, text: str, words: Set[str] | None = None) -> bool:
     if not token_contained(name, text):
         return False
     if _han(name):
-        return words is None or any(_whole(name, text, match.start(), match.end(), words)
-                                    for match in re.finditer(re.escape(name), text))
+        return words is None or any(_whole(name, text, low, high, words)
+                                    for low, high in written_form(name, text))
     if name == name.casefold() or _mostly_own(text) or any(own_token(token)
                                                            for token in token_seq(name)):
         return True
-    body = r"\s+".join(re.escape(word) for word in name.split())
-    return re.search(rf"(?<![0-9A-Za-z]){body}(?![0-9A-Za-z])", text) is not None
+    return bool(written_form(name, text, folded=False))
 
 
 _OWNS: Final = re.compile(r"The user has (?:a|an) [a-z]+(?: [a-z]+){0,2}\.")
@@ -1188,7 +1374,7 @@ def _aliases(snapshot: MemorySnapshotV2) -> set[tuple[str, str]]:
     """The ``(entity_id, name)`` pairs of another name than the name ``snapshot`` gives
     someone: its alias naming annotations, and the name a statement giving one states ("安安"
     of "林可欣 is also known as 安安."), for each entity it is about."""
-    found = {(entry.entity_id, entry.name) for entry in snapshot.naming
+    found = {(entry.entity_id, entry.name) for entry in given_naming(snapshot.naming)
              if entry.entity_id != USER and entry.name_kind == "alias"}
     alias = naming_value(snapshot.statement) if _ALIAS_FORM.search(snapshot.statement) else None
     if alias is not None:
@@ -1197,17 +1383,19 @@ def _aliases(snapshot: MemorySnapshotV2) -> set[tuple[str, str]]:
     return found
 
 
-def _head_tie(snapshot: MemorySnapshotV2) -> tuple[str, str] | None:
+def _head_tie(snapshot: MemorySnapshotV2, *, any_tie: bool = False,
+              ) -> tuple[str, str] | None:
     """The description and the name a head ties to someone or something of the user's
     (`tied_name`), or that it tells after "is" alone ("The user's wife is Sofia.",
-    `told_tie`) when its own naming annotation gives that name: a word told after "is" may
-    be no name ("The user's dog is Labrador.")."""
+    `told_tie`, by any description with ``any_tie``) when its own naming annotation gives
+    that name: a word told after "is" may be no name ("The user's dog is Labrador.")."""
     tie = tied_name(snapshot.statement)
     if tie is not None:
         return tie
-    told = told_tie(snapshot.statement)
+    told = told_tie(snapshot.statement, any_tie=any_tie)
     return told if told is not None and any(
-        name_norm(entry.name) == name_norm(told[1]) for entry in snapshot.naming) else None
+        name_norm(entry.name) == name_norm(told[1])
+        for entry in given_naming(snapshot.naming)) else None
 
 
 def _head_naming(snapshot: MemorySnapshotV2) -> tuple[frozenset[str], str] | None:
@@ -1277,11 +1465,7 @@ def _masked(text: str, longer: Sequence[str]) -> str:
 def _owned_tie(words: Set[str], statement: str) -> bool:
     """Whether ``statement`` names the user's own tie of one of ``words`` ("The user's cat",
     "their cat", 我的猫)."""
-    return any(re.search(rf"{_OWNERS_EN}\s+(?:[A-Za-z-]+\s+){{0,2}}?{re.escape(word)}"
-                         rf"(?![A-Za-z])", statement, re.IGNORECASE) if word.isascii()
-               else re.search(rf"(?:{_OWNERS_ZH}|{_OWNERS_EN}\s+){re.escape(word)}",
-                              statement)
-               for word in words)
+    return _refers(words, [statement])
 
 
 _CALLED: Final = re.compile(
@@ -1309,25 +1493,112 @@ def _tied_before(statement: str, name: str) -> bool:
                      re.IGNORECASE) is not None
 
 
-def _refers(words: Set[str], texts: Sequence[str], name: str) -> bool:
+def _refers(words: Set[str], texts: Sequence[str], name: str | None = None) -> bool:
     """Whether one of ``texts`` names the user's own tie of ``words`` (an entity's tie words,
     `StatementForget._tie_words`): a Latin word after the user's possessive with at most two
     words between ("the user's cat", "their old cat") or right before the name ("cat Bob"), a
     Han word after 我, 我的, 我家的 or 用户的 or right before or after the name ("我的猫", "猫芝
     麻"). "The user's coworker Max has a cat." names no cat of the user's: its "cat" is the
     coworker's."""
+    form = re.escape(name or "")
     for word in words:
         body = re.escape(word)
         if word.isascii():
-            pattern = re.compile(
-                rf"{_OWNERS_EN}\s+(?:[A-Za-z-]+\s+){{0,2}}?{body}(?![A-Za-z])"
-                rf"|(?<![A-Za-z]){body}\s+{re.escape(name)}(?![0-9A-Za-z])", re.IGNORECASE)
+            owned = rf"{_OWNERS_EN}\s+(?:[A-Za-z-]+\s+){{0,2}}?{body}(?![A-Za-z])"
+            named = rf"(?<![A-Za-z]){body}\s+{form}(?![0-9A-Za-z])"
         else:
-            # A Han tie word may stand in an English statement too ("The user's 表哥 志强").
-            pattern = re.compile(rf"{_OWNERS_ZH}{body}|{_OWNERS_EN}\s+{body}"
-                                 rf"|{body}\s?{re.escape(name)}|{re.escape(name)}{body}")
+            owned = rf"{_OWNERS_ZH}{body}|{_OWNERS_EN}\s+{body}"
+            named = rf"{body}\s?{form}|{form}{body}"
+        pattern = re.compile(owned if name is None else f"{owned}|{named}",
+                             re.IGNORECASE if word.isascii() else 0)
         if any(pattern.search(text) for text in texts):
             return True
+    return False
+
+
+def _names_bearer(text: str, name: str, words: Set[str]) -> bool:
+    """An adjacent role and name still identify the bearer, even in a denial.
+
+    Check the words immediately before each occurrence. A separate reference to
+    the cat in "Max is my colleague, not my cat" does not give the cat's name.
+    """
+    roles = [token_seq(word) for word in words if word]
+    for low, _ in written_form(name, text):
+        prefix = text[:low].rstrip()
+        if not prefix or not token_seq(prefix[-1]):
+            continue
+        tokens = token_seq(prefix)
+        if any(role and tokens[-len(role):] == role for role in roles):
+            return True
+    return False
+
+
+def _name_aside(text: str, name: str, words: Collection[str]) -> tuple[int, int] | None:
+    """The exact final aside after a namesake, up to the closing punctuation.
+
+    Leave any extra argument or clause to the read-back. The first name must itself
+    finish the retained clause and the second must directly follow the asked tie.
+    """
+    matches = written_form(name, text)
+    if len(matches) != 2:
+        return None
+    (_, first), (second, end) = matches
+    if text[end:].strip(".。!?！？"):
+        return None
+    between = text[first:second].strip()
+    clause = between.lstrip(",，").lstrip().removeprefix("who is ")
+    if clause == between:
+        return None
+    role = clause.removeprefix("not ").removeprefix("不是")
+    if role == clause:
+        return None
+    for word in words:
+        if role.endswith(word):
+            owner = role.removesuffix(word).strip()
+            if not owner or owner == "the" or re.fullmatch(
+                    _OWNERS_EN if owner.isascii() else _OWNERS_ZH, owner):
+                return first, end
+    return None
+
+
+def _privacy_requote(head: Mapping[str, object]) -> bool:
+    """Whether compensation changed the support of this revision."""
+    return (head["op"], head["reason_code"]) == ("requote", "privacy_requote")
+
+
+def _kept_namesake(writer: Writer, revision: str, names: Set[tuple[str, str]],
+                   ties: Mapping[str, frozenset[str]]) -> bool:
+    """Only the comparison was cut from the quote supporting a different bearer.
+
+    A predicted loss can instead be a successful requote. Both the cleanup and
+    the final read-back must recognize that same retained prefix.
+    """
+    with writer.write_scope():
+        head = writer.get_row("revision", revision)
+        if (head is None or not _privacy_requote(head)
+                or not (previous := head["previous_revision_id"])):
+            return False
+        before = writer.get_row("revision", previous)
+        if before is None:
+            return False
+        snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+        old = MemorySnapshotV2.model_validate(before["snapshot"])
+        tie = _head_tie(snapshot)
+        if not tie or not _about(snapshot) or snapshot.statement != old.statement:
+            return False
+        for entity, name in names:
+            words = ties.get(entity, frozenset())
+            if (entity in snapshot.anchors or name_norm(name) != name_norm(tie[1])
+                    or not words or _refers(words, [snapshot.statement], name)):
+                continue
+            for quote, text in zip(old.quote_spans, quote_texts(writer, old.quote_spans),
+                                   strict=True):
+                if text and (cut := _name_aside(text, name, words)):
+                    end = quote.byte_start + len(text[:cut[0]].encode())
+                    if any(span.evidence_id == quote.evidence_id
+                           and span.byte_start == quote.byte_start and span.byte_end == end
+                           for span in snapshot.quote_spans):
+                        return True
     return False
 
 
@@ -1388,7 +1659,7 @@ def _together(*calls: Callable[[], object]) -> tuple[object, ...]:
         return tuple(future.result() for future in futures)
 
 
-type _Picked = tuple[list[_Candidate], list[QuoteSpanV1], int, list[_Judged], set[str]]
+type _Picked = tuple[list[_Candidate], list[QuoteSpanV1], int, list[_Judged], set[str], int]
 
 
 _CLAUSE_MARKS: Final = re.compile(r"[,;，；、。！？!?\n]|\.(?=\s|$)")
@@ -1396,8 +1667,18 @@ _CONJUNCTS: Final = re.compile(r"\s+(?:and|but|while|whereas)\s+|[和并而且�
 """What joins two conjuncts of one clause, each read on its own as an echo (``_echoes``)."""
 
 
+def one_clause(text: str) -> bool:
+    """Whether no mark or conjunct cuts a text into clauses."""
+    return _CLAUSE_MARKS.search(text) is None and _CONJUNCTS.search(text) is None
+
+
 def _key(span: QuoteSpanV1) -> tuple[str, int, int]:
     return span.evidence_id, span.byte_start, span.byte_end
+
+
+def _within(span: QuoteSpanV1, cover: Sequence[QuoteSpanV1]) -> bool:
+    return any(span.evidence_id == other.evidence_id and other.byte_start <= span.byte_start
+               and span.byte_end <= other.byte_end for other in cover)
 
 
 def _meets(span: QuoteSpanV1, cover: Sequence[QuoteSpanV1]) -> bool:
@@ -1437,44 +1718,109 @@ def _residual_detail(detail: DetailRequest | None) -> bool:
     return detail is None or detail.aspect == "age"
 
 
+def _tells_both(gone: Set[str], followed: Set[str], rows: Iterable[_Candidate]) -> bool:
+    """Whether one memory tells the value words ``gone`` and those of a memory of ``followed``
+    ("The user sold the user's Civic and replaced it with a blue Corolla."). Forgotten for the
+    old car it takes the new one with it, so nothing tells which of its words may go."""
+    said = [(row.memory_id, _value_words(row.statement)) for row in rows]
+    kept = frozenset[str]().union(*(words for memory_id, words in said if memory_id in followed))
+    return any(gone & words and kept & words for _, words in said)
+
+
 def _old_car(statement: str, sentence: str) -> bool:
     """Whether ``statement`` asks plainly for an old car of the user's ("我以前那辆车", "my old
     car"), with no new one told in the words it was said in (``sentence``): a request the
-    prepare and the in-chat forget answer as matching nothing."""
+    prepare and the in-chat forget require an independent successor for."""
     plain = old_value(statement)
     if plain is None or tells_new(sentence):
         return False
     reach = request_reach(sentence)
     if reach is not None and reach < len(sentence.rstrip()):
         return False
-    kind = plain.split("的", 1)[-1] if not plain.isascii() else plain.split(maxsplit=1)[-1]
-    return _OLD_KIND_WORDS["car"].search(_OLD_JUDGED.get(kind, kind)) is not None
+    return _states_car(_old_kind(plain)[0])
 
 
-def _unheld_pieces(part: Mapping[str, object],
-                   more: Sequence[tuple[int, int]] = ()) -> list[str]:
-    """The readable pieces of an Evidence part's text: what lies between its withheld ranges
-    (and the byte ranges ``more`` of its text, when given)."""
+def _people_asked(requests: Iterable[str]) -> frozenset[str]:
+    """The ``name_norm`` of each person ``requests`` ask for by name alone ("小王", "Xiao Wang's
+    name"). A request for more ("my trip with Xiao Wang") asks a fact, and gives none."""
+    found: set[str] = set()
+    for request in requests:
+        whole, given = whole_referent(request), given_request(request)
+        if given is not None and given.given:
+            found.add(name_norm(given.given))
+        elif whole is not None and whole[0] == "name":
+            found.add(name_norm(whole[1]))
+    return frozenset(found)
+
+
+def _ties_alone(statement: str, name: str) -> bool:
+    """Whether ``statement`` only ties ``name`` to someone of the user's ("小王 is the user's
+    colleague.", `naming_tie`)."""
+    tie = naming_tie(statement)
+    return tie is not None and name_norm(tie[1]) == name_norm(name)
+
+
+def _states_car(statement: str) -> bool:
+    """Use the registered car reading for a stored statement or known property."""
+    return _OLD_KIND_WORDS["car"].search(statement) is not None
+
+
+def _old_label(plain: str) -> str:
+    """The kind as written in the request reader's old-value phrase."""
+    return plain.split("的", 1)[-1] if not plain.isascii() else plain.split(maxsplit=1)[-1]
+
+
+def _old_labels(plain: str) -> tuple[str, ...]:
+    """The names of a property in extracted statements and in its source language."""
+    label = _old_label(plain)
+    kind, _ = _old_kind(plain)
+    return _OLD_KINDS.get(label, _OLD_KINDS.get(kind, (kind,)))
+
+
+def _old_kind(plain: str) -> tuple[str, re.Pattern[str] | None]:
+    """The registered English kind for the request reader's old-value phrase, and the reading
+    of the stored statements of that kind when one is registered."""
+    label = _old_label(plain)
+    kind = _OLD_JUDGED.get(label, label)
+    return kind, _OLD_KIND_WORDS.get(kind)
+
+
+def _single_code(text: str) -> str | None:
+    """A unique occurrence, so mixed support cannot exempt another code."""
+    codes = _CODE_RUN.findall(text)
+    return codes[0] if len(codes) == 1 else None
+
+
+def _changed_codes(
+    written: Sequence[_Candidate], part: Mapping[str, object],
+    ranges: Sequence[ParsedRange], previous: str,
+) -> set[str]:
+    """A distinct code the user stated outside this turn's old-value requests.
+
+    Both codes must be unambiguous. Require the whole new support in this
+    message, with the new code and no copy or short form of the old one.
+    """
+    old = _single_code(previous)
+    if old is None or len(old) < 4:
+        return set()
     raw = cast(str, part["text"]).encode("utf-8")
     base = cast(int, part["byte_start"])
-    cuts = sorted([*((max(0, cast(int, span["byte_start"]) - base),
-                      min(len(raw), cast(int, span["byte_end"]) - base))
-                     for span in cast(list[dict[str, object]], part["withheld_spans"])),
-                   *more])
-    pieces: list[str] = []
-    at = 0
-    for low, high in [*cuts, (len(raw), len(raw))]:
-        if at < low:
-            pieces.append(raw[at:low].decode("utf-8", "ignore"))
-        at = max(at, high)
-    return [piece for piece in pieces if piece.strip()]
-
-
-
-
-
-
-
+    kept: set[str] = set()
+    for row in written:
+        if not row.quotes or any(
+                span.evidence_id != part["object_id"]
+                or not base <= span.byte_start < span.byte_end <= base + len(raw)
+                or any(span.byte_start < end and start < span.byte_end
+                       for start, end, _, _ in ranges) for span in row.quotes):
+            continue
+        text = " ".join(raw[q.byte_start - base:q.byte_end - base].decode("utf-8")
+                        for q in row.quotes)
+        if (_single_code(row.statement) is not None and _single_code(text) is not None
+                and code_forms(row.statement, text)
+                and not code_forms(previous, text, ending=True)
+                and not code_forms(previous, row.statement, ending=True)):
+            kept.add(row.memory_id)
+    return kept
 
 
 def _code_located(values: Sequence[str], texts: Sequence[str]) -> list[str]:
@@ -1485,6 +1831,8 @@ def _code_located(values: Sequence[str], texts: Sequence[str]) -> list[str]:
     for value in values:
         forms = [] if any(shows(text, value) for text in texts if text) else [
             form for text in texts if text for form in code_forms(value, text)]
+        forms.extend(word for word in value.split() if "@" in word and any(
+            token_contained(word, text) for text in texts))
         found += forms or [value]
     return list(dict.fromkeys(found))
 
@@ -1506,6 +1854,13 @@ def _unshown(texts: Sequence[str], values: Sequence[str], before: Sequence[str] 
     return len(before) == len(texts) and all(
         not text.strip() or _said_after(text, unicodedata.normalize("NFKC", prior), values)
         for text, prior in zip(texts, before, strict=False))
+
+
+def _latin_unshown(texts: Sequence[str], values: Sequence[str]) -> bool:
+    """Whether no quote text shows the Latin ``values`` in any script (`_unshown`); true when
+    there are none."""
+    latin = [value for value in values if value.isascii()]
+    return not latin or _unshown(texts, latin)
 
 
 _HAN_ONE_FORM: Final = str.maketrans({pair[0]: pair[1] for pair in (
@@ -1631,14 +1986,27 @@ class MemoryPlan:
 
 
 @dataclass(frozen=True)
+class _AskedPerson:
+    """The people a request asks for by name alone: their names as its words give them
+    (``name_norm``), the entities those resolve to, and, for a confirmation, which holds no
+    words, the digests of the values they named (`_PlanRecord.named`)."""
+
+    names: frozenset[str] = frozenset()
+    bearers: frozenset[str] = frozenset()
+    digests: frozenset[ContentBindingDigest] = frozenset()
+
+
+@dataclass(frozen=True)
 class _PlanRecord:
     """What a complete prepare recorded of its plan (``ForgetKeptPlanV1``): whether a record
     is ``held``, the memories it names, the targets it read past, what the judge confirmed
-    it takes (``allowed``), whether its request asked a nickname, the memories it rewords
+    it takes (``allowed``), whether its request asked a nickname or all of who or what it
+    names (``whole``), the memories it rewords
     (``rewordings``), what its request asked (``asked``, ``name_asked``), the digests of
     the values its words name (``named``) and of the names and the verb of the fact they
-    state (``told``), the entities held apart it takes by their link (``held_due``), and the
-    user's words, sealed, with their vector (``words``)."""
+    state (``told``), the people its prepare resolved (``bound_people``), the entities it takes
+    by their held-apart link (``held_due``), the user's sealed words with their vector
+    (``words``), and whether it reached its bound (``cut``)."""
 
     listed: frozenset[str]
     past: frozenset[str]
@@ -1648,6 +2016,7 @@ class _PlanRecord:
     residue: frozenset[str] = frozenset()
     modifier: bool = False
     name_or_all: bool = False
+    whole: bool = False
     rewordings: tuple[ForgetRewordPlanV1, ...] = ()
     asked: frozenset[ContentBindingDigest] = frozenset()
     name_asked: bool = False
@@ -1655,8 +2024,12 @@ class _PlanRecord:
     told: frozenset[ContentBindingDigest] = frozenset()
     read_seq: int | None = None
     stones: frozenset[ContentBindingDigest] = frozenset()
+    bound_people: frozenset[str] = frozenset()
     held_due: frozenset[str] = frozenset()
     words: ForgetPlanWordsV1 | None = None
+    cut: bool = False
+    unchecked_sentences: int = 0
+    part_marked: frozenset[str] = frozenset()
 
 
 _ASKED_WORDS: Final = frozenset(content_terms(
@@ -1669,11 +2042,10 @@ def _value_words(text: str) -> set[str]:
     """The value words of a replacement ("I live at 27 Birch Lane now", "我现在住在银杏路6号"): its
     terms that hold a digit, an @ or a capital, and its Han character pairs, less those that
     name no value (现在, 住在, ...)."""
-    words = {term for term in content_terms(text)
-             if any(char.isdigit() or char == "@" for char in term) or term in {
-                 word.lower() for word in re.findall(r"\b[A-Z][a-z]+\b", text)}
-             or all("一" <= char <= "鿿" for char in term)}
-    return words - _VALUE_STOP
+    capitals = {word.lower() for word in re.findall(r"\b[A-Z][a-z]+\b", text)}
+    return {term for term in content_terms(text) - _VALUE_STOP
+            if term in capitals or any(char.isdigit() or char == "@" for char in term)
+            or all("一" <= char <= "鿿" for char in term)}
 
 
 _VALUE_STOP: Final = frozenset({"现在", "目前", "如今", "住在", "我现", "在住", "搬到", "我们",
@@ -2014,9 +2386,11 @@ def _kin(word: str) -> str:
     return _KIN.get(base, base) + mark
 
 
-@functools.lru_cache(maxsize=4096)
-def _subject_split(clause: str) -> tuple[_Subject | None, int]:
-    """Whom a clause is about and where its subject ends: the user when its subject is the
+@privacy_epoch.memo(maxsize=4096)
+def _subject_split(clause: str, *, possession: bool = False) -> tuple[_Subject | None, int]:
+    """Whom a clause is about and where its subject ends. For a possession, wait for
+    a noun before treating a possible role as a verb ("my former coach").
+    The user when its subject is the
     user (`_EN_USER`), else one of the user's or one named by its noun alone (`_OWNER`), by its
     words up to the first verb, preposition or other function word (`_VERBS`,
     `_SUBJECT_ENDS`, `_SUBJECT_VERBS`: "appointment" of "The user's appointment at Saint Elwin
@@ -2044,7 +2418,7 @@ def _subject_split(clause: str) -> tuple[_Subject | None, int]:
         word = folded if not seen and kin is not None else stripped
         if (folded in _VERBS or folded in _SUBJECT_ENDS
                 or not re.fullmatch(r"[a-z][a-z'’-]*", word)
-                or (seen and folded not in _PLAIN and (
+                or (seen and (words or not possession) and folded not in _PLAIN and (
                     re.search(r"(?:ed|[^s'’u]s)$", folded) is not None
                     or folded in _SUBJECT_VERBS))):
             qualified = folded in _QUALIFIERS
@@ -2109,7 +2483,7 @@ class _FactView:
         return self.subject is not None and self.subject[0] == "mine" and bool(self.predicate)
 
 
-@functools.lru_cache(maxsize=256)
+@privacy_epoch.memo(maxsize=256)
 def _fact_view(fact: str) -> _FactView:
     """What the rule reads of a forgotten fact's statement or sentence (`_FactView`), its gloss
     in parentheses left out."""
@@ -2287,7 +2661,7 @@ _ANY_MORE: Final = re.compile(r"\bany(?:\s?more|\s+longer)\b", re.IGNORECASE)
 """"anymore", "any more" or "any longer"."""
 
 
-@functools.lru_cache(maxsize=8192)
+@privacy_epoch.memo(maxsize=8192)
 def _ended_parts(text: str) -> tuple[_EndedPart, ...]:
     """The parts of a text that name a value as no longer the case, whoever's they are
     (`_EN_ENDED`, `_EN_VOID`, `_HAN_ENDED`, `_han_void`, `_HAN_NOT_MINE`), each with whether the
@@ -2613,7 +2987,7 @@ def _own_thing(text: str, low: int, high: int, fact: str, view: _FactView) -> bo
         text[low + last:_void_ends(text).get(high, high)]) <= things
 
 
-@functools.lru_cache(maxsize=8192)
+@privacy_epoch.memo(maxsize=8192)
 def _void_ends(text: str) -> Mapping[int, int]:
     """Where the words saying a value no longer holds start (`_EN_VOID`'s ``ends``), by where
     the English clause naming that value ends."""
@@ -2704,7 +3078,7 @@ def _han_void(text: str) -> list[tuple[int, int, bool]]:
     return found
 
 
-@functools.lru_cache(maxsize=8192)
+@privacy_epoch.memo(maxsize=8192)
 def _han_thing(text: str, low: int, high: int, fact: str) -> bool:
     """Whether a Chinese clause naming a value before the words saying it no longer holds
     (`_han_void`: ``text`` from ``low`` to ``high``) names a value of a forgotten fact's as the
@@ -2766,7 +3140,7 @@ def _contrast_parts(text: str) -> list[str]:
     return list(_contrasts(text))
 
 
-@functools.lru_cache(maxsize=8192)
+@privacy_epoch.memo(maxsize=8192)
 def _contrasts(text: str) -> tuple[str, ...]:
     """`_contrast_parts`, kept for the texts read again."""
     english = tuple(match["value"] or match["lead"] for match in _EN_CONTRAST.finditer(text))
@@ -2776,7 +3150,7 @@ def _contrasts(text: str) -> tuple[str, ...]:
             *(text[low:high] for low, high, old in _han_void(text) if old))
 
 
-@functools.lru_cache(maxsize=8192)
+@privacy_epoch.memo(maxsize=8192)
 def _and_not(text: str) -> tuple[tuple[int, str], ...]:
     """The "and not" and "but not" contrasts of a text (`_EN_CONTRAST`'s ``andnot``), each
     with where it starts."""
@@ -2853,6 +3227,11 @@ def _request_names(asked: str, statements: Sequence[str]) -> list[str]:
            for word in re.findall(r"[\w'’]+", rest)):
         return []
     return list(dict.fromkeys(found))
+
+
+def request_names(asked: str, statements: Sequence[str]) -> list[str]:
+    """`_request_names`, for the forget kernel's prepare facts (`forget_sequence`)."""
+    return _request_names(asked, statements)
 
 
 def _named_ended(text: str, values: Sequence[str]) -> bool:
@@ -3074,12 +3453,18 @@ def _tails_only(values: Sequence[str], contrasted: Sequence[str]) -> bool:
         any(token_contained(value, tail) for tail in contrasted) for value in values)
 
 
+def _forgotten_rows(affected: Sequence[ForgetStatementAffectedV1],
+                    ) -> Iterator[ForgetStatementAffectedV1]:
+    """Yield the plan entries removed in full, in the order the plan gives them."""
+    return (row for row in affected if row.effect == "forgotten")
+
+
 def _older_statements(affected: Sequence[ForgetStatementAffectedV1],
                       current: Set[str]) -> list[str]:
     """The statements of the past memories a plan forgets (``affected`` as ``forgotten``, none
     of ``current``): the older values a later memory replaced."""
-    return [entry.statement for entry in affected if entry.effect == "forgotten"
-            and entry.memory_id not in current and entry.statement]
+    return [entry.statement for entry in _forgotten_rows(affected)
+            if entry.memory_id not in current and entry.statement]
 
 
 def _keep_wordings(wordings: dict[str, ForgetRewordV1], kept: Collection[str]) -> None:
@@ -3167,6 +3552,11 @@ def _held_parts(span: QuoteSpanV1, text: str, keeps: Sequence[QuoteSpanV1],
     return parts
 
 
+def _states_current_home(statement: str) -> bool:
+    """Use the registered current-residence reading for this statement."""
+    return _LIVES_NOW.search(statement) is not None
+
+
 def _by_old_clauses(spans: Sequence[QuoteSpanV1], judged: Sequence[_Judged],
                     quotes: Sequence[QuoteSpanV1], clauses: Sequence[QuoteSpanV1],
                     ) -> tuple[list[QuoteSpanV1], list[_Judged]]:
@@ -3187,11 +3577,30 @@ def _by_old_clauses(spans: Sequence[QuoteSpanV1], judged: Sequence[_Judged],
              for entry in judged])
 
 
-def _in_context(asked: str, words: str) -> str:
+_USER_MESSAGE: Final = "user_message"
+"""The Evidence kind of a user message part."""
+WHOLE_ASK: Final = "asked to forget: everything about who or what these words name"
+"""What the judge reads beside words the request parse read as a person or thing as a whole
+(`forget_hooks.asks_whole`): without it a bare description ("我的房东", "my boss") is read as
+one claim, and a memory about that one is judged unrelated or only identifying."""
+
+
+def _in_context(asked: str, words: str, *, whole: bool) -> str:
     """What the judge reads of a request: its asked part, with the plugin's whole words beside
     it when they say more ("my old address (said as: "my old address since I moved to 27 Birch
-    Lane")"): the asked part is what to forget, the rest only tells which value is old."""
-    return asked if asked == words.strip() else f'{asked} (said as: "{words.strip()}")'
+    Lane")"): the asked part is what to forget, the rest only tells which value is old; and
+    `WHOLE_ASK` when the request parse read the asked part as a person or thing as a whole."""
+    said = asked if asked == words.strip() else f'{asked} (said as: "{words.strip()}")'
+    return f"{said} ({WHOLE_ASK})" if whole else said
+
+
+def _statement_target(statement: str, reading: ReadRequest | None) -> tuple[str, bool, bool]:
+    """Project the words, names flag and whole scope into the statement planner."""
+    if reading is not None:
+        return statement, reading.kind == "names", reading.whole
+    asked = asked_part(statement)
+    return asked, asks_name(asked), forget_hooks.asks_whole(asked)
+
 
 
 _GAVE_UP: Final = re.compile(
@@ -3340,41 +3749,6 @@ def _naming_clauses(span: QuoteSpanV1, text: str, statements: Sequence[str], *,
     return found
 
 
-def _merged_sentences(
-    first: _Picked, later: _Picked, quotes: Sequence[QuoteSpanV1],
-) -> tuple[list[QuoteSpanV1], list[_Judged]]:
-    """A complete prepare's sentences from both of its waves (`_complete_picks`): the forget
-    requests first, then the picked sentences in position order, ``MAX_RESTATING_SPANS`` in
-    all, and every sentence judged. A sentence the first wave picked before the targets were
-    known that a target quotes is left to that target's own forget, as the second wave
-    leaves it."""
-    def key(span: QuoteSpanV1) -> tuple[str, int, int]:
-        return span.evidence_id, span.byte_start, span.byte_end
-
-    held: dict[str, list[tuple[int, int]]] = {}
-    for span in quotes:
-        held.setdefault(span.evidence_id, []).append((span.byte_start, span.byte_end))
-    taken = {key(entry.span) for entry in (*first[3], *later[3]) if entry.role is None}
-
-    def quoted(span: QuoteSpanV1) -> bool:
-        return key(span) not in taken and any(
-            span.byte_start < high and low < span.byte_end
-            for low, high in held.get(span.evidence_id, ()))
-
-    spans: dict[tuple[str, int, int], QuoteSpanV1] = {}
-    for span in (*first[1], *later[1]):
-        if not quoted(span):
-            spans.setdefault(key(span), span)
-    judged: dict[tuple[str, int, int], _Judged] = {}
-    for entry in (*first[3], *later[3]):
-        if not quoted(entry.span) and (key(entry.span) not in judged or entry.target):
-            judged[key(entry.span)] = entry
-    requests = [spans[found] for found in spans if found in taken]
-    picked = sorted(found for found in spans if found not in taken)
-    return ([*requests, *(spans[found] for found in picked)][:MAX_RESTATING_SPANS],
-            list(judged.values()))
-
-
 type _Asked = tuple[str, str, str]
 """One prepared plan of a forget by statement: its session, ``request_id`` and binding."""
 
@@ -3384,15 +3758,110 @@ def _asked_of(request: MemoryForgetStatementRequestV1) -> _Asked:
     return request.client_session_id, request.request_id, request.plan_binding
 
 
+def _handled_read_after(entry: ForgetHandledEntryV1 | None) -> int | None:
+    """Use the latest read across both routes once either route forgot something."""
+    if entry is None or "forgotten" not in (entry.statement, entry.in_chat):
+        return None
+    statement_seq, chat_seq = entry.statement_seq, entry.chat_seq
+    if statement_seq is None:
+        return chat_seq
+    if chat_seq is None:
+        return statement_seq
+    return max(statement_seq, chat_seq)
+
+
 # The method groups that live in their own modules; they import this module's helpers
 # back, so they are imported here, after those helpers and before the class.
 from quotemem.service.forget_apply import StatementApply  # noqa: E402
 from quotemem.service.forget_confirm import StatementConfirm  # noqa: E402
-from quotemem.service.forget_identity import StatementIdentity  # noqa: E402
+from quotemem.service.forget_identity import StatementIdentity, said_neutrally  # noqa: E402
 from quotemem.service.forget_kept import StatementKept  # noqa: E402
+from quotemem.service.forget_person import (  # noqa: E402
+    PersonRecord,
+    StatementPerson,
+    ToldSentence,
+)
 
 
-class StatementForget(StatementConfirm, StatementIdentity, StatementKept, StatementApply):
+@dataclass(frozen=True, slots=True)
+class StatementPlanReplay:
+    """The existing request plan and its still-live statement confirmation, if available."""
+
+    plan: ForgetPlanV2
+    confirmation: MemoryForgetStatementRequestV1 | None
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestReservation:
+    """The authenticated turn proof and the caller that will apply this operation."""
+
+    from_add: bool
+    turn: ForgetTurnCoordinate | None
+    issued: ForgetTurnRequestsV1 | None
+    add_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _StatementDraft:
+    """Candidates to recheck and the work to do once their read is accepted."""
+
+    candidates: Sequence[ForgetStatementCandidateV1 | _Candidate]
+    publish: Callable[[], MemoryForgetStatementPreparedV1 | StatementPlanReplay]
+    needs_span_intent: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _RewordingParts:
+    """Quote parts each rewording leaves out, grouped by how the memory was found, and what
+    hides a memory about someone else too that no rewording stands for (``hidden``)."""
+
+    bundled: dict[str, list[QuoteSpanV1]]
+    forms: dict[str, list[QuoteSpanV1]]
+    hidden: dict[str, list[QuoteSpanV1]]
+
+    def withheld_spans(
+        self, spans: Sequence[QuoteSpanV1], wordings: dict[str, ForgetRewordV1],
+        targets: dict[str, _Candidate], candidates: Sequence[_Candidate], *,
+        bundled: set[int], bundle_ids: set[str],
+    ) -> list[QuoteSpanV1]:
+        for memory_id, parts in self.bundled.items():
+            if memory_id not in wordings:
+                continue
+            merged = list({_key(span): span for span in (*spans, *parts)}.values())
+            if len(merged) > MAX_RESTATING_SPANS:
+                # Keep the whole target if its left-out parts cannot all be withheld.
+                del wordings[memory_id]
+                continue
+            del targets[memory_id]
+            bundled -= {index for index, row in enumerate(candidates)
+                        if row.memory_id == memory_id}
+            bundle_ids.discard(memory_id)
+            spans = merged
+        # One about someone else too is never taken for the one asked: without a rewording,
+        # the name's own bytes go, and it stays stored, unreadable.
+        for memory_id, parts in self.hidden.items():
+            if memory_id in wordings or targets.pop(memory_id, None) is None:
+                continue
+            bundled -= {index for index, row in enumerate(candidates)
+                        if row.memory_id == memory_id}
+            bundle_ids.discard(memory_id)
+            spans = [*parts, *spans]
+        # Every form of what a reworded memory leaves out goes from its own quotes too,
+        # another script's in parentheses as well ("罗晓东（Luo Xiaodong）").
+        return list({_key(span): span for span in (*spans, *(
+            span for memory_id in wordings if memory_id not in self.bundled
+            for span in self.forms.get(memory_id, ())))}.values())[:MAX_RESTATING_SPANS]
+
+    def unheld_targets(self, spans: Sequence[QuoteSpanV1],
+                       wordings: Mapping[str, ForgetRewordV1]) -> list[str]:
+        held_keys = {_key(span) for span in spans}
+        return [memory_id for memory_id, parts in self.bundled.items()
+                if memory_id in wordings
+                and any(_key(part) not in held_keys for part in parts)]
+
+
+class StatementForget(StatementConfirm, StatementIdentity, StatementPerson, StatementKept,
+                      StatementApply):
     """Prepare and confirm forget by statement for one workspace.
 
     Args:
@@ -3427,15 +3896,28 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # workspace's service does (``ForgetService``).
             owner.embed_remainders_with(
                 lambda texts: workspace_embedding(writer, embedder, texts))
+        if embedder is not None:
+            # Its tombstones keep their values' vectors as the service's do (``ForgetService``).
+            owner.embed_values_with(lambda texts: workspace_embedding(writer, embedder, texts))
         self._wording_cache: dict[tuple[str, str], tuple[ForgetRewordV1, ...]] = {}
         # Per scope, at one commit: each entity's link to what it was held apart from
         # (`_held_apart`), None for an entity no Add minted so.
         self._held_links: dict[str, tuple[int, dict[str, _Link | None]]] = {}
 
     # Prepare ---------------------------------------------------------------------------
+    def asked_words(self, request: MemoryForgetStatementPrepareRequestV1,
+                    scope: ScopeV1 | None = None) -> tuple[str, ...]:
+        """What a forget by statement asks to forget: its words as they are when a read of the
+        user's turn (``POST /memory/forget/read``) settled them (``request_key``), else the
+        parse's reading of its sentences, or the request reader's when the parse gives none."""
+        if request.request_key is not None:
+            return (request.statement,)
+        return parsed(request.statement, requested(request.statement, complete=True),
+                      store=WriterStore(self._writer, self._clock, scope))
+
     def prepare(
         self, scope: ScopeV1, grant: PrincipalGrant,
-        request: MemoryForgetStatementPrepareRequestV1,
+        request: MemoryForgetStatementPrepareRequestV1, *, reading: ReadRequest | None = None,
     ) -> MemoryForgetStatementPreparedV1:
         """Search, pick and return the plan to confirm, or ``nothing_matched``.
 
@@ -3445,51 +3927,261 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 fewer than two answered votes; ``service_unhealthy`` without a
                 Search or provider.
         """
-        if self._search is None or self._provider is None:
-            raise QuoteMemError("service_unhealthy", "Forget by statement has no Search or judge")
-        if self._complete():
-            asked = parsed(request.statement, requested(request.statement, complete=True),
-                           store=WriterStore(self._writer, self._clock))
-            if _old_car(asked[0] if len(asked) == 1 else request.statement, request.statement):
-                # A plain request for an old car matches nothing: a car is told in several
-                # memories and sentences (its make, its colour, its sale, the one that replaced
-                # it), no rule tells the old one from the current one, and a pick of some of
-                # them would report a forget that leaves the rest readable (`_old_car`).
-                return MemoryForgetStatementPreparedV1(
-                    status="nothing_matched", confirmation=None, expires_at=None,
-                    candidates=[], decision=None)
-            # The request is the one operation of its words in this session: an in-chat
-            # forget of the same request already running is joined (`ErasureGate.operation`).
-            key = self._handled_key(scope, request.client_session_id,
-                                    asked[0] if len(asked) == 1 else request.statement)
-            with gate_for(self._writer).operation(scope.scope_id, [key]) as joined:
-                return self._unraced(scope, lambda: self._prepare_complete(
-                    scope, grant, request, joined=joined))
-        return self._unraced(scope, lambda: self._prepare_plain(scope, grant, request))
+        prepared = self._prepare(scope, grant, request, reading=reading)
+        assert isinstance(prepared, MemoryForgetStatementPreparedV1)
+        return prepared
 
-    def _unraced(
-        self, scope: ScopeV1, build: Callable[[], MemoryForgetStatementPreparedV1],
-    ) -> MemoryForgetStatementPreparedV1:
-        """A plan never read from what an accepted forget of the scope is taking.
+    def prepare_keyed(
+        self, scope: ScopeV1, grant: PrincipalGrant,
+        request: MemoryForgetStatementPrepareRequestV1, *, reading: ReadRequest,
+        from_add: bool = False, turn: ForgetTurnCoordinate | None = None,
+        issued: ForgetTurnRequestsV1 | None = None, add_id: str | None = None,
+    ) -> MemoryForgetStatementPreparedV1 | StatementPlanReplay:
+        """Prepare or join the authoritative plan for an authorized request key.
 
-        The prepare waits for such a forget (`ForgetOwner.wait_unheld`), which gives the
-        scope's hold generation at the instant nothing was withheld; it notes it with the
-        ``erase_epoch``, builds its answer and compares them again: a forget accepted or
-        finished meanwhile, or a candidate no longer at the head the plan read, makes it build
-        again, up to `PREPARE_ATTEMPTS` times. A confirmation of the request this prepare runs
-        that is accepted meanwhile refuses the prepare at once (``erasure_in_progress``): it
-        is never answered from what that confirmation withholds, and never waits for it.
+        Args:
+            scope: The authenticated scope.
+            grant: The caller's grant for that scope.
+            request: The prepare request with its service-issued and verified key.
+            reading: The verified reading bound to that same request.
+            issued: The plugin reading, including a turn read before first registration.
+            add_id: The Add whose evidence the request belongs to.
+            from_add: The workspace's automatic Add operation will apply the draft.
+            turn: The authenticated source coordinate, when provided by the caller.
+
+        Returns:
+            The new prepare answer, or the existing plan and any live sealed confirmation.
 
         Raises:
-            QuoteMemError: ``erasure_in_progress`` when forgets of the scope kept changing it.
+            QuoteMemError: The request has no key, the plan could not be prepared, or the
+                ledger could not resolve its reservation.
         """
-        for _ in range(PREPARE_ATTEMPTS):
+        if request.request_key is None:
+            raise QuoteMemError("binding_mismatch", "Keyed prepare requires a request key")
+        return self._prepare(scope, grant, request, reading=reading,
+                             reservation=_RequestReservation(from_add, turn, issued, add_id))
+
+    def _answer_match(
+        self, scope: ScopeV1, request: MemoryForgetStatementPrepareRequestV1,
+    ) -> MemoryForgetStatementPrepareRequestV1 | None:
+        """An affirmative reply starts a separate ordinary plan for the surviving bearer."""
+        reply = request.match_reply
+        assert reply is not None
+        invalid = QuoteMemError("operation_conflict", "The identity question is no longer open")
+        if request.request_key is not None or not self._complete():
+            raise invalid
+        heads = self._current_heads(scope)
+        head = heads.get(reply.memory_id)
+        if head is None or reply.match_key != self.match_key(
+                scope, request.client_session_id, reply.plan_binding, reply.memory_id):
+            raise invalid
+        if not ledger_of(self._writer, self._clock).match_answer(
+                scope.scope_id, reply.plan_binding, reply.memory_id, reply.match_key,
+                reject=not reply.same):
+            raise invalid
+        if not reply.same:
+            return None
+        entities = set(head.anchors) - {USER}
+        if len(entities) != 1:
+            raise invalid
+        (person,) = entities
+        names = {entry.name for snapshot in heads.values() for entry in snapshot.naming
+                 if entry.entity_id == person}
+        names.update(self._written_match(person))
+        for name in sorted(names):
+            words = f"everything about {name}"
+            rows, resolved = self._whole_of(scope, [words])
+            due, direct = self._held_due(scope, [words], resolved)
+            if entities == set(resolved | due) and any(
+                    row.memory_id == reply.memory_id for row in (*rows, *direct)):
+                return request.model_copy(update={"statement": words, "match_reply": None})
+        raise invalid
+
+    def _prepare(
+        self, scope: ScopeV1, grant: PrincipalGrant,
+        request: MemoryForgetStatementPrepareRequestV1, *, reading: ReadRequest | None,
+        reservation: _RequestReservation | None = None,
+    ) -> MemoryForgetStatementPreparedV1 | StatementPlanReplay:
+        complete = self._complete()
+        keys: list[str] = []
+        if request.match_reply is not None:
+            answered = self._answer_match(scope, request)
+            if answered is None:
+                return MemoryForgetStatementPreparedV1(
+                    status=NOTHING_MATCHED, confirmation=None, expires_at=None,
+                    candidates=[], decision=None)
+            request = answered
+        if reservation is not None and request.request_key is not None:
+            keys.append(request.request_key)
+        statement = request.statement
+        if complete:
+            asked = self.asked_words(request, scope)
+            statement = asked[0] if len(asked) == 1 else request.statement
+            if reservation is None:
+                keys.append(self._handled_key(scope, request.client_session_id, statement))
+        with gate_for(self._writer).operation(scope.scope_id, keys) as joined:
+            replay = None if reservation is None else (
+                lambda: self._lookup_statement_plan(scope, request))
+            if replay is not None and (existing := replay()) is not None:
+                return existing
+            if self._search is None or self._provider is None:
+                raise QuoteMemError("service_unhealthy",
+                                    "Forget by statement has no Search or judge")
+            if request.request_key is not None and reading is None:
+                raise QuoteMemError("binding_mismatch", "Prepare requires the issued reading")
+            if complete:
+                return self._unraced(scope, lambda: self._prepare_complete(
+                    scope, grant, request, joined=joined, reading=reading, reservation=reservation),
+                    replay=replay, request=request, reservation=reservation)
+            return self._unraced(scope, lambda: self._prepare_plain(
+                scope, grant, request, reading=reading, reservation=reservation),
+                replay=replay, request=request, reservation=reservation)
+
+    def _lookup_statement_plan(
+        self, scope: ScopeV1, request: MemoryForgetStatementPrepareRequestV1,
+    ) -> StatementPlanReplay | None:
+        assert request.request_key is not None
+        with self._writer.write_scope():
+            try:
+                plan = ledger_of(self._writer, self._clock).lookup_request(
+                    scope.scope_id, request.request_key)
+            except LedgerError as error:
+                raise QuoteMemError("operation_conflict", str(error)) from error
+            return None if plan is None else self._replay_statement(scope, request, plan)
+
+    def _replay_statement(
+        self, scope: ScopeV1, request: MemoryForgetStatementPrepareRequestV1, plan: ForgetPlanV2,
+    ) -> StatementPlanReplay:
+        confirmation = restore_statement_resume(
+            self._writer, scope, ContentBindingDigest(plan.plan_id), user_id=request.user_id,
+            client_session_id=request.client_session_id, clock=self._clock,
+        ) if plan.route == "statement" else None
+        return StatementPlanReplay(plan, confirmation)
+
+    def _unraced(
+        self, scope: ScopeV1, build: Callable[[], _StatementDraft], *,
+        replay: Callable[[], StatementPlanReplay | None] | None,
+        request: MemoryForgetStatementPrepareRequestV1,
+        reservation: _RequestReservation | None,
+    ) -> MemoryForgetStatementPreparedV1 | StatementPlanReplay:
+        """Accept a draft only while its read generation, epoch and heads still stand.
+
+        Wait for the scope to be unheld before building. Retry if a forget changed the
+        scope or a candidate moved, unless the request already has a winning plan.
+        """
+        for attempt in range(PREPARE_ATTEMPTS):
+            if attempt and replay is not None and (existing := replay()) is not None:
+                return existing
             noted = (self._owner.wait_unheld(scope), self._epoch(scope))
+            read_seq = self._commit_seq() if reservation is not None else 0
             with _read_once():
-                prepared = build()
-            if self._marks(scope) == noted and self._at_heads(scope, prepared):
+                draft = build()
+
+            def accept(
+                draft: _StatementDraft = draft, noted: tuple[int, int] = noted,
+                read_seq: int = read_seq,
+            ) -> MemoryForgetStatementPreparedV1 | StatementPlanReplay | None:
+                with self._writer.write_scope():
+                    if replay is not None and (winner := replay()) is not None:
+                        return winner
+                    if self._marks(scope) != noted or not self._at_heads(scope, draft.candidates):
+                        return None
+                    answer = draft.publish()
+                    if (reservation is not None
+                            and isinstance(answer, MemoryForgetStatementPreparedV1)
+                            and answer.status in (NOTHING_MATCHED, WHICH_ONE)):
+                        return self._reserve_unmatched(
+                            scope, request, reservation, read_seq, answer)
+                    return answer
+
+            # The span intent acquires the erasure turn before taking the Writer mutex.
+            if draft.needs_span_intent:
+                prepared = self._owner._in_turn(  # pyright: ignore[reportPrivateUsage]
+                    scope, True, accept)
+            else:
+                prepared = accept()
+            if prepared is not None:
                 return prepared
         raise QuoteMemError("erasure_in_progress", "Forgets of the scope kept changing the plan")
+
+    def _reserve_unmatched(
+        self, scope: ScopeV1, request: MemoryForgetStatementPrepareRequestV1,
+        reservation: _RequestReservation, read_seq: int,
+        prepared: MemoryForgetStatementPreparedV1,
+    ) -> MemoryForgetStatementPreparedV1 | StatementPlanReplay:
+        """Record the keyed read without arming any erasure or storing any candidate text."""
+        key = request.request_key
+        assert key is not None
+        writer = self._writer
+        now = self._clock()
+        plan = ForgetPlanV2(
+            plan_id=writer.bind_content("forget-unmatched-plan", [scope.scope_id, key]),
+            route="statement", request_key=key, from_add=reservation.from_add,
+            request_binding=prepare_binding(
+                writer.bind_content, scope_id=scope.scope_id, user_id=request.user_id,
+                session_id=request.client_session_id, statement=request.statement,
+            ), read_seq=read_seq,
+            state=WHICH_ONE if prepared.status == WHICH_ONE else NOTHING_MATCHED,
+            created_at=now,
+            expires_at=now + INTENT_TTL_MS, ended_at=now, receipt=PlanReceiptV1(),
+        )
+        try:
+            ledger = ledger_of(writer, self._clock)
+            # Read cannot write for an unregistered user. After Search has
+            # registered the scope, preserve the offsets before reserving the
+            # empty result. A key-only entry cannot tell Add what to cut.
+            if (reservation.issued is not None and reservation.turn is not None
+                    and ledger.turn(scope.scope_id, reservation.turn.binding) is None):
+                ledger.keep_turn(scope.scope_id, reservation.turn.binding, reservation.issued)
+            winner, created = ledger.reserve_request(scope.scope_id, plan, turn=reservation.turn)
+        except LedgerError as error:
+            raise QuoteMemError("operation_conflict", str(error)) from error
+        return prepared if created else self._replay_statement(scope, request, winner)
+
+    def _publish_statement(
+        self, scope: ScopeV1, request: MemoryForgetStatementPrepareRequestV1,
+        prepared: MemoryForgetStatementPreparedV1, kept: ForgetKeptPlanV1, *,
+        read_seq: int, handled: str, facts: PrepareFacts | None,
+        reservation: _RequestReservation | None,
+    ) -> MemoryForgetStatementPreparedV1 | StatementPlanReplay:
+        confirmation = prepared.confirmation
+        assert confirmation is not None
+        if reservation is not None:
+            assert facts is not None and request.request_key is not None
+            writer = self._writer
+            sealed = seal_statement_resume(writer, scope, kept, confirmation)
+            plan = ForgetPlanV2(
+                plan_id=confirmation.plan_binding, route="statement",
+                request_key=request.request_key, read_seq=read_seq,
+                request_binding=prepare_binding(
+                    writer.bind_content, scope_id=scope.scope_id, user_id=request.user_id,
+                    session_id=request.client_session_id, statement=request.statement,
+                ), from_add=reservation.from_add,
+                read_epoch=counter(writer, f"erase_epoch:{scope.scope_id}"),
+                read_tombstone_seq=counter(writer, f"tombstone_seq:{scope.scope_id}"),
+                state="prepared", created_at=self._clock(), expires_at=confirmation.expires_at,
+            )
+            items = [*(PlanItemV1(kind="memory", ref=take.memory_id, at_seq=read_seq)
+                       for take in facts.take),
+                     *(PlanItemV1(kind="span", ref=span.evidence_id, at_seq=read_seq,
+                                  byte_start=span.byte_start, byte_end=span.byte_end)
+                       for span in facts.withheld)]
+            try:
+                winner, created = ledger_of(writer, self._clock).reserve_request(
+                    scope.scope_id, plan, items, kept=sealed, turn=reservation.turn)
+            except LedgerError as error:
+                raise QuoteMemError("operation_conflict", str(error)) from error
+            if not created:
+                return self._replay_statement(scope, request, winner)
+        else:
+            self._keep_plan(scope, kept)
+        self._record_handled(
+            scope, handled, statement="prepared", statement_seq=read_seq,
+            asked=(request.client_session_id, request.request_id, confirmation.plan_binding),
+            request_key=request.request_key, open_plan=reservation is None)
+        if facts is not None:
+            forget_hooks.prepared(facts)
+        return prepared
 
     def _epoch(self, scope: ScopeV1) -> int:
         """The scope's ``erase_epoch``; -1 for a scope nothing was received in yet."""
@@ -3503,11 +4195,13 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         was accepted or finished."""
         return hold_generation(self._writer, scope.scope_id), self._epoch(scope)
 
-    def _at_heads(self, scope: ScopeV1, prepared: MemoryForgetStatementPreparedV1) -> bool:
+    def _at_heads(
+        self, scope: ScopeV1, candidates: Sequence[ForgetStatementCandidateV1 | _Candidate],
+    ) -> bool:
         """Whether every candidate a plan read is still at the head it read."""
         writer = self._writer
         with writer.write_scope():
-            for row in prepared.candidates:
+            for row in candidates:
                 item = writer.get_row("item", row.memory_id)
                 if item is None or item["scope_id"] != scope.scope_id or (
                         item["current_revision_id"] != row.revision_id):
@@ -3516,11 +4210,13 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
 
     def _prepare_plain(
         self, scope: ScopeV1, grant: PrincipalGrant,
-        request: MemoryForgetStatementPrepareRequestV1,
-    ) -> MemoryForgetStatementPreparedV1:
+        request: MemoryForgetStatementPrepareRequestV1, *, reading: ReadRequest | None = None,
+        reservation: _RequestReservation | None,
+    ) -> _StatementDraft:
         """A prepare that is not complete: Search, one pick, the plan. What an ``agent`` Add
         held apart from someone the request names joins the pick in its free places, the rest
         in one more pick (`_held_offered`)."""
+        read_seq = None if reading is None else self._commit_seq()
         hits = self._hits(scope, request.user_id, request.statement, MAX_FORGET_CANDIDATES)
         candidates, erase_epoch = self._candidates(scope, hits)
         offered = self._held_offered(scope, [request.statement], frozenset(),
@@ -3529,9 +4225,9 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         candidates = [*candidates, *offered[:free]]
         extra = offered[free:]
         if not candidates:
-            return MemoryForgetStatementPreparedV1(
+            return _StatementDraft((), lambda: MemoryForgetStatementPreparedV1(
                 status="nothing_matched", confirmation=None, expires_at=None,
-                candidates=[], decision=None)
+                candidates=[], decision=None))
         pick = pick_targets(request.statement, self._pick_statements(scope, candidates),
                             self._sender(), rounds=_rounds)
         roles = list(pick.roles)
@@ -3548,9 +4244,9 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         ) for index, row in enumerate(candidates)]
         decision = _decision(pick, request.statement)
         if not chosen:
-            return MemoryForgetStatementPreparedV1(
+            return _StatementDraft(rows, lambda: MemoryForgetStatementPreparedV1(
                 status="nothing_matched", confirmation=None, expires_at=None,
-                candidates=rows, decision=decision)
+                candidates=rows, decision=decision))
         expires_at = self._clock() + INTENT_TTL_MS
         targets = tuple(ForgetStatementTargetV1(
             memory_id=candidates[index].memory_id,
@@ -3569,14 +4265,89 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             expires_at=expires_at,
             plan_binding=binding,
         )
-        return MemoryForgetStatementPreparedV1(
+        prepared = MemoryForgetStatementPreparedV1(
             status="confirmation_required", confirmation=confirmation, expires_at=expires_at,
             candidates=rows, decision=decision)
+        request_key = request.request_key
+        if read_seq is None or request_key is None:
+            return _StatementDraft(rows, lambda: prepared)
+        facts = prepare_facts(
+            self._writer, scope, clock=self._clock, route="statement",
+            plan_ref=str(binding), read_seq=read_seq,
+            take=[(target.memory_id, target.expected_revision_id) for target in targets],
+            requests=[request.statement], request_key=request.request_key, reading=reading)
+        kept = self._remember_kept(
+            scope, binding, expires_at, frozenset(), (),
+            name_protection=kept_name_protection(facts), write=False)
+        return _StatementDraft(rows, lambda: self._publish_statement(
+            scope, request, prepared, kept, read_seq=read_seq, handled=request_key,
+            facts=facts, reservation=reservation))
+
+    def _active_parts(self, scope: ScopeV1) -> list[dict[str, Any]]:
+        """Scan active evidence in this scope for clauses naming a forgotten value."""
+        writer = self._writer
+        with writer.write_scope():
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            query = EvidenceRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
+            return [row for row in _evidence_pages(txn, query) if _active_evidence(row)]
+
+    def withhold_added_request(
+        self, scope: ScopeV1, grant: PrincipalGrant, request: AddRequestV1,
+        turn: ForgetTurnCoordinate, key: str, statement: str,
+    ) -> int:
+        """Hide the trailing request of a plugin turn that matched nothing before Add.
+
+        The plugin result stays final. Only the new Evidence of this very
+        Add can be withheld, never a fresh search or a later matching memory.
+        """
+        spans = self._own_request_spans(scope, request.session_id, key, turn,
+                                        request_id=request.request_id)
+        if not spans or self._withheld_now(spans) == spans:
+            return 0
+        result = self._forget_spans(scope, grant, request.session_id, spans, statement=statement)
+        if result.outcome != "verified":
+            raise QuoteMemError("operation_conflict", "The added request could not be withheld")
+        return len(spans)
+
+    def _own_request_spans(
+        self, scope: ScopeV1, session_id: str, key: str | None,
+        turn: ForgetTurnCoordinate, *, request_id: str | None = None,
+    ) -> list[QuoteSpanV1]:
+        """The tagged Add's own request bytes, without a correction they introduce.
+
+        A span-only forget can remove the last memory naming a place. Then
+        _unrecorded_spans and the final verdict will see the name in the
+        request itself. Withhold it in the plan instead of waiting for the
+        Add's later sweep. Require the very same turn, key and settled range.
+        """
+        writer = self._writer
+        record = ledger_of(writer, self._clock).turn(scope.scope_id, turn.binding)
+        if record is None or record.context != turn.context:
+            return []
+        start = turn.sentence_start
+        reading = next((entry.reading for entry in record.requests
+                        if entry.sentence_start == start
+                        and entry.request_key == key), None)
+        if reading is None or not reading.ready:
+            return []
+        start = reading.prefix_end or start
+        with writer.write_scope():
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            parts = _evidence_pages(txn, EvidenceRows(
+                scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                session_id=session_id, request_id=request_id))
+            return [QuoteSpanV1(evidence_id=part["object_id"], byte_start=low, byte_end=high)
+                    for part in parts if _active_evidence(part) and part["role"] == "user"
+                    and cast(Mapping[str, str | None], part["source_descriptor"] or {}).get(
+                        "forget_turn_binding") == turn.binding
+                    and (low := max(start, part["byte_start"])) < (
+                        high := min(reading.end, part["byte_end"]))]
 
     def _prepare_complete(
         self, scope: ScopeV1, grant: PrincipalGrant,
         request: MemoryForgetStatementPrepareRequestV1, *, joined: str | None = None,
-    ) -> MemoryForgetStatementPreparedV1:
+        reading: ReadRequest | None = None, reservation: _RequestReservation | None,
+    ) -> _StatementDraft:
         """A complete prepare (``explicit-request-v2``; module docstring): memories and
         sentences, by words and by vector, the judge's picks less what states another fact.
 
@@ -3592,19 +4363,21 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # A request sentence sent as it was said ("Forget my old address, I live at 27 Birch
         # Lane now.") is read as the in-chat forget reads it: its words of the
         # fact, without the asking words or a clear replacement after them.
-        asked = parsed(request.statement, requested(request.statement, complete=True),
-                       store=WriterStore(self._writer, self._clock))
+        asked = self.asked_words(request, scope)
         statement = asked[0] if len(asked) == 1 else request.statement
-        if HOOKS.plan_override and HOOKS.plan_executor:
+        # Taken with the words it is said of: no later step asks the reader for it again.
+        target = _statement_target(statement, reading)
+        override = bool(HOOKS.plan_override and HOOKS.plan_executor)
+        if override and reservation is None:
             # A planner's plan is kept for the confirmation (`forget_hooks.plan_for`); the
             # answer listed here stays the old path's.
             forget_hooks.planned(PlanInput(scope.scope_id, "statement",
                               f"{request.client_session_id}:{request.request_id}",
                               self._commit_seq(), (request.statement,)))
         sender = self._pick_sender()
-        handled = self._handled_key(scope, request.client_session_id, statement)
-        # A prepare that joined an in-chat request ending in a symbol under its plugin reading
-        # (``joined``) reports that request's record when it has none of its own.
+        handled = (request.request_key if reservation is not None and request.request_key
+                   else self._handled_key(scope, request.client_session_id, statement))
+        # Only unkeyed requests can join an earlier result by the words of the request.
         earlier = self._earlier(scope, handled) or (
             None if joined is None else self._earlier(scope, joined))
         entry = self._entry(scope, key=handled)
@@ -3613,18 +4386,24 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # ("my old address" of "my old address since I moved to 27 Birch Lane"); the first pick
         # sees the whole words beside it, which tell which stored value is the old one.
         words = statement
-        statement = asked_part(statement)
-        # A request asking a name: a target tying a name to someone by a role gives it too.
-        asks = asks_name(statement)
+        statement, asks, whole = target
+        previous, successors = self._alternatives(scope, statement, reading) if (
+            earlier is None and len(asked) == 1 and not tells_new(request.statement)) else ([], [])
+        if len(previous) > 1:
+            return _StatementDraft(previous, lambda: MemoryForgetStatementPreparedV1(
+                status=WHICH_ONE, confirmation=None, expires_at=None, candidates=[], decision=None))
+        if (not previous and _old_car(statement, request.statement) and earlier is None
+                and not self._has_grounded_old_car(scope, statement, self._memories(scope))):
+            return _StatementDraft((), lambda: MemoryForgetStatementPreparedV1(
+                status=NOTHING_MATCHED, confirmation=None, expires_at=None,
+                candidates=[], decision=None))
         # A request for a nickname forgets another name, never the name (`_names`).
         nick = nickname_request(statement)
         # An in-chat forget of the same request already judged the scope: only what changed
         # after it is read, so the two paths never contradict each other. It
         # read the whole scope itself unless a forget by statement had settled it first. A
         # forget that matched nothing settles nothing: the user asking again is read whole.
-        after = None if entry is None or "forgotten" not in (entry.statement, entry.in_chat) \
-            else max((seq for seq in (entry.statement_seq, entry.chat_seq) if seq is not None),
-                     default=None)
+        after = _handled_read_after(entry)
         # The commit read before the scope is: its confirmation checks what was stored after
         # it (`_confirm_swept`), and a later in-chat forget reads what changed after it.
         read_seq = self._commit_seq()
@@ -3641,8 +4420,15 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # the name the request writes, by the link it recorded (`_whole_of`, `_held_due`);
         # what it held apart from someone else the request names joins the pick's candidates
         # in its free places, the rest in one more pick (`_held_offered`).
-        people_rows, resolved = self._whole_of(scope, [statement])
-        due, due_rows = self._held_due(scope, [statement], resolved)
+        typed_name = reading is not None and asks
+        subject = whole_words(whole_statement(statement), whole)
+        people_rows, resolved = (list[_Candidate](), frozenset[str]()) if typed_name else (
+            self._whole_of(scope, [subject]))
+        people_rows, resolved, whole_people = self._with_records(
+            scope, [] if typed_name else [subject], people_rows, resolved)
+        person: _AskedPerson = _AskedPerson(_people_asked([statement]), resolved)
+        due, due_rows = (frozenset[str](), list[_Candidate]()) if typed_name else self._held_due(
+            scope, [statement], resolved)
         offered = [row for row in self._held_offered(
             scope, [statement], due, [row.memory_id for row in candidates])
             if changed is None or row.memory_id in changed]
@@ -3653,9 +4439,11 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         indexed = dict(enumerate(candidates))
 
         def first_pick() -> ForgetPickV1 | None:
-            return (pick_targets(_in_context(statement, words),
-                                 self._pick_statements(scope, candidates), sender,
-                                 rounds=_rounds, minimal=False) if candidates else None)
+            return (pick_targets(_in_context(statement, words, whole=whole),
+                                 self._pick_statements(scope, candidates),
+                                 self._whole_sender(sender, whole),
+                                 rounds=_rounds, minimal=False, whole=whole)
+                    if candidates else None)
 
         pick, (early_roles, early_calls), first = _together(
             first_pick, lambda: self._clause_roles(statement, indexed, sender),
@@ -3677,9 +4465,10 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         targets: dict[str, _Candidate] = {row.memory_id: row for row in picked.values()}
         extra_rows: list[_Candidate] = []
         if extra:
-            extra_pick = pick_targets(_in_context(statement, words),
-                                      self._pick_statements(scope, extra), sender,
-                                      rounds=_rounds, minimal=False)
+            extra_pick = pick_targets(_in_context(statement, words, whole=whole),
+                                      self._pick_statements(scope, extra),
+                                      self._whole_sender(sender, whole),
+                                      rounds=_rounds, minimal=False, whole=whole)
             calls += extra_pick.calls
             extra_rows = [extra[i] for i in sorted(
                 {*extra_pick.targets,
@@ -3693,7 +4482,11 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 targets.setdefault(row.memory_id, row)
         # A request to forget a person's or an animal's name takes every memory giving that
         # name, whatever the judge picked (`_referent_namers`).
-        named_rows, given_names, uncertain, within = self._referent_namers(scope, [statement])
+        grounded_name = statement if (
+            reading is not None and typed_name and reading.about == "other"
+            and len(reading.asked) == 1) else None
+        named_rows, given_names, uncertain, within = self._referent_namers(
+            scope, [statement], grounded_name=grounded_name)
         for row in named_rows:
             targets.setdefault(row.memory_id, row)
         # A request for a detail of a thing (its colour, its breed, the place the user works
@@ -3704,13 +4497,25 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                               uncertain=uncertain, within=within)
         # A request for an old value takes the values a later one replaced, and one for a
         # person as a whole every memory of that one person (`_old_values`, `_whole_people`).
-        old_rows, old_calls, holding = self._old_values(
+        old_rows, old_calls, holding = (previous, 0, []) if previous else self._old_values(
             scope, [(statement, candidates, words if tells_new(words) else request.statement)],
             sender)
+        if old_value(statement):
+            old_rows = self._specific_home(targets, old_rows)
         # An old value no memory states, told beside the new one in the sentence the one pick
         # quotes, goes by its own clauses (`_old_clauses`).
         old_spans, old_judged, used = self._old_clauses(scope, holding, statement, sender)
         calls += old_calls + used
+        retained, used = self._bound_past(scope, statement, targets, candidates, sender)
+        calls += used
+        if (not previous and _old_car(statement, request.statement) and not retained
+                and not self._without_successors(scope, targets)
+                and earlier is None):
+            return _StatementDraft(candidates, lambda: MemoryForgetStatementPreparedV1(
+                status=NOTHING_MATCHED, confirmation=None, expires_at=None,
+                candidates=[], decision=None))
+        for placement, _, _ in retained:
+            old_spans.append(placement.predecessor)
         # A value that holds now, taken for the old one its contrast names, tells the old value
         # only in that contrast (`_old_tails`).
         old_tails = self._old_tails(old_rows)
@@ -3724,22 +4529,23 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         ruled_ids = {row.memory_id for row in (*named_rows, *records, *ruled_rows)}
         for memory_id in self._unnamed_picks(
                 scope, targets, {row.memory_id for row in (*picked.values(), *extra_rows)}
-                - ruled_ids, given_names, [statement]):
+                - ruled_ids, given_names, [statement], name_read=typed_name):
             del targets[memory_id]
         later_roles: dict[int, list[str]] = {}
-        later: _Picked = ([], [], 0, [], set())
+        later: _Picked = ([], [], 0, [], set(), 0)
         if targets:
             missing = {i: row for i, row in picked.items() if i not in early_roles}
             judged_keys = frozenset(
                 (entry.span.evidence_id, entry.span.byte_start, entry.span.byte_end)
                 for entry in first[3])
+            pick_later: Callable[[], _Picked] = functools.partial(
+                self._complete_picks, scope, [statement], targets, summaries, sender,
+                phrases=phrases, veto=exclusion, skip=judged_keys, after=after,
+                against_request=detail is not None)
             (later_roles, later_calls), later = _together(
                 lambda: (self._clause_roles(statement, missing, sender) if missing
                          else ({}, 0)),
-                lambda: self._complete_picks(
-                    scope, [statement], targets, summaries, sender, phrases=phrases,
-                    veto=exclusion, skip=judged_keys, after=after,
-                    against_request=detail is not None))
+                pick_later)
             calls += later_calls + later[2]
         roles = {**early_roles, **later_roles}
         bundled = {index for index in picked if index in roles
@@ -3751,8 +4557,10 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         judged_parts = {candidates[index].memory_id for index in bundled}
         for row in later[0]:
             targets.setdefault(row.memory_id, row)
-        spans, judged = _merged_sentences(first, later, [span for row in targets.values()
-                                                         for span in row.quotes])
+        spans, judged = merge_sentences(
+            (*first[1], *later[1]), (*first[3], *later[3]),
+            [span for row in targets.values() for span in row.quotes],
+        )
         spans = list({_key(span): span for span in (*spans, *old_spans)}.values())[
             :MAX_RESTATING_SPANS]
         judged = [*judged, *old_judged]
@@ -3760,7 +4568,10 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # A sentence a current value quotes goes by its old value's own clauses, not whole:
             # withheld whole, the current value would hang on the keepers to stay readable.
             spans, judged = _by_old_clauses(
-                spans, judged, [span for row in holding for span in row.quotes], old_spans)
+                spans, judged, [*(span for row in holding for span in row.quotes),
+                                *(quote for _, quote, _ in retained)], old_spans)
+        spans, judged, source_wordings = self._source_wordings(
+            scope, detail, candidates, spans, judged, retained, effect_only=not targets)
         if lived_value(statement) is not None:
             # Where the user lived withholds no sentence a current home's memory quotes, so
             # that memory stays readable (fail closed).
@@ -3793,6 +4604,25 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                  if not entry.target and entry.excluded is None
                  and (parts := _naming_clauses(entry.span, entry.text, [statement],
                                                forgotten=forgotten))}
+        changed_only: set[tuple[str, int, int]] = set()
+        if (named and not targets and not spans and reading is not None
+                and reading.kind == "value" and reading.about == "user"
+                and _OLD_ASKED.search(statement)):
+            # A change clause alone says the number changed. Withholding it
+            # cannot verify erasure of the number in the preceding revision.
+            changed_quotes = [entry.span for entry in judged if _key(entry.span) in named]
+            current = [row for row in candidates if self._now(row)
+                       and any(_overlaps(span, changed_quotes) for span in row.quotes)]
+            if len(current) == 1:
+                old = self._former_number(scope, statement, current[0])
+                if old is not None and (changed is None or old.memory_id in changed):
+                    targets[old.memory_id] = old
+                    changed_only = {_key(piece) for pieces in named.values() for piece in pieces
+                                    if _overlaps(piece, current[0].quotes)
+                                    and not any(_CODE_RUN.search(t)
+                                                for t in self._quote_texts([piece]))}
+                    named = {}
+                    forgotten = self._target_texts(targets)
         if named:
             judged = [replace(entry, target=True) if _key(entry.span) in named else entry
                       for entry in judged]
@@ -3804,6 +4634,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # the asked value when it names it as replaced (``_naming_sentences``).
             spans = list({_key(span): span for span in (
                 *spans, *self._naming_sentences(scope, [statement], forgotten=forgotten))
+                if _key(span) not in changed_only
             }.values())[:MAX_RESTATING_SPANS]
             # A request naming a value no pick read as stated, which a memory names as ended
             # or not the case ("forget Halvorsen Shipping" beside "The user's dad is no longer
@@ -3811,42 +4642,43 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # (`_asked_namers`): those it confirms go as a past memory naming it would.
             past_rows = self._asked_namers(scope, statement, past_rows,
                                            found=len(targets) + len(spans) + len(nominated))
-        # What a word rule nominates is taken only once the judge confirms it; without an
-        # answer, or with a contested one, the prepare refuses, to be asked again
-        # (``provider_unavailable``). What the targets' links take by the rule is not asked.
-        allowed = set[str]()
-        declined: list[str] = []
-        if replacing and (targets or spans or nominated or past_rows):
-            ruled = self._ruled(scope, targets, spans, {
-                candidates[index].memory_id for index in bundled}, [statement])
-            trial = {**targets, **{row.memory_id: row for row in (*nominated.values(),
-                                                                     *past_rows)}}
-            trial_bundles = {*(candidates[index].memory_id for index in (*bundled, *nominated)),
-                             *(row.memory_id for row in past_rows)}
-            nominees = list(dict.fromkeys(
-                nominee for nominee in (
-                    *(row.memory_id for row in (*nominated.values(), *past_rows)),
-                    *self._nominations(scope, trial, spans, None if trial or not spans
-                                       else self._seed(scope, statement, spans, phrase),
-                                       bundled=trial_bundles, words=[statement]))
-                if nominee not in ruled))
-            confirmed = self._confirmed(scope, [statement], nominees, sender)
-            if confirmed is None:
-                raise QuoteMemError("provider_unavailable",
-                                    "The forget judge could not settle what the forget takes")
-            allowed, judge_calls = confirmed
-            calls += judge_calls
-            declined = [nominee for nominee in nominees if nominee not in allowed]
+        allowed, declined, judge_calls = self._confirm_nominations(
+            scope, statement, phrase, candidates, targets, spans, bundled, nominated, past_rows,
+            sender, replacing=replacing)
+        calls += judge_calls
         for index, row in nominated.items():
             if row.memory_id in allowed:
                 targets[row.memory_id] = row
                 bundled.add(index)
         named_past = [row.memory_id for row in past_rows if row.memory_id in allowed]
         targets.update((row.memory_id, row) for row in past_rows if row.memory_id in allowed)
+        # A whole-referent vote or the name rule can take a replacement
+        # that classification independently found unrelated. Resolve the
+        # literal old value on the bound Add before expanding its aliases.
+        renamed = False
+        if (reservation and reservation.from_add and reservation.turn and pick and reading
+                and not uncertain and len(reading.asked) == 1):
+            replacements, former = self._bound_changes(
+                scope, statement, reading, reservation.turn, pick, candidates, targets)
+            successors.extend(replacements)
+            if former is not None:
+                targets[former.memory_id] = former
+                if former not in ruled_rows:
+                    ruled_rows.append(former)
+                # A whole-entity reading can already have nominated both
+                # names. Restrict its record spans to the requested one.
+                resolved = whole_people = frozenset[str]()
+                renamed = True
+                given_names = frozenset[tuple[str, str]]()
+        before_rules = set(targets)
         # A judge's pick naming another entity than the one a name request resolved to goes
         # back to the judge's kept memories: neither it nor its name goes; so
-        # does a later pick the request does not ask for (`_unnamed_picks`).
-        for memory_id in {*self._other_namers(scope, targets, given_names),
+        # does a later pick the request does not ask for (`_unnamed_picks`). A request taking
+        # what an Add held apart by the spelling it writes, and nobody else, resolved to that
+        # ("forget Jhon", "Jhon"): the naming memory of the one it was held apart from stays
+        # ("The user's brother is named John.").
+        spelled_only = frozenset((entity, "") for entity in resolved | due)
+        for memory_id in {*self._other_namers(scope, targets, given_names | spelled_only),
                           *self._unnamed_picks(
                               scope, targets, {row.memory_id for row in later[0]} - ruled_ids,
                               given_names, [statement])}:
@@ -3854,9 +4686,32 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # Where the user lived takes no current home, and no request takes the new value it
         # told (`_kept_homes`, `_states_new`).
         kept_homes = self._kept_homes(scope, targets, [statement], [words, request.statement])
+        kept_homes.update(row.memory_id for row in successors)
+        if successors:
+            protected = [quote for row in successors for quote in row.quotes]
+            spans = [span for span in spans if not _overlaps(span, protected)]
+            judged = [replace(entry, target=False) if _overlaps(entry.span, protected)
+                      else entry for entry in judged]
         for memory_id in {*kept_homes, *self._current_values(
                 scope, [statement], targets, {row.memory_id for row in old_rows})}:
-            del targets[memory_id]
+            targets.pop(memory_id, None)
+        # A memory every quote of which lies in the sentences the plan withholds, which no pick
+        # read (a crowded scope leaves it out of the first pick's candidates), would stay
+        # active without a readable word (``forget_dependent``): it joins a follow-up pick of
+        # its own, at most one pick's candidates, as the memories sharing a target's words
+        # do; what the judge finds stating the request is a target. A memory a pick read keeps
+        # that judgement, and what a rule above kept stays.
+        quoted_ids: set[str] = set()
+        if replacing and spans:
+            quoted_rows, used = self._quoting_targets(
+                scope, statement, words, spans, targets,
+                read_ids={row.memory_id for row in (*candidates, *extra)},
+                ruled_out={*kept_homes, *(before_rules - set(targets))}, sender=sender,
+                whole=whole)
+            calls += used
+            for row in quoted_rows:
+                targets.setdefault(row.memory_id, row)
+                quoted_ids.add(row.memory_id)
         # A request for the name of a place or organisation of someone's ("the name of my
         # daughter's school") asks that one's names alone: the name rules take no name of
         # its owner ("Ruby"), whatever the targets give besides (`_kind_names`).
@@ -3875,8 +4730,9 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         residual_held: set[tuple[str, int, int]] = set()
         if replacing and (targets or spans) and _residual_detail(detail):
             residual_ids, spans, used, residual_texts, residual_held = self._plan_residuals(
-                scope, targets, spans, judged, sender, kept=kept_homes,
-                bundles={candidates[index].memory_id for index in bundled})
+                scope, targets, spans, judged, sender, kept=kept_homes, names=asks,
+                bundles={*(candidates[index].memory_id for index in bundled),
+                         *self._shared(scope, list(targets), person)})
             calls += used
             bundled |= {index for index, row in enumerate(candidates)
                         if row.memory_id in residual_ids}
@@ -3890,7 +4746,9 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # The assistant's echoes of what is forgotten state it too.
             spans = list({_key(span): span for span in (*spans, *self._echoes(
                 scope, [*(span for row in targets.values() for span in row.quotes), *spans],
-                self._echoed(scope, [statement], targets, bundle_ids)))}.values())[
+                self._echoed(scope, [statement], targets, bundle_ids),
+                sources=(row.statement for key, row in targets.items()
+                         if key not in bundle_ids)))}.values())[
                     :MAX_RESTATING_SPANS]
         # What tells the request's referent: the request, what the forget
         # takes and the memories the judge found to name or state it.
@@ -3898,21 +4756,34 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                                if pick is not None and pick.roles[index] in _TELLING)]
         # A memory taken for still telling a forgotten fact is reworded against that fact,
         # which may be a sentence the judge took and no target states (`_plan_residuals`).
+        # The judge may take a mixed head without selecting its predecessor.
+        # Ground its denied value in the contrast of its own quote. Rewording
+        # and withholding must agree about which part of that quote stays.
+        if old_value(statement) is not None:
+            for row in targets.values():
+                if _contrast_parts(row.statement):
+                    old_tails.extend(contrasted_values(row.statement, [
+                        part for quote in self._quote_texts(row.quotes)
+                        for part in _contrast_parts(quote)]))
         sources: list[str] = [statement, *(row.statement for row in self._rows(scope, context)),
                               *old_tails, *(text for text in residual_texts if residual_ids)]
         # A colour or a breed is a value of the thing itself: the names its memories give
         # are not what the request forgets. Nor are an age's, unless the request's later picks
         # give a name that another memory still shows: it is then read as any other forget
         # (`_age_read`), and a rewording keeping the names is not planned (`_detail_plans`).
-        own_names = not attribute(self._age_read(scope, detail, list(targets), targets,
-                                                 given_names, uncertain=uncertain,
-                                                 within=within))
+        own_names = not renamed and not attribute(self._age_read(
+            scope, detail, list(targets), targets, given_names, uncertain=uncertain, within=within))
         # Only a request to forget a name lets a tie stand for it (`_reword_plans`): "forget
         # my wife's name", "forget Marcus's name", never "forget that Sofia is my wife".
         tie_names = asks
-        wordings: dict[str, ForgetRewordV1] = {}
-        bundle_parts: dict[str, list[QuoteSpanV1]] = {}
-        form_parts: dict[str, list[QuoteSpanV1]] = {}
+        wordings: dict[str, ForgetRewordV1]
+        wordings, used_embedded = self._embedded(scope, source_wordings)
+        embedded += used_embedded
+        shared: dict[str, frozenset[str]] = (
+            self._shared(scope, list(targets), person) if replacing else {})
+        rewording_parts = _RewordingParts(bundled={}, forms={}, hidden={
+            memory_id: self._name_parts(targets[memory_id], names)
+            for memory_id, names in shared.items()})
         if replacing and targets:
             # A target that tells the forgotten detail beside a fact of its own ("The user plays
             # badminton at 星河体育馆 on weekends." for "which sports hall I play at") is reworded
@@ -3921,68 +4792,20 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             target_names = self._forgotten_names(
                 scope, given_names, self._names(scope, [
                     memory_id for memory_id in targets if memory_id not in residual_ids],
-                    ties=asks, aliases=nick)
+                    ties=asks, aliases=nick, person=person)
                 if own_names else frozenset(), uncertain=uncertain, within=within)
-            # A target showing the asked colour or breed of the thing is reworded without it,
-            # its other facts and the thing's name kept (`_detail_plans`).
-            attributes, used = self._detail_plans(scope, statement, detail, list(targets),
-                                                  sender, own_names=own_names)
+            found_bundles, found_parts, used, used_embedded = self._target_wordings(
+                scope, statement, targets, target_names, sources, context, sender,
+                ties=tie_names, detail=detail, own_names=own_names, sentences=bool(spans))
             calls += used
-            plans, used = self._reword_plans(
-                scope, statement, [memory_id for memory_id in targets
-                                   if memory_id not in attributes],
-                target_names, sources, context, sender, ties=tie_names,
-                exists={row.statement.casefold() for row in self._memories(scope)},
-                detail=detail)
-            calls += used
-            located: dict[str, ForgetRewordPlanV1] = {}
-            unshown_ids: set[str] = set()
-            for row in self._rows(scope, [*plans, *attributes]):
-                if row.memory_id in attributes:
-                    plan, forms = attributes[row.memory_id]
-                    parts = self._form_spans(row.quotes, forms)
-                    if parts and _rewordable(row, parts):
-                        # Its value goes from every other readable sentence telling it of the
-                        # thing, as its forget whole would have withheld it there too.
-                        located[row.memory_id] = plan
-                        bundle_parts[row.memory_id] = [
-                            *parts, *self._detail_token_spans(scope, detail, forms)]
-                    continue
-                plan, removed = plans[row.memory_id]
-                texts = self._quote_texts(row.quotes)
-                parts = self._value_spans(row.quotes, self._han_located(
-                    row.quotes, _code_located(removed, texts), [statement, *self._quote_texts([
-                        span for other in targets.values() if other.memory_id != row.memory_id
-                        for span in other.quotes])]))
-                # A memory reworded without its contrast tail loses the contrast its quotes
-                # tell too (`_with_contrasts`).
-                parts = _with_contrasts(row, parts, texts, sources)
-                # Every group of its support must lose a byte, or its present wording, which
-                # shows the detail, would stay readable should its rewording fail. A target whose
-                # quotes show none of it ("My boss works from the Berlin office." of "The user's
-                # boss Henrik works from the Berlin office.") loses none: only its statement
-                # shows the detail, and a failed rewording forgets it whole.
-                unshown = not parts and _unshown(self._quote_texts(row.quotes), removed,
-                                                 self._quote_before(row.quotes))
-                if unshown:
-                    unshown_ids.add(row.memory_id)
-                if plan.statement != row.statement and ((parts and _rewordable(row, parts))
-                                                        or unshown):
-                    # What it leaves out goes from every other readable sentence showing it,
-                    # as its forget whole would have withheld it there too.
-                    parts = [*parts, *self._value_token_spans(scope, [
-                        value for value in removed if name_norm(value) not in {
-                            name_norm(name) for _, name in target_names}])]
-                    located[row.memory_id], bundle_parts[row.memory_id] = plan, parts
-            # The plan's forgets write its rewordings: one with nothing to withhold needs
-            # another target or a sentence left to forget, else it goes whole.
-            if not spans and all(memory_id in located for memory_id in targets):
-                for memory_id in unshown_ids:
-                    located.pop(memory_id, None)
-                    bundle_parts.pop(memory_id, None)
-            found_bundles, used = self._embedded(scope, located)
-            embedded += used
-            wordings.update(found_bundles)
+            embedded += used_embedded
+            wordings.update((memory_id, wording) for memory_id, wording in found_bundles.items()
+                            if memory_id not in wordings)
+            rewording_parts.bundled.update(found_parts)
+            rewording_parts.bundled.update((wording.memory_id, [placement.predecessor])
+                                           for placement, _, wording in retained
+                                           if wording.memory_id in targets
+                                           and wording.memory_id in wordings)
         # A value the request asks of a target ("青柠科技" of "The user works at 青柠科技." for
         # "忘掉我在青柠科技工作过") goes from every readable sentence of the scope showing it,
         # whatever forgets the target, reworded or whole; a name request's
@@ -4009,19 +4832,64 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # The values asked of a target naming another too: the forget shadow and the rewording
         # keep the other (`_asked_shadow`, ``ForgetOwner._kept_names``).
         asked_names = self._asked_shadow(statement, [row.statement for row in targets.values()])
+        # Every name the store records of them goes by its own bytes, and so does a name asked
+        # that is in the messages alone (`StatementPerson`).
+        recorded_names = self._asked_records(scope, whole_people, (
+            frozenset[str]() if nick or uncertain else {entity for entity, _ in given_names}))
+        if asks and not (given_names or nick or uncertain or renamed):
+            recorded_names.extend(self._naming_source(scope, targets.values(), [statement]))
+        raw_names = [] if targets or nick else self._unrecorded_spans(scope, statement)
+        leading = (reading is not None and reading.replacement is not None
+                   and reading.replacement.source == reading.sentence.source
+                   and reading.replacement.byte_start == reading.sentence.byte_start)
+        if ((leading or (spans and not targets) or (targets and renamed)) and replacing
+                and reservation is not None and reservation.from_add
+                and reservation.turn is not None):
+            spans = _with_names(spans, self._own_request_spans(
+                scope, request.client_session_id, request.request_key, reservation.turn))
+        # Of a person asked as a whole, what their own sentences say besides goes too, once the
+        # plan tells which memories stay to quote it (`_told_rest`).
+        told_sentences = self._told_sentences(
+            scope, self._person_records(scope) if whole_people else {}, whole_people,
+            self._unrecorded_name(scope, statement) if raw_names and not asks else None)
+        # A sentence vote can cover other people too. The name and its own
+        # clauses replace that vote in both the preview and the write.
+        if raw_names:
+            local = [*raw_names, *(part.span for part in told_sentences)]
+            spans = [span for span in spans if not _overlaps(span, local)]
+            judged = [replace(entry, target=False) if _overlaps(entry.span, local)
+                      else entry for entry in judged]
+        spans = _with_names(spans, [*recorded_names, *raw_names])
+        told_rest: list[QuoteSpanV1] | None = None
         base_targets, base_spans = dict(targets), list(spans)
         base_bundled, base_bundle_ids = set(bundled), set(bundle_ids)
-        # What an ``agent`` Add held apart from someone the plan takes as a whole, or whose name
-        # it takes, with the memories its forgets take besides its targets ("The user's friend
-        # is named Bella." resting on a forgotten sentence), goes with them whatever the
-        # request's words (`_held_into`); a target the plan rewords is not taken.
-        ruled_rows.extend(self._held_into(
-            scope, base_targets, base_spans, words=[statement], allowed=frozenset(allowed),
-            bundled=base_bundle_ids, rewordings=tuple(wordings.values()), names=given_names))
+        # What an ``agent`` Add held apart from someone the plan takes as a whole, with the
+        # memories its forgets take besides its targets ("The user's friend is named Bella."
+        # resting on a forgotten sentence), goes with them whatever the request's words
+        # (`_held_into`); a target the plan rewords is not taken. A name request takes none of
+        # it: the spelling goes as the name does (`_held_spellings`).
+        if not asks:
+            ruled_rows.extend(self._held_into(
+                scope, base_targets, base_spans, words=[statement], allowed=frozenset(allowed),
+                bundled=base_bundle_ids, rewordings=tuple(wordings.values())))
+        fresh, taught, used = self._add_wordings(
+            scope, request.client_session_id, reservation.add_id if reservation else None,
+            base_targets.keys(), wordings)
+        embedded += used
+        if fresh and reservation and reservation.turn:
+            base_spans = _with_names(base_spans, self._own_request_spans(
+                scope, request.client_session_id, request.request_key, reservation.turn,
+                request_id=reservation.add_id))
+        for mid in fresh:
+            # Request bytes and literal occurrences are still withheld. A
+            # speculative contrast cut cannot extend into the kept quote.
+            base_spans = _with_names(base_spans, rewording_parts.bundled.pop(mid, []))
+        wordings.update(fresh)
         # The sentences the judge took, and those the contrast rule holds for still telling a
         # forgotten fact (`_residuals`): what a reworded memory keeps of its quote stays of each.
         taken_sentences = {_key(entry.span) for entry in judged if entry.target} | residual_held
         rounds_left: int = MAX_REWORDINGS + 2
+        read_coordinated = replacing and reservation is not None and not asks
         planned_more = False
         left: list[str] = []
         taken_left = False
@@ -4034,30 +4902,18 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         affected: list[ForgetStatementAffectedV1] = []
         admitted: list[ForgetRewordV1] = []
         plan_withheld: tuple[QuoteSpanV1, ...] = ()
+        cut = False
         while True:
             # The plan with its reworded targets kept and their details withheld. Read again until
             # every rewording it plans is one its forgets write (``ForgetOwner.admit_rewordings``),
             # so the confirmation does what the prepare says.
             targets, spans = dict(base_targets), list(base_spans)
             bundled, bundle_ids = set(base_bundled), set(base_bundle_ids)
-            for memory_id, parts in bundle_parts.items():
-                if memory_id in wordings:
-                    merged = list({_key(span): span for span in (*spans, *parts)}.values())
-                    if len(merged) > MAX_RESTATING_SPANS:
-                        # Not every sentence showing what it leaves out could be withheld: it
-                        # goes whole, as before (fail closed).
-                        del wordings[memory_id]
-                        continue
-                    del targets[memory_id]
-                    bundled -= {index for index, row in enumerate(candidates)
-                                if row.memory_id == memory_id}
-                    bundle_ids.discard(memory_id)
-                    spans = merged
-            # Every form of what a reworded memory leaves out goes from its own quotes too,
-            # another script's in parentheses as well ("罗晓东（Luo Xiaodong）").
-            spans = list({_key(span): span for span in (*spans, *(
-                span for memory_id in wordings if memory_id not in bundle_parts
-                for span in form_parts.get(memory_id, ())))}.values())[:MAX_RESTATING_SPANS]
+            current_wordings = wordings
+            cut_residuals = residual_ids
+            spans = rewording_parts.withheld_spans(
+                spans, current_wordings, targets, candidates,
+                bundled=bundled, bundle_ids=bundle_ids)
             # A sentence the judge took, or the contrast rule held, that a memory reworded
             # without its contrast tail quotes is withheld but for what the memory keeps of its
             # quote, so the new wording rests on it ("I joined Pellucid Robotics" of "I joined
@@ -4065,12 +4921,13 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # "Sorry, my sister lives in Ostrava, not in Varnholm."): the tail's value, and the
             # contrast its quote tells, are withheld all the same. Such a memory states the
             # value that holds now, never the forgotten one.
-            spans = self._sparing(scope, spans, wordings, sources, [bundle_parts, form_parts],
-                                  taken_sentences)
+            spans = self._sparing(
+                scope, spans, current_wordings, sources,
+                [rewording_parts.bundled, rewording_parts.forms], taken_sentences)
             # A memory taken whole for still telling a forgotten fact goes with all its quotes,
             # as sentences of the plan: a target's forget taking it as a replacer withholds
             # only the parts it reads as naming the value (`_residuals`).
-            spans = self._whole_quotes(scope, spans, residual_ids & set(targets))
+            spans = self._whole_quotes(scope, spans, cut_residuals & set(targets))
             # A past memory the plan leaves unreadable is taken whole when a later memory that
             # replaced it still names its value, so its forget takes that memory too
             # (``promoted``).
@@ -4082,10 +4939,15 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 else self._seed(scope, statement, spans, phrase), about=[statement],
                 bundled=bundle_ids, allowed=allowed)]
             # A memory the plan rewords names the value no more: it is not taken.
-            for memory_id in promoted:
-                if memory_id in wordings:
-                    targets.pop(memory_id, None)
-            promoted = [memory_id for memory_id in promoted if memory_id not in wordings]
+            for memory_id in [memory_id for memory_id in promoted if memory_id in current_wordings]:
+                targets.pop(memory_id, None)
+            promoted = [memory_id for memory_id in promoted if memory_id not in current_wordings]
+            protected = {mid: fresh[mid] for mid in fresh if mid in current_wordings}
+            for mid in protected:
+                targets.pop(mid, None)
+                bundle_ids.discard(mid)
+            bundled -= {i for i, row in enumerate(candidates) if row.memory_id in protected}
+            spans = self._outside_kept(spans, protected)
             if not targets and not spans:
                 break
             # Only sentences state the fact: its forget is prepared below, while the
@@ -4095,7 +4957,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 memory_id=row.memory_id, expected_revision_id=row.revision_id,
                 expected_content_hash=IntegrityDigest(row.content_hash),
             ) for row in list(targets.values())[:MAX_FORGET_TARGETS])
-            reworded_targets = [memory_id for memory_id in bundle_parts if memory_id in wordings]
+            reworded_targets = [memory_id for memory_id in rewording_parts.bundled
+                                if memory_id in current_wordings]
             if targets or reworded_targets:
                 # Every other sentence showing a name the forget takes loses that name alone
                 # (`_name_token_spans`), a reworded target's too.
@@ -4105,25 +4968,39 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     scope, kept_names, self._forgotten_names(
                         scope, given_names, self._names(scope, kept_names, ties=asks,
                                                         aliases=nick,
-                                                        every=asks and not nick)
+                                                        every=asks and not nick,
+                                                        person=person)
                         if own_names else frozenset(), uncertain=uncertain, within=within),
                     self._sessions(scope, [*targets.values(), *self._rows(
                         scope, reworded_targets)], request.client_session_id), within))
-            # The asked values' every occurrence too, but where the plan withholds it already:
-            # the prepare refuses rather than leave one readable (``budget_exceeded``).
-            spans = _with_names(spans, [span for span in asked_spans if not any(
+            # The asked values' every occurrence too, but where the plan withholds it already.
+            # Past the plan's bound (``MAX_RESTATING_SPANS``) the plan withholds the first
+            # occurrences only and is cut: its confirmation answers incomplete, never
+            # verified, and the request's next round takes the rest (a value shared by
+            # hundreds of memories is forgotten in pages, not refused on every round).
+            asked_rest = [span for span in asked_spans if not any(
                 span.evidence_id == other.evidence_id and other.byte_start <= span.byte_start
-                and span.byte_end <= other.byte_end for other in spans)])
-            # A promoted target was read by the plan too, so the confirmation checks its head.
-            # So is a memory taken for still telling a forgotten fact that no candidate listed
-            # (`_plan_residuals`): a plan of memories names the candidates it read.
-            unlisted = [memory_id for memory_id in dict.fromkeys([*promoted, *sorted(residual_ids)])
-                        if memory_id in targets and memory_id not in listed_ids]
+                and span.byte_end <= other.byte_end for other in spans)]
+            held_keys = {_key(span) for span in spans}
+            room = max(0, MAX_RESTATING_SPANS - len(held_keys))
+            cut = len({_key(span) for span in asked_rest} - held_keys) > room
+            spans = self._outside_kept(_with_names(spans, asked_rest[:room]), protected)
+            # A promoted target was read by the plan too, and so is a memory taken for still
+            # telling a forgotten fact that no candidate listed (`_plan_residuals`): a plan of
+            # memories names the candidates it read. A planned target carries its own head,
+            # which its forget checks as every target's (`_plan_stands`, `_target_state`), so
+            # the candidates name such targets only in the room the pick's list leaves
+            # (``MAX_FORGET_CANDIDATES``): a person with more memories than one pick reads is
+            # planned whole, never refused for a confirmation larger than the request holds.
+            planned_ids = {target.memory_id for target in planned}
+            unlisted = [memory_id for memory_id in dict.fromkeys(
+                [*promoted, *sorted(cut_residuals), *sorted(quoted_ids)])
+                if memory_id in planned_ids and memory_id not in listed_ids]
+            unlisted = unlisted[:max(0, MAX_FORGET_CANDIDATES - len(candidates))]
             read = tuple(ForgetStatementCandidateRefV1(memory_id=row.memory_id,
                                                        revision_id=row.revision_id)
                          for row in [*candidates, *(targets[memory_id] for memory_id in unlisted)])
             # A bundled target's forget tombstones the user's words.
-            planned_ids = {target.memory_id for target in planned}
             bundles = [candidates[index].memory_id for index in sorted(bundled)
                        if candidates[index].memory_id in planned_ids]
             # A past memory naming the asked value bundles it with its own new value: it is
@@ -4131,29 +5008,28 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             bundles += [memory_id for memory_id in named_past
                         if memory_id in planned_ids and memory_id not in bundles]
             # So does a memory taken whole for still telling a target's fact (`_residuals`).
-            bundles += [memory_id for memory_id in sorted(residual_ids)
+            bundles += [memory_id for memory_id in sorted(cut_residuals)
                         if memory_id in planned_ids and memory_id not in bundles]
+            namers = [memory_id for memory_id in planned_ids if memory_id not in bundles]
             names = self._forgotten_names(
                 scope, given_names, self._names(
-                    scope, [memory_id for memory_id in planned_ids if memory_id not in bundles],
-                    ties=asks, aliases=nick, every=asks and not nick)
+                    scope, namers, ties=asks, aliases=nick, every=asks and not nick,
+                    person=person)
                 if own_names else frozenset(), uncertain=uncertain, within=within)
             # A reworded target whose left-out words the plan could not withhold everywhere
             # goes whole (fail closed), and the plan is read again.
-            held_keys = {_key(span) for span in spans}
-            unheld = [memory_id for memory_id, parts in bundle_parts.items()
-                      if memory_id in wordings
-                      and any(_key(part) not in held_keys for part in parts)]
+            unheld = rewording_parts.unheld_targets(spans, current_wordings)
             if unheld:
                 # Each pass drops one wording at least, so the loop ends.
-                _keep_wordings(wordings, [
-                    memory_id for memory_id in wordings if memory_id not in unheld])
+                _keep_wordings(current_wordings, [
+                    memory_id for memory_id in current_wordings if memory_id not in unheld])
                 continue
             affected, taken, admitted, plan_withheld = self._affected(
                 scope, [target.memory_id for target in planned], spans, seed, promoted,
                 bundled=set(bundles), words=[statement], allowed=allowed, names=given_names,
-                uncertain=uncertain, tie_names=asks, aliases=nick, within=within,
-                rewordings=list(wordings.values()), asked=asked_names, own_names=own_names)
+                uncertain=uncertain, tie_names=bool(asks), aliases=nick, within=within,
+                rewordings=list(current_wordings.values()), asked=asked_names,
+                own_names=bool(own_names))
             listed = {entry.memory_id for entry in affected}
             if replacing and (affected or declined) and not planned_more:
                 # A memory the plan leaves unreadable or forgets for still showing a forgotten
@@ -4181,65 +5057,75 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 # month."), and so does a past memory it takes ("The user's son attends Qiming
                 # Kindergarten." behind "The user's son no longer attends Qiming Kindergarten
                 # and has transferred to Lanwan Kindergarten.").
-                context = list(dict.fromkeys([*targets, *context]))
-                sources = [statement, *(row.statement for row in self._rows(scope, context)),
-                           *old_tails, *(text for text in residual_texts if residual_ids),
+                expanded_context = list(dict.fromkeys([*targets, *cast(list[str], context)]))
+                sources = [statement,
+                           *(row.statement for row in self._rows(scope, expanded_context)),
+                           *old_tails, *(text for text in residual_texts if cut_residuals),
                            *_older_statements(affected, current)]
                 rest = [*(entry.memory_id for entry in affected
-                          if entry.memory_id in current and entry.memory_id not in wordings),
+                          if entry.memory_id in current
+                          and entry.memory_id not in current_wordings),
                         *left]
-                # One showing the asked colour or breed is reworded without it, as a target
-                # is (`_detail_plans`).
-                attributes_more, used = self._detail_plans(scope, statement, detail, rest,
-                                                           sender, own_names=own_names)
+                found_more, found_forms, used, used_embedded = self._left_wordings(
+                    scope, statement, rest, names, sources, expanded_context, sender,
+                    ties=tie_names,
+                    keep=frozenset(chained), detail=detail, own_names=own_names,
+                    quoted=[span for row in targets.values() for span in row.quotes])
                 calls += used
-                more, used = self._reword_plans(
-                    scope, statement, [memory_id for memory_id in rest
-                                       if memory_id not in attributes_more],
-                    names, sources, context, sender, ties=tie_names, keep=frozenset(chained),
-                    detail=detail)
-                calls += used
-                more = {**more, **attributes_more}
-                found_more, used = self._embedded(
-                    scope, {memory_id: plan for memory_id, (plan, _) in more.items()})
-                embedded += used
-                rows_more = {row.memory_id: row for row in self._rows(scope, list(found_more))}
-                form_parts.update((memory_id, [*self._form_spans(
-                    rows_more[memory_id].quotes, self._han_located(
-                        rows_more[memory_id].quotes, more[memory_id][1], [
-                            statement, *self._quote_texts([
-                                span for row in targets.values() for span in row.quotes])])),
-                    *(self._detail_token_spans(scope, detail, more[memory_id][1])
-                      if memory_id in attributes_more else ())])
-                    for memory_id in found_more if memory_id in rows_more)
+                embedded += used_embedded
+                rewording_parts.forms.update(found_forms)
                 if found_more:
-                    wordings.update(found_more)
+                    current_wordings.update(found_more)
                     continue
             # What the plan's forgets do not write is not planned, and the plan is read again
             # without it.
             admitted_ids = {wording.memory_id for wording in admitted}
-            if admitted_ids == set(wordings):
-                wordings.clear()
-                wordings.update((wording.memory_id, wording) for wording in admitted)
-                unworded = {memory_id for memory_id in left if memory_id not in wordings}
+            if admitted_ids == set(current_wordings):
+                current_wordings.clear()
+                current_wordings.update((wording.memory_id, wording) for wording in admitted)
+                unworded = {memory_id for memory_id in left if memory_id not in current_wordings}
                 if unworded and not taken_left:
                     # Read again with them taken: the forget judge's no settles only that
                     # they do not state the fact whole.
                     taken_left = True
                     allowed |= unworded
                     continue
+                if (read_coordinated and names and planned
+                        and len(current_wordings) < MAX_REWORDINGS):
+                    # The ordinary plan has settled. Use its remaining wording slots for
+                    # source-backed coordinated remainders and admit them with the full plan.
+                    read_coordinated = False
+                    holders, _ = self._name_readers(
+                        scope, names, ties=self._tie_words(scope, namers),
+                        skip=targets.keys() | current_wordings.keys(), within=within)
+                    coordinated = self._coordinated_plans(
+                        scope, statement, names, [row.memory_id for row in holders],
+                        limit=MAX_REWORDINGS - len(current_wordings))
+                    if coordinated:
+                        found, used = self._embedded(scope, coordinated)
+                        embedded += used
+                        if found:
+                            current_wordings.update(found)
+                            planned_more = True
+                            continue
+                if told_rest is None:
+                    told_rest, _ = self._told_rest(told_sentences, {
+                        *planned_ids, *(entry.memory_id for entry in _forgotten_rows(affected))})
+                    if told_rest:
+                        base_spans = _with_names(
+                            [span for span in base_spans if not _within(span, told_rest)],
+                            told_rest)
+                        continue
                 break
             rounds_left -= 1
-            _keep_wordings(wordings, admitted_ids if rounds_left > 0 else ())
+            _keep_wordings(current_wordings, admitted_ids if rounds_left > 0 else ())
         if not targets and not spans:
             rows = [ForgetStatementCandidateV1(
                 memory_id=row.memory_id, revision_id=row.revision_id, statement=row.statement,
                 role=pick.roles[index], target=False, excluded=excluded.get(index),
                 bundled=False) for index, row in enumerate(candidates)] if pick is not None \
                 else []
-            self._record_handled(scope, handled, statement="nothing_matched",
-                                 statement_seq=read_seq)
-            return MemoryForgetStatementPreparedV1(
+            prepared = MemoryForgetStatementPreparedV1(
                 status="nothing_matched", confirmation=None, expires_at=None,
                 candidates=rows, decision=None if pick is None else _decision(pick, statement),
                 spans=[ForgetStatementSpanV1(
@@ -4248,6 +5134,13 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     target=entry.target, excluded=entry.excluded) for entry in judged],
                 calls=ForgetStatementCallsV1(judge=calls, embedding=embedded),
                 earlier=earlier)
+
+            def publish_empty() -> MemoryForgetStatementPreparedV1:
+                self._record_handled(scope, handled, statement="nothing_matched",
+                                     statement_seq=read_seq)
+                return prepared
+
+            return _StatementDraft(rows, publish_empty)
         rows = [ForgetStatementCandidateV1(
             memory_id=row.memory_id, revision_id=row.revision_id, statement=row.statement,
             role=pick.roles[index], target=row.memory_id in targets,
@@ -4257,16 +5150,17 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             evidence_id=entry.span.evidence_id, byte_start=entry.span.byte_start,
             byte_end=entry.span.byte_end, text=entry.text, role=entry.role,
             target=entry.target, excluded=entry.excluded) for entry in judged]
+        # The answer says which messages lose the name alone.
+        alone = [*(span for span in raw_names if not _within(span, told_rest or [])),
+                 *(told_rest or [])]
+        own = {_key(span) for span in alone}
+        sentences = [entry for entry in sentences if (
+            entry.evidence_id, entry.byte_start, entry.byte_end) not in own]
+        sentences += [ForgetStatementSpanV1(
+            evidence_id=span.evidence_id, byte_start=span.byte_start, byte_end=span.byte_end,
+            text=text, role=None, target=True)
+            for span, text in zip(alone, self._quote_texts(alone), strict=True)]
         decision = None if pick is None else _decision(pick, statement)
-        span_intent: str | None = None
-        if targets:
-            expires_at = self._clock() + INTENT_TTL_MS
-        else:
-            assert seed is not None
-            prepared = self._owner.prepare_spans(
-                scope, grant, session_id=request.client_session_id, spans=spans, seed=seed,
-                rewordings=list(wordings.values()))
-            span_intent, expires_at = prepared.intent_key, prepared.expires_at
         # A target no candidate shows (a later pick, a record of the request) is named among
         # them too, as one the judge picked: the prepare names all the confirmation takes.
         shown_ids = {*(row.memory_id for row in rows), *promoted}
@@ -4274,24 +5168,6 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             memory_id=target.memory_id, revision_id=target.expected_revision_id,
             statement=targets[target.memory_id].statement, role="same_fact", target=True)
             for target in planned if target.memory_id not in shown_ids]
-        binding = self._binding(scope, grant, request.client_session_id, request.request_id,
-                                planned, read, erase_epoch, expires_at, spans=spans,
-                                span_intent=span_intent, bundled=bundles,
-                                statement=statement if bundles else None)
-        if wordings:
-            # The confirmation rewords by these vectors.
-            cache = self._wording_cache
-            cache[scope.scope_id, str(binding)] = tuple(wordings.values())
-            while len(cache) > PHRASE_CACHE:
-                cache.pop(next(iter(cache)))
-        confirmation = MemoryForgetStatementRequestV1(
-            schema_version=1, user_id=request.user_id,
-            client_session_id=request.client_session_id, request_id=request.request_id,
-            targets=list(planned), candidates=list(read), erase_epoch=erase_epoch,
-            expires_at=expires_at, plan_binding=binding, spans=list(spans),
-            span_intent=span_intent, bundled=bundles,
-            statement=statement if bundles else None,
-        )
         # What the picks read and left stays found after the confirmation; the
         # confirmation takes nothing the plan does not name, and only a target read
         # past may be past then.
@@ -4301,7 +5177,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                   *wordings] if own_names else []
         bystanders = {row.memory_id for rows_ in self._name_readers(
             scope, given_names | self._names(scope, namers, ties=asks, aliases=nick,
-                                             every=asks and not nick),
+                                             every=asks and not nick, person=person),
             ties=self._tie_words(scope, namers), skip=planned_ids, within=within)
             for row in rows_} - {
             row.memory_id for row in affected}
@@ -4316,19 +5192,18 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             scope, order, restating=spans, bundled=set(bundles),
             words=[statement], allowed=allowed)) if self._owner.forgets_completely() \
             else set[str]()
+        removed_ids = [row.memory_id for row in _forgotten_rows(affected)]
         stones = [*self._owner.tombstoned(
             scope, order, restating=spans, bundled=set(bundles),
             words=[statement], allowed=allowed),
             *((snapshot.statement, snapshot.keywords, snapshot.embedding,
                snapshot.embedding_space) for snapshot in self._heads(scope, [
-                row.memory_id for row in affected if row.effect == "forgotten"
-                and row.memory_id not in chained | planned_ids]).values()),
+                key for key in removed_ids if key not in chained | planned_ids]).values()),
             # A forget of sentences alone tombstones its seed, whose names it stamps too.
             *(((seed.statement, (), seed.embedding, seed.embedding_space),)
               if not planned and seed is not None else ())]
         hidden = self._foreseen_hidden(
-            scope, [*planned_ids, *(row.memory_id for row in affected
-                                    if row.effect == "forgotten")],
+            scope, [*planned_ids, *removed_ids],
             read_ids, judged, plan_withheld, stones, lost={row.memory_id for row in affected},
             targets=sorted(planned_ids), sentences=spans) - {
             *planned_ids, *(row.memory_id for row in affected)}
@@ -4338,8 +5213,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             statement=hidden_heads[memory_id].statement if memory_id in hidden_heads else None)
             for memory_id in sorted(hidden)]
         # What the plan's forget shadow would hide from view besides is listed too.
-        heads_planned = self._heads(scope, [*planned_ids, *(
-            row.memory_id for row in affected if row.effect == "forgotten")])
+        heads_planned = self._heads(scope, [*planned_ids, *removed_ids])
         reworded_heads = self._heads(scope, list(wordings))
         listed_now = {*planned_ids, *(row.memory_id for row in affected), *wordings,
                       *(row.memory_id for row in candidates)}
@@ -4350,14 +5224,13 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             scope, [(head.statement, head.keywords) for head in heads_planned.values()],
             asked=asked_names, left=left_forms,
             seed=statement if bundles or not targets else None, skip=listed_now,
-            gone={*planned_ids, *(row.memory_id for row in affected
-                                  if row.effect != "reworded")})
+            gone=set(planned_ids) | _unavailable(affected))
         affected += [ForgetStatementAffectedV1(memory_id=row.memory_id, effect="unreadable",
                                                statement=row.statement) for row in shadowed]
         # A past memory the list shows for the later memories that replaced it leaves the list
         # when the plan takes every one of them: it is listed too (`_witnesses`, read from
         # what the going memories replaced).
-        going = {*planned_ids, *(row.memory_id for row in affected if row.effect != "reworded")}
+        going = set(planned_ids) | _unavailable(affected)
         unwitnessed = sorted(
             memory_id for memory_id, successors in self._witnesses(scope, later=going).items()
             if successors <= going
@@ -4367,43 +5240,162 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             memory_id=memory_id, effect="unreadable",
             statement=unwitnessed_heads[memory_id].statement
             if memory_id in unwitnessed_heads else None) for memory_id in unwitnessed]
-        named, told = self._asked_digests(
+        if any(row.memory_id in going for row in successors):
+            return _StatementDraft(candidates, lambda: MemoryForgetStatementPreparedV1(
+                status=WHICH_ONE, confirmation=None, expires_at=None, candidates=[], decision=None))
+        named_digests, told = self._asked_digests(
             scope, statement, targets, set(bundles), spans, affected,
             taken={*planned_ids, *(row.memory_id for row in affected), *wordings})
-        self._remember_kept(
-            scope, binding, expires_at, read_ids, judged,
-            listed={*planned_ids, *(row.memory_id for row in affected)},
-            past=self._past(scope, planned_ids), allowed=allowed, nickname=nick,
-            residue={row.memory_id for row in affected if row.effect == "forgotten"},
-            modifier=self._modifier([statement]),
-            name_or_all=asks or asks_everything(statement), held_due=due,
-            rewordings=[ForgetRewordPlanV1(
-                memory_id=wording.memory_id, base_digest=wording.base_digest,
-                statement=wording.statement, tie=wording.tie,
-                support=[list(group) for group in wording.support],
-                keywords=list(wording.keywords)) for wording in wordings.values()],
-            asked=asked_names, name_asked=asks, named=named, told=told,
-            # The user's words, sealed for the plan, with their vector (`_plan_words`).
-            words=ForgetPlanWordsV1(
-                statement=self._writer.withheld_seal().seal_words(
-                    scope.scope_id, str(binding), statement),
-                embedding=None if phrase is None else list(phrase.raw),
-                embedding_space=None if phrase is None else phrase.space))
-        self._record_handled(scope, handled, statement="prepared", statement_seq=read_seq,
-                             asked=(request.client_session_id, request.request_id, binding))
-        if forget_hooks.wants_facts():
-            forget_hooks.prepared(prepare_facts(
+        bound_claim = reading is not None and reading.kind in ("fact", "value")
+        if reading is not None and reading.kind == "value" and len(planned) == 1:
+            target = targets[planned[0].memory_id]
+            writer = self._writer
+            quoted_values = frozenset(writer.bind_content(ASKED_VALUE_PURPOSE, value_key(part.text))
+                                      for part in reading.asked)
+            if self._bound_mailbox(quoted_values, target) is not None:
+                named_digests = quoted_values
+        residue = set(removed_ids)
+
+        # Keep loss evidence separate from tombstone seeds. A seed can also represent
+        # an old value or a residual, neither of which proves a second fact was lost.
+        partial = (judged_parts & planned_ids) | taught.keys()
+        # The subject of a renamed thing survives under the name the user
+        # just gave it. Read back the requested name, not that whole subject.
+        if resolved and fresh:
+            for mid, head in self._heads(scope, list(fresh.keys() & wordings.keys())).items():
+                resolved -= {entry.entity_id for entry in given_naming(head.naming)
+                             if entry.entity_id in resolved
+                             and not self._person(entry.entity_id)
+                             and shows(wordings[mid].statement, entry.name)
+                             and not shows(statement, entry.name)}
+        if not asks and planned_ids:
+            # Search candidates omit keywords. Read the selected heads.
+            partial |= {row.memory_id for row in self._rows(scope, sorted(planned_ids))
+                        if self._beside_value(row, statement, whole=whole)}
+        requested_detail = detail or detail_request(words)
+        if not whole and not asks and (kind is not None or requested_detail is not None or (
+                reading.kind == "attribute" if reading is not None
+                else forget_hooks.asks_attribute(statement))):
+            partial |= self._detail_losses(
+                scope, statement, planned_ids, requested_detail,
+                {row.memory_id for row in rows if row.role == _PART},
+                _unavailable(affected))
+
+        def publish(
+            planned_spans: Sequence[QuoteSpanV1] = spans,
+        ) -> MemoryForgetStatementPreparedV1 | StatementPlanReplay:
+            span_intent: str | None = None
+            if targets:
+                expires_at = self._clock() + INTENT_TTL_MS
+            else:
+                assert seed is not None
+                prepared = self._owner.prepare_spans(
+                    scope, grant, session_id=request.client_session_id, spans=planned_spans,
+                    seed=seed,
+                    rewordings=list(wordings.values()),
+                    # A request for all of who or what a name names tombstones the name too, when
+                    # a memory this forget rewords shows it (`_naming_seed`).
+                    naming=self._naming_seed(statement if whole or asks else None, [
+                        head.statement for head in self._heads(scope, list(wordings)).values()],
+                        lambda: seed))
+                span_intent, expires_at = prepared.intent_key, prepared.expires_at
+            binding = self._binding(scope, grant, request.client_session_id, request.request_id,
+                                    planned, read, erase_epoch, expires_at, spans=planned_spans,
+                                    span_intent=span_intent, bundled=bundles,
+                                    statement=statement if bundles else None)
+            confirmation = MemoryForgetStatementRequestV1(
+                schema_version=1, user_id=request.user_id,
+                client_session_id=request.client_session_id, request_id=request.request_id,
+                targets=list(planned), candidates=list(read), erase_epoch=erase_epoch,
+                expires_at=expires_at, plan_binding=binding, spans=list(planned_spans),
+                span_intent=span_intent, bundled=bundles,
+                statement=statement if bundles else None,
+            )
+            facts = prepare_facts(
                 self._writer, scope, clock=self._clock, route="statement", plan_ref=str(binding),
                 read_seq=read_seq, take=[(target.memory_id, target.expected_revision_id)
                                          for target in planned],
-                withheld=spans, kept=read_ids,
-                part_marked=[memory_id for memory_id in bundles if memory_id in judged_parts],
-                requests=[request.statement]))
-        return MemoryForgetStatementPreparedV1(
-            status="confirmation_required", confirmation=confirmation, expires_at=expires_at,
-            candidates=rows, decision=decision, spans=sentences,
-            calls=ForgetStatementCallsV1(judge=calls, embedding=embedded),
-            earlier=earlier, affected=affected)
+                withheld=planned_spans, kept=read_ids,
+                part_marked=partial,
+                requests=[request.statement], request_key=request.request_key, reading=reading,
+                value_requests=(statement,) if len(asked) == 1 else (),
+            ) if forget_hooks.wants_facts() or reading is not None else None
+            kept = self._remember_kept(
+                scope, binding, expires_at, read_ids, judged,
+                listed={*planned_ids, *(row.memory_id for row in affected)},
+                part_marked=partial,
+                past=self._past(scope, planned_ids), allowed=allowed, nickname=nick,
+                residue=residue,
+                modifier=self._modifier([statement]),
+                name_or_all=asks or asks_everything(statement), whole=whole or asks, held_due=due,
+                rewordings=[ForgetRewordPlanV1(
+                    memory_id=wording.memory_id, base_digest=wording.base_digest,
+                    statement=wording.statement, tie=wording.tie,
+                    support=[list(group) for group in wording.support],
+                    keywords=list(wording.keywords)) for wording in wordings.values()],
+                asked=asked_names, name_asked=asks, named=named_digests, told=told,
+                bound_people=resolved,
+                read_seq=read_seq if bound_claim or resolved else None, cut=cut,
+                name_protection=None if facts is None else kept_name_protection(
+                    facts, residue=residue),
+                unchecked_sentences=max(first[5], later[5]),
+                # The user's words, sealed for the plan, with their vector (`_plan_words`).
+                words=ForgetPlanWordsV1(
+                    statement=self._writer.withheld_seal().seal_words(
+                        scope.scope_id, str(binding), statement),
+                    embedding=None if phrase is None else list(phrase.raw),
+                    embedding_space=None if phrase is None else phrase.space), write=False)
+            prepared = MemoryForgetStatementPreparedV1(
+                status="confirmation_required", confirmation=confirmation, expires_at=expires_at,
+                candidates=rows, decision=decision, spans=sentences,
+                calls=ForgetStatementCallsV1(judge=calls, embedding=embedded),
+                earlier=earlier, affected=affected)
+            accepted = self._publish_statement(
+                scope, request, prepared, kept, read_seq=read_seq, handled=handled,
+                facts=facts, reservation=reservation)
+            if isinstance(accepted, StatementPlanReplay):
+                return accepted
+            if wordings:
+                # The confirmation rewords by these vectors.
+                cache = self._wording_cache
+                cache[scope.scope_id, str(binding)] = tuple(wordings.values())
+                while len(cache) > PHRASE_CACHE:
+                    cache.pop(next(iter(cache)))
+            if override and reservation is not None:
+                forget_hooks.planned(PlanInput(
+                    scope.scope_id, "statement",
+                    f"{request.client_session_id}:{request.request_id}", read_seq,
+                    (request.statement,)))
+            return accepted
+
+        return _StatementDraft(rows, publish, needs_span_intent=not planned)
+
+    def _quoting_targets(
+        self, scope: ScopeV1, statement: str, words: str, spans: Sequence[QuoteSpanV1],
+        targets: Mapping[str, _Candidate], *, read_ids: Set[str], ruled_out: Set[str],
+        sender: Send, whole: bool,
+    ) -> tuple[list[_Candidate], int]:
+        """The scope's memories every quote of which lies in the withheld ``spans``, that no
+        pick read (``read_ids``) and no rule kept (``ruled_out``), at most one pick's
+        candidates, which a follow-up pick of their own finds stating the request, less what
+        plainly states another fact (`_prepare_complete`); with the judge's calls."""
+        quoting = [row for row in self._memories(scope)
+                   if row.memory_id not in targets and row.memory_id not in read_ids
+                   and row.memory_id not in ruled_out and row.quotes and all(any(
+                       span.evidence_id == quote.evidence_id
+                       and span.byte_start <= quote.byte_start
+                       and quote.byte_end <= span.byte_end for span in spans)
+                       for quote in row.quotes)][:MAX_FORGET_CANDIDATES]
+        if not quoting:
+            return [], 0
+        quoting_pick = pick_targets(_in_context(statement, words, whole=whole),
+                                    self._pick_statements(scope, quoting), sender,
+                                    rounds=_rounds, minimal=False)
+        return [quoting[index] for index in sorted(
+            {*quoting_pick.targets,
+             *(i for i, role in enumerate(quoting_pick.roles) if role in _PARTS)}
+            - _spared(quoting, quoting_pick.roles))
+            if exclusion(statement, quoting[index].statement) is None], quoting_pick.calls
 
     def _promoted(self, scope: ScopeV1, targets: dict[str, _Candidate],
                   spans: Sequence[QuoteSpanV1], seed: ForgetSeedV1 | None = None,
@@ -4449,6 +5441,35 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             return []
         return [*promoted, *found]
 
+    def _confirm_nominations(
+        self, scope: ScopeV1, statement: str, phrase: _Phrase | None,
+        candidates: Sequence[_Candidate], targets: Mapping[str, _Candidate],
+        spans: Sequence[QuoteSpanV1], bundled: Set[int], nominated: Mapping[int, _Candidate],
+        past_rows: Sequence[_Candidate], sender: Send, *, replacing: bool,
+    ) -> tuple[set[str], list[str], int]:
+        """Confirm only what word rules nominate beyond the targets' own links."""
+        if not replacing or not (targets or spans or nominated or past_rows):
+            return set(), [], 0
+        ruled = self._ruled(scope, targets, spans, {
+            candidates[index].memory_id for index in bundled}, [statement])
+        trial = {**targets, **{row.memory_id: row for row in (*nominated.values(),
+                                                                 *past_rows)}}
+        trial_bundles = {*(candidates[index].memory_id for index in (*bundled, *nominated)),
+                         *(row.memory_id for row in past_rows)}
+        nominees = list(dict.fromkeys(
+            nominee for nominee in (
+                *(row.memory_id for row in (*nominated.values(), *past_rows)),
+                *self._nominations(scope, trial, spans, None if trial or not spans
+                                   else self._seed(scope, statement, spans, phrase),
+                                   bundled=trial_bundles, words=[statement]))
+            if nominee not in ruled))
+        confirmed = self._confirmed(scope, [statement], nominees, sender)
+        if confirmed is None:
+            raise QuoteMemError("provider_unavailable",
+                                "The forget judge could not settle what the forget takes")
+        allowed, judge_calls = confirmed
+        return allowed, [nominee for nominee in nominees if nominee not in allowed], judge_calls
+
     def _confirmed(self, scope: ScopeV1, statements: Sequence[str], nominees: Sequence[str],
                    sender: Send) -> tuple[set[str], int] | None:
         """The ``nominees`` the forget judge confirms state or presuppose one of ``statements``
@@ -4483,7 +5504,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         Pellucid Robotics." whose quote is the whole sentence. Only a quote that loses bytes to
         its parts (it shows what the rewording leaves out) keeps anything; nothing changes when
         none does."""
-        keeps = [piece for row in self._rows(scope, list(wordings))
+        rows = self._rows(scope, list(wordings))
+        keeps = [piece for row in rows
                  if replaced_values(row.statement, [
                      source for source in sources if source != row.statement])
                  for quote, text in zip(row.quotes, self._quote_texts(row.quotes), strict=True)
@@ -4495,7 +5517,17 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             return list(spans)
         found: list[QuoteSpanV1] = []
         for span, text in zip(spans, self._quote_texts(spans), strict=True):
-            found += (_held_parts(span, text, keeps) if text and _key(span) in taken
+            # A mixed target is itself in the source set. Its new code can
+            # therefore have caused _naming_clauses to take the change clause
+            # as well as the contrast. Spare only the supported new part.
+            change = _CHANGED_TO.search(text) if text and _overlaps(span, keeps) else None
+            changed = change is not None and any(
+                _overlaps(span, row.quotes)
+                and code_forms(wordings[row.memory_id].statement, text[change.end():])
+                and (denied := contrasted_values(row.statement, sources))
+                and not any(code_forms(value, text) for value in denied)
+                for row in rows)
+            found += (_held_parts(span, text, keeps) if text and (_key(span) in taken or changed)
                       and _overlaps(span, keeps) else [span])
         return list({_key(span): span for span in found}.values())
 
@@ -4520,9 +5552,10 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
 
     def _plan_residuals(
         self, scope: ScopeV1, targets: dict[str, _Candidate], spans: Sequence[QuoteSpanV1],
-        judged: Sequence[_Judged], sender: Send, *, kept: Set[str], bundles: Set[str],
+        judged: Sequence[_Judged], sender: Send, *, kept: Set[str], bundles: Set[str], names: bool,
     ) -> tuple[set[str], list[QuoteSpanV1], int, list[str], set[tuple[str, int, int]]]:
-        """A complete prepare's `_residuals` of its targets but the ``bundles``, of the
+        """A complete prepare's `_residuals` of its targets but the ``bundles`` (and the ones
+        about someone else too, `_shared`, which no other memory may be found to tell), of the
         sentences the judge took as stating the request and of the other ``spans`` the plan
         withholds ("We used to live on Hollis Street." named as left, `_naming_sentences`):
         each memory that still tells one is added to ``targets``, and each such sentence no
@@ -4554,7 +5587,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         partial = {_key(entry.span) for entry in judged
                    if entry.target and entry.role is not None and _key(entry.span) not in planned}
         found = self._residuals(
-            scope, own, judged=judged, sender=sender, taken=set(targets), skip={*targets, *(
+            scope, own, judged=judged, sender=sender, taken=set(targets),
+            skip={*targets, *(self._namesake_plans(scope, set(targets)) if names else ()), *(
                 row.memory_id for row in self._rows(scope, sorted(kept))
                 if not contrasted_values(row.statement, [fact for fact, _ in own])
                 and not any(_names_forgotten(row.statement, fact) for fact in ruled))},
@@ -4586,16 +5620,16 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         writer = self._writer
         with writer.write_scope():
             rows = [row for evidence_id in sorted({part.evidence_id for part in parts})
-                    if (row := _evidence(writer, evidence_id)) is not None
+                    if (row := original_evidence(writer, evidence_id)) is not None
                     and (row["scope_kind"], row["scope_id"]) == (scope.scope_kind, scope.scope_id)
-                    and row["state"] == "active"]
+                    and _active_evidence(row)]
         found: dict[tuple[str, int, int], _Judged] = {}
         for row in rows:
             for span, text in self._readable(row):
                 if any(part.evidence_id == span.evidence_id and span.byte_start <= part.byte_start
                        and part.byte_end <= span.byte_end and _key(part) != _key(span)
                        for part in parts):
-                    found.setdefault(_key(span), _Judged(span=span, text=text, role="part",
+                    found.setdefault(_key(span), _Judged(span=span, text=text, role=_PART,
                                                          target=True))
         return list(found.values())
 
@@ -4826,14 +5860,14 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # keeps one): only the others are read for it.
         # A memory the plan rewords still gives the names it gave, as it did as a target.
         namers = [*(memory_id for memory_id in (*targets, *promoted) if memory_id not in bundled),
-                  *planned] if own_names else []
+                  *self._wording_namers(scope, rewordings)] if own_names else []
         # A memory the plan leaves unreadable that ties a name by the asked description gives it
         # too, as a target would (`_asked_names`).
         lost = [memory_id for memory_id, _ in found]
         holders = [row for row in self._name_holders(
             scope, self._forgotten_names(scope, names, self._names(
                 scope, namers, ties=tie_names, aliases=aliases,
-                every=tie_names and not aliases) | (
+                every=tie_names and not aliases, person=_AskedPerson(_people_asked(words))) | (
                     self._asked_names(scope, lost, words) if tie_names and not aliases
                     else frozenset[tuple[str, str]]()), uncertain=uncertain, within=within),
             cover=[*spans, *(span for row in self._rows(scope, list(targets))
@@ -4922,6 +5956,298 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                   if olds.get(wording.memory_id) not in (None, wording.statement))], \
             taken, admitted, withheld
 
+    def _namesake_plans(
+        self, scope: ScopeV1, targets: Set[str],
+    ) -> dict[str, ForgetRewordPlanV1 | None]:
+        """Namesakes to spare from a whole residual take, and their supported cuts.
+
+        The named bearer must be different, even by the anchors. An uncuttable
+        contrast stays on its memory and is reported by the final read-back.
+        """
+        heads = self._heads(scope, sorted(targets))
+        pairs = [(entity, tie[1]) for head in heads.values()
+                 if (tie := _head_tie(head)) for entity in _about(head)]
+        if not pairs:
+            return {}
+        words = self._tie_words(scope, sorted(targets))
+        current = self._current_heads(scope)
+        bearers = _head_bearers(current.values(), include_user=False)
+        found: dict[str, ForgetRewordPlanV1 | None] = {}
+        for mid, head in current.items():
+            if mid in targets:
+                continue
+            for entity, name in pairs:
+                ties = words.get(entity, frozenset())
+                if (entity in head.anchors or not bearers.get(
+                        name.casefold(), set()).intersection(head.anchors)
+                        or not _names_bearer(head.statement, name, ties)):
+                    continue
+                found[mid] = None
+                cut = _name_aside(head.statement, name, ties)
+                if cut is None or head.sensitivity_classes:
+                    break
+                start, end = cut
+                kept = head.statement[:start] + head.statement[end:]
+                texts = self._quote_texts(head.quote_spans)
+                if (_refers(ties, [kept, *texts], name)
+                        or not any(_shows(name, text) for text in texts)):
+                    break
+                found[mid] = ForgetRewordPlanV1(
+                    memory_id=mid, base_digest=head.statement_digest, statement=kept,
+                    support=[[head.quote_spans[i] for i in group] for group in head.support_groups])
+                break
+        return found
+
+    def _target_wordings(
+        self, scope: ScopeV1, statement: str, targets: Mapping[str, _Candidate],
+        names: Set[tuple[str, str]], sources: Sequence[str], context: Sequence[str],
+        sender: Send, *, ties: bool, detail: DetailRequest | None, own_names: bool,
+        sentences: bool,
+    ) -> tuple[dict[str, ForgetRewordV1], dict[str, list[QuoteSpanV1]], int, int]:
+        """How the ``targets`` read without what the forget takes (`_detail_plans`,
+        `_reword_plans`, ``names`` the names they give), embedded (`_embedded`), each with the
+        sentence parts withheld instead of it; the judge's calls and the embedding's.
+        ``sentences``: the forget withholds sentences besides. The prepare and the in-chat
+        forget of a name request plan alike (`_name_wordings`)."""
+        bundle_parts: dict[str, list[QuoteSpanV1]] = {}
+        # A target showing the asked colour or breed of the thing is reworded without it,
+        # its other facts and the thing's name kept (`_detail_plans`).
+        attributes, calls = self._detail_plans(scope, statement, detail, list(targets),
+                                               sender, own_names=own_names)
+        plans, used = self._reword_plans(
+            scope, statement, [memory_id for memory_id in targets
+                               if memory_id not in attributes],
+            names, sources, context, sender, ties=ties,
+            exists=self._current_statement_keys(scope),
+            detail=detail)
+        calls += used
+        located: dict[str, ForgetRewordPlanV1] = {}
+        unshown_ids: set[str] = set()
+        spelled = self._spelled(scope, names)
+        for row in self._rows(scope, [*plans, *attributes]):
+            if row.memory_id in attributes:
+                plan, forms = attributes[row.memory_id]
+                parts = self._form_spans(row.quotes, forms)
+                if parts and _rewordable(row, parts):
+                    # Its value goes from every other readable sentence telling it of the
+                    # thing, as its forget whole would have withheld it there too.
+                    located[row.memory_id] = plan
+                    bundle_parts[row.memory_id] = [
+                        *parts, *self._detail_token_spans(scope, detail, forms)]
+                continue
+            plan, removed = plans[row.memory_id]
+            texts = self._quote_texts(row.quotes)
+            parts = self._value_spans(row.quotes, self._han_located(
+                row.quotes, _code_located(removed, texts), [statement, *self._quote_texts([
+                    span for other in targets.values() if other.memory_id != row.memory_id
+                    for span in other.quotes])]))
+            if parts:
+                # A quote writing the name another way ("Mjke lent me his drill") loses that.
+                parts = [*parts, *self._form_spans(row.quotes, [
+                    name for _, name in sorted(spelled) if name not in removed])]
+            # A memory reworded without its contrast tail loses the contrast its quotes
+            # tell too (`_with_contrasts`).
+            parts = _with_contrasts(row, parts, texts, sources)
+            # Every group of its support must lose a byte, or its present wording, which
+            # shows the detail, would stay readable should its rewording fail. A target whose
+            # quotes show none of it ("My boss works from the Berlin office." of "The user's
+            # boss Henrik works from the Berlin office.") loses none: only its statement
+            # shows the detail, and a failed rewording forgets it whole.
+            # One that only leaves a person out of a list rests on quotes showing none of them
+            # as it did before, whoever the rest of the sentence names ("住了两晚").
+            unshown = not parts and (
+                member_removed(row.statement, plan.statement) is not None or _unshown(
+                    self._quote_texts(row.quotes), removed, self._quote_before(row.quotes)))
+            if unshown:
+                unshown_ids.add(row.memory_id)
+            if plan.statement != row.statement and ((parts and _rewordable(row, parts))
+                                                    or unshown):
+                # What it leaves out goes from every other readable sentence showing it,
+                # as its forget whole would have withheld it there too.
+                parts = [*parts, *self._value_token_spans(scope, [
+                    value for value in removed if name_norm(value) not in {
+                        name_norm(name) for _, name in names}])]
+                located[row.memory_id], bundle_parts[row.memory_id] = plan, parts
+        # The plan's forgets write its rewordings: one with nothing to withhold needs another
+        # target, a sentence or another rewording's parts left to forget, else it goes whole.
+        if not sentences and all(memory_id in located for memory_id in targets) and not any(
+                bundle_parts[memory_id] for memory_id in located if memory_id not in unshown_ids):
+            for memory_id in unshown_ids:
+                located.pop(memory_id, None)
+                bundle_parts.pop(memory_id, None)
+        if ties and names:
+            for mid, aside in self._namesake_plans(scope, set(targets)).items():
+                if aside is not None and len(located) < MAX_REWORDINGS:
+                    located[mid] = aside
+        found, embedded = self._embedded(scope, located)
+        return found, {memory_id: parts for memory_id, parts in bundle_parts.items()
+                       if memory_id in found}, calls, embedded
+
+    def _left_wordings(
+        self, scope: ScopeV1, statement: str, rest: Sequence[str], names: Set[tuple[str, str]],
+        sources: Sequence[str], context: Sequence[str], sender: Send, *, ties: bool,
+        keep: Set[str], detail: DetailRequest | None, own_names: bool,
+        quoted: Sequence[QuoteSpanV1],
+    ) -> tuple[dict[str, ForgetRewordV1], dict[str, list[QuoteSpanV1]], int, int]:
+        """How each of ``rest``, a memory a plan's forgets would leave unreadable or take,
+        reads without the forgotten detail (`_detail_plans`, `_reword_plans`; ``keep`` those
+        taken for their link alone), embedded (`_embedded`), with the forms of what each leaves
+        out in its own quotes (``quoted`` the targets' quotes, which locate them); the judge's
+        calls and the embedding's."""
+        # One showing the asked colour or breed is reworded without it, as a target is
+        # (`_detail_plans`).
+        attributes, calls = self._detail_plans(scope, statement, detail, rest, sender,
+                                               own_names=own_names)
+        more, used = self._reword_plans(
+            scope, statement, [memory_id for memory_id in rest if memory_id not in attributes],
+            names, sources, context, sender, ties=ties, keep=keep, detail=detail)
+        more = {**more, **attributes}
+        rows = {row.memory_id: row for row in self._rows(scope, list(more))}
+        forms = {memory_id: [*self._form_spans(rows[memory_id].quotes, self._han_located(
+            rows[memory_id].quotes, more[memory_id][1], [statement, *self._quote_texts(quoted)])),
+            *(self._detail_token_spans(scope, detail, more[memory_id][1])
+              if memory_id in attributes else ())]
+            for memory_id in more if memory_id in rows}
+        # One whose quotes show none of a Latin name or value it leaves out is reworded only
+        # when they show it in no other form either (`_latin_unshown`), as a target is
+        # (`_target_wordings`): a Han clause after a Latin name may give it ("是饼干的意思"
+        # of Biscuit), so the memory is taken whole, its quotes with it, whatever the judge
+        # called it.
+        more = {memory_id: (plan, removed) for memory_id, (plan, removed) in more.items()
+                if memory_id in attributes or memory_id not in rows or forms[memory_id]
+                or plan.statement == rows[memory_id].statement or _latin_unshown(
+                    self._quote_texts(rows[memory_id].quotes), removed)}
+        found, embedded = self._embedded(
+            scope, {memory_id: plan for memory_id, (plan, _) in more.items()})
+        return found, {memory_id: spans for memory_id, spans in forms.items()
+                       if memory_id in found}, calls + used, embedded
+
+    def _name_wordings(
+        self, scope: ScopeV1, statement: str, phrase: _Phrase, targets: Mapping[str, _Candidate],
+        spans: Sequence[QuoteSpanV1], sender: Send, *, requested: Set[str], bundled: Set[str],
+        given: Set[tuple[str, str]], names: Set[tuple[str, str]], uncertain: bool,
+        within: Within, nick: bool, allowed: Set[str],
+        other_targets: Set[str] = frozenset(), written: Sequence[QuoteSpanV1] = (),
+    ) -> tuple[list[ForgetRewordV1], list[str], list[QuoteSpanV1], int]:
+        """The rewordings an in-chat forget of one name request writes, planned as its prepare
+        plans them (`_prepare_complete`): its ``requested`` targets but the ``bundled`` ones
+        reworded without the name (`_target_wordings`), then the memories the forgets would
+        leave unreadable or take for showing it (`_left_wordings`), kept as the forgets admit
+        them (``ForgetOwner.admit_rewordings``, through `_affected`). Also the targets still
+        forgotten, the sentences withheld (``spans`` and what each rewording leaves out) and
+        the judge's calls; without a rewording, the targets and ``spans`` as given."""
+        own = {memory_id: row for memory_id, row in targets.items()
+               if memory_id in requested and memory_id not in bundled}
+        context = [memory_id for memory_id in targets if memory_id not in other_targets]
+        sources = [statement, *(targets[memory_id].statement for memory_id in context)]
+        quoted = [span for memory_id in context for span in targets[memory_id].quotes]
+        if written:
+            wordings, parts, calls = self._chat_written_wordings(
+                scope, statement, own, written, given, sender)
+        else:
+            wordings, parts, calls, _ = self._target_wordings(
+                scope, statement, own, self._forgotten_names(scope, given, self._names(
+                    scope, list(own), ties=True, aliases=nick,
+                    person=_AskedPerson(_people_asked([statement]))),
+                    uncertain=uncertain, within=within),
+                sources, context, sender, ties=True, detail=None, own_names=True,
+                sentences=bool(spans))
+        forms: dict[str, list[QuoteSpanV1]] = {}
+        more = True
+        left, held = list(targets), list(spans)
+        for _ in range(MAX_REWORDINGS + 2):
+            # A reworded target is not forgotten: what it leaves out is withheld instead.
+            left = [memory_id for memory_id in targets if memory_id not in parts
+                    or memory_id not in wordings]
+            held = list({_key(span): span for span in (*spans, *(
+                span for memory_id in wordings
+                for span in (*parts.get(memory_id, ()), *forms.get(memory_id, ()))))}.values())
+            affected, taken, admitted, _ = self._affected(
+                scope, left, held, None if left else self._seed(scope, statement, held, phrase),
+                bundled=set(bundled) & set(left), words=[statement], allowed=allowed,
+                names=given, uncertain=uncertain, tie_names=True, aliases=nick, within=within,
+                rewordings=list(wordings.values()))
+            if more and affected and not written:
+                more = False
+                current = {row.memory_id for row in self._memories(scope)}
+                found, found_forms, used, _ = self._left_wordings(
+                    scope, statement, [entry.memory_id for entry in affected
+                                       if entry.memory_id in current
+                                       and entry.memory_id not in wordings
+                                       and entry.memory_id not in other_targets],
+                    names, sources, context, sender, ties=True,
+                    keep=frozenset(memory_id for memory_id in taken if memory_id in current),
+                    detail=None, own_names=True, quoted=quoted)
+                calls += used
+                forms.update(found_forms)
+                if found:
+                    wordings.update(found)
+                    continue
+            admitted_ids = {wording.memory_id for wording in admitted}
+            if admitted_ids == set(wordings):
+                return admitted, left, held, calls
+            # What the forgets do not write is not planned: read again without it.
+            _keep_wordings(wordings, admitted_ids)
+        return [], list(targets), list(spans), calls
+
+    def _coordinated_wordings(
+        self, scope: ScopeV1, statement: str, names: Set[tuple[str, str]],
+        holders: Sequence[str], targets: Sequence[str], spans: Sequence[QuoteSpanV1], *,
+        bundled: Set[str], allowed: Set[str],
+        beside: Mapping[str, frozenset[str]] = MappingProxyType({}),
+    ) -> list[ForgetRewordV1]:
+        """Admit an independently named member of an explicitly scoped forget."""
+        plans = self._coordinated_plans(
+            scope, statement, names,
+            [memory_id for memory_id in holders if memory_id not in targets], beside=beside)
+        if not plans:
+            return []
+        wordings, _ = self._embedded(scope, plans)
+        return self._owner.admit_rewordings(
+            scope, targets, restating=spans, bundled=bundled, words=(statement,), allowed=allowed,
+            seed=None if targets else self._seed(scope, statement, spans, None),
+            rewordings=list(wordings.values()))
+
+    def _spare_shared(
+        self, targets: Mapping[str, _Candidate], spans: Sequence[QuoteSpanV1],
+        beside: Mapping[str, frozenset[str]], reworded: Sequence[ForgetRewordV1],
+    ) -> tuple[dict[str, _Candidate], list[QuoteSpanV1], set[str]]:
+        """The ``targets`` an in-chat forget still takes and the ``spans`` it withholds: none of
+        those about someone else too (``beside``, `_shared`). One ``reworded`` goes on without
+        the person asked; any other is hidden: the name's own bytes go, and it stays stored,
+        unreadable (the third part), so its request does not end complete."""
+        stated = {wording.memory_id for wording in reworded}
+        hidden = {memory_id for memory_id in beside if memory_id in targets
+                  and memory_id not in stated}
+        parts = [span for memory_id in sorted(hidden)
+                 for span in self._name_parts(targets[memory_id], beside[memory_id])]
+        return ({memory_id: row for memory_id, row in targets.items() if memory_id not in beside},
+                list({_key(span): span for span in (*parts, *spans)}.values()), hidden)
+
+    def _coordinated_plans(
+        self, scope: ScopeV1, statement: str, names: Set[tuple[str, str]],
+        holders: Sequence[str], *, limit: int = MAX_REWORDINGS,
+        beside: Mapping[str, frozenset[str]] = MappingProxyType({}),
+    ) -> dict[str, ForgetRewordPlanV1]:
+        """Propose remainders for holders of the single name the request shows: the asked
+        entity's, or the one a memory of ``beside`` (`_shared`) shows."""
+        asked = [(entity, name) for entity, name in names if shows(statement, name)]
+        plans: dict[str, ForgetRewordPlanV1] = {}
+        for memory_id, snapshot in self._heads(scope, holders).items():
+            shown = beside.get(memory_id) or {
+                name for entity, name in asked if entity in snapshot.anchors}
+            remainder = None if snapshot.erased or len(shown) != 1 or not (
+                beside or len(asked) == 1) else coordinated_remainder(
+                    snapshot.statement, next(iter(shown)))
+            if remainder is None:
+                continue
+            plans[memory_id] = ForgetRewordPlanV1(
+                memory_id=memory_id, base_digest=snapshot.statement_digest,
+                statement=remainder.statement)
+            if len(plans) == limit:
+                break
+        return plans
+
     def _reword_plans(
         self, scope: ScopeV1, statement: str, memory_ids: Sequence[str],
         names: Set[tuple[str, str]], sources: Sequence[str], context: Sequence[str],
@@ -4948,11 +6274,13 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         be one the forget judge finds does not state or presuppose ``statement``, the user's
         request (``tells``); without an answer none is (fail closed: each is taken as
         before). A memory that loses only its contrast tails, or a clause saying a value no
-        longer holds, is not asked (`_tails_only`).
+        longer holds, is not asked (`_tails_only`), nor one that loses only the person asked
+        of those it lists (`member_removed`): what it says of the others is not the request's.
+        That last rewording is the only one a memory with a sensitivity class may have.
         Whether the plan's forgets let it be written is the store's to tell
         (``ForgetOwner.admit_rewordings``)."""
         heads = self._heads(scope, [*memory_ids, *context])
-        current = {row.statement.casefold() for row in self._memories(scope)}
+        current = self._current_statement_keys(scope)
         # A contrast tail is read against every forgotten text whole: it names what is not the
         # case, so leaving it out keeps what the memory says of its own ("2958" of "My gym
         # locker PIN is 2958." for "The user's gym locker PIN is 6614, not 2958.").
@@ -4968,20 +6296,32 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         tied = self._entity_ties([heads[memory_id] for memory_id in (*context, *memory_ids)
                                   if memory_id in heads]) if ties else {}
         forgotten = {(entity, name_norm(name)) for entity, name in names}
+        spelled = self._spelled(scope, names)
+        # The quotes of each current memory showing a forgotten name that does not only name
+        # someone (the existence rule below).
+        current_heads = self._current_heads(scope)
+        quoted = {memory_id: snapshot.quote_spans for memory_id, snapshot in
+                  current_heads.items() if not naming_only(snapshot)
+                  and any(shows(snapshot.statement, name) for _, name in names)}
+        # What another bearer of the name's memories say tells nothing of this one ("Max is the
+        # user's coworker, not the user's cat." beside the cat Max).
+        rivals = self._rivals(scope, names)
+        told = [snapshot.statement for snapshot in current_heads.values()
+                if not {snapshot.entity_id, *snapshot.about_entity_ids} & rivals]
         # A request for an old value names its kind ("PIN" of "my old locker PIN"): a name of
         # the kind is no forgotten value of a memory stating the value that holds now.
         kind = old_value(statement)
         plans: dict[str, tuple[ForgetRewordPlanV1, tuple[str, ...]]] = {}
-        # The memories that lose only contrast tails (`_tails_only`).
+        # The memories that lose only contrast tails (`_tails_only`) or the person asked.
         tails_only: set[str] = set()
+        asked_people = _people_asked([statement])
         for memory_id in dict.fromkeys(memory_ids):
             snapshot = heads.get(memory_id)
-            if (snapshot is None or snapshot.erased or snapshot.sensitivity_classes
-                    or len(plans) >= MAX_REWORDINGS):
+            if snapshot is None or snapshot.erased or len(plans) >= MAX_REWORDINGS:
                 continue
             text = snapshot.statement
             # The forgotten names it shows of an entity it is about, or gives the name for.
-            about = {*snapshot.anchors, *(entry.entity_id for entry in snapshot.naming
+            about = {*snapshot.anchors, *(entry.entity_id for entry in given_naming(snapshot.naming)
                                           if (entry.entity_id, name_norm(entry.name))
                                           in forgotten)}
             # A name right after the bearer's tie is the bearer's too, anchor or none ("the
@@ -4993,6 +6333,14 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             if any(shows(text, name) and name not in own for _, name in names):
                 continue
             given = {name: tied[entity] for name, entity in own.items() if entity in tied}
+            # Of a request to forget a name, a spelling an Add held someone apart under, whom no
+            # tie stands for, reads "someone" (`said_neutrally`): "Someone lent the user his
+            # drill." of "Mjke lent the user his drill." after "forget Mike's name".
+            neutral = [name for name, entity in own.items()
+                       if ties and (entity, name) in spelled and entity not in tied]
+            said = said_neutrally(text, neutral) if neutral else text
+            if said is None:
+                continue
             contrasted = contrasted_values(text, [source for source in whole_sources
                                                   if source != text])
             # A request for the name of a place or organisation asks the one of that kind
@@ -5001,7 +6349,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             placed = asked_values(text, statement) if places and not ties and (
                 memory_id in exists_ids) else []
             values = list(dict.fromkeys([
-                *(name for name, entity in own.items() if entity not in tied),
+                *(name for name, entity in own.items()
+                  if entity not in tied and name not in neutral),
                 *(value for value in forgotten_values(
                     text, [source for source in sources if source != text])
                   if name_norm(value) not in {name_norm(name) for _, name in names}
@@ -5025,18 +6374,24 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     text, self._quote_texts(list(snapshot.quote_spans)),
                     [source for source in sources if source != text])
                           if name_norm(value) not in {name_norm(name) for _, name in names}]
-            if not given and not values:
+            if snapshot.sensitivity_classes and not asked_people:
+                continue
+            if not given and not values and said == text:
                 # Kept as it is only when it shares no word with what is forgotten: a later
                 # memory taken for its link alone ("The user joined Fabrikam last week.").
-                if memory_id in keep and not any(
+                if memory_id in keep and not snapshot.sensitivity_classes and not any(
                         support_words(text) & support_words(source) - _SHARED_LIGHT
                         for source in sources if source != text):
                     plans[memory_id] = (ForgetRewordPlanV1(
                         memory_id=memory_id, base_digest=snapshot.statement_digest,
                         statement=text), ())
                 continue
-            found = reworded_statement(text, names=given, values=values, kinded=kinded,
-                                       apposed=given_request(statement) is not None)
+            found = reworded_statement(said, names=given, values=values, kinded=kinded,
+                                       apposed=given_request(statement) is not None) if (
+                given or values) else (said, None)
+            if found is not None and neutral and found[1] is None:
+                # "Someone" stands for the one it leaves out, as a tie would.
+                found = found[0], NEUTRAL
             if found is not None and any(
                     (kind := kind_of(value)) is not None
                     and (noun := kind.split(" ", 1)[1]) not in asked_kinds(statement)
@@ -5048,11 +6403,17 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             existence = existence_of(text) if given else None
             tie = next(iter(given.values()), "")
             # The one the tie names is kept only when no other memory tells of it ("The user
-            # has a cat and a dog." beside "The user's dog is named 豆豆.").
-            if found is None and existence is not None and exists is not None and not any(
+            # has a cat and a dog." beside "The user's dog is named 豆豆."), or when another
+            # memory showing the name quotes only its words: taken whole, it would take that
+            # one's quotes with it ("My brother John is a chef." of the naming and of the chef).
+            if found is None and existence is not None and exists is not None and (not any(
                     shows(other, tie.rpartition("'s ")[2])
-                    for other in (*exists, *(plan.statement for plan, _ in plans.values()))
-                    if other != text.casefold()):
+                    for other in (*told, *(plan.statement for plan, _ in plans.values()))
+                    if other != text) or any(
+                    other != memory_id and spans and all(any(
+                        span.evidence_id == mine.evidence_id and mine.byte_start <= span.byte_start
+                        and span.byte_end <= mine.byte_end for mine in snapshot.quote_spans)
+                        for span in spans) for other, spans in quoted.items())):
                 # Its tie's words are what it keeps, not what the request forgets.
                 found = existence, f"the user's {tie}"
             if found is not None and found[1] is not None and self._tie_refuted(snapshot, given):
@@ -5062,9 +6423,14 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             if found is not None and found[0].casefold() != text.casefold() and (
                     found[0].casefold() in current):
                 found = None
-            if found is not None and not given and _tails_only(values, replaced_values(
+            # A rewording that only leaves the person asked out of those a statement lists.
+            exact = found is not None and asked_people and name_norm(
+                member_removed(text, found[0]) or "") in asked_people
+            if snapshot.sensitivity_classes and not exact:
+                found = None  # a classed memory is reworded by no other rule
+            if found is not None and not given and (exact or _tails_only(values, replaced_values(
                     text, [source for source in whole_sources if source != text],
-                    departures=False)):
+                    departures=False))):
                 tails_only.add(memory_id)
             if found is not None:
                 plans[memory_id] = (ForgetRewordPlanV1(
@@ -5127,6 +6493,90 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             return detail
         return with_thing(detail, [row.statement for row in self._memories(scope)])
 
+    def _beside_value(self, row: _Candidate, statement: str, *, whole: bool) -> bool:
+        """A named argument and an independent fact lost with it.
+
+        A question about a venue can be read as a fact or as the whole venue.
+        Look for a keyword the user actually wrote, attached after the subject.
+        The request must identify its kind or describe the activity while asking
+        for something else. A further detail remains outside both (a day, a role).
+        This is evidence for the receipt only. It never authorizes a cut.
+        """
+        asked = support_words(statement)
+        for value in row.keywords:
+            if not value or not (value[0].isupper() or _han(value)) or is_code(value):
+                continue
+            before, found, after = row.statement.partition(value)
+            if not found or not before.strip() or not before.endswith(" ") or value in after:
+                continue
+            subject, end = _subject_split(before)
+            if not subject or support_words(before.split()[-1]):
+                continue
+            rest = support_words(before[end:] + after)
+            named = support_words(value)
+            # The whole request can be the name itself, shortened in the
+            # user's spelling. A question describing a venue has other words.
+            if whole and statement.casefold() in value.casefold():
+                continue
+            if len(rest) < 2 or not rest - asked or not named - asked:
+                continue
+            context = support_words(before + after)
+            if not (named & asked or len(context & asked) >= 2 and asked - context):
+                continue
+            quotes = self._quote_texts(row.quotes)
+            if any(value in quote for quote in quotes) and not any(
+                    _words(quote) == _words(statement) for quote in quotes):
+                return True
+        return False
+
+    def _detail_losses(
+        self, scope: ScopeV1, statement: str, taken: Set[str], detail: DetailRequest | None,
+        parts: Set[str], lost: Set[str] = frozenset(),
+    ) -> set[str]:
+        """Which whole takes also remove a fact beside the requested attribute.
+
+        A modifier can share a single clause with the predicate. Check the stored
+        wording even when the judge voted same_fact. For an unfamiliar subject,
+        compare the Add's independent keywords with the words still accounted for
+        by the request and the surviving memories. Never count a keyword supplied
+        only as an indexing hint, or two overlapping descriptions of one value.
+        """
+        if not taken:
+            return set()
+        # A second pick for the bare kind can nominate the successor itself.
+        # Asking for an old value does not ask for its current replacement.
+        if old_value(statement) is not None:
+            links = self._witnesses(scope, later=taken)
+            return {mid for later in links.values() for mid in later if mid in taken}
+        rows = self._memories(scope)
+        unavailable = taken | lost
+        covered = support_words(statement) | support_words(" ".join(
+            row.statement for row in rows if row.memory_id not in unavailable))
+        losses: set[str] = set()
+        for row in rows:
+            if row.memory_id not in taken:
+                continue
+            text = row.statement
+            values = detail_request_values(text, detail)
+            if values:
+                rest = detail_reworded(text, detail, values)
+                if rest and support_words(rest) - covered:
+                    losses.add(row.memory_id)
+                continue
+            # The Add can translate both statement and keywords. A request
+            # repeating the complete source is stronger than a split vote.
+            if row.quotes and all(_words(quote) == _words(statement)
+                                  for quote in self._quote_texts(row.quotes)):
+                continue
+            stated = support_words(text)
+            extra = stated - covered
+            words = [terms - covered for keyword in row.keywords
+                     if (terms := support_words(keyword)) <= stated and terms & extra]
+            if (row.memory_id in parts and extra) or any(
+                    left.isdisjoint(right) for i, left in enumerate(words) for right in words[:i]):
+                losses.add(row.memory_id)
+        return losses
+
     def _detail_rows(self, scope: ScopeV1, detail: DetailRequest | None) -> list[_Candidate]:
         """The current memories showing the asked detail's value of the user's thing, which a
         request for it takes whatever the judge picked, to reword or take: a
@@ -5177,7 +6627,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         if not attribute(detail) or own_names:
             return {}, 0
         heads = self._heads(scope, list(memory_ids))
-        current = {row.statement.casefold() for row in self._memories(scope)}
+        current = self._current_statement_keys(scope)
         rows = {row.memory_id: row for row in self._rows(scope, list(memory_ids))}
         plans: dict[str, tuple[ForgetRewordPlanV1, tuple[str, ...]]] = {}
         rests: dict[str, list[tuple[str, list[tuple[int, int]]]]] = {}
@@ -5248,12 +6698,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         if not attribute(detail) or not forms or (detail is not None
                                                    and detail.aspect == "age"):
             return []
-        writer = self._writer
-        with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            parts = [row for row in _evidence_pages(txn, EvidenceRows(scope_kind=scope.scope_kind,
-                                                           scope_id=scope.scope_id))
-                     if row["state"] == "active"]
+        parts = self._active_parts(scope)
         found: list[QuoteSpanV1] = []
         for part in parts:
             for sentence, text in self._readable(part):
@@ -5274,7 +6719,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         found: dict[str, set[str]] = {}
         for snapshot in snapshots:
             for name, description in tie_descriptions([snapshot.statement]).items():
-                entities = {entry.entity_id for entry in snapshot.naming
+                entities = {entry.entity_id for entry in given_naming(snapshot.naming)
                             if entry.entity_id != USER
                             and name_norm(entry.name) == name_norm(name)} or _about(snapshot)
                 if len(entities) == 1:
@@ -5298,6 +6743,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # The structure_reword switch: a rewording whose left-out names are confirmed mentions
         # is their span substitution, which the Writer recomputes (forget/view.hybrid_plans).
         plans, substitutions = hybrid_plans(plans, heads, self._writer)
+        borne: dict[str, list[str]] | None = None
         fresh = [plan for memory_id, plan in plans.items()
                  if memory_id in heads and heads[memory_id].statement != plan.statement]
         try:
@@ -5317,6 +6763,16 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 vector, space = vectors[memory_id]
             else:
                 continue
+            # Recover the exact deletion from the original head on a cold confirmation too.
+            if head is not None and plan.support and plan.statement != head.statement:
+                if borne is None:
+                    borne = _readable_names(self._current_heads(scope))
+                for name in (n for entity in head.anchors if entity != USER
+                             for n in borne.get(entity, ())):
+                    cut = _name_aside(head.statement, name, TIES)
+                    if cut and plan.statement == head.statement[:cut[0]] + head.statement[cut[1]:]:
+                        substitutions[memory_id] = deletion(*cut)
+                        break
             found[memory_id] = ForgetRewordV1(
                 memory_id=memory_id, base_digest=plan.base_digest, statement=plan.statement,
                 embedding=vector, embedding_space=space, tie=plan.tie,
@@ -5377,43 +6833,88 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                           for start, end in ranges]
         return found if values and located == set(values) else []
 
+    def _shared(self, scope: ScopeV1, memory_ids: Sequence[str],
+                person: _AskedPerson) -> dict[str, frozenset[str]]:
+        """Of ``memory_ids``, the memories about someone else than the ``person`` asked too,
+        each with the names of that person it shows: one listing them beside others
+        (`listed_names`), or one whose own subject is not they and that anchors, or gives a
+        name for, another person. What such a memory says of the others is not asked: it is
+        reworded without the one asked or hidden, never taken. One about a place or a firm
+        beside them alone is theirs."""
+        found: dict[str, frozenset[str]] = {}
+        if not (person.names or person.digests):
+            return found
+        for memory_id, head in self._heads(scope, memory_ids).items():
+            given = {(entry.entity_id, entry.name) for entry in given_naming(head.naming)}
+            lists = listed_names(head.statement)
+            named = {name for names in lists for name in names} | {name for _, name in given}
+            # An anchor alone makes no memory theirs: an Add may anchor the wrong person, and
+            # one that shows no name asked leaves nothing of it readable.
+            asked = {name for name in named if shows(head.statement, name)
+                     and self._asks_for(person, name)} or {
+                         name for name in person.names if shows(head.statement, name)}
+            if not asked:
+                continue
+            own = person.bearers | {entity for entity, name in given if name in asked}
+            others = {head.entity_id, *head.about_entity_ids, *(entity for entity, _ in given)
+                      } - own - {USER, ""}
+            listed = any(asked & set(names) and set(names) - asked for names in lists)
+            told = own & {*head.about_entity_ids, *(entity for entity, _ in given)}
+            if listed or head.entity_id not in own and told and any(
+                    self._person(entity) for entity in others):
+                found[memory_id] = frozenset(asked)
+        return found
+
+    def _asks_for(self, person: _AskedPerson, name: str) -> bool:
+        """Whether the request asks for someone by ``name``, by its words or its digests."""
+        return name_norm(name) in person.names or bool(person.digests) and (
+            self._writer.bind_content(ASKED_VALUE_PURPOSE, value_key(name)) in person.digests)
+
+    def _name_parts(self, row: _Candidate, names: Set[str]) -> list[QuoteSpanV1]:
+        """What hides ``row``: where its quotes show ``names``, each quote that shows none
+        whole, so every group of its support loses a byte."""
+        parts = self._form_spans(row.quotes, sorted(names))
+        return [*parts, *(quote for quote in row.quotes if not _overlaps(quote, parts))]
+
     def _names(self, scope: ScopeV1, memory_ids: Sequence[str], *,
-               ties: bool = False, aliases: bool = False,
-               every: bool = False) -> frozenset[tuple[str, str]]:
+               ties: bool = False, aliases: bool = False, every: bool = False,
+               person: _AskedPerson | None = None) -> frozenset[tuple[str, str]]:
         """The ``(entity_id, name)`` pairs the heads of ``memory_ids`` give (their naming
         annotations), read before they are forgotten: what no memory about that entity may
-        show once the forget took them; with ``ties``, also the name a head ties to someone or
-        something of the user's by any description, a tie word or a role (`tied_name`: "Tom"
-        of "Tom is the user's younger brother.", "Priya" of "Priya is the user's manager."),
-        for the entity it is about, or else for the one entity a naming memory gives that
-        name. A name of the user, or of no known entity, gives none: which memories are about
-        it cannot be told. With ``aliases`` (a request for a nickname), only another name a
-        head gives someone counts ("安安" of "林可欣 is also known as 安安."; an alias naming
-        annotation), never the name itself. With ``every`` (a request for the name), every
-        name the scope's memories give an entity a head names counts too: a name request whose
-        pick is "Rowan's nickname is Ollie." forgets "Rowan" with "Ollie"."""
+        show once the forget took them; with ``ties``, also the name a head ties to
+        someone or something of the user's by any description, a tie word or a role
+        (`tied_name`: "Tom" of "Tom is the user's younger brother.", "Priya" of "Priya is
+        the user's manager."), for the entity it is about, or else for the one entity a
+        naming memory gives that name. A name of the user, or of no known entity, gives
+        none: which memories are about it cannot be told. A ``descriptive`` name gives
+        none either: it is the phrase the statements describe someone by ("the user's
+        neighbor"), no name a forget takes (``core/entities.StoredNameKind``). With
+        ``aliases`` (a request for a nickname), only another name a head gives someone
+        counts ("安安" of "林可欣 is also known as 安安."; an alias naming annotation), never the
+        name itself. With ``every`` (a request for the name), every name the scope's
+        memories give an entity a head names counts too: a name request whose pick is
+        "Rowan's nickname is Ollie." forgets "Rowan" with "Ollie". A head about
+        someone else too gives only the name of the ``person`` asked (`_shared`): the others'
+        names stay theirs, whatever becomes of it."""
         found: set[tuple[str, str]] = set()
         if aliases:
             for snapshot in self._heads(scope, memory_ids).values():
                 found |= _aliases(snapshot)
             return frozenset(found)
         bearers: dict[str, set[str]] | None = None
-        for snapshot in self._heads(scope, memory_ids).values():
-            found |= {(entry.entity_id, entry.name) for entry in snapshot.naming
-                      if entry.entity_id != USER}
+        shared = {} if person is None else self._shared(scope, memory_ids, person)
+        for memory_id, snapshot in self._heads(scope, memory_ids).items():
+            asked = shared.get(memory_id)
+            found |= {(entry.entity_id, entry.name) for entry in given_naming(snapshot.naming)
+                      if entry.entity_id != USER and (asked is None or entry.name in asked)}
             tie = _head_tie(snapshot) if ties else None
             if tie is None:
                 continue
             about = _about(snapshot)
             if not about:
                 if bearers is None:
-                    bearers = {}
-                    for head in self._heads(scope, [row.memory_id for row in self._memories(
-                            scope)]).values():
-                        for entry in head.naming:
-                            if entry.entity_id != USER:
-                                bearers.setdefault(entry.name.casefold(), set()).add(
-                                    entry.entity_id)
+                    heads = self._heads(scope, [row.memory_id for row in self._memories(scope)])
+                    bearers = _head_bearers(heads.values(), include_user=False)
                 about = bearers.get(tie[1].casefold(), set[str]())
                 about = about if len(about) == 1 else set[str]()
             found |= {(entity, tie[1]) for entity in about}
@@ -5421,7 +6922,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             named = {entity for entity, _ in found}
             for head in self._heads(scope, [row.memory_id for row in self._memories(
                     scope)]).values():
-                found |= {(entry.entity_id, entry.name) for entry in head.naming
+                found |= {(entry.entity_id, entry.name) for entry in given_naming(head.naming)
                           if entry.entity_id in named}
         return frozenset(found)
 
@@ -5436,7 +6937,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         for snapshot in self._heads(scope, memory_ids).values():
             asked = {name_norm(value) for statement in statements
                      for value in asked_values(snapshot.statement, statement)}
-            found |= {(entry.entity_id, entry.name) for entry in snapshot.naming
+            found |= {(entry.entity_id, entry.name) for entry in given_naming(snapshot.naming)
                       if entry.entity_id != USER and name_norm(entry.name) in asked}
             # A memory only naming it ("A school is named Maple Grove Elementary.") gives it
             # its own entity, annotated or not.
@@ -5456,7 +6957,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                      asked_by(statement, *tie) for statement in statements)]
         return self._names(scope, asked, ties=True) if asked else frozenset()
 
-    def _referent_namers(self, scope: ScopeV1, statements: Sequence[str],
+    def _referent_namers(self, scope: ScopeV1, statements: Sequence[str], *,
+                         grounded_name: str | None = None,
                          ) -> tuple[list[_Candidate], frozenset[tuple[str, str]], bool, Within]:
         """The current memories giving the name the user asks to forget, the
         ``(entity_id, name)`` pairs they give, whether a request's referent was uncertain
@@ -5481,17 +6983,20 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # resolves to the one entity bearing it, as a request giving the name beside a tie
             # does: two bearing it leave the request to the judge.
             bare = None if nick else given_request(statement)
+            if bare is None and not nick and grounded_name == statement:
+                bare = NameRequest(frozenset(), grounded_name)
             requests += [(request, nick) for request in (
                 name_request(statement, nickname=nick) or (() if bare is None else (bare,)))]
         if not requests:
             return [], frozenset(), False, {}
         rows = self._memories(scope)
         heads = self._heads(scope, [row.memory_id for row in rows])
-        named_by: dict[str, set[str]] = {}
-        for snapshot in heads.values():
-            for entry in snapshot.naming:
-                if entry.entity_id != USER:
-                    named_by.setdefault(entry.name.casefold(), set()).add(entry.entity_id)
+        named_by = _head_bearers(heads.values(), include_user=False)
+        revisions = {row.memory_id: row.revision_id for row in rows}
+        for entries in self._owned_names(scope, heads, revisions).values():
+            for entity, name, _ in entries:
+                if entity != USER:
+                    named_by.setdefault(name.casefold(), set()).add(entity)
         taken: dict[str, _Candidate] = {}
         pairs: set[tuple[str, str]] = set()
         uncertain = False
@@ -5506,16 +7011,27 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 tie = None if snapshot is None else _head_naming(snapshot)
                 if snapshot is None or tie is None or not tie[0] & request.ties:
                     continue
-                about = sorted(_about(snapshot)) or sorted(named_by.get(tie[1].casefold(), ()))
-                key = about[0] if len(about) == 1 else f"name:{tie[1].casefold()}"
+                folded = tie[1].casefold()
+                about = sorted(_about(snapshot)) or sorted(named_by.get(folded, ()))
+                key = about[0] if len(about) == 1 else f"name:{folded}"
                 referents.setdefault(key, []).append((row, tie[1]))
             if request.given is not None:
-                given = request.given.casefold()
+                # A titled name asked is the name stored without its title too ("Mr. Neill"
+                # of a neighbor named "Neill"), as `_whole_of` reads it.
+                given, untitled = request.given.casefold(), without_title(request.given).casefold()
+                asked = {given, untitled}
                 referents = {key: found for key, found in referents.items()
-                             if any(name.casefold() == given for _, name in found)}
-                if not referents and len(named_by.get(given, ())) == 1:
-                    (entity,) = named_by[given]
-                    referents = {entity: []}
+                             if any(name.casefold() in asked for _, name in found)}
+                bearers = {entity for name in asked for entity in named_by.get(name, ())}
+                if not referents and len(bearers) == 1:
+                    referents = {next(iter(bearers)): []}
+            if len(referents) > 1:
+                # One an ``agent`` Add held apart from another referent, by the link it recorded,
+                # is no second referent ("The user's cat is named Maxx." kept apart from the cat
+                # Max): its spelling goes with the other's name (`_held_spellings`).
+                held = self._held_apart(scope, set(referents))
+                referents = {key: found for key, found in referents.items()
+                             if key not in held or not held[key][0] & set(referents)}
             if len(referents) != 1 or (next(iter(referents)) in ambiguous and not all(
                     found for found in referents.values())):
                 # No referent or several: the judge decides, and of a referent it cannot
@@ -5548,11 +7064,15 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             for row in rows:
                 snapshot = heads.get(row.memory_id)
                 given_names = [] if snapshot is None else [
-                    entry.name for entry in snapshot.naming if entry.entity_id == key]
+                    entry.name for entry in given_naming(snapshot.naming) if entry.entity_id == key]
                 if given_names and (key not in within or all(
                         _inside(span, within[key]) for span in row.quotes)):
                     taken.setdefault(row.memory_id, row)
                     pairs.update((key, name) for name in given_names)
+            if request.given is not None and not nick:
+                # A title asked with the name goes with it ("Mr." of "Mr. Neill" for a neighbor
+                # named "Neill"), as the name rules read the name asked.
+                pairs.add((key, request.given))
         return list(taken.values()), frozenset(pairs), uncertain, within
 
     def _sentence_scope(self, scope: ScopeV1, rows: Iterable[_Candidate],
@@ -5564,7 +7084,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         writer = self._writer
         with writer.write_scope():
             for evidence_id in sorted({span.evidence_id for span in quotes}):
-                part = _evidence(writer, evidence_id)
+                part = original_evidence(writer, evidence_id)
                 if part is None or (part["scope_kind"], part["scope_id"]) != (
                         scope.scope_kind, scope.scope_id):
                     continue
@@ -5583,7 +7103,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         rows = self._memories(scope)
         past = {row.memory_id for row in self._replaced(scope, rows)}
         return [span for row in rows if row.memory_id not in past
-                and _LIVES_NOW.search(row.statement) for span in row.quotes]
+                and _states_current_home(row.statement) for span in row.quotes]
 
     def _current_values(self, scope: ScopeV1, statements: Sequence[str],
                         targets: Mapping[str, _Candidate], old_ids: Set[str]) -> set[str]:
@@ -5600,14 +7120,389 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             plain = old_value(statement)
             if plain is None:
                 continue
-            kind = plain.split("的", 1)[-1] if not plain.isascii() else plain.split(
-                maxsplit=1)[-1]
-            pattern = _OLD_KIND_WORDS.get(_OLD_JUDGED.get(kind, kind))
+            _, pattern = _old_kind(plain)
             if pattern is not None:
                 found |= {memory_id for memory_id, row in targets.items()
                           if memory_id not in past and memory_id not in old_ids
                           and pattern.search(row.statement)}
         return found
+
+    def _admitted_past_wordings(
+        self, scope: ScopeV1,
+        retained: Sequence[tuple[PastSupport, QuoteSpanV1, ForgetRewordPlanV1]],
+        targets: Mapping[str, _Candidate], spans: Sequence[QuoteSpanV1], *,
+        bundled: Set[str], words: Sequence[str], allowed: Set[str],
+    ) -> tuple[list[ForgetRewordV1], int]:
+        """Test a successor's support while previewing only the remaining erasures."""
+        wordings, calls = self._embedded(
+            scope, {wording.memory_id: wording for _, _, wording in retained})
+        remaining = [memory_id for memory_id in targets if memory_id not in wordings]
+        if not remaining:
+            return [], calls
+        return self._owner.admit_rewordings(
+            scope, remaining, restating=spans, bundled=bundled, words=words,
+            allowed=allowed, rewordings=list(wordings.values())), calls
+
+    def _alternatives(
+        self, scope: ScopeV1, statement: str, reading: ReadRequest | None,
+    ) -> tuple[list[_Candidate], list[_Candidate]]:
+        """Find independent predecessors and protect their successors before picking.
+
+        A state may still be an active record when its own subject describes a past
+        possession. Bind the property to the user's subject or source, and check its
+        history independently. A replacement told in this turn can also identify its
+        predecessor by the exact name the user asked for.
+        """
+        plain = old_value(statement, roles=True)
+        email = asks_email(statement) or any(
+            label in statement and kind == "email address" for label, kind in _OLD_JUDGED.items())
+        named = (reading is not None and reading.replacement is not None
+                 and reading.kind == "entity" and len(reading.asked) == 1)
+        if not (plain or email or named):
+            return [], []
+        rows = self._memories(scope, past=True)
+        if email and not plain:
+            # Redaction destroys the handle and domain. A shared mask identifies
+            # neither account. A qualified subject can still identify one.
+            # Preserve a literal address or a time-qualified provider request
+            # for the value reader, even when two addresses share the provider.
+            if _MAIL.search(statement) or _OLD_ASKED.search(statement):
+                return [], []
+            mail = [row for row in rows if "[redacted email]" in row.statement
+                    or _MAIL.search(row.statement)]
+            matching = [row for row in mail
+                        if _same_subject(_subject(statement), _subject(row.statement))
+                        or any(text.startswith(statement)
+                               for text in self._quoted(scope, row.quotes))]
+            return (mail, []) if len(mail) > 1 and len(matching) != 1 else ([], [])
+        if not plain:
+            past = [row for row in rows if _shows_name(row.statement, statement)]
+            links = self._witnesses(scope, [row.memory_id for row in past])
+            old = [row for row in past if row.memory_id in links]
+            kept = [row for row in rows if any(row.memory_id in ids for ids in links.values())
+                    and not _shows_name(row.statement, statement)]
+            return (old, kept) if old and kept and len(past) == len(old) else ([], [])
+        kind, pattern = _old_kind(plain)
+        if kind == "address":
+            return [], []
+        labels = _old_labels(plain)
+        replaced = {row.memory_id for row in self._replaced(scope, self._memories(scope))}
+        # Resolve the requested property before considering temporal evidence.
+        # A translated role can be grounded by its source and shared by rows
+        # whose quotes use different words. A predicate mentioning it cannot.
+        owned: list[tuple[_Candidate, _Subject, str]] = []
+        properties: set[_Subject] = set()
+        for row in rows:
+            subject, end = _subject_split(row.statement, possession=True)
+            if subject is None or subject[0] != "mine":
+                continue
+            head = row.statement[:end]
+            if pattern and not pattern.search(head):
+                continue
+            owned.append((row, subject, head))
+            if any(_same_subject(subject, ("mine", tuple(label.split())))
+                   and len(subject[1]) >= len(label.split()) for label in labels) or any(
+                    text.startswith(statement) for text in self._quoted(scope, row.quotes)):
+                properties.add(subject)
+        old, kept = list[_Candidate](), list[_Candidate]()
+        for row, topic, head in owned:
+            if topic not in properties:
+                continue
+            if row.memory_id in replaced or (_OLD_ASKED.search(head) and not self._now(row)):
+                old.append(row)
+            else:
+                kept.append(row)
+        if len(old) != 1:
+            return old, []
+        # A lone possession and a joint account need the ordinary clause
+        # projection. Only override the pick for independent counterparts.
+        if not kept or any(_overlaps(quote, other.quotes) for row in old for quote in row.quotes
+                           for other in kept):
+            return [], []
+        if _states_car(kind) and (any(
+                _GAVE_UP.search(text) for row in kept for text in self._quoted(scope, row.quotes)
+        ) or _tells_both(
+                set[str]().union(*(_value_words(row.statement) for row in old)),
+                {row.memory_id for row in kept}, rows)):
+            return [], []
+        return old, kept
+
+    def _has_grounded_old_car(
+        self, scope: ScopeV1, asked: str, current: Sequence[_Candidate],
+    ) -> bool:
+        """Whether the scoped car rows can prove a predecessor and independent successor, in one
+        quote (`_past_support`) or by a message that told the change (`_car_successors`)."""
+        cars = [row for row in current if _states_car(row.statement)]
+        return bool(self._car_successors(scope)) or (
+            1 < len(cars) <= MAX_FORGET_CANDIDATES and any(
+                self._past_support(scope, asked, {row.memory_id: row}, cars) for row in cars))
+
+    def _without_successors(self, scope: ScopeV1, targets: dict[str, _Candidate]) -> bool:
+        """Whether another car followed the asked one and the pick took the old one. The car
+        that followed leaves ``targets``: it is never the old one, whatever the pick read."""
+        successors = self._car_successors(scope)
+        for memory_id in successors & targets.keys():
+            del targets[memory_id]
+        return bool(successors and targets)
+
+    def _car_successors(self, scope: ScopeV1) -> frozenset[str]:
+        """The memories of a car a message told beside the end of another: "The user now has a
+        blue Corolla." of "I sold my Civic and got a blue Corolla.", whose other memory ("The
+        user sold the user's Civic.") shares its value with a car told before ("The user's
+        former car was a white Civic."). A successor naming that value too proves no change,
+        and neither does a car no other message told of, nor one a memory tells together with
+        the old car (`_tells_both`)."""
+        current = self._memories(scope)
+        told: dict[str, list[_Candidate]] = {}
+        for row in current:
+            for evidence_id in dict.fromkeys(span.evidence_id for span in row.quotes):
+                told.setdefault(evidence_id, []).append(row)
+        found: set[str] = set()
+        for car in current:
+            gone = _value_words(car.statement)
+            if not gone or not _states_car(car.statement):
+                continue
+            for rows in told.values():
+                if car in rows or not any(gone & _value_words(row.statement) for row in rows):
+                    continue
+                followed = {row.memory_id for row in rows
+                            if (values := _value_words(row.statement)) and not gone & values
+                            and (_states_car(row.statement) or self._now(row))}
+                if not _tells_both(gone, followed, current):
+                    found |= followed
+        return frozenset(found)
+
+    def _bound_past(
+        self, scope: ScopeV1, asked: str, targets: Mapping[str, _Candidate],
+        candidates: Sequence[_Candidate], sender: Send,
+    ) -> tuple[list[tuple[PastSupport, QuoteSpanV1, ForgetRewordPlanV1]], int]:
+        """Resolve a selected predecessor with same-form or affirmed source bindings."""
+        retained = self._past_support(scope, asked, targets, candidates)
+        if retained or not self._owner.forgets_completely():
+            return retained, 0
+        return self._alias_support(scope, asked, targets, sender)
+
+    def _source_wordings(
+        self, scope: ScopeV1, detail: DetailRequest | None, candidates: Sequence[_Candidate],
+        spans: list[QuoteSpanV1], judged: list[_Judged],
+        retained: Sequence[tuple[PastSupport, QuoteSpanV1, ForgetRewordPlanV1]],
+        *, effect_only: bool,
+    ) -> tuple[list[QuoteSpanV1], list[_Judged], dict[str, ForgetRewordPlanV1]]:
+        """Use precise cuts and independent source support from both target readers."""
+        plans = {wording.memory_id: wording for _, _, wording in retained}
+        if effect_only and (effects := self._effect_support(scope, detail, candidates, judged)):
+            (source, cuts, wording), = effects
+            spans, judged = _by_old_clauses(spans, judged, [source], cuts)
+            spans = _with_names(spans, cuts)
+            plans[wording.memory_id] = wording
+        return spans, judged, plans
+
+    def _chat_effect_wordings(
+        self, scope: ScopeV1, asked: str, candidates: Sequence[_Candidate],
+        spans: list[QuoteSpanV1], judged: list[_Judged],
+        retained: Sequence[tuple[PastSupport, QuoteSpanV1, ForgetRewordPlanV1]],
+        old_spans: Sequence[QuoteSpanV1], *, eligible: bool,
+    ) -> tuple[list[QuoteSpanV1], list[_Judged], list[ForgetRewordV1], int]:
+        """Keep a ``retained`` successor's quote but for its old clauses (``old_spans``), and
+        admit a source-only detail cut against what chat will actually withhold."""
+        if retained:
+            spans, judged = _by_old_clauses(
+                spans, judged, [quote for _, quote, _ in retained], old_spans)
+        if not eligible:
+            return spans, judged, [], 0
+        effects = self._effect_support(scope, detail_request(asked), candidates, judged)
+        if not effects:
+            return spans, judged, [], 0
+        (source, cuts, wording), = effects
+        kept_spans, kept_judged = _by_old_clauses(spans, judged, [source], cuts)
+        narrowed = _with_names(kept_spans, cuts)
+        if len(narrowed) > MAX_RESTATING_SPANS:
+            return spans, judged, [], 0
+        embedded, calls = self._embedded(scope, {wording.memory_id: wording})
+        admitted = self._owner.admit_rewordings(
+            scope, [], restating=narrowed, seed=self._seed(scope, asked, narrowed, None),
+            rewordings=list(embedded.values()))
+        return (narrowed, kept_judged, admitted, calls) if admitted else (spans, judged, [], calls)
+
+    def _alias_support(
+        self, scope: ScopeV1, asked: str, targets: Mapping[str, _Candidate],
+        sender: Send,
+    ) -> tuple[list[tuple[PastSupport, QuoteSpanV1, ForgetRewordPlanV1]], int]:
+        """Confirm a source's explicitly related spellings and its separate current claim."""
+        if len(targets) != 1:
+            return [], 0
+        old, = targets.values()
+        old_names = _fact_values(old.statement, asked)
+        if len(old_names) != 1 or len(old.quotes) != 1:
+            return [], 0
+        old_name, = old_names
+        old_quote, = old.quotes
+        old_text, = self._quote_texts([old_quote])
+        if not old_text or lived_value(old_text) is None:
+            return [], 0
+        options = [row for row in self._memories(scope) if row.memory_id != old.memory_id
+                   and _states_current_home(row.statement) and _overlaps(old_quote, row.quotes)]
+        if not options or len(options) > MAX_FORGET_CANDIDATES:
+            return [], 0
+        heads = self._heads(scope, [old.memory_id, *(row.memory_id for row in options)])
+        baseline = heads.get(old.memory_id)
+        if baseline is None or baseline.erased or baseline.sensitivity_classes:
+            return [], 0
+        proposals: list[tuple[
+            str, MemorySnapshotV2, QuoteSpanV1, str, PlaceAliasProposal]] = []
+        for row in options:
+            head = heads.get(row.memory_id)
+            if (head is None or head.erased or head.sensitivity_classes
+                    or (head.entity_id, head.about_entity_ids)
+                    != (baseline.entity_id, baseline.about_entity_ids)):
+                continue
+            for quote, text in zip(row.quotes, self._quote_texts(row.quotes), strict=True):
+                if not text or quote.evidence_id != old_quote.evidence_id:
+                    continue
+                alternate = contrasted_values(row.statement, [text])
+                values = [value for value in _fact_values(row.statement, text)
+                          if value not in alternate]
+                if (len(alternate) != 1 or len(values) != 1
+                        or not other_script(old_name, alternate[0])):
+                    continue
+                projected = project_place_alias(
+                    text, quote, old_quote, old=old_name, alternate=alternate[0],
+                    current=values[0], statement=row.statement)
+                if projected is not None:
+                    proposals.append((row.memory_id, head, quote, alternate[0], projected))
+        if len(proposals) != 1:
+            return [], 0
+        memory_id, head, quote, alternate, projection = proposals[0]
+        with self._writer.write_scope():
+            txn = TxnRows(self._writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            available = readability(txn)
+            if (_read_user_quote(self._writer, available, projection.support.predecessor)
+                    != projection.old_clause
+                    or _read_user_quote(self._writer, available, projection.support.successor)
+                    != projection.current_clause):
+                return [], 0
+        alignment, successor = _together(
+            lambda: tells(f"{alternate} is another spelling of {old_name} for the same place.",
+                          [projection.old_clause], sender, rounds=_rounds),
+            lambda: tells(projection.wording, [projection.current_clause], sender, rounds=_rounds),
+        )
+        used = sum(result[1] for result in (alignment, successor) if result is not None)
+        if any(result is None or result[0] != [True] for result in (alignment, successor)):
+            return [], used
+        return [(projection.support, quote, ForgetRewordPlanV1(
+            memory_id=memory_id, base_digest=head.statement_digest, statement=projection.wording,
+            support=[[projection.support.successor]], keywords=list(head.keywords)))], used
+
+    def _effect_support(
+        self, scope: ScopeV1, detail: DetailRequest | None,
+        candidates: Sequence[_Candidate], judged: Sequence[_Judged],
+    ) -> list[tuple[QuoteSpanV1, tuple[QuoteSpanV1, ...], ForgetRewordPlanV1]]:
+        """Bind an accepted detail occurrence to the current head using the same source."""
+        if not attribute(detail) or detail is None or not detail.claimed:
+            return []
+        sources = [entry.span for entry in judged if entry.target and entry.role is not None]
+        rows = [row for row in candidates if any(_overlaps(quote, sources) for quote in row.quotes)]
+        if not rows:
+            return []
+        heads = self._heads(scope, [row.memory_id for row in rows])
+        writer = self._writer
+        found: list[tuple[QuoteSpanV1, tuple[QuoteSpanV1, ...], ForgetRewordPlanV1]] = []
+        with writer.write_scope():
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            read = readability(txn)
+
+            def quoted(span: QuoteSpanV1) -> str | None:
+                return _read_user_quote(writer, read, span)
+
+            for memory_id, head in heads.items():
+                if head.erased or head.sensitivity_classes:
+                    continue
+                for source in sources:
+                    selected = select_effect_target(detail, head, source, read, quoted=quoted)
+                    if selected is not None:
+                        found.append((source, selected.cuts, ForgetRewordPlanV1(
+                            memory_id=memory_id, base_digest=head.statement_digest,
+                            statement=selected.statement, keywords=list(selected.support.keywords),
+                            support=[list(group) for group in selected.support.groups])))
+        return found if len(found) == 1 else []
+
+    def _past_support(
+        self, scope: ScopeV1, statement: str, targets: Mapping[str, _Candidate],
+        candidates: Sequence[_Candidate],
+    ) -> list[tuple[PastSupport, QuoteSpanV1, ForgetRewordPlanV1]]:
+        """Bind a chosen old value and keep its successor on its own user-source clause."""
+        if not targets:
+            return []
+        plain = old_value(statement)
+        times = clock_values(statement) if plain is None else ()
+        if plain is None:
+            if len(times) != 1:
+                return []
+            previous = [row for row in targets.values() if clock_values(row.statement) == times]
+            current = [row for row in candidates if len(clock_values(row.statement)) == 2
+                       and times[0] in clock_values(row.statement)]
+            kind: ValueKind = "time"
+        else:
+            named, pattern = _old_kind(plain)
+            if pattern is None or named not in ("car", "address"):
+                return []
+            kind = "place" if named == "address" else "other"
+            previous = [row for row in targets.values() if pattern.search(row.statement)]
+            current = [row for row in candidates if row.memory_id not in targets
+                       and pattern.search(row.statement)]
+        if len(previous) != 1 or not current:
+            return []
+        old = previous[0]
+        heads = self._heads(scope, [old.memory_id, *(row.memory_id for row in current)])
+        old_head = heads.get(old.memory_id)
+        if old_head is None or old_head.erased or old_head.sensitivity_classes:
+            return []
+        writer = self._writer
+        kept: list[tuple[PastSupport, QuoteSpanV1, ForgetRewordPlanV1]] = []
+        for row in current:
+            head = heads.get(row.memory_id)
+            if (head is None or head.erased or head.sensitivity_classes
+                    or (head.entity_id, head.about_entity_ids)
+                    != (old_head.entity_id, old_head.about_entity_ids)):
+                continue
+            for quote in head.quote_spans:
+                with writer.write_scope():
+                    txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+                    text = _read_user_quote(writer, readability(txn), quote)
+                if text is None:
+                    continue
+                if plain is None:
+                    old_values = times
+                    new_values = tuple(value for value in clock_values(row.statement)
+                                       if value not in times)
+                else:
+                    old_values = _fact_values(old.statement, text)
+                    new_values = _fact_values(row.statement, text)
+                if len(old_values) != 1 or len(new_values) != 1:
+                    continue
+                placed = project_past_support(
+                    text, quote,
+                    predecessor=PastValue(kind, old_values[0]),
+                    successor=PastValue(kind, new_values[0]))
+                if placed is None:
+                    continue
+                past_bytes = text.encode("utf-8")[placed.predecessor.byte_start - quote.byte_start:
+                                                  placed.predecessor.byte_end - quote.byte_start]
+                wording = head.statement
+                support = (placed.successor,)
+                if plain is None:
+                    result = project_clock_successor(old.statement, head.statement, text, quote,
+                                              placed, old_values[0], new_values[0])
+                    if result is None:
+                        continue
+                    placed, wording, support = result
+                elif not (_names_forgotten(past_bytes.decode("utf-8"), old.statement)
+                          or _given_up(text, 0, len(text), old_values, new_values)):
+                    continue
+                kept.append((placed, quote, ForgetRewordPlanV1(
+                    memory_id=row.memory_id, base_digest=head.statement_digest,
+                    statement=wording, support=[list(support)], keywords=list(head.keywords))))
+        return kept if len(kept) == 1 else []
 
     def _given_up_clauses(self, scope: ScopeV1, statements: Sequence[str],
                           targets: Mapping[str, _Candidate], spans: Sequence[QuoteSpanV1],
@@ -5620,10 +7515,9 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         and all ("The user's car is a blue 卡罗拉." quoting the whole sentence)."""
         taken = [*(span for row in targets.values() for span in row.quotes), *spans]
         gone = self._quoted(scope, taken)
-        kinds = [plain.split("的", 1)[-1] if not plain.isascii() else plain.split(maxsplit=1)[-1]
-                 for statement in statements if (plain := old_value(statement)) is not None]
-        patterns = [pattern for kind in kinds
-                    if (pattern := _OLD_KIND_WORDS.get(_OLD_JUDGED.get(kind, kind))) is not None]
+        patterns = [pattern for statement in statements
+                    if (plain := old_value(statement)) is not None
+                    and (pattern := _old_kind(plain)[1]) is not None]
         if not gone or not patterns:
             return []
         kept = [row for row in self._memories(scope) if row.memory_id not in targets
@@ -5634,8 +7528,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         found: dict[tuple[str, int, int], QuoteSpanV1] = {}
         for quote in (span for row in kept for span in row.quotes):
             with writer.write_scope():
-                part = _evidence(writer, quote.evidence_id)
-            if part is None or part["role"] != "user":
+                part = _user_evidence(writer, quote.evidence_id)
+            if part is None:
                 continue
             raw = part["text"].encode("utf-8")
             low, high = (len(raw[:at - part["byte_start"]].decode("utf-8", "ignore"))
@@ -5671,9 +7565,13 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         Shanghai." (fail closed: it stays, and nothing is reported removed); for any request,
         a memory stating the new value its words told (`_states_new`). A home another current
         memory names as left ("moved from Thistle Road to Saffron Avenue", `_names_forgotten`)
-        is no current one."""
+        is no current one. For an old car, the car that replaced it stays too, whatever a later
+        pick reads (`_car_successors`), a target or not."""
+        followed = self._car_successors(scope) if any(
+            _old_car(statement, said) for statement in statements for said in words
+        ) else frozenset[str]()
         if not targets:
-            return set()
+            return set(followed)
         lived = any(lived_value(statement) is not None for statement in statements)
         past = set[str]()
         if lived:
@@ -5683,8 +7581,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 if any(other.memory_id != memory_id
                        and _names_forgotten(other.statement, row.statement) for other in rows)}
         return {memory_id for memory_id, row in targets.items()
-                if (lived and memory_id not in past and _LIVES_NOW.search(row.statement))
-                or any(_states_new(row.statement, said) for said in words)}
+                if (lived and memory_id not in past and _states_current_home(row.statement))
+                or any(_states_new(row.statement, said) for said in words)} | followed
 
     def _old_values(self, scope: ScopeV1, asked: Sequence[tuple[str, Sequence[_Candidate], str]],
                     sender: Send) -> tuple[list[_Candidate], int, list[_Candidate]]:
@@ -5734,15 +7632,14 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             plain = old_value(statement)
             if plain is None:
                 continue
-            kind = plain.split("的", 1)[-1] if not plain.isascii() else plain.split(
-                maxsplit=1)[-1]
+            registered, pattern = _old_kind(plain)
             reach = request_reach(sentence)
             told_new = tells_new(sentence) or (
                 reach is not None and reach < len(sentence.rstrip()))
             # A plain request for an old car is left to the judge's own pick: a car is stored as
             # several memories (its make, its colour, its sale), the rule took one, and the rest
             # stayed readable behind a verified forget.
-            if not told_new and _OLD_KIND_WORDS["car"].search(_OLD_JUDGED.get(kind, kind)):
+            if not told_new and _states_car(registered):
                 continue
             pool = list({row.memory_id: row for row in (
                 *past, *candidates, *_sharing(plain, rows))}.values())[:MAX_FORGET_CANDIDATES]
@@ -5751,8 +7648,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # The stored statements are English: a Chinese kind is judged by its English
             # words ("我的地址" as "my address"), which the judge matches to "The user lives
             # at 梧桐路18号."; it read the bare Chinese kind as unrelated.
-            judged = f"my {_OLD_JUDGED[kind]}" if not plain.isascii() and kind in _OLD_JUDGED \
-                else plain
+            judged = f"my {registered}" if not plain.isascii() and registered.isascii() else plain
             pick = pick_targets(judged, [row.statement for row in pool], sender, rounds=_rounds,
                                 minimal=False)
             calls += pick.calls
@@ -5766,14 +7662,13 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 # value for it ("The user lives at 27 Birch Lane." as "my address"): a past
                 # value of the user's own whose statement names the kind is the old one ("The
                 # user's car is a white 思域.", "The user lives at 14 Elm Street.").
-                words = _OLD_KINDS.get(kind, (kind,))
+                words = _old_labels(plain)
                 old = [row for row in past if _USERS_OWN.match(row.statement)
                        and any(_shows_name(row.statement, word) for word in words)]
             if not chosen and not old:
                 # With none and the new value told, the one current memory of that kind is the
                 # old one ("The user drives a Honda Civic." of "my old car, I drive a Tesla
                 # now").
-                pattern = _OLD_KIND_WORDS.get(_OLD_JUDGED.get(kind, kind))
                 current = [row for row in rows if row.memory_id not in replaced
                            and pattern is not None and pattern.search(row.statement)
                            and not any(self._told_new(span) for span in row.quotes)]
@@ -5786,7 +7681,12 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # not, or no longer, the case: it then tells the old value too ("The user lives at
             # 27 Pine Lane now, not 14 Oak Street.").
             alone = [row for row in chosen if _contrast_parts(row.statement) or not self._now(row)]
-            if not old and not told_new and len(chosen) == 1 and not alone:
+            if (not old and not told_new and len(chosen) == 1
+                    and not _contrast_parts(chosen[0].statement)
+                    and (not alone or (pattern is not None
+                                       and pattern.search(chosen[0].statement)))):
+                # A direct update proves which value is older even if neither
+                # wording says "now". Only prefer an actual predecessor here.
                 # The one value it took holds now: the old one is the value it replaced ("The
                 # user uses a Huawei phone." before "The user now uses an Apple phone.").
                 old = self._predecessors(scope, chosen[0], past)
@@ -5804,7 +7704,6 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # A current value of the kind that holds now may be told beside the old one, in the
             # sentence it quotes ("I used to live at 14 Elm Street, now I live at 27 Birch
             # Lane."): `_old_clauses` reads that sentence's other clauses.
-            pattern = _OLD_KIND_WORDS.get(_OLD_JUDGED.get(kind, kind))
             holding.extend(row for row in rows if pattern is not None
                            and row.memory_id not in replaced and row.memory_id not in found
                            and pattern.search(row.statement) and self._now(row))
@@ -5817,6 +7716,46 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         in its contrast, which is what its rewording leaves out (`_reword_plans`,
         `contrasted_values`): the current value stays."""
         return [part for row in rows if self._now(row) for part in _contrast_parts(row.statement)]
+
+    def _specific_home(
+        self, targets: Mapping[str, _Candidate], broad: list[_Candidate],
+    ) -> list[_Candidate]:
+        """Prefer the exact former home clause to a conflicting broad field pick."""
+        if len(broad) != 1 or broad[0].memory_id in targets or not targets:
+            return broad
+        # Merging support can add a second quote of the same former home.
+        # A repeated extraction may instead leave two identical heads.
+        # Neither changes the clause immediately before the new address.
+        if len(broad[0].quotes) != 1 or len({row.statement for row in targets.values()}) != 1:
+            return broad
+        left, = self._quote_before(broad[0].quotes)
+        if _CHANGE_CUT.search(left) is not None and any(
+                lived_value(former) and _words(left) == _words(former)
+                for row in targets.values() for former in self._quote_texts(row.quotes)):
+            return list(targets.values())
+        return broad
+
+    def _former_number(
+        self, scope: ScopeV1, statement: str, current: _Candidate,
+    ) -> _Candidate | None:
+        """A unique, directly superseded number whose quote names the exact requested field."""
+        field = _OLD_ASKED.sub("", statement).strip()
+        code = _single_code(current.statement)
+        if not field or code is None or not any(
+                _single_code(text) == code for text in self._quote_texts(current.quotes)):
+            return None
+        past = self._replaced(scope, self._memories(scope))
+        previous = self._predecessors(scope, current, past)
+        if len(previous) != 1:
+            return None
+        old = previous[0]
+        value = _single_code(old.statement)
+        if value is None or value == code or len(value) < 4:
+            return None
+        if any(field in text and _single_code(text) == value
+               for text in self._quote_texts(old.quotes)):
+            return old
+        return None
 
     def _predecessors(self, scope: ScopeV1, row: _Candidate,
                       past: Sequence[_Candidate]) -> list[_Candidate]:
@@ -5853,8 +7792,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         for row in holding:
             for quote in row.quotes:
                 with writer.write_scope():
-                    part = _evidence(writer, quote.evidence_id)
-                if part is None or part["role"] != "user" or (
+                    part = _user_evidence(writer, quote.evidence_id)
+                if part is None or (
                         part["scope_kind"], part["scope_id"]) != (scope.scope_kind,
                                                                   scope.scope_id):
                     continue
@@ -5904,20 +7843,26 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         with writer.write_scope():
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
             read = readability(txn)
-            for item in txn.pages(MemoryTableRows(scope_kind=scope.scope_kind,
-                                                  scope_id=scope.scope_id)):
-                head = writer.get_row("revision", item["current_revision_id"])
+            query = MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
+            for item, head in txn.heads(txn.pages(query)):
                 if item["lifecycle_state"] == "superseded" and head is not None and read.p_ver(
                         MemorySnapshotV2.model_validate(head["snapshot"])):
                     found.add(item["object_id"])
-            for row in rows:
-                for link in txn.links_to("supersedes", row.memory_id):
-                    source = txn.get("revision", link["source_revision_id"])
-                    if link["relation"] in ("update", "correct") and source is not None \
-                            and source["memory_id"] in current \
-                            and source["memory_id"] != row.memory_id:
-                        found.add(row.memory_id)
-                        break
+            # This read-only transaction has no Link overlay. One walk of the scope's
+            # supersessions replaces a separate negative lookup for every current memory.
+            links = SupersedingRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
+            for listed in txn.pages(links):
+                target = listed["target_key"]
+                if target not in current:
+                    continue
+                link = txn.get("link", listed["object_id"])
+                if (link is None or link["target_key"] != target
+                        or link["link_type"] != links.link_type):
+                    continue
+                source = txn.get("revision", link["source_revision_id"])
+                if (link["relation"] in ("update", "correct") and source is not None
+                        and source["memory_id"] in current and source["memory_id"] != target):
+                    found.add(target)
         return self._rows(scope, sorted(found))
 
     def _whole_people(self, scope: ScopeV1, statements: Sequence[str]) -> list[_Candidate]:
@@ -5927,8 +7872,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
     def _whole_of(self, scope: ScopeV1, statements: Sequence[str],
                ) -> tuple[list[_Candidate], frozenset[str]]:
         """The memories of the one person a request asks to forget as a whole ("everything
-        about my ex", "忘掉阿杰", `forget_requests.whole_referent`), and every entity its names or
-        ties resolve to, one or several (`_held_due` reads them).
+        about my ex", "忘掉阿杰", `forget_requests.whole_referent`), and the unambiguous entities
+        its names or ties resolve to for kept-apart links (`_held_due`).
 
         The person is the one entity the scope names so (a name) or ties to the user so (a
         tie: `forget_match.naming_tie`, or an ex the memories name as "ex-boyfriend", 前男友
@@ -5938,11 +7883,13 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         texted the user."); for a titled name asked, only one that shows the name after that
         title alone (no "Dr. Lee" nor a bare "Lee" for "Prof. Lee": `titled_as_asked`). A
         memory that also anchors, or names, any other named entity, a person of the user's or
-        not, is another person's too and stays (the judge may still take it, and the plan lists
-        it); with no such entity, or several, nothing is taken and the judge decides. A name
-        alone ("Barcelona", "Prof. Ingersoll", "沈若溪": `forget_requests.person_only`) takes
-        only an entity of type person: a place, a firm or a brand of that name is left to the
-        judge."""
+        not, is another person's too: one whose own subject is not this one is taken to be
+        reworded without them or hidden (`_shared`), as is one listing a name no entity bears
+        with a tie of the user's (one only tying it, `_ties_alone`, goes), and any other stays
+        (the judge may still take it, and the plan lists it); with no such entity, or several,
+        nothing is taken and the judge decides. A name alone ("Barcelona", "Prof. Ingersoll",
+        "沈若溪": `forget_requests.person_only`) takes only an entity of type person: a place, a
+        firm or a brand of that name is left to the judge."""
         wanted = [(found, person_only(statement)) for statement in statements
                   if (found := whole_referent(statement))]
         if not wanted:
@@ -5952,13 +7899,30 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         named_by: dict[str, set[str]] = {}
         untitled_by: dict[str, set[str]] = {}
         names_of: dict[str, set[str]] = {}
-        for snapshot in heads.values():
-            for entry in snapshot.naming:
-                if entry.entity_id != USER:
-                    named_by.setdefault(entry.name.casefold(), set()).add(entry.entity_id)
-                    untitled_by.setdefault(without_title(entry.name).casefold(),
-                                           set()).add(entry.entity_id)
-                    names_of.setdefault(entry.entity_id, set()).add(entry.name)
+        owned = self._owned_names(scope, heads, {row.memory_id: row.revision_id for row in rows})
+        quoted_names = (
+            (entity, name, True) for entries in owned.values() for entity, name, _ in entries
+        )
+        annotated_names = (
+            (entry.entity_id, entry.name, entry.name_kind != DESCRIPTIVE)
+            for snapshot in heads.values() for entry in snapshot.naming
+        )
+        # A spelling the Add stored separately has its own bearer even when
+        # extraction used the original name in the statement and omitted naming.
+        written = self._held_apart(scope, self._people(heads)[0])
+        independent = ((key, word, False) for key, (_, word) in written.items() if word)
+        for entity, name, match_without_title in chain(quoted_names, annotated_names, independent):
+            if entity == USER:
+                continue
+            named_by.setdefault(name.casefold(), set()).add(entity)
+            names_of.setdefault(entity, set()).add(name)
+            # A descriptive name ("Karen" declared with no naming fact) is asked only
+            # exactly, never by a title it drops or a spelling near it.
+            if match_without_title:
+                untitled_by.setdefault(without_title(name).casefold(), set()).add(entity)
+        for entity, name in self._former_names(scope, names_of):
+            named_by.setdefault(name.casefold(), set()).add(entity)
+            names_of.setdefault(entity, set()).add(name)
         people: dict[str, set[str]] = {}
         exes: set[str] = set()
         for snapshot in heads.values():
@@ -5974,6 +7938,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 exes |= _about(snapshot) or named_by.get(
                     (ex["name"] or ex["after"] or "").casefold(), set())
         ambiguous = self._ambiguous(scope)
+        rewords = self._owner.forgets_completely()
         taken: dict[str, _Candidate] = {}
         resolved: set[str] = set()
         for (kind, who), only_person in wanted:
@@ -5993,11 +7958,27 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 entities = {entity for entity, found in people.items() if found & ties}
                 if _EX_WORD.search(who):
                     entities |= exes
-            resolved |= entities
+                if not ties:
+                    # A tie no tie word names ("my trainer") is the one a naming memory gives
+                    # in the same words ("The user's trainer is Dario.", `_head_tie`).
+                    entities |= {entity for snapshot in heads.values() if (
+                        tie := _head_tie(snapshot, any_tie=True)) is not None
+                        and name_norm(tie[0]) == name_norm(who.split(maxsplit=1)[-1])
+                        for entity in _about(snapshot)}
+            if not entities and kind == "name":
+                # An extraction that made no entity of them leaves the name in its statements
+                # alone: the ones tying it to the user, and the ones listing it with a tie.
+                taken.update((row.memory_id, row) for row in rows if _ties_alone(
+                    row.statement, who) or rewords and (
+                        left := coordinated_remainder(row.statement, who)) is not None
+                    and left.role)
             if len(entities) != 1 or entities & ambiguous:
                 continue
             (entity,) = entities
-            if only_person and (self._kind(entity) or "").strip().casefold() != "person":
+            # The kind check limits whole-owner targeting. A settled entity still identifies
+            # the bearer a kept-apart naming was linked to.
+            resolved.add(entity)
+            if only_person and not self._person(entity):
                 continue  # "Barcelona" alone is the place's name as often: the judge decides.
             others = ({named for found in named_by.values() for named in found}
                       | set(people)) - {entity}
@@ -6012,12 +7993,18 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 if snapshot is None:
                     continue
                 anchored = {snapshot.entity_id, *snapshot.about_entity_ids,
-                            *(entry.entity_id for entry in snapshot.naming)} - {USER}
+                            *(entry.entity_id for entry in given_naming(snapshot.naming)),
+                            *(bearer for bearer, _, _ in owned.get(row.memory_id, ()))} - {USER}
                 # Another's name inside this one's longer name is none ("Lee" of "Professor
                 # Lee" beside a neighbour Lee).
                 if anchored & others or any(_shows_own(snapshot.statement, name, names)
                                             for name in other_names if name not in names):
-                    continue  # another person's too (阿杰和小李一起…), or another Jordan
+                    # Another person's too (阿杰和小李一起…), or another Jordan's.
+                    if kind == "name" and entity in anchored and rewords and self._shared(
+                            scope, [row.memory_id], _AskedPerson(
+                                frozenset({name_norm(who)}), frozenset({entity}))):
+                        taken.setdefault(row.memory_id, row)
+                    continue
                 tie = _head_naming(snapshot)
                 if entity not in anchored and tie is not None and known and not (
                         tie[0] & known):
@@ -6057,7 +8044,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             own.setdefault(snapshot.entity_id, set()).add(memory_id)
             for entity in snapshot.about_entity_ids:
                 about.setdefault(entity, set()).add(memory_id)
-            for entry in snapshot.naming:
+            for entry in given_naming(snapshot.naming):
                 naming.setdefault(entry.entity_id, set()).add(memory_id)
         found = {entity: frozenset(ids) for entity, ids in about.items() if entity not in own}
         found.update((entity, frozenset(ids)) for entity, ids in own.items())
@@ -6068,37 +8055,22 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
     @staticmethod
     def _apart_from(held: Mapping[str, _Link],
                     gone: Set[str]) -> frozenset[str]:
-        """The entities of ``held`` (`_held_apart`) an ``agent`` Add minted to hold a fact apart
-        from one of ``gone``, or from one so held apart, by the link the Add recorded."""
+        """Traverse confirmed links only. A separate spelling contributes no edges."""
         written: set[str] = set()
         while more := {entity for entity, (sources, _written) in held.items()
                        if entity not in written and sources & (gone | written)}:
             written |= more
         return frozenset(written)
 
-    def _held_with(self, scope: ScopeV1, taken: Collection[str],
-                   names: Collection[tuple[str, str]] = (), *,
+    def _held_with(self, scope: ScopeV1, taken: Collection[str], *,
                    heads: Mapping[str, MemorySnapshotV2] | None = None,
                    held: Mapping[str, _Link] | None = None,
                    ) -> list[_Candidate]:
-        """The memories an ``agent`` Add held apart from someone or something a forget takes as a
-        whole or takes the name of, which go with them whatever the request's words.
-
-        A forget takes an entity as a whole when ``taken`` holds every current memory about it
-        (for an entity no memory is about, every one naming it), and takes its name when
-        ``taken`` holds every memory that gives it a name, or a name request resolved to it
-        (``names``, ``(entity_id, name)`` pairs). Every current memory of an entity an Add
-        minted to hold a fact apart from such an entity, or from one so held apart, goes too,
-        whoever else the memory is about (`_held_apart`: by the link the Add recorded, never by
-        what the memories say): "Can you forget everything about John?" or "Forget my brother's
-        name." takes "The user's coworker got promoted." told of "Jhon from work". A forget of
-        some facts of a person that leaves them a fact and a name takes none of it. ``heads``
-        and ``held`` are the scope's current heads and links when the caller read them."""
+        """Complete a whole-person plan across confirmed identity links only."""
         heads = self._current_heads(scope) if heads is None else heads
-        people, named = self._people(heads)
+        people, _named = self._people(heads)
         taken = set(taken)
-        gone = {entity for entity, ids in (*people.items(), *named.items()) if ids <= taken}
-        gone |= {entity for entity, _name in names if entity != USER}
+        gone = {entity for entity, ids in people.items() if ids <= taken}
         if not gone:
             return []
         written = self._apart_from(self._held_apart(scope, people) if held is None else held,
@@ -6110,17 +8082,15 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
     def _held_into(self, scope: ScopeV1, targets: dict[str, _Candidate],
                    spans: Sequence[QuoteSpanV1], *, words: Sequence[str], allowed: Set[str],
                    bundled: Set[str], rewordings: Sequence[ForgetRewordV1],
-                   names: Collection[tuple[str, str]]) -> list[_Candidate]:
+                   ) -> list[_Candidate]:
         """Add to a prepare's ``targets`` what `_held_with` takes for its plan withholding
         ``spans``, and return what it added. What the plan's forgets take besides the targets
         counts as taken too ("The user's friend is named Bella." resting on a forgotten
         sentence, as ``ForgetOwner.preview_plan`` finds it); a target it rewords
-        (``rewordings``) does not, though a name the plan takes (``names``) is taken whether
-        its memories go or are reworded without it. Read only when the scope holds a fact an
-        Add held apart."""
+        (``rewordings``) does not. Read only when the scope holds a fact an Add held apart."""
         reworded = {wording.memory_id for wording in rewordings}
         taken = [memory_id for memory_id in targets if memory_id not in reworded]
-        if not taken and not names:
+        if not taken:
             return []
         heads = self._current_heads(scope)
         people, _named = self._people(heads)
@@ -6137,24 +8107,14 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         except QuoteMemError as error:
             if error.code not in ("reference_missing", "binding_mismatch", "budget_exceeded"):
                 raise
-        added = [row for row in self._held_with(scope, [*taken, *lost], names, heads=heads,
-                                                held=held) if row.memory_id not in targets]
+        added = [row for row in self._held_with(scope, [*taken, *lost], heads=heads, held=held)
+                 if row.memory_id not in targets]
         targets.update((row.memory_id, row) for row in added)
         return added
 
     def _held_apart(self, scope: ScopeV1, entities: Collection[str],
                     ) -> dict[str, _Link]:
-        """The entities of ``entities`` an ``agent`` Add minted to store a fact apart from stored
-        ones, each with the stored entities it was held apart from and the name it was stored
-        under (`_Link`).
-
-        The link is what the Add recorded when it stored the fact: the entity's ``mint_key`` is
-        the ``as_written_key`` of the unit of a position that stored a fact on it, of the
-        entities that position's proposal records at a slot as held apart from (the candidates
-        of a mention kept as written, or the stored entity the extraction bound) and of a first
-        position up to that position's own, so any fact the unit stored on it gives the link,
-        with the name it was stored under (``core/written_names``). Nothing a memory says
-        decides it. What one commit of the scope holds is read once (``_held_links``)."""
+        """Read each bearer’s own spelling and only its confirmed links, once per commit."""
         writer = self._writer
         found: dict[str, _Link] = {}
         with writer.write_scope():
@@ -6167,52 +8127,19 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 while len(self._held_links) > PHRASE_CACHE:
                     self._held_links.pop(next(iter(self._held_links)))
             known = seen[1]
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
             for entity in sorted(entities):
                 if entity not in known:
-                    known[entity] = self._held_link(txn, scope, entity)
+                    known[entity] = self._held_link(entity)
                 if (link := known[entity]) is not None:
                     found[entity] = link
         return found
 
-    def _held_link(self, txn: TxnRows, scope: ScopeV1, entity: str) -> _Link | None:
-        """The stored entities ``entity`` was held apart from and the name it was stored under,
-        when an ``agent`` Add minted it so (`_held_apart`), else None.
-
-        A position that stored a fact on it is one whose candidate row names it (its primary
-        slot), or whose memory is about it (another slot): each version of such a memory names
-        its candidate. An entity an extraction declared is no such entity: its key is the
-        declaration's of a position's unit (``core/statement.declaration_keys``), which needs no
-        proposal."""
-        writer = self._writer
-        row = writer.get_row("entity", entity)
-        key = None if row is None else row["mint_key"]
-        if key is None:
+    def _held_link(self, entity: str) -> _Link | None:
+        """Read this bearer's written spelling and confirmed targets from its identity row."""
+        row = self._writer.get_row("entity", entity)
+        if row is None or row["mint_key"] is None:
             return None
-        candidates = list(txn.pages(CandidateRows(
-            scope_kind=scope.scope_kind, scope_id=scope.scope_id, entity_id=entity)))
-        if any(key in declaration_keys(candidate["owner_run_id"], candidate["unit_no"])
-               for candidate in candidates):
-            return None
-        for candidate in candidates:
-            if (link := self._minted_link(txn, candidate, key)) is not None:
-                return link
-        for link in txn.pages(LinkTargetRows(
-                scope_kind=scope.scope_kind, scope_id=scope.scope_id,
-                link_type="about_entity", target_key=entity)):
-            revision = writer.get_row("revision", link["source_revision_id"])
-            if revision is None:
-                continue
-            for version in txn.pages(RevisionRows(memory_id=revision["memory_id"])):
-                source = version.get("source_candidate_id")
-                candidate = None if source is None else writer.get_row("candidate", source)
-                if candidate is None:
-                    continue
-                if key in declaration_keys(candidate["owner_run_id"], candidate["unit_no"]):
-                    return None
-                if (found := self._minted_link(txn, candidate, key)) is not None:
-                    return found
-        return None
+        return self._recorded_link(row)
 
     def _ambiguous(self, scope: ScopeV1) -> frozenset[str]:
         """The entities the scope's memories tie to the user by ties that share none ("Daniel
@@ -6235,31 +8162,52 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         a name request's resolved entity's alone (`_scoped`), none when the request's referent
         was ``uncertain`` (several people, or two in one entity; the judge's picks decide
         alone), and a name of an entity two people may share (`_ambiguous`) only where its
-        asked tie is told (``within``)."""
+        asked tie is told (``within``). A spelling an Add stored a fact under apart from a
+        forgotten name's bearer is forgotten with it (`_held_spellings`)."""
         if uncertain and not given:
             return frozenset()
         ambiguous = self._ambiguous(scope)
         # A form of the name in parentheses beside it is the same name ("林晓雨（Lin Xiaoyu）"
         # is "林晓雨" and "Lin Xiaoyu" too): it goes with it.
-        return frozenset((entity, form) for entity, name in _scoped(given, found)
-                         if entity not in ambiguous or entity in (within or {})
-                         for form in name_forms(name))
+        found = frozenset((entity, form) for entity, name in _scoped(given, found)
+                          if entity not in ambiguous or entity in (within or {})
+                          for form in name_forms(name))
+        return found | self._held_spellings(scope, found)
 
     def _other_namers(self, scope: ScopeV1, targets: Mapping[str, _Candidate],
                       given: Set[tuple[str, str]]) -> list[str]:
         """The targets that only name another entity than the one a name request resolved to
-        (``given``): the judge's pick of the coworker's "A person is named Max." for "forget my
-        cat's name" is dropped, so neither it nor its name goes."""
+        (``given``), or are about another bearer of its name and not about it: the judge's pick
+        of the coworker's "A person is named Max." or "Max helps the user with the quarterly
+        reports." for "forget my cat's name" is dropped, so neither it nor its name goes."""
         entities = {entity for entity, _ in given}
         if not entities:
             return []
+        rivals = self._rivals(scope, given)
+        if any(not name for _, name in given):
+            heads = self._current_heads(scope)
+            written = self._held_apart(scope, self._people(heads)[0])
+            rivals |= frozenset(_readable_names(heads).keys() | written.keys()) - entities - {USER}
         return [memory_id for memory_id, snapshot in self._heads(scope, list(targets)).items()
-                if snapshot.naming and not {entry.entity_id for entry in snapshot.naming}
-                & entities and not {snapshot.entity_id, *snapshot.about_entity_ids} & entities]
+                if not {snapshot.entity_id, *snapshot.about_entity_ids} & entities and (
+                    {snapshot.entity_id, *snapshot.about_entity_ids} & rivals or (
+                        given_naming(snapshot.naming) and not {
+                            entry.entity_id for entry in given_naming(snapshot.naming)}
+                        & entities))]
+
+    def _rivals(self, scope: ScopeV1, names: Set[tuple[str, str]]) -> frozenset[str]:
+        """The other entities bearing one of the ``names`` (``(entity_id, name)`` pairs) as a
+        readable name (`_readable_names`): the coworker Max beside the cat Max."""
+        entities = {entity for entity, _ in names}
+        asked = {name_norm(name) for _, name in names}
+        return frozenset(entity for entity, borne in _readable_names(
+            self._current_heads(scope)).items()
+            if entity not in entities and entity != USER and {name_norm(name) for name in borne}
+            & asked)
 
     def _unnamed_picks(self, scope: ScopeV1, targets: Mapping[str, _Candidate],
                        picks: Set[str], given: Set[tuple[str, str]],
-                       statements: Sequence[str]) -> list[str]:
+                       statements: Sequence[str], *, name_read: bool = False) -> list[str]:
         """The judge's ``picks`` among ``targets`` that a request for a name alone does not ask
         for (every statement a name phrase and nothing else, `name_only`): once
         the request resolved to an entity (``given``, `_referent_namers`), each whose statement
@@ -6286,7 +8234,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                         or naming_value(targets[memory_id].statement) is not None
                         or (bool(known) and not any(
                             _shows(name, targets[memory_id].statement) for name in known)))]
-        if not statements or not all(name_only(statement) for statement in statements):
+        if not name_read and (not statements or not all(name_only(text) for text in statements)):
             return []
         rows = self._memories(scope)
         vocabulary = _vocabulary(row.statement for row in rows)
@@ -6300,7 +8248,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         def aliases(memory_id: str) -> bool:
             snapshot = heads.get(memory_id)
             return snapshot is not None and (
-                any(entry.entity_id in entities for entry in snapshot.naming)
+                any(entry.entity_id in entities for entry in given_naming(snapshot.naming))
                 or (_ALIAS.search(snapshot.statement) is not None
                     and _owned_tie(tie_words, snapshot.statement)))
 
@@ -6359,17 +8307,14 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             return [], []
         rows = self._memories(scope)
         heads = self._heads(scope, [row.memory_id for row in rows])
-        bearers: dict[str, set[str]] = {}
-        for snapshot in heads.values():
-            for entry in snapshot.naming:
-                bearers.setdefault(entry.name.casefold(), set()).add(entry.entity_id)
+        bearers = _head_bearers(heads.values())
         tie_words = ties or {}
         kind = self._kind
         longer = self._longer_names(scope, heads, names, tie_words)
         vocabulary = _vocabulary(row.statement for row in rows)
         named: dict[str, set[str]] = {}
         for snapshot in heads.values():
-            for entry in snapshot.naming:
+            for entry in given_naming(snapshot.naming):
                 named.setdefault(entry.entity_id, set()).add(entry.name.casefold())
         titled = _given_titles(heads.values(), names)
         # The user's other people: an entity a memory ties to the user, by a naming tie ("Max
@@ -6398,6 +8343,14 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             return not another(other, entity) and (
                 other not in named or name.casefold() in named[other])
 
+        # A spelling an Add stored a fact under apart is held only by a memory anchoring that
+        # entity (`_spelled`).
+        spelled = self._spelled(scope, names)
+        # The rendered statement may use the extractor's normalized name.
+        # A different spelling with a separate bearer and no confirmed tie
+        # must not become residue of the requested name through that text.
+        independent = {key for key, (linked, word) in self._held_apart(
+            scope, self._people(heads)[0]).items() if not linked and word}
         holders: list[_Candidate] = []
         bystanders: list[_Candidate] = []
         for row in rows:
@@ -6424,7 +8377,17 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 others = anchored - {entity, USER}
                 rivals = {other for other in bearers.get(name.casefold(), set()) - {
                     entity, USER} if another(other, entity)}
-                if entity in anchored or _refers(words, [row.statement, *texts], name):
+                if (entity, name) in spelled:
+                    holder = entity in anchored
+                elif entity in anchored:
+                    holder = True
+                elif others & independent:
+                    holder = False
+                elif others & rivals:
+                    # It is about another bearer of the name, whatever tie words it says ("Max
+                    # is the user's coworker, not the user's cat." beside the cat Max).
+                    holder = False
+                elif _refers(words, [row.statement, *texts], name):
                     holder = True
                 elif parts and not any(
                         _shows(name, _masked(text, parts)) for text in (row.statement, *(
@@ -6476,7 +8439,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         forget takes no token of it."""
         known: dict[str, set[str]] = {}
         for snapshot in heads.values():
-            for entry in snapshot.naming:
+            for entry in given_naming(snapshot.naming):
                 if entry.entity_id != USER:
                     known.setdefault(entry.entity_id, set()).add(entry.name)
         found: dict[tuple[str, str], tuple[str, ...]] = {}
@@ -6534,7 +8497,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         writer = self._writer
         with writer.write_scope():
             for evidence_id in {span.evidence_id for row in rows for span in row.quotes}:
-                part = _evidence(writer, evidence_id)
+                part = original_evidence(writer, evidence_id)
                 if part is not None and (part["scope_kind"], part["scope_id"]) == (
                         scope.scope_kind, scope.scope_id):
                     found.add(part["session_id"])
@@ -6642,7 +8605,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         own = [row.statement for memory_id, row in targets.items() if memory_id not in bundled]
         bundles = [row.statement for memory_id, row in targets.items() if memory_id in bundled]
         sentences = [text for text in self._quote_texts(list(spans)) if text]
-        removed = [row.statement for row in affected if row.effect == "forgotten" and row.statement]
+        removed = [row.statement for row in _forgotten_rows(affected) if row.statement]
         others = [row.statement for row in affected if row.effect != "forgotten" and row.statement]
         owned = [*(part for text in (*own, *removed) for part in (_old_parts(text) or [text])),
                  *(part for text in (*bundles, *sentences, *others) for part in _old_parts(text))]
@@ -6692,10 +8655,10 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         writer = self._writer
         with writer.write_scope():
             kinds = {entry.entity_id: str(entity["entity_type"]).casefold()
-                     for snapshot in heads.values() for entry in snapshot.naming
+                     for snapshot in heads.values() for entry in given_naming(snapshot.naming)
                      if (entity := writer.get_row("entity", entry.entity_id)) is not None}
         named = {name_norm(entry.name) for snapshot in heads.values()
-                 for entry in snapshot.naming
+                 for entry in given_naming(snapshot.naming)
                  if kinds.get(entry.entity_id, "person") in _BEARERS
                  or kinds.get(entry.entity_id, "") in TIES}
         wanted = [value for value in dict.fromkeys(values)
@@ -6704,11 +8667,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         if not wanted:
             return []
         vocabulary = _vocabulary(row.statement for row in rows)
-        with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            parts = [row for row in _evidence_pages(txn, EvidenceRows(scope_kind=scope.scope_kind,
-                                                           scope_id=scope.scope_id))
-                     if row["state"] == "active"]
+        parts = self._active_parts(scope)
         found: list[QuoteSpanV1] = []
         for part in parts:
             for sentence, text in self._readable(part):
@@ -6759,10 +8718,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             return []
         rows = self._memories(scope)
         heads = self._heads(scope, [*{row.memory_id for row in rows}, *targets])
-        bearers: dict[str, set[str]] = {}
-        for snapshot in heads.values():
-            for entry in snapshot.naming:
-                bearers.setdefault(entry.name.casefold(), set()).add(entry.entity_id)
+        bearers = _head_bearers(heads.values())
         ties = self._tie_words(scope, targets)
         # Never a part of another person's longer name ("Michael Jordan" beside the ex Jordan).
         longer = self._longer_names(scope, heads, names, ties)
@@ -6777,15 +8733,29 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     bearers.setdefault(name.casefold(), set()).update(
                         {snapshot.entity_id, *snapshot.about_entity_ids} - {entity, USER})
         scoped = within or {}
+        requested = {(entity, name_norm(without_title(name)), name) for entity, name in names
+                     if entity != USER}
+        revisions = {row.memory_id: row.revision_id for row in rows}
+        proved = {
+            _key(span): span for entries in self._owned_names(scope, heads, revisions).values()
+            for entity, name, span in entries
+            if any(owner == entity and norm == name_norm(without_title(name))
+                   and titles_agree(asked, (name,)) for owner, norm, asked in requested)
+            and (entity not in scoped or _inside(span, scoped[entity]))
+        }
+        # A spelling an Add stored a fact under apart goes only where that entity's own memories
+        # quote it, whoever else bears the word (`_spelled`).
+        spelled = self._spelled(scope, names)
         wanted: list[tuple[str, str, frozenset[str]]] = []
         for entity, name in sorted(names):
             tokens = token_seq(name)
-            if (entity == USER or not tokens or bearers.get(name.casefold(), {entity}) | {
-                    entity} != {entity} or (len(tokens) == 1 and own_token(tokens[0]))):
+            if (entity == USER or not tokens or ((entity, name) not in spelled and bearers.get(
+                    name.casefold(), {entity}) | {entity} != {entity})
+                    or (len(tokens) == 1 and own_token(tokens[0]))):
                 continue
             wanted.append((entity, name, ties.get(entity, frozenset())))
         if not wanted:
-            return []
+            return list(proved.values())
         vocabulary = _vocabulary(snapshot.statement for snapshot in heads.values())
         # What each entity's own memories quote: there its name goes wherever it shows.
         quoted_by: dict[str, list[QuoteSpanV1]] = {}
@@ -6796,17 +8766,12 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             if snapshot is None:
                 continue
             for entity in {snapshot.entity_id, *snapshot.about_entity_ids,
-                           *(entry.entity_id for entry in snapshot.naming)}:
+                           *(entry.entity_id for entry in given_naming(snapshot.naming))}:
                 quoted_by.setdefault(entity, []).extend(row.quotes)
         # The titles each entity's own memories give its name: the name after another title
         # is another person's ("Dr. Lee" beside "Prof. Lee", `_given_titles`).
         titled = _given_titles(heads.values(), [(entity, name) for entity, name, _ in wanted])
-        writer = self._writer
-        with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            parts = [row for row in _evidence_pages(txn, EvidenceRows(scope_kind=scope.scope_kind,
-                                                           scope_id=scope.scope_id))
-                     if row["state"] == "active"]
+        parts = self._active_parts(scope)
         found: list[QuoteSpanV1] = []
         for part in parts:
             for sentence, text in self._readable(part):
@@ -6821,47 +8786,31 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                               if span.evidence_id == sentence.evidence_id
                               and span.byte_start < sentence.byte_end
                               and sentence.byte_start < span.byte_end]
+                    if not quoted and (entity, name) in spelled:
+                        continue
                     placed = _refers(words, [text], name)
                     if any(own_token(token) for token in token_seq(name)):
                         if not quoted and not placed and part["session_id"] not in sessions:
                             continue
                         placed = True
-                        pattern = re.compile(re.escape(name))
-                    else:
-                        body = r"\s+".join(re.escape(word) for word in name.split())
-                        forms = {name, " ".join(word[:1].upper() + word[1:]
-                                                for word in name.split())}
-                        pattern = re.compile(
-                            rf"(?<![0-9A-Za-z])(?:{body})(?![0-9A-Za-z])",
-                            re.IGNORECASE) if han else re.compile(
-                            rf"(?<![0-9A-Za-z])(?:{'|'.join(map(re.escape, forms))})"
-                            r"(?![0-9A-Za-z])")
-                    for match in pattern.finditer(_masked(text, longer.get(
-                            (entity, name), ()))):
-                        if _han(name) and not _whole(name, text, match.start(), match.end(),
-                                                     vocabulary):
+                    masked = _masked(text, longer.get((entity, name), ()))
+                    for low, high in written_form(name, masked, folded=han):
+                        if _han(name) and not _whole(name, text, low, high, vocabulary):
                             continue  # A piece of a longer Han word ("芝麻汤圆"), no name.
                         titles = titled.get((entity, name), set())
-                        if titles and (title := title_before(text, match.start())) and (
-                                title not in titles):
-                            continue  # After another title: "Dr. Lee" beside "Prof. Lee".
-                        start = sentence.byte_start + len(text[:match.start()].encode("utf-8"))
-                        stop = start + len(match.group().encode("utf-8"))
+                        if titles and (title := title_before(text, low)) and title not in titles:
+                            continue
+                        start = sentence.byte_start + len(text[:low].encode())
+                        stop = start + len(text[low:high].encode())
                         if not placed and not any(
                                 span.byte_start <= start and stop <= span.byte_end
-                                for span in quoted) and (
-                                _dated(name, text, match.start(), match.end())):
-                            continue  # A month or a weekday ("in May"), no name.
-                        # Another form of the name in parentheses right after it goes too
-                        # ("林晓雨（Lin Xiaoyu）", "Li Wei (李伟)"); one in the same script is
-                        # no form of it ("李伟（我弟弟）", "Bob (Berlin)").
-                        form = PARENTHESIZED_FORM.match(text, match.end())
-                        end = match.end() if form is None or not other_script(
-                            match.group(), form.group().strip()[1:-1]) else form.end()
-                        first = sentence.byte_start + len(text[:match.start()].encode("utf-8"))
+                                for span in quoted) and _dated(name, text, low, high):
+                            continue
+                        form = PARENTHESIZED_FORM.match(text, high)
+                        if form and other_script(text[low:high], form.group().strip()[1:-1]):
+                            stop += len(form.group().encode())
                         found.append(sentence.model_copy(update={
-                            "byte_start": first,
-                            "byte_end": first + len(text[match.start():end].encode("utf-8"))}))
+                            "byte_start": start, "byte_end": stop}))
             # A message telling the name may give the one named another, by a pronoun: "我们都
             # 叫她兰兰奶奶", "we call her Granny Lan". That name goes with it.
             if any(span.evidence_id == part["object_id"] for span in found):
@@ -6873,7 +8822,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                         found.append(sentence.model_copy(update={
                             "byte_start": first,
                             "byte_end": first + len(match[group].encode("utf-8"))}))
-        return found
+        return list({**proved, **{_key(span): span for span in found}}.values())
 
     def _bare_residue(
         self, scope: ScopeV1, current: Sequence[_Candidate], named: Set[str],
@@ -6894,7 +8843,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                  if memory_id not in named}
         bare = {memory_id for memory_id, snapshot in heads.items() if naming_only(snapshot)}
         about = _told(snapshot for memory_id, snapshot in heads.items() if memory_id not in bare)
-        names = {entry.name for snapshot in every.values() for entry in snapshot.naming}
+        names = {entry.name for snapshot in every.values()
+                 for entry in given_naming(snapshot.naming)}
         facts: list[ForgottenFact] = [
             *((snapshot.statement, snapshot.entity_id, snapshot.about_entity_ids)
               for snapshot in self._heads(scope, list(gone)).values()),
@@ -6912,15 +8862,20 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         writer = self._writer
         found: dict[str, MemorySnapshotV2] = {}
         with writer.write_scope():
-            for memory_id in memory_ids:
-                item = writer.get_row("item", memory_id)
-                if item is None or (item["scope_kind"], item["scope_id"]) != (
-                        scope.scope_kind, scope.scope_id):
-                    continue
-                head = writer.get_row("revision", item["current_revision_id"])
-                if head is not None:
-                    found[memory_id] = MemorySnapshotV2.model_validate(head["snapshot"])
-        return found
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            # A full walk made earlier in this prepare already validated the heads of
+            # current memories. Historical and missing heads still take the ordinary path.
+            current = self._known_current(scope)
+            missing = [identity for identity in memory_ids if identity not in current]
+            for batch in batched(missing, 128):
+                items = (item for item in writer.get_rows("item", batch)
+                         if item is not None and (item["scope_kind"], item["scope_id"]) == (
+                             scope.scope_kind, scope.scope_id))
+                for item, head in txn.heads(items):
+                    if head is not None:
+                        found[item["object_id"]] = MemorySnapshotV2.model_validate(head["snapshot"])
+        return {identity: current[identity] if identity in current else found[identity]
+                for identity in memory_ids if identity in current or identity in found}
 
     def _restating_survivors(
         self, scope: ScopeV1, current: Sequence[_Candidate], named: Set[str],
@@ -6952,6 +8907,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 and any(_restates(row.statement, [terms]) and support_words(
                     row.statement) & _said(statement, row.statement,
                                            modifier=self._modifier(words))
+                        and not names_apart(statement, row.statement)
                         and not (names_another(statement, row.statement) and not all(
                             text.isascii() for text in self._quote_texts(row.quotes)))
                         for statement, terms in stones)]
@@ -7095,7 +9051,20 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                      ][:DENSE_MEMORIES]
         return [*rows[:MAX_FORGET_CANDIDATES - len(dense)], *dense], erase_epoch, read_seq
 
-    def _pick_sender(self) -> Send:
+    def _whole_sender(self, sender: Send, whole: bool) -> Send:
+        """The sender of a pick for a whole referent ("我的房东", "my old car"): with model
+        reasoning (`WHOLE_PICK_TIMEOUT_MS`), as the reasoning-off votes split on whether a
+        memory is about the one the words name; ``sender`` otherwise."""
+        if not whole or not self._complete() or self._provider is None:
+            return sender
+        binding = self._judge_binding().model_copy(
+            update={"reasoning_effort": CHAT_FORGET_REASONING_EFFORT})
+        return forget_pick_sender(self._provider, binding,
+                                  self._writer.bind_content, thinking=False,
+                                  timeout_ms=WHOLE_PICK_TIMEOUT_MS,
+                                  hedge_seconds=WHOLE_PICK_HEDGE_SECONDS)
+
+    def _pick_sender(self, *, once: bool = False) -> Send:
         """The sender of a forget's picks: a complete forget's (the prepare and the in-chat
         forget alike) without model reasoning where the provider takes it,
         ``AGENT_PICK_TIMEOUT_MS`` and hedged after ``AGENT_PICK_HEDGE_SECONDS``;
@@ -7110,7 +9079,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         return forget_pick_sender(cast(StructuredInferenceProvider, self._provider), binding,
                                   self._writer.bind_content, thinking=thinking,
                                   timeout_ms=AGENT_PICK_TIMEOUT_MS,
-                                  hedge_seconds=AGENT_PICK_HEDGE_SECONDS)
+                                  hedge_seconds=None if once else AGENT_PICK_HEDGE_SECONDS,
+                                  once=once)
 
     # Both paths of one request ------------------------------------------
     def _asked_key(self, scope: ScopeV1, asked: _Asked) -> str:
@@ -7178,8 +9148,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         address, I moved to 27 Birch Lane.", or "我现在住在银杏路6号" after "忘掉我的旧地址，"."""
         writer = self._writer
         with writer.write_scope():
-            row = _evidence(writer, span.evidence_id)
-        if row is None or row["role"] != "user":
+            row = _user_evidence(writer, span.evidence_id)
+        if row is None:
             return False
         text: str = row["text"]
         return any(row["byte_start"] + low <= span.byte_start
@@ -7205,6 +9175,244 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     said.setdefault(statement, text[start:end])
         return [said.get(statement, statement) for statement in statements]
 
+    def _add_assertions(
+        self, scope: ScopeV1, session: str, add_id: str | None,
+        parts: Sequence[ForgetAddPartV1] | None = None,
+    ) -> Iterator[tuple[_Candidate, QuoteSpanV1, str, set[str]]]:
+        """Each current head with user evidence outside this Add's settled requests.
+
+        Evidence identity, not creation time, binds an in-place change. Remove
+        every request interval before testing a quote. An inherited quote in
+        the very same group is never proof of a replacement.
+        """
+        if add_id is None:
+            return
+        if parts is None:
+            _, entry = self._add_report_entry(scope, add_id)
+            parts = entry.parts if entry else ()
+        ranges = {part.ordinal: part.requests for part in parts}
+        if not any(ranges.values()):
+            return
+        with self._writer.write_scope():
+            txn = TxnRows(self._writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            evidence = {part["object_id"]: part for part in _evidence_pages(txn, EvidenceRows(
+                scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                session_id=session, request_id=add_id))
+                if _active_evidence(part) and part["role"] == MESSAGE_ROLE_USER
+                and part["speaker_entity"] in (None, USER) and part["ordinal"] in ranges
+                and part["kind"] == _USER_MESSAGE}
+        asked: list[str] = []
+        cuts: list[QuoteSpanV1] = []
+        for key, part in evidence.items():
+            base = part["byte_start"]
+            raw = part["text"].encode()
+            for request in ranges[part["ordinal"]]:
+                if request.start < request.end:
+                    cuts.append(QuoteSpanV1(evidence_id=key, byte_start=request.start,
+                                            byte_end=request.end))
+                asked.extend(raw[a - base:b - base].decode() for a, b in request.asked
+                             if base <= a < b <= base + len(raw))
+        if not asked:
+            return
+        since = min(part["ingested_commit_seq"] for part in evidence.values())
+        for row in self._memories(scope, after=max(0, since - 1)):
+            fresh = [q for q in row.quotes if q.evidence_id in evidence]
+            if not fresh:
+                continue
+            values = {*asked, *_named_values(asked, row.statement)}
+            for quote, text in zip(fresh, self._quote_texts(fresh), strict=True):
+                if not text:
+                    continue
+                for piece in _held_parts(quote, text, cuts):
+                    told = text.encode()[piece.byte_start - quote.byte_start:
+                                         piece.byte_end - quote.byte_start].decode()
+                    if not any(shows(told, v) or code_forms(v, told) for v in values):
+                        yield row, piece, told, values
+
+    def add_witnesses(
+        self, scope: ScopeV1, session: str, add_id: str,
+    ) -> dict[str, list[QuoteSpanV1]]:
+        """Capture the independent assertions before a confirmation or plugin sweep."""
+        result: dict[str, list[QuoteSpanV1]] = {}
+        for row, span, _, _ in self._add_assertions(scope, session, add_id):
+            result.setdefault(row.memory_id, []).append(span)
+        return result
+
+    def lost_assertions(
+        self, scope: ScopeV1, witnesses: Mapping[str, Sequence[QuoteSpanV1]],
+    ) -> list[str]:
+        """Read back actual current support after the last write, including the sweep."""
+        if not witnesses:
+            return []
+        current = self._current_heads(scope)
+        return sorted(mid for mid, spans in witnesses.items()
+                      if mid not in current or not any(
+                          _within(span, current[mid].quote_spans) for span in spans))
+
+    def _add_wordings(
+        self, scope: ScopeV1, session: str, add_id: str | None,
+        targets: Set[str], existing: Mapping[str, ForgetRewordV1],
+        parts: Sequence[ForgetAddPartV1] | None = None,
+    ) -> tuple[dict[str, ForgetRewordV1], dict[str, list[QuoteSpanV1]], int]:
+        """Give a threatened memory its own support before admitting the final targets."""
+        plans: dict[str, ForgetRewordPlanV1] = {}
+        taught: dict[str, list[QuoteSpanV1]] = {}
+        for row, piece, told, values in self._add_assertions(scope, session, add_id, parts):
+            mid = row.memory_id
+            taught.setdefault(mid, []).append(piece)
+            if mid in plans or len(existing.keys() | plans.keys() | {mid}) > MAX_REWORDINGS:
+                continue
+
+            def contains(text: str, values: set[str] = values) -> bool:
+                return any(shows(text, value) or code_forms(value, text) for value in values)
+
+            # The final name scan can still mark a clean quote on an
+            # unrelated row. Reserve its bytes even before that scan.
+            wording = row.statement
+            shared = content_terms(told) & content_terms(wording) - _ASKED_WORDS - _VALUE_STOP
+            # An unrelated translation can share no literal words with
+            # its source. Reserving its evidence need not rewrite its text.
+            if contains(wording) or (mid in targets and not shared):
+                cut = reworded_statement(wording, names={}, values=values)
+                if cut and not contains(cut[0]) and shared & content_terms(cut[0]):
+                    wording = cut[0]
+                else:
+                    try:
+                        wording = canonical_statement(told)
+                    except ValueError:
+                        continue
+            plans[mid] = ForgetRewordPlanV1(
+                memory_id=mid, base_digest=statement_digest(row.statement),
+                statement=wording, support=[[piece]],
+                keywords=[word for word in row.keywords if not contains(word)])
+        found, used = self._embedded(scope, plans) if plans else ({}, 0)
+        return found, taught, used
+
+    def _outside_kept(
+        self, spans: list[QuoteSpanV1], wordings: Mapping[str, ForgetRewordV1],
+    ) -> list[QuoteSpanV1]:
+        """Subtract only independently supported bytes, including from later name marks."""
+        keeps = [span for w in wordings.values() for group in w.support for span in group]
+        if not keeps:
+            return spans
+        return _with_names([], [
+            part for span, text in zip(spans, self._quote_texts(spans), strict=True)
+            for part in _held_parts(span, text, keeps)])
+
+    def _bound_changes(
+        self, scope: ScopeV1, statement: str, reading: ReadRequest, turn: ForgetTurnCoordinate,
+        pick: ForgetPickV1, candidates: Sequence[_Candidate], targets: Mapping[str, _Candidate],
+    ) -> tuple[list[_Candidate], _Candidate | None]:
+        """The new values stated apart from the request, and an exact former name if found."""
+        if reading.refers_back:
+            return [], None
+        replacement = reading.replacement
+        if (reading.kind == VALUE and replacement is not None
+                and replacement.source == reading.sentence.source
+                and replacement.byte_start == reading.sentence.byte_start
+                and replacement.byte_end <= reading.asked[0].byte_start):
+            # A judge can call a new number the same fact as the old one.
+            # The bound quote is stronger evidence here. Require a single
+            # whole number on each side, even if one ends with the other.
+            old = _single_code(statement)
+            if not old or len(old) < 4:
+                return [], None
+
+            def whole(code: str) -> str:
+                return code.replace(" ", "").replace("-", "").casefold()
+
+            kept = self._bound_replacements(
+                targets.values(), turn.binding, replacement.byte_start,
+                replacement.byte_end, content_terms(statement))
+            return [row for row in targets.values() if row.memory_id in kept
+                    and (new := _single_code(row.statement)) is not None
+                    and len(whole(new)) >= 4 and whole(old) != whole(new)
+                    and all(_single_code(text) == new
+                            for text in self._quote_texts(row.quotes))], None
+        if reading.kind not in ("entity", "names"):
+            return [], None
+        unrelated = {item.key for item in pick.stages[0].decisions
+                     if item.decided == "unrelated" and not item.fallback}
+        rows = [row for i, row in enumerate(candidates) if f"role:{i}" in unrelated]
+        if replacement is None:
+            # A separate sentence is not part of the parsed request. Require
+            # a single update to the exact name asked for on the same entity.
+            for row in rows:
+                previous = self._renamed_from(scope, statement, reading, turn, row)
+                if previous is not None and targets.keys() <= {row.memory_id, previous.memory_id}:
+                    return [row], previous
+            return [], None
+        code = _single_code(statement)
+        if (not code or len(code) < 4 or replacement.source != reading.sentence.source
+                or not any(code_forms(statement, row.statement) for row in targets.values())):
+            return [], None
+        # A replayed reading supplies byte ranges. Only the user's bound
+        # quotes can prove that the stored code is the distinct replacement.
+        distinct = [row for row in rows if row.memory_id in targets and _single_code(row.statement)
+                    and not code_forms(statement, row.statement, ending=True)]
+        kept = self._bound_replacements(
+            distinct, turn.binding, replacement.byte_start, replacement.byte_end,
+            content_terms(statement))
+        return [row for row in distinct if row.memory_id in kept and all(
+            _single_code(text) and code_forms(row.statement, text)
+            and not code_forms(statement, text, ending=True)
+            for text in self._quote_texts(row.quotes))], None
+
+    def _renamed_from(
+        self, scope: ScopeV1, statement: str, reading: ReadRequest,
+        turn: ForgetTurnCoordinate, row: _Candidate,
+    ) -> _Candidate | None:
+        """A name replaced in a following sentence of the same authenticated Add."""
+        if (not row.quotes or shows(row.statement, statement)
+                or not self._bound_replacements(
+                    [row], turn.binding, reading.sentence.byte_end,
+                    max(q.byte_end for q in row.quotes), frozenset())):
+            return None
+        past = self._witnesses(scope, later=[row.memory_id])
+        if len(past) != 1:
+            return None
+        previous, = past
+        heads = self._heads(scope, [previous, row.memory_id])
+        if previous not in heads or row.memory_id not in heads:
+            return None
+        before = {(entry.entity_id, entry.name) for entry in given_naming(heads[previous].naming)}
+        for entry in given_naming(heads[row.memory_id].naming):
+            if ((entry.entity_id, statement) in before and entry.name != statement
+                    and entry.entity_id != USER and self._kind(entry.entity_id) != "person"
+                    and not any(_head_naming(head) for head in heads.values())
+                    and all(shows(text, entry.name) and not shows(text, statement)
+                            for text in self._quote_texts(row.quotes))):
+                return next(iter(self._rows(scope, [previous])), None)
+        return None
+
+    def _bound_replacements(
+        self, targets: Iterable[_Candidate], binding: str, start: int, end: int, asked: Set[str],
+    ) -> set[str]:
+        """Keep a new value supported only by the bound turn's replacement bytes."""
+        kept: set[str] = set()
+        with self._writer.write_scope():
+            for row in targets:
+                terms = content_terms(row.statement)
+                if not row.quotes or (terms & asked) - _ASKED_WORDS:
+                    continue
+                values: set[str] = set()
+                for span in row.quotes:
+                    part = _user_evidence(self._writer, span.evidence_id)
+                    if (part is None
+                            or not start <= span.byte_start < span.byte_end <= end):
+                        break
+                    source = cast(Mapping[str, str | None], part["source_descriptor"] or {})
+                    if source.get("forget_turn_binding") != binding:
+                        break
+                    base = part["byte_start"]
+                    text = part["text"].encode("utf-8")[
+                        span.byte_start - base:span.byte_end - base].decode("utf-8")
+                    values |= _value_words(text)
+                else:
+                    if terms & values:
+                        kept.add(row.memory_id)
+        return kept
+
     def _replacements(self, scope: ScopeV1, request_id: str) -> set[str]:
         """The memories the Add ``request_id`` made of a clear replacement said with its
         request ("Forget my old address, I live at 27 Birch Lane now."): every quote lies in a
@@ -7225,8 +9433,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             inside = True
             for span in row.quotes:
                 with writer.write_scope():
-                    part = _evidence(writer, span.evidence_id)
-                if part is None or part["role"] != "user":
+                    part = _user_evidence(writer, span.evidence_id)
+                if part is None:
                     inside = False
                     break
                 text: str = part["text"]
@@ -7250,49 +9458,116 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 found.add(row.memory_id)
         return found
 
+    def _request_parts(self, scope: ScopeV1, session_id: str, request_id: str | None,
+                       unmatched: Set[str] = frozenset(),
+                       said: dict[tuple[int, int], str] | None = None, *,
+                       without_requests: bool = False) -> list[ForgetAddPartV1]:
+        """The request parse's ranges in the Add's stored user messages, by message
+        (`forget_hooks.request_ranges`, the reading the Add's admission made): the agent reads
+        withhold those requests and nothing else of a message the parse settled. A message it
+        could not read has no part (the request rules read it). What a request of ``unmatched``
+        (its asked words) names is left out: it matched nothing, so its words hide nothing
+        ("Forget the spelling Mjke." beside a kept "Mjke lent me his drill."). ``said`` takes
+        each request's asked words by its message and first byte. For an Add without requests,
+        record a reading only where the fallback reader would otherwise infer a request."""
+        left_out = {" ".join(words.split()) for words in unmatched}
+        if request_id is None or not forget_hooks.HOOKS.request_ranges:
+            return []
+        writer = self._writer
+        with writer.write_scope():
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            rows = [row for row in _evidence_pages(txn, EvidenceRows(
+                scope_kind=scope.scope_kind, scope_id=scope.scope_id, session_id=session_id,
+                request_id=request_id)) if row["kind"] == _USER_MESSAGE]
+        messages: dict[int, list[tuple[int, str]]] = {}
+        turns: dict[int, str | None] = {}
+        for row in rows:
+            messages.setdefault(int(row["ordinal"]), []).append(
+                (int(row["byte_start"]), str(row["text"])))
+            described = cast(Mapping[str, str | None], row["source_descriptor"] or {})
+            turns[int(row["ordinal"])] = described.get("forget_turn_binding")
+        store = WriterStore(writer, self._clock)
+        parts: list[ForgetAddPartV1] = []
+        for ordinal, pieces in sorted(messages.items()):
+            if without_requests and not any(
+                    may_request(piece) and is_request(piece, complete=True)
+                    for _, piece in pieces):
+                continue
+            text = "".join(piece for _, piece in sorted(pieces))
+            found = forget_hooks.request_ranges(scope.scope_id, text, AddReadSource(
+                turns[ordinal], session_id, request_id, ordinal, lambda: None,
+                include_pending=True), store)
+            raw = text.encode("utf-8")
+            words = {} if said is None else said
+            for found_ in found or ():
+                words[ordinal, found_.start] = " ".join(" ".join(
+                    raw[low:high].decode("utf-8", "ignore")
+                    for low, high in found_.asked).split())
+            if found is not None and not (without_requests and any(row.asked for row in found)):
+                parts.append(ForgetAddPartV1(ordinal=ordinal, requests=[
+                    ForgetAddRangeV1(start=found_.start, end=found_.end, stop=found_.stop,
+                                     asked=[] if words[ordinal, found_.start] in left_out
+                                     else [list(pair) for pair in found_.asked])
+                    for found_ in found]))
+        return parts[:MAX_FORGET_ADD_PARTS]
+
+    def keep_request_parts(self, scope: ScopeV1, session_id: str, request_id: str,
+                           unmatched: Set[str] = frozenset()) -> None:
+        """Record where the Add's messages ask to forget (`_request_parts`) before any forget
+        of it runs, so no read shows a request's words once it was carried out."""
+        self._record_add(scope, request_id, (), 0, self._request_parts(
+            scope, session_id, request_id, unmatched))
+
     def _record_add(
         self, scope: ScopeV1, request_id: str | None, requests: Sequence[ChatForgetRequest],
-        taken: int,
+        taken: int, parts: Sequence[ForgetAddPartV1] = (), *, only_new: bool = False,
     ) -> tuple[list[ChatForgetRequest], int]:
         """Record what one Add's in-chat forget came to (``forget_add:{s}``) and return it
         merged with what an earlier run of the same Add recorded.
 
         An Add is run again on every resend, and a later run reads only what changed, so a
-        request once ``forgotten`` stays so with its counts, a ``pending`` one takes the
-        later result, and ``taken`` (the Add's own memories its forget took) keeps its
-        largest value. The record names the Add and each request by keyed digests only.
+        settled request keeps its status until a new attempt establishes a different outcome.
+        Effect counts and ``taken`` keep their largest values. The record names the Add and
+        each request by keyed digests only.
         """
         if request_id is None:
             return list(requests), taken
         writer = self._writer
         control_key = f"forget_add:{scope.scope_id}"
-        add_key = self._writer.bind_content(HANDLED_PURPOSE, {
-            "scope": scope.scope_id, "add": request_id})
-        keys = [self._writer.bind_content(HANDLED_PURPOSE, {
-            "scope": scope.scope_id, "add": request_id, "request": position,
-            "words": _words(probe(row.statement))}) for position, row in enumerate(requests)]
+        add_key = add_report_digest(writer, scope.scope_id, request_id)
+        keys = [self._add_report_key(scope, request_id, position, row.statement)
+                for position, row in enumerate(requests)]
         with writer.write_scope():
             stored = writer.get_control(control_key)
             entries = [] if stored is None else list(
                 ForgetAddV1.model_validate(stored["value"]).entries)
             found = next((entry for entry in entries if entry.add == add_key), None)
+            if only_new and found is not None:
+                return [], found.taken
             earlier = {} if found is None else {row.request: row for row in found.requests}
             merged: list[ChatForgetRequest] = []
             for key, row in zip(keys, requests, strict=True):
                 old = earlier.get(key)
-                if old is not None and old.status == "forgotten":
+                if old is not None and old.status in ("forgotten", "incomplete"):
+                    status = row.status if row.status in ("forgotten", "incomplete") else old.status
+                    lost = tuple(sorted(set(old.lost) | set(row.lost)))
                     row = ChatForgetRequest(
-                        statement=row.statement, status="forgotten",
+                        statement=row.statement, status="incomplete" if lost else status, lost=lost,
                         forgotten=max(old.forgotten, row.forgotten),
                         withheld=max(old.withheld, row.withheld),
                         bundled=max(old.bundled, row.bundled),
-                        earlier=old.earlier or row.earlier)
+                        earlier=old.earlier or row.earlier,
+                        possible_matches=row.possible_matches,
+                        unchecked_evidence=row.unchecked_evidence if row.status == status
+                        else old.unchecked_evidence)
                 merged.append(row)
             taken = max(taken, 0 if found is None else found.taken)
-            entry = ForgetAddEntryV1(add=add_key, at=self._clock(), taken=taken, requests=[
+            entry = ForgetAddEntryV1(add=add_key, at=self._clock(), taken=taken, parts=list(
+                parts or (() if found is None else found.parts)), requests=[
                 ForgetAddRequestV1(request=key, status=row.status, forgotten=row.forgotten,
                                    withheld=row.withheld, bundled=row.bundled,
-                                   earlier=row.earlier)
+                                   earlier=row.earlier, lost=list(row.lost),
+                                   unchecked_evidence=row.unchecked_evidence)
                 for key, row in zip(keys, merged, strict=True)][:MAX_FORGET_ADD_REQUESTS])
             if found is None or found.model_dump(exclude={"at"}) != entry.model_dump(
                     exclude={"at"}):
@@ -7498,47 +9773,81 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
 
     def _quote_pieces(self, quotes: Sequence[QuoteSpanV1]) -> list[str]:
         """The readable pieces of the quotes: each one's text between the withheld ranges of
-        its active part (`_unheld_pieces`)."""
-        pieces: list[str] = []
-        writer = self._writer
-        with writer.write_scope():
-            for span in quotes:
-                row = _evidence(writer, span.evidence_id)
-                if row is None or row["state"] != "active":
-                    continue
-                raw = row["text"].encode("utf-8")
-                text = raw[span.byte_start - row["byte_start"]:span.byte_end - row["byte_start"]]
-                pieces += _unheld_pieces({"text": text.decode("utf-8", "replace"),
-                                          "byte_start": span.byte_start,
-                                          "withheld_spans": row["withheld_spans"]})
-        return pieces
+        its active part."""
+        return quote_pieces(self._writer, quotes)
 
     def _quote_before(self, quotes: Sequence[QuoteSpanV1]) -> list[str]:
         """For each quote, the text of its active Evidence part right before it ("我的狗叫旺财，"
-        of "是一只柯基"), as the part was received (`_evidence`), empty where its part is gone
-        (`_unshown`)."""
-        texts: list[str] = []
-        writer = self._writer
-        with writer.write_scope():
-            for span in quotes:
-                row = _evidence(writer, span.evidence_id)
-                raw = b"" if row is None or row["state"] != "active" else row["text"].encode(
-                    "utf-8")[:max(0, span.byte_start - row["byte_start"])]
-                texts.append(raw.decode("utf-8", "replace"))
-        return texts
+        of "是一只柯基"), as received (`original_evidence`), empty where that part
+        is gone (`_unshown`)."""
+        return quote_before(self._writer, quotes)
 
     def _quote_texts(self, quotes: Sequence[QuoteSpanV1]) -> list[str]:
         """Each quote's text, empty where its part is gone."""
-        texts: list[str] = []
-        writer = self._writer
-        with writer.write_scope():
-            for span in quotes:
-                row = _evidence(writer, span.evidence_id)
-                raw = b"" if row is None else row["text"].encode("utf-8")
-                texts.append("" if row is None else raw[
-                    span.byte_start - row["byte_start"]:span.byte_end - row["byte_start"]
-                ].decode("utf-8", "replace"))
-        return texts
+        return quote_texts(self._writer, quotes)
+
+    def _add_report_key(
+        self, scope: ScopeV1, request_id: str, position: int, statement: str,
+    ) -> ContentBindingDigest:
+        return self._writer.bind_content(HANDLED_PURPOSE, {
+            "scope": scope.scope_id, "add": request_id, "request": position,
+            "words": _words(probe(statement))})
+
+    def _add_report_entry(
+        self, scope: ScopeV1, request_id: str,
+    ) -> tuple[str, ForgetAddEntryV1 | None]:
+        stored = self._writer.get_control(f"forget_add:{scope.scope_id}")
+        entries = [] if stored is None else ForgetAddV1.model_validate(stored["value"]).entries
+        for admitted in admitted_request_ids(request_id):
+            key = add_report_digest(self._writer, scope.scope_id, admitted)
+            found = next((entry for entry in entries if entry.add == key), None)
+            if found is not None:
+                return admitted, found
+        return request_id, None
+
+    def recorded_add_forgets(
+        self, scope: ScopeV1, request: AddRequestV1,
+    ) -> list[ChatForgetRequest] | None:
+        """Project settled native results from the caller's message and recorded offsets."""
+        admitted, entry = self._add_report_entry(scope, request.request_id)
+        if entry is None or not entry.requests or not entry.parts:
+            return None
+        statements: dict[str, None] = {}
+        for part in entry.parts:
+            if part.ordinal >= len(request.messages):
+                return None
+            message = request.messages[part.ordinal]
+            if message.role != "user":
+                return None
+            raw = message.content.encode()
+            for span in part.requests:
+                if span.stop > len(raw):
+                    return None
+                quotes = span.asked or [(span.start, span.stop)]
+                try:
+                    quoted = " ".join(raw[start:end].decode() for start, end in quotes)
+                    words = " ".join(quoted.split())
+                except UnicodeDecodeError:
+                    return None
+                if len(words) > MAX_FORGET_STATEMENT_CHARS:
+                    words = words[:MAX_FORGET_STATEMENT_CHARS]
+                    if " " in words:
+                        words = words[:words.rfind(" ")]
+                statements.setdefault(words, None)
+        if len(statements) != len(entry.requests):
+            return None
+        result: list[ChatForgetRequest] = []
+        for position, (statement, row) in enumerate(zip(statements, entry.requests, strict=True)):
+            if self._add_report_key(scope, admitted, position, statement) != row.request:
+                return None
+            result.append(ChatForgetRequest(
+                statement=statement, status=row.status, forgotten=row.forgotten,
+                withheld=row.withheld, bundled=row.bundled, earlier=row.earlier,
+                lost=tuple(row.lost),
+                possible_matches=tuple(self.readable_spellings(scope, statement))
+                if row.status == _INCOMPLETE else (),
+                unchecked_evidence=row.unchecked_evidence))
+        return result
 
     def add_forgets(
         self, scope: ScopeV1, request_id: str, statements: Sequence[str],
@@ -7548,27 +9857,20 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         with no record yet is ``pending``. Also the Add's own memories its forget took. An
         Add a forget overtook was carried out under a re-admission's id
         (``core/readmission.py``), whose record answers for it."""
-        stored = self._writer.get_control(f"forget_add:{scope.scope_id}")
-        entries = [] if stored is None else ForgetAddV1.model_validate(stored["value"]).entries
-        found = None
-        for admitted in admitted_request_ids(request_id):
-            add_key = self._writer.bind_content(HANDLED_PURPOSE, {
-                "scope": scope.scope_id, "add": admitted})
-            found = next((entry for entry in entries if entry.add == add_key), None)
-            if found is not None:
-                request_id = admitted
-                break
+        request_id, found = self._add_report_entry(scope, request_id)
         rows = {} if found is None else {row.request: row for row in found.requests}
         result: list[ChatForgetRequest] = []
         for position, statement in enumerate(statements):
-            row = rows.get(self._writer.bind_content(HANDLED_PURPOSE, {
-                "scope": scope.scope_id, "add": request_id, "request": position,
-                "words": _words(probe(statement))}))
+            row = rows.get(self._add_report_key(scope, request_id, position, statement))
             result.append(ChatForgetRequest(
                 statement=statement, status="pending", forgotten=0, withheld=0, bundled=0,
                 earlier=False) if row is None else ChatForgetRequest(
                 statement=statement, status=row.status, forgotten=row.forgotten,
-                withheld=row.withheld, bundled=row.bundled, earlier=row.earlier))
+                withheld=row.withheld, bundled=row.bundled, earlier=row.earlier,
+                lost=tuple(row.lost),
+                possible_matches=tuple(self.readable_spellings(scope, statement))
+                if row.status == _INCOMPLETE else (),
+                unchecked_evidence=row.unchecked_evidence))
         return result, 0 if found is None else found.taken
 
     def _commit_seq(self) -> int:
@@ -7592,7 +9894,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                                 embedding_space=phrase.space)
         writer = self._writer
         with writer.write_scope():
-            row = _evidence(writer, spans[0].evidence_id)
+            row = original_evidence(writer, spans[0].evidence_id)
         if row is None:
             raise QuoteMemError("reference_missing", "A sentence to forget lies in no Evidence")
         return ForgetSeedV1(statement=text, embedding=row["embedding"],
@@ -7603,18 +9905,20 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         spans: Sequence[QuoteSpanV1], *, statement: str | None = None,
         intent: str | None = None, seed: ForgetSeedV1 | None = None,
         enforces: int | None = None, rewordings: Sequence[ForgetRewordV1] = (),
+        naming: ForgetSeedV1 | None = None,
     ) -> ForgetStatementOutcomeV1:
         """Forget sentences no forgotten memory withheld: through ``intent``,
         else through one prepared now under ``seed``, else seeded with ``statement`` (else
         the first sentence) and the first sentence's Evidence vector; ``enforces`` and
-        ``rewordings`` as `_forget`'s."""
+        ``rewordings`` as `_forget`'s. ``naming`` is the name the request
+        asked, for one prepared now (``ForgetIntentV1.naming``)."""
         try:
             if intent is None:
                 seed = seed or self._seed(scope, statement or "", spans, None)
                 intent = self._owner.prepare_spans(
                     scope, grant, session_id=session_id, spans=spans, seed=seed,
                     enforces=enforces, rewordings=rewordings,
-                    requests=_REQUESTS.get()).intent_key
+                    requests=_REQUESTS.get(), naming=naming).intent_key
             done = self._owner.forget_spans(scope, grant, session_id=session_id, intent=intent)
         except QuoteMemError as error:
             if error.code not in ("operation_conflict", "scope_denied", "reference_missing"):
@@ -7637,18 +9941,23 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
     def forget_sentences(
         self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str, statement: str,
         spans: Sequence[QuoteSpanV1], enforces: int | None = None,
+        vector: tuple[Sequence[float], str] | None = None,
     ) -> ForgetStatementOutcomeV1:
         """Forget ``spans`` under one tombstone of ``statement`` and its vector.
 
         A rebuild's replay of a forget whose words its journal withholds
-        (``quotemem.agent.rebuild``): no judge is asked, the statement is embedded once (else the
-        first sentence's vector stands for it), and the sentences are withheld by one
-        forget of sentences, so the tombstone, its forget shadow and the withheld ranges are
-        made as the old store's forget made them. ``enforces`` is as `_forget`'s: the
-        admission time of the old store's forget this one stands for, when it adds to what
-        the new store already forgot (the safety pass, a late marker).
+        (``quotemem.agent.rebuild``), and a kept secret's forget: no judge is asked, and the
+        sentences are withheld by one forget of sentences, so the tombstone, its forget shadow
+        and the withheld ranges are made as the old store's forget made them. The tombstone's
+        vector is ``vector`` (its floats and space) when given, and the statement is never
+        embedded: a rebuild's, the old store's own (``AgentStore.forget_withheld``); else the
+        statement is embedded once (else the first sentence's vector stands for it).
+        ``enforces`` is as `_forget`'s: the admission time of the old store's forget this one
+        stands for, when it adds to what the new store already forgot (the safety pass, a late
+        marker).
         """
-        phrase, _ = self._phrase(statement)
+        phrase = (self._phrase(statement)[0] if vector is None else
+                  _Phrase(unit_vector(vector[0]), tuple(vector[0]), vector[1]))
         return self._forget_spans(scope, grant, session_id, spans,
                                   seed=self._seed(scope, statement, spans, phrase),
                                   enforces=enforces)
@@ -7656,7 +9965,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
     def forget_earlier(
         self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, session_id: str,
         statement: str, sources: Set[tuple[str, str]], enforces: int | None = None,
-        keep: Set[str] = frozenset(),
+        keep: Set[str] = frozenset(), partly: Set[tuple[str, str]] = frozenset(),
+        held: Set[tuple[str, str, int, int, int]] = frozenset(),
     ) -> int:
         """Forget ``statement`` again over the Evidence of ``sources`` alone; how many
         memories went (a rebuild's safety pass, ``quotemem.agent.rebuild``).
@@ -7667,20 +9977,35 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         relearn check admitted) is reached. A candidate whose words are the statement's
         (`_words`; a journal statement is the forgotten memory's own) is taken without a
         vote, and so is one the statement's forget shadow matches (`_shadowed`: a name it
-        names, two of its topic keywords, or a vector within ``SHADOW_COSINE`` of its own,
-        the rule by which the interactive Search withholds a hit), so a memory the rebuild
-        drew again, in the statement's words or in other words, is forgotten whatever its
-        judge decides. A memory of ``keep`` is no candidate: the old store held it after
-        every forget (its statement and quoted words, ``journal.JournalHeldV1``), so a
+        names or two of its topic keywords, the rule by which the interactive Search withholds
+        a hit), so a memory the rebuild drew again in the statement's words is forgotten
+        whatever its judge decides. A memory of ``keep`` is no candidate: the old store held it
+        after every forget (its statement and quoted words, ``journal.JournalHeldV1``), so a
         memory it kept that the same shadow hides from its Search, or that is about another
-        fact naming the same name, stays as it stayed there. Each other
-        candidate restating the statement (`_restates`) or at ``DENSE_FLOOR`` or more to
-        its vector is judged against it, ``MAX_FORGET_CANDIDATES`` at most, and taken when
-        it states it or part of it and states no other fact (`forget_match.exclusion`).
+        fact naming the same name, stays as it stayed there. Each other candidate restating
+        the statement (`_restates`) is judged against it with its value hidden
+        (`masked_forgotten`), ``MAX_FORGET_CANDIDATES`` at most, and taken when it states it or
+        part of it, carries its value (`carries_forgotten`: in other words, near a value the
+        replayed forget's tombstone stores) and states no other fact
+        (`forget_match.exclusion`). The forgotten statement is never embedded or sent whole: a
+        restatement in another script is read by the vector the replayed forget's tombstone
+        already holds for it, and without one is left to the replay's relearn check. That
+        vector also finds the candidates it lies within ``DENSE_FLOOR`` of (`_nearest`), beside
+        those sharing its words: a rebuild in the old store's space carries the old vector of
+        the statement there, one in another space a vector near no text
+        (``AgentStore.forget_withheld``), so it reads by words alone.
         Each target goes, which withholds what it quotes, then every memory
         known only from what was forgotten (`_cascade`). A repeat finds nothing left to
         forget. ``enforces`` is as `_forget`'s: the old store's forget's admission time, so
         the forget shadow keeps the stamps the replay gave it.
+
+        A candidate the old store never held goes without a vote too (`_never_held`): every quote
+        of it lies in an Add whose words the old store's forgets partly withheld (``partly``:
+        session id, request id) and overlaps no range a memory the old store held quoted
+        (``held``: session id, request id, message ordinal, byte start, byte end). The
+        rebuild's model drew it from words beside the forgotten ones that the old store drew
+        nothing from ("The user's flat is a short walk from the Forbidden City." beside a
+        forgotten "I live in Beijing."), in whatever words.
 
         Raises:
             QuoteMemError: ``provider_unavailable`` when a pick decision got fewer than two
@@ -7692,24 +10017,39 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         if not rows:
             return 0
         words = _words(statement)
-        targets = {row.memory_id: row for row in rows if _words(row.statement) == words}
+        drawn = self._never_held(scope, rows, partly, held)
+        targets = {row.memory_id: row for row in rows
+                   if _words(row.statement) == words or row.memory_id in drawn}
         rest = [row for row in rows if row.memory_id not in targets]
-        phrase, _ = self._phrase(statement) if rest else (None, 0)
-        for row in self._shadowed(scope, statement, phrase, rest):
+        # The statement is forgotten: no provider sees it again, so it is not embedded (the
+        # journal keeps no vector of it) and the judge reads it with its value hidden; whether a
+        # memory carries the value is read here (`masked_forgotten`, `carries_forgotten`).
+        for row in self._shadowed(scope, statement, None, rest):
             targets[row.memory_id] = row
+        # The replayed forget's tombstone keeps the vector the store already had for the
+        # statement: a restatement in another script is read by it (`_close`).
+        stone = next((stone for stone in self._tombstones(scope)
+                      if stone.statement == statement), None)
         rest = [row for row in rest if row.memory_id not in targets]
         terms = content_terms(statement)
         shown = [row for row in rest if _restates(row.statement, [terms])]
-        if phrase is not None and rest:
-            known = {row.memory_id for row in shown}
-            shown += [row for row in self._nearest(rest, phrase) if row.memory_id not in known]
+        if stone is not None and (unit := stone.unit) is not None:
+            worded = {row.memory_id for row in shown}
+            shown += self._nearest([row for row in rest if row.memory_id not in worded],
+                                   _Phrase(unit, stone.raw, stone.space))
         shown = shown[:MAX_FORGET_CANDIDATES]
         if shown and self._provider is not None:
-            pick = pick_targets(statement, [row.statement for row in shown],
+            texts = [row.statement for row in shown]
+            others = [stone.statement for stone in self._tombstones(scope)]
+            pick = pick_targets(masked_forgotten(statement, texts, others), texts,
                                 self._sender(CHAT_FORGET_REASONING_EFFORT), rounds=_rounds)
             for i in sorted({*pick.targets,
                              *(i for i, role in enumerate(pick.roles) if role in _PARTS)}):
-                if exclusion(statement, shown[i].statement) is None:
+                if exclusion(statement, shown[i].statement) is None and carries_forgotten(
+                        statement, texts, shown[i].statement, close=stone is not None and _close(
+                            stone, unit_vector(shown[i].vector) if any(shown[i].vector)
+                            else None, shown[i].space), near=None if stone is None
+                        else self._near(stone)):
                     targets.setdefault(shown[i].memory_id, shown[i])
         forgotten = 0
         for row in targets.values():
@@ -7747,6 +10087,30 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 found.append(row)
         return found
 
+    def _never_held(self, scope: ScopeV1, rows: Sequence[_Candidate],
+                sources: Set[tuple[str, str]],
+                held: Set[tuple[str, str, int, int, int]]) -> set[str]:
+        """The ``rows`` every quote of which lies in the Evidence of ``sources`` and overlaps no
+        range of ``held`` in the same message (`forget_earlier`)."""
+        if not rows or not sources:
+            return set()
+        writer = self._writer
+        with writer.write_scope():
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            parts = {cast(str, row["object_id"]): (
+                cast(str, row["session_id"]), cast(str, row["request_id"]), int(row["ordinal"]))
+                for row in _evidence_pages(txn, EvidenceRows(
+                    scope_kind=scope.scope_kind, scope_id=scope.scope_id))
+                if (row["session_id"], row["request_id"]) in sources}
+        ranges: dict[tuple[str, str, int], list[tuple[int, int]]] = {}
+        for session, request, ordinal, start, end in held:
+            ranges.setdefault((session, request, ordinal), []).append((start, end))
+        return {row.memory_id for row in rows if row.quotes and all(
+            (part := parts.get(quote.evidence_id)) is not None and not any(
+                start < quote.byte_end and quote.byte_start < end
+                for start, end in ranges.get(part, ()))
+            for quote in row.quotes)}
+
     def _evidence_of(self, scope: ScopeV1, sources: Set[tuple[str, str]]) -> set[str]:
         """The ids of the scope's Evidence parts of ``sources`` (session id, request id)."""
         if not sources:
@@ -7762,6 +10126,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
     def chat_forget(
         self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, user_id: str,
         session_id: str, statements: Sequence[str], request_id: str | None = None,
+        whole: Set[str] = frozenset(), names: Set[str] = frozenset(),
+        attributes: Set[str] = frozenset(),
     ) -> ChatForgetOutcome:
         """`_chat_forget` as the one operation of each of its requests: a forget by
         statement of the same request of the session already running is joined, not run
@@ -7784,15 +10150,21 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             for key in keys]
         with gate_for(self._writer).operation(scope.scope_id, keys, aliases=aliases):
             return self._chat_forget(scope, authorize, user_id=user_id, session_id=session_id,
-                                     statements=statements, request_id=request_id, tags=tags)
+                                     statements=statements, request_id=request_id, tags=tags,
+                                     whole_asks=whole, name_asks=names, attribute_asks=attributes)
 
     def _chat_forget(
         self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, user_id: str,
         session_id: str, statements: Sequence[str], request_id: str | None = None,
         restated: _Restated | None = None,
-        tags: Sequence[tuple[ContentBindingDigest, ...]] = (),
+        tags: Sequence[tuple[ContentBindingDigest, ...]] = (), whole_asks: Set[str] = frozenset(),
+        name_asks: Set[str] = frozenset(),
+        attribute_asks: Set[str] = frozenset(),
     ) -> ChatForgetOutcome:
         """Forget what one Add's in-chat requests ask to forget, and mark what still states it.
+
+        ``whole_asks`` are the statements that ask for all of who or what they name, and
+        ``name_asks`` those that ask for a name.
 
         Every statement is Searched (``CHAT_SEARCH_TOP_K``). Its memory candidates are the
         current memory hits; its sentence candidates are the readable sentences of the
@@ -7897,6 +10269,10 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # and the matching read only what it asks to forget (`forget_requests.asked_part`), as
         # the prepare reads it, never the new value told after it.
         said = list(statements)
+        # A complete forget may erase these source words and clear their cached reading.
+        asked_words: dict[tuple[int, int], str] = {}
+        request_parts = (self._request_parts(scope, session_id, request_id, said=asked_words)
+                         if complete and said else None)
         statements = [asked_part(statement) for statement in said] if complete else said
         started = self._clock()
         # The shadow's names as earlier forgets left them (`_hidden`).
@@ -7918,9 +10294,16 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # restatement of what the request forgets: its words stay (`_told_new`).
             relearned_spans = [span for span in relearned_spans if not self._told_new(span)]
             if not statements and not relearned and not relearned_spans:
-                # An Add restating nothing forgotten and asking nothing reads no more.
+                # Recall falls back to reading each piece when the Add has no recorded
+                # ranges. Preserve an explicit empty reading for a quote or a refusal,
+                # without replacing a tagged Add's earlier result on a resend.
+                parts = self._request_parts(scope, session_id, request_id, without_requests=True)
+                if parts:
+                    self._record_add(scope, request_id, (), 0, parts, only_new=True)
                 return ChatForgetOutcome(forgotten=0, changed=0, marked=0, withdrawn=0,
                                          calls=calls)
+            if request_parts is None:
+                request_parts = self._request_parts(scope, session_id, request_id)
         picks: list[tuple[str, list[_Candidate], list[QuoteSpanV1], list[str],
                           list[_Candidate]]] = []
         everything = self._summaries(scope)
@@ -7975,19 +10358,64 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     None)
         fresh, told_since = (self._fresh(scope, ran.values(), request_id) if complete and ran
                              else (set[str](), set[str]()))
-        # A plain request for an old car matches nothing here, as in the prepare (`_old_car`).
-        blocked = {position for position, statement in enumerate(statements)
-                   if complete and _old_car(statement, said[position])}
+        old_cars = {position for position, statement in enumerate(statements)
+                    if complete and _old_car(statement, said[position])}
+        blocked = set(old_cars)
+        single = len(statements) == 1
+        previous, successors = self._alternatives(scope, statements[0], None) if (
+            complete and single and not ran and not tells_new(said[0])) else ([], [])
+        ambiguous = len(previous) > 1
+        if ambiguous:
+            active = []
+            unsettled.clear()
+            lead = None
+            blocked.add(0)
+        elif old_cars == {0} and single and 0 not in ran:
+            if previous or self._has_grounded_old_car(scope, statements[0], current):
+                blocked.clear()
+            else:
+                # Nothing tells which car is the old one: as the prepare, nothing is judged.
+                active = []
+                unsettled.clear()
+                lead = None
         # A person asked as a whole, and what an ``agent`` Add held apart from them or under
         # the name a request writes, by the link it recorded (`_whole_people`, `_held_due`), as
         # the prepare takes them; what it held apart from someone else a request names joins
         # that request's pick, its free places first (`_held_offered`).
         people_rows: list[_Candidate] = []
-        due = frozenset[str]()
+        due = whole = frozenset[str]()
+        whole_people: frozenset[str] = frozenset()
+        persons = [whole_words(statement, words in whole_asks)
+                   for statement, words in zip(statements, said, strict=True)]
         due_rows: list[_Candidate] = []
-        if complete and active:
-            people_rows, whole = self._whole_of(scope, active)
+        replacing = complete and self._owner.forgets_completely()
+        bound = {
+            position: decision for position in sorted(unsettled - blocked - covered.keys())
+            if replacing and len(active) > 1 and asks_name(statements[position])
+            and (decision := self._chat_bound_name(scope, statements[position]))[1]
+        }
+        rules: dict[int, list[_Candidate]] = {}
+        offered_due: dict[int, frozenset[str]] = {}
+        if bound:
+            for position in sorted(unsettled - blocked):
+                if position in bound:
+                    rows, names_for_request, _, _ = bound[position]
+                    rules[position] = rows
+                    offered_due[position] = frozenset(entity for entity, _ in names_for_request)
+                    continue
+                person_rows, resolved, taken_whole = self._with_records(
+                    scope, [persons[position]], *self._whole_of(scope, [persons[position]]))
+                whole_people |= taken_whole
+                held, held_rows = self._held_due(scope, [statements[position]], resolved)
+                rules[position] = [*person_rows, *held_rows]
+                offered_due[position] = held
+                due |= held
+        elif complete and active:
+            asked_people = [persons[position] for position in sorted(unsettled)]
+            people_rows, whole, whole_people = self._with_records(
+                scope, asked_people, *self._whole_of(scope, asked_people))
             due, due_rows = self._held_due(scope, active, whole)
+        person: _AskedPerson = _AskedPerson(_people_asked(active), whole)
         offered: dict[int, list[_Candidate]] = {}
         for position, statement in enumerate(statements):
             if position in blocked:
@@ -8005,7 +10433,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     since = None if position not in covered else {
                         row.memory_id for row in self._memories(scope, after=covered[position])}
                     more = [row for row in self._held_offered(
-                        scope, [statement], due, [row.memory_id for row in candidates])
+                        scope, [statement], offered_due.get(position, due),
+                        [row.memory_id for row in candidates])
                         if since is None or row.memory_id in since]
                     free = max(0, MAX_FORGET_CANDIDATES - len(candidates))
                     candidates = [*candidates, *more[:free]]
@@ -8018,7 +10447,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                           if not self._records_request(scope, row.quotes)]
             spans, texts = self._sentences(scope, statement, hit_ids)
             picks.append((statement, candidates, spans, texts, _sharing(statement, summaries)))
-        jobs = [(index, kind, _in_context(statement, said[index])
+        jobs = [(index, kind, _in_context(statement, said[index], whole=said[index] in whole_asks)
                  if complete and kind in ("memory", "offered") else statement, texts)
                 for index, (statement, candidates, _, sentences, shared) in enumerate(picks)
                 for kind, texts in (("memory", self._pick_statements(scope, candidates)
@@ -8029,8 +10458,10 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                                     ("summary", [row.statement for row in shared])) if texts]
 
         def decide(job: tuple[int, str, str, list[str]]) -> tuple[int, str, ForgetPickV1]:
-            return job[0], job[1], pick_targets(job[2], job[3], sender, rounds=_rounds,
-                                                minimal=not complete)
+            whole = complete and said[job[0]] in whole_asks
+            return job[0], job[1], pick_targets(
+                job[2], job[3], self._whole_sender(sender, whole), rounds=_rounds,
+                minimal=not complete, whole=whole)
 
         with ThreadPoolExecutor(max_workers=max(1, min(len(jobs), MAX_JUDGE_CONCURRENCY)),
                                 thread_name_prefix="quotemem-chat-forget") as pool:
@@ -8078,7 +10509,35 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         within: Within = {}
         old_rows: list[_Candidate] = []
         old_spans: list[QuoteSpanV1] = []
-        ruled_ids: set[str] = {row.memory_id for row in relearned}
+        retained: list[tuple[PastSupport, QuoteSpanV1, ForgetRewordPlanV1]] = []
+        relearned_ids = {row.memory_id for row in relearned}
+        ruled_ids: set[str] = set(relearned_ids)
+        if complete and single and active and 0 not in blocked:
+            selected = {row.memory_id: row for row in asked.get(0, {}).values()}
+            retained, used = self._bound_past(
+                scope, statements[0], selected, picks[0][1], sender)
+            calls += used
+            if previous:
+                for row in successors:
+                    selected.pop(row.memory_id, None)
+            if previous or (
+                    0 in old_cars and not retained and self._without_successors(scope, selected)):
+                followed = {row.memory_id for row in asked.get(0, {}).values()} - selected.keys()
+                for memory_id in followed & targets.keys():
+                    del targets[memory_id]
+                requested -= followed
+                asked[0] = {i: row for i, row in asked.get(0, {}).items()
+                            if row.memory_id in selected}
+            elif 0 in old_cars and not retained:
+                blocked.add(0)
+                targets.clear()
+                targets.update((row.memory_id, row) for row in relearned)
+                requested.clear()
+                asked.pop(0, None)
+                serves.clear()
+                active = []
+                unsettled.clear()
+                lead = None
         if complete and active:
             # A request to forget a person's or an animal's name takes every memory giving it,
             # as the prepare does.
@@ -8087,34 +10546,43 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # name" after the plugin took Alice of two friends leaves Bruno).
             named_rows, given_names, uncertain, within = self._referent_namers(
                 scope, [statement for position, statement in enumerate(statements)
-                        if position not in ran and position not in covered])
+                        if position not in ran and position not in covered
+                        and position not in bound])
             # An old value, a person as a whole: by rule too, as the prepare takes them.
-            old_rows, old_calls, holding = self._old_values(
+            old_rows, old_calls, holding = (previous, 0, []) if previous else self._old_values(
                 scope, [(statement, picks[position][1], said[position])
                         for position, statement in enumerate(statements)
                         if position not in ran], sender)
             asking_old = next((statement for statement in active
                                if old_value(statement) is not None), None)
+            if asking_old and len(active) == 1:
+                old_rows = self._specific_home(targets, old_rows)
             old_spans, _, used = (self._old_clauses(scope, holding, asking_old, sender)
                                   if asking_old is not None else ([], [], 0))
             calls += old_calls + used
+            old_spans.extend(placement.predecessor for placement, _, _ in retained)
             for row in (*named_rows, *old_rows, *people_rows, *due_rows):
                 targets.setdefault(row.memory_id, row)
                 requested.add(row.memory_id)
                 ruled_ids.add(row.memory_id)
                 serves.setdefault(row.memory_id, set()).update(unsettled)
-            # Nor does it take a pick the request does not ask for (`_unnamed_picks`).
-            unasked = self._unnamed_picks(
+            for position, rows in rules.items():
+                for row in rows:
+                    targets.setdefault(row.memory_id, row)
+                    requested.add(row.memory_id)
+                    ruled_ids.add(row.memory_id)
+                    serves.setdefault(row.memory_id, set()).add(position)
+            # A name request's exclusions apply only to the targets it serves.
+            unnamed = self._unnamed_picks(
                 scope, targets, ({row.memory_id for rows_ in asked.values()
                                   for row in rows_.values()} | offered_picks) - ruled_ids,
-                given_names, active)
-            for memory_id in unasked:
+                given_names, active) if not bound else []
+            for memory_id in unnamed:
                 del targets[memory_id]
                 requested.discard(memory_id)
             for rows_ in asked.values():
-                for i in [i for i, row in rows_.items() if row.memory_id in unasked]:
+                for i in [i for i, row in rows_.items() if row.memory_id in unnamed]:
                     del rows_[i]
-        replacing = complete and self._owner.forgets_completely()
         # A memory naming the asked value as one it replaced or ended is nominated whatever the
         # pick decided, and taken once the forget judge confirms it (as the prepare does,
         # ``_prepare_complete``).
@@ -8131,6 +10599,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                         nominated.setdefault(row.memory_id, (index, i, row))
         # An old value no memory states goes by its own clauses, as the prepare takes them.
         restating_spans: list[QuoteSpanV1] = list(old_spans)
+        effect_wordings: list[ForgetRewordV1] = []
         # Which requests took each sentence, and what the picks read and left.
         takers: dict[tuple[str, int, int], set[int]] = {}
         # The requests a forget of each sentence serves: those that took it, else its group.
@@ -8140,6 +10609,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         taken_judged: list[_Judged] = []
         record_ids: set[str] = set()
         more_ids: set[str] = set()
+        unchecked_requests: dict[int, int] = {}
         if complete and statements:
             # Requests read alike are picked together; a confirmed one alone, against its own
             # words.
@@ -8164,14 +10634,27 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                         requested.add(row.memory_id)
                         record_ids.add(row.memory_id)
                         serves.setdefault(row.memory_id, set()).update(group)
-                more, found_spans, more_calls, judged_now, read_now = self._complete_picks(
+                (
+                    more, found_spans, more_calls, judged_now, read_now, unchecked,
+                ) = self._complete_picks(
                     scope, asked_now, targets, {row.memory_id for row in summaries}, sender,
                     phrases=[phrases[position] for position in group] if phrases else [],
-                    veto=exclusion, after=after, told_after=since, memory_picks=not done)
+                    veto=exclusion, after=after, told_after=since, memory_picks=not done,
+                    own=(request_id, request_parts or ()))
+                if unchecked:
+                    unchecked_requests.update(dict.fromkeys(group, unchecked))
                 calls += more_calls
+                found_spans, judged_now, kept_effects, used = self._chat_effect_wordings(
+                    scope, asked_now[0], picks[group[0]][1], found_spans, judged_now,
+                    retained, old_spans,
+                    eligible=replacing and single and not (targets or more or done))
+                calls += used
+                effect_wordings.extend(kept_effects)
+                held = [quote for row in successors for quote in row.quotes]
                 if any(lived_value(statement) is not None for statement in asked_now):
-                    # Where the user lived withholds no sentence a current home quotes.
-                    held = self._home_quotes(scope)
+                    held.extend(self._home_quotes(scope))
+                if held:
+                    # A sentence supporting the successor cannot go with its predecessor.
                     homes = {_key(entry.span) for entry in judged_now
                              if entry.target and _overlaps(entry.span, held)}
                     found_spans = [span for span in found_spans if _key(span) not in homes]
@@ -8269,14 +10752,21 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # shadow keeps its stamps, so the user's own restatement after them is still found.
         times = [*enforced.values(), *([] if stone is None else [stone.created_at])]
         enforced_at: int | None = None if active or not times else min(times)
-        carry = list({(span.evidence_id, span.byte_start, span.byte_end): span for span in (
-            *relearned_spans, *restating_spans)}.values())[:MAX_RESTATING_SPANS]
+        carry: list[QuoteSpanV1] = list({
+            (span.evidence_id, span.byte_start, span.byte_end): span
+            for span in (*relearned_spans, *restating_spans)}.values())[:MAX_RESTATING_SPANS]
         requested.update(row.memory_id for row in named_rows)
         if named_rows and phrases and lead is not None:
             # Tombstoned by the request's words, as a bundle is.
             for row in named_rows:
                 seeds.setdefault(row.memory_id, self._seed(
                     scope, statements[lead], [], phrases[lead]))
+        if successors:
+            for row in successors:
+                targets.pop(row.memory_id, None)
+                requested.discard(row.memory_id)
+            protected = [quote for row in successors for quote in row.quotes]
+            carry = [span for span in carry if not _overlaps(span, protected)]
         if replacing and active:
             carry = list({_key(span): span for span in (*carry, *naming)}.values())[
                 :MAX_RESTATING_SPANS]
@@ -8290,7 +10780,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 span for span in self._echoes(
                     scope, [*(span for row in targets.values() for span in row.quotes), *carry],
                     self._echoed(scope, statements, targets,
-                                 {*seeds, *(row.memory_id for row in named_rows)}))
+                                 {*seeds, *(row.memory_id for row in named_rows)}),
+                    sources=(row.statement for key, row in targets.items() if key not in seeds))
                 if active or span.evidence_id in told_since))}.values())[:MAX_RESTATING_SPANS]
         if complete and carry and (active or not statements):
             # A memory this forget leaves unreadable is taken whole when a later memory that
@@ -8303,8 +10794,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # this Add itself made and the forget takes is no memory it added. A memory
         # recording a request (its own sentence) forgets nothing the user told.
         kept = {row.memory_id for pick in picks for row in pick[1]} - set(targets)
-        before = {row.memory_id for row in self._memories(scope, past=True)} if complete \
-            else set[str]()
+        before_rows = self._memories(scope, past=True) if complete else []
+        before = {row.memory_id for row in before_rows}
         own = (self._created_by(scope, request_id) & before
                if complete and request_id is not None else set[str]())
         records = ({row.memory_id for row in self._request_records(scope, statements)}
@@ -8315,38 +10806,61 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # words): no memory may show them after the forget (`_leftovers`' fourth kind).
         # A judge's pick naming another entity than the request's stays, and so
         # does a later pick the request does not ask for (`_unnamed_picks`).
-        for memory_id in {*self._other_namers(scope, targets, given_names),
-                          *self._unnamed_picks(scope, targets, more_ids - record_ids - ruled_ids,
-                                               given_names, active)}:
+        # A request taking only what an Add held apart by the spelling it writes keeps the naming
+        # memory of the one it was held apart from, as the prepare does.
+        spelled_only = frozenset((entity, "") for entity in whole | due)
+        unasked: set[str] = set()
+        if bound:
+            for position, (_, given, _, _) in bound.items():
+                owned = {memory_id: row for memory_id, row in targets.items()
+                         if position in serves.get(memory_id, ())}
+                for memory_id in {
+                    *self._other_namers(scope, owned, given),
+                    *self._unnamed_picks(scope, owned, set(owned) - record_ids - ruled_ids,
+                                         given, [statements[position]]),
+                }:
+                    serves[memory_id].discard(position)
+                    if not serves[memory_id] and memory_id not in relearned_ids:
+                        unasked.add(memory_id)
+                    if position in asked:
+                        asked[position] = {i: row for i, row in asked[position].items()
+                                           if row.memory_id != memory_id}
+        else:
+            unasked.update(self._other_namers(scope, targets, given_names | spelled_only))
+            unasked.update(self._unnamed_picks(scope, targets, more_ids - record_ids - ruled_ids,
+                                               given_names, active))
+        for memory_id in unasked:
             del targets[memory_id]
             requested.discard(memory_id)
         # A request asking a name: a target tying a name to someone by a role gives it too.
         asks = any(asks_name(statement) for statement in active)
-        nick = any(nickname_request(statement) for statement in active)
-        if complete and asks and not nick and not given_names:
+        nick = any(nickname_request(statement) for statement in active) and not bound
+        legacy_asks = asks and not bound
+        if complete and legacy_asks and not nick and not given_names:
             # The name of a place or organisation of someone's, as the prepare reads it.
             given_names = self._kind_names(scope, active, list(targets))
-        namers = [memory_id for memory_id in targets if memory_id not in seeds]
-        every_name = given_names | self._names(scope, namers, ties=asks, aliases=nick,
-                                               every=asks and not nick)
-        names = self._forgotten_names(
-            scope, given_names, self._names(scope, namers, ties=asks, aliases=nick,
-                                            every=asks and not nick),
-            uncertain=uncertain, within=within) if complete and active \
-            else frozenset[tuple[str, str]]()
+        namers: list[str] = [memory_id for memory_id in targets if memory_id not in seeds
+                             and not serves.get(memory_id, set()) & bound.keys()]
+        found_names = self._names(scope, namers, ties=legacy_asks, aliases=nick,
+                                  every=legacy_asks and not nick, person=person)
+        every_name = given_names | found_names
+        names: frozenset[tuple[str, str]] = self._forgotten_names(
+            scope, given_names, found_names, uncertain=uncertain, within=within
+        ) if complete and active else frozenset[tuple[str, str]]()
         name_ties = self._tie_words(scope, namers) if names else {}
         if names and targets:
             # Every other sentence showing a name the forget takes loses that name alone
             # (`_name_token_spans`), withheld with the first forgotten memory.
-            kept_names = [memory_id for memory_id in targets if memory_id not in seeds]
-            # Past the bound of one forget, the name's spans are withheld over several, never
-            # cut (the Add has no refusal the plugin would not retry).
+            # Past the bound of one forget, withhold the name's spans over several writes.
             carry = list({_key(span): span for span in (*carry, *self._name_token_spans(
-                scope, kept_names, self._forgotten_names(
-                    scope, given_names, self._names(scope, kept_names, ties=asks,
-                                                    aliases=nick, every=asks and not nick),
-                    uncertain=uncertain, within=within),
-                self._sessions(scope, targets.values(), session_id), within))}.values())
+                scope, namers, names, self._sessions(scope, targets.values(), session_id),
+                within))}.values())
+        named_people = frozenset[str]() if nick or uncertain or not legacy_asks else frozenset(
+            entity for entity, _ in given_names)
+        people = self._person_records(scope) if whole_people | named_people else {}
+        carry, raw_asked, told_sentences = self._chat_person_spans(
+            scope, active, targets, carry, people, whole_people, named_people,
+            complete=complete, asks=asks, nick=nick, unbound=not (given_names or nick or uncertain))
         picked = set(targets)
         if complete and active:
             # Where the user lived takes no current home, and no request takes the new value
@@ -8356,7 +10870,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                                          if position not in ran]) | self._current_values(
                 scope, active, targets, {row.memory_id for row in old_rows})
             targets = {memory_id: row for memory_id, row in targets.items()
-                       if memory_id not in spared_homes}
+                       if memory_id not in spared_homes and row not in successors}
         if complete and request_id is not None and statements:
             # A clear replacement said with a request is no target of it, nor of the relearn
             # check of its Add (`_replacements`).
@@ -8369,12 +10883,15 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             sentences = self._request_said(scope, request_id, statements)
             targets = {memory_id: row for memory_id, row in targets.items()
                        if not any(_states_new(row.statement, words) for words in sentences)}
-        if complete and active and targets:
-            # What an ``agent`` Add held apart from someone this forget takes as a whole, or
-            # takes a name of, goes with them, as the prepare takes it (`_held_with`).
-            for row in self._held_with(scope, list(targets), given_names):
+        if complete and active and targets and not asks:
+            # What an ``agent`` Add held apart from someone this forget takes as a whole goes
+            # with them, as the prepare takes it (`_held_with`); a name request takes none.
+            for row in self._held_with(scope, list(targets)):
                 targets.setdefault(row.memory_id, row)
                 requested.add(row.memory_id)
+        # A target about someone else too is reworded without the one asked
+        # (`_coordinated_wordings`) or hidden, never taken (`_shared`).
+        beside = self._shared(scope, list(targets), person) if replacing else {}
         if (replacing and active and (targets or carry) and phrases and lead is not None
                 and not any(asked is not None and asked.aspect != "age" for asked in map(
                     detail_request, active))):
@@ -8384,10 +10901,13 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # be told in words no rule reads ("her third birthday party"), so an age request
             # reads them too.
             asked_rows = [row for memory_id, row in targets.items()
-                          if memory_id in requested and memory_id not in seeds]
+                          if memory_id in requested and memory_id not in seeds
+                          and memory_id not in beside]
             found_left = self._residuals(
                 scope, self._forgotten_facts(asked_rows, taken_judged),
-                skip={*picked, *targets}, taken=set(targets), judged=left, sender=sender,
+                skip={*picked, *targets, *(self._namesake_plans(scope, set(targets))
+                                           if asks else ())},
+                taken=set(targets), judged=left, sender=sender,
                 ruled={row.statement for row in asked_rows})
             if found_left is None:
                 raise QuoteMemError("provider_unavailable",
@@ -8403,6 +10923,48 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # Each goes with all its quotes, as the prepare withholds them (`_whole_quotes`).
             carry = list({_key(span): span for span in (*carry, *left_spans, *(
                 span for row in left_rows for span in row.quotes))}.values())
+        bundled_ids = set(seeds)
+        reworded: list[ForgetRewordV1] = list(effect_wordings)
+        # Each bound name's own names and limits join those the rules found.
+        all_names, limits = set(names), dict(within)
+        for position, (_, given, limited, written) in bound.items():
+            own = {memory_id for memory_id in requested
+                   if serves.get(memory_id) == {position} and memory_id not in relearned_ids}
+            namers = [memory_id for memory_id in targets if memory_id in own
+                      and memory_id not in seeds]
+            aliases = nickname_request(statements[position])
+            if written:
+                scoped_names, name_spans = given, written
+            else:
+                scoped_names = self._forgotten_names(
+                    scope, given, self._names(scope, namers, ties=True, aliases=aliases,
+                                             every=not aliases),
+                    uncertain=False, within=limited)
+                name_spans = self._name_token_spans(
+                    scope, namers, scoped_names,
+                    self._sessions(scope, [targets[memory_id] for memory_id in namers],
+                                   session_id), limited)
+            all_names |= scoped_names
+            every_name |= scoped_names
+            name_ties.update(self._tie_words(scope, namers))
+            for entity, places in limited.items():
+                limits[entity] = limits.get(entity, frozenset()) | places
+            known_spans = {_key(span) for span in carry}
+            carry = list({_key(span): span for span in (*carry, *name_spans)}.values())
+            wordings, left_ids, carry, used = self._name_wordings(
+                scope, statements[position], phrases[position], targets, carry, sender,
+                requested=own, bundled=bundled_ids, given=given, names=scoped_names,
+                uncertain=False, within=limited, nick=aliases, allowed=allowed,
+                other_targets=(set(targets) - own) | {row.memory_id for row in reworded},
+                written=written)
+            reworded += wordings
+            calls += used
+            for memory_id in targets.keys() - set(left_ids):
+                del targets[memory_id]
+            for span in (*name_spans, *(span for span in carry if _key(span) not in known_spans)):
+                owners.setdefault(_key(span), set()).add(position)
+                takers.setdefault(_key(span), set()).add(position)
+        names, within = frozenset(all_names), limits
         # The sentences withheld as stating the fact: a bare name quoted in one is the
         # forgotten fact's residue as one a forgotten memory quotes is (`_leftovers`).
         # The forgets run in the scope's erasure turn and hide their targets from reads from
@@ -8413,13 +10975,85 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # named.
         holders = [row.memory_id for row in self._name_readers(
             scope, names, ties=name_ties, within=within)[0]] if names and targets else []
+        # One name request rewords what shows the name, as its prepare plans it
+        # (`_name_wordings`); its forgets and the cascade write it.
+        if replacing and asks and len(active) == 1 and phrases and lead is not None and targets:
+            reworded, left_ids, carry, used = self._name_wordings(
+                scope, active[0], phrases[lead], targets, carry, sender, requested=requested,
+                bundled=bundled_ids, given=given_names, names=names, uncertain=uncertain,
+                within=within, nick=nick, allowed=allowed)
+            calls += used
+            targets = {memory_id: targets[memory_id] for memory_id in left_ids}
+        elif replacing and len(active) == 1 and (names and holders or beside) and targets:
+            reworded = self._coordinated_wordings(
+                scope, active[0], names, [*holders, *beside],
+                sorted(set(targets) - set(beside)), carry[:MAX_RESTATING_SPANS],
+                bundled=bundled_ids, allowed=allowed, beside=beside)
+        to_forget, carry, hidden = self._spare_shared(targets, carry, beside, reworded)
+        if retained and to_forget:
+            admitted, used = self._admitted_past_wordings(
+                scope, retained, to_forget, carry[:MAX_RESTATING_SPANS],
+                bundled=bundled_ids, words=active, allowed=allowed)
+            calls += used
+            reworded.extend(admitted)
+            for wording in admitted:
+                to_forget.pop(wording.memory_id, None)
+        # What the sentences of a person asked as a whole say besides, as the prepare plans it.
+        told_rest, _ = self._told_rest(told_sentences, to_forget.keys())
+        carry = [*(span for span in carry if not _within(span, told_rest)), *told_rest]
+        if successors:
+            protected = [quote for row in successors for quote in row.quotes]
+            carry = [span for span in carry if not _overlaps(span, protected)]
+            for row in successors:
+                to_forget.pop(row.memory_id, None)
+        projected, taught, used = self._add_wordings(
+            scope, session_id, request_id if active else None, to_forget.keys(),
+            {w.memory_id: w for w in reworded}, request_parts)
+        calls += used
+        if projected:
+            remaining = [mid for mid in to_forget if mid not in projected]
+            outside = self._outside_kept(carry, projected)
+            admitted = self._owner.admit_rewordings(
+                scope, remaining, restating=outside, bundled=bundled_ids, words=active,
+                seed=self._seed(scope, statements[0], outside, None)
+                if outside and not remaining and statements else None,
+                allowed=allowed, rewordings=[*(w for w in reworded if w.memory_id not in projected),
+                                              *projected.values()])
+            if projected.keys() <= {w.memory_id for w in admitted}:
+                reworded = admitted
+                carry = outside
+                for mid in projected:
+                    to_forget.pop(mid, None)
         forgets: _Ran = []
         # The current memories before the forgets: what an Add held apart from one they leave
-        # with no memory or no name goes after the cascade (`_held_left`).
-        heads_before = self._current_heads(scope) if complete and active and targets else {}
+        # with no memory goes after the cascade (`_held_left`), but for a name request.
+        heads_before = self._current_heads(scope) if complete and active and to_forget \
+            and not asks else {}
+        # Only a report may observe uncertain matches. Never give them to the planner.
+        questions: dict[int, dict[str, str]] = {}
+        spellings: dict[int, set[str]] = {}
+        for index in sorted(unsettled) if complete else ():
+            mine = {key for key in to_forget if index in serves.get(key, ())}
+            if len(statements) == 1:
+                mine = set(to_forget)
+            naming = said[index] in name_asks or asks_name(statements[index])
+            bearers = whole | due if len(statements) == 1 else offered_due.get(index, frozenset())
+            direct = self._asked_spellings(statements[index])
+            # A fact in the same message may take the very last memory
+            # about this bearer. The name question belongs to the request
+            # that asked for the person, not the one asking for the fact.
+            if len(statements) == 1 or naming or said[index] in whole_asks or direct:
+                questions[index] = self._possible_people(scope, bearers, mine, naming=naming)
+            # Full sentences can lose the whole-person flag. As in a
+            # statement confirmation, also check the selected names.
+            if mine or naming or said[index] in whole_asks or direct:
+                spellings[index] = {name for _, name in self._names(scope, sorted(mine), ties=True)}
+                if index in bound:
+                    spellings[index].update(name for _, name in bound[index][1])
+                spellings[index].update(direct)
+        corrections = {i: self._open_renames(scope, words) for i, words in spellings.items()}
         # The requests a forget serves; a target only the relearn check took serves none.
         everyone = set(range(len(tags)))
-        relearned_ids = {row.memory_id for row in relearned}
 
         def serving(memory_id: str) -> set[int]:
             return serves.get(memory_id, set() if memory_id in relearned_ids else everyone)
@@ -8427,12 +11061,28 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # The requests whose forgets ran: the cascade and the check of what was stored
         # meanwhile follow them.
         did: set[int] = set()
+        for position, words in enumerate(said):
+            if not complete or words not in active or words in name_asks:
+                continue
+            judged_parts |= {row.memory_id for row in before_rows
+                             if row.memory_id in to_forget and position in serving(row.memory_id)
+                             and self._beside_value(row, words, whole=words in whole_asks)}
+            if words in whole_asks:
+                continue
+            detail = detail_request(words)
+            if detail is not None or words in attribute_asks or old_value(words) is not None:
+                parts = {picks[index][1][i].memory_id for index, kind, pick in decided
+                         if kind == "memory" and index == position
+                         for i, role in enumerate(pick.roles) if role == _PART}
+                judged_parts |= self._detail_losses(
+                    scope, words, {mid for mid in to_forget if position in serving(mid)},
+                    detail, parts)
         plan_ref = f"chat:{session_id}:{request_id}"
-        if forget_hooks.wants_facts() and (targets or carry):
+        if forget_hooks.wants_facts() and (to_forget or carry):
             forget_hooks.prepared(prepare_facts(
                 self._writer, scope, clock=self._clock, route="in_chat", plan_ref=plan_ref,
                 read_seq=self._commit_seq(),
-                take=[(row.memory_id, row.revision_id) for row in targets.values()],
+                take=[(row.memory_id, row.revision_id) for row in to_forget.values()],
                 withheld=carry, kept=kept, part_marked=judged_parts, requests=said))
         with ExitStack() as holds:
             # A check of what was stored while another forget ran is that forget's, in its
@@ -8440,43 +11090,62 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             holds.enter_context(background(not statements and restated is None))
             forgets = holds.enter_context(_ran_here())
             holds.enter_context(self._owner.withhold(
-                scope, list(targets), carry, allowed=allowed,
-                also=sorted({*holders, *requested} - set(targets)) if targets else ()))
-            if targets or carry:
+                scope, list(to_forget), carry, allowed=allowed,
+                also=sorted({*holders, *requested} - set(to_forget)) if to_forget or reworded
+                else ()))
+            if to_forget or carry:
                 # The Add waits for the turn while its budget lasts (`waiting_until`), its
                 # picks and what it withholds kept, so nothing runs twice.
                 holds.enter_context(self._owner.erasure_turn(scope, patient=True))
                 holds.enter_context(arm_in_turn(self._writer, scope, route="in_chat",
                                                 plan_ref=plan_ref, clock=self._clock))
             sentences_held: list[QuoteSpanV1] = []
-            for row in targets.values():
+            # A request for all of who or what a name names tombstones the name too, under
+            # the forget of each memory it serves (`_naming_seed`).
+            target_statements = [row.statement for row in to_forget.values()]
+            namings: dict[int, ForgetSeedV1] = {}
+            for index, words_phrase in enumerate(phrases if complete else []):
+                asked_naming = self._naming_seed(
+                    statements[index] if said[index] in whole_asks | name_asks else None,
+                    target_statements,
+                    functools.partial(self._bundle_seed, statements[index], words_phrase))
+                if asked_naming is not None:
+                    namings[index] = asked_naming
+            queued_spans: list[QuoteSpanV1] = carry
+            for row in to_forget.values():
                 target = ForgetStatementTargetV1(
                     memory_id=row.memory_id, expected_revision_id=row.revision_id,
                     expected_content_hash=IntegrityDigest(row.content_hash))
-                batch = carry[:MAX_RESTATING_SPANS]
-                with _serving(tags, serving(row.memory_id)):
+                batch = queued_spans[:MAX_RESTATING_SPANS]
+                span_requests = {position for span in batch for position in owners.get(
+                    _key(span), ()) if position in bound}
+                with _serving(tags, serving(row.memory_id) | span_requests):
                     outcome = self._forget(
                         scope, authorize(), session_id, target, restating=batch,
                         seed=seeds.get(row.memory_id), allowed=allowed,
-                        modifier=self._modifier(statements),
-                        enforces=None if row.memory_id in requested
-                        else enforced.get(row.memory_id, enforced_at))
+                        modifier=self._modifier(statements), rewordings=reworded,
+                        name_asked=asks and bool(reworded),
+                        enforces=None if row.memory_id in requested else enforced.get(
+                            row.memory_id, enforced_at),
+                        naming=next((namings[index] for index in sorted(serving(row.memory_id))
+                                     if index in namings), None))
                 if outcome.outcome == "verified":
-                    did |= serving(row.memory_id)
+                    did |= serving(row.memory_id) | span_requests
                     forgotten += 1
                     done_ids.add(row.memory_id)
                     withheld += len(batch)
                     told |= self._facts(batch)
                     sentences_held += batch
-                    carry = carry[len(batch):]
+                    queued_spans = queued_spans[len(batch):]
                 else:
                     changed += 1
             unattached: list[QuoteSpanV1] = []
-            while complete and carry:
+            while complete and queued_spans:
                 # With no memory left to forget, a complete forget withholds the sentences alone,
                 # the request sentences with them: under the request's words, or
                 # under the tombstone a sentence of this Add restated; a bound's worth at a time.
-                batch, carry = carry[:MAX_RESTATING_SPANS], carry[MAX_RESTATING_SPANS:]
+                batch = queued_spans[:MAX_RESTATING_SPANS]
+                queued_spans = queued_spans[MAX_RESTATING_SPANS:]
                 # Its sentences' requests: those each serves, every one for the rest.
                 taking = {position for span in batch
                           for position in owners.get(_key(span), everyone)}
@@ -8485,7 +11154,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                         scope, authorize(), session_id, batch,
                         statement=statements[0] if statements else None,
                         seed=None if statements or stone is None else stone.seed(),
-                        enforces=enforced_at)
+                        enforces=enforced_at, rewordings=reworded)
                 if done.outcome == "verified":
                     did |= taking
                     withheld += len(batch)
@@ -8496,15 +11165,15 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 self._quoted_request(span) for span in unattached)
             # With no memory forgotten, no forget withholds the sentences: the judged ones are
             # marked, the request sentences are left as the benchmark rule leaves them.
-            for span in carry:
+            for span in queued_spans:
                 if not self._quoted_request(span):
                     marked[span.evidence_id, span.byte_start, span.byte_end] = span
-            if complete and active and asks and not uncertain and not nick:
+            if complete and active and legacy_asks and not uncertain and not nick:
                 # A memory this forget left unreadable that ties a name by the asked description
                 # gives it too, as a target would: the request was answered by its sentence alone
                 # ("Priya is the user's manager." under "forget my manager's name").
                 lost = sorted(before - {row.memory_id for row in self._memories(scope, past=True)}
-                              - set(targets))
+                              - set(to_forget))
                 extra = self._asked_names(scope, lost, active)
                 if extra - names:
                     names = names | self._forgotten_names(scope, given_names, extra,
@@ -8520,14 +11189,21 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # own takes no other, and one that forgot this Add's own takes only this Add's.
             inherited = bool(statements) and not active and not done_ids
             with _serving(tags, did or unsettled):
+                # The sentences withheld of a memory known only from a reworded one are the
+                # forgotten memories' quotes too, as a confirmation reads them.
                 cascaded = self._cascade(
                     scope, authorize, session_id,
-                    [span for row in targets.values() for span in row.quotes],
+                    [*(span for row in to_forget.values() for span in row.quotes),
+                     *(span for span in sentences_held if _overlaps(span, [
+                         quote for row in self._rows(scope, [
+                             wording.memory_id for wording in reworded])
+                         for quote in row.quotes]))],
                     enforces=enforced_at, names=names, ties=name_ties,
                     sentences=sentences_held,
                     allowed=fresh if statements and not active else None,
-                    told=[row.statement for row in targets.values()], within=within,
+                    told=[row.statement for row in to_forget.values()], within=within,
                     requests=statements, modifier=self._modifier(statements),
+                    rewordings=reworded,
                 ) if complete and not inherited else 0
                 held_rows = self._held_left(scope, heads_before) if heads_before else []
                 if due:
@@ -8536,6 +11212,10 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     held_rows += [row for row in self._held_due(
                         scope, (), frozenset[str](), recorded=due)[1]
                         if row.memory_id not in {other.memory_id for other in held_rows}]
+                # One reworded without that person is what is kept of the others.
+                stated = {(wording.memory_id, wording.statement) for wording in reworded}
+                held_rows = [row for row in held_rows
+                             if (row.memory_id, row.statement) not in stated]
                 for row in held_rows:
                     # The cascade took the last memory about someone, or their name: what an Add
                     # held apart from them goes too, as a plan of the forget by statement takes it.
@@ -8545,6 +11225,14 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     if self._forget(scope, authorize(), session_id, held, allowed=allowed,
                                     modifier=self._modifier(statements)).outcome == "verified":
                         cascaded += 1
+        # Of several requests, one that took nothing itself hides nothing by its words: no own
+        # pick, no sentence and no rule found it anything.
+        found_for = {position for position, rows_ in asked.items() if rows_} | {
+            position for took in takers.values() for position in took} | {
+            position for memory_id, ours in serves.items() if memory_id not in more_ids
+            for position in ours} | confirmed.keys() | ran.keys()
+        empty = {position for position in range(len(statements)) if position not in found_for
+                 } if complete and len(statements) > 1 and found_for else set[int]()
         if complete and active and withheld and not (asked_only and not cascaded):
             # The request sentences went with the fact: Search reads what they asked to
             # forget from the shadow instead (``ForgetOwner.record_shadow``). Requests that
@@ -8553,7 +11241,9 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             # A request the forget by statement ran for adds no words to the shadow: that
             # forget's confirmation hid what it forgot, and the request's own words would hide
             # what it kept ("Alice" of "my friend's name" after Bruno's went).
-            self._owner.record_shadow(scope, [asked_part(statement) for statement in active])
+            self._owner.record_shadow(scope, [
+                asked_part(statement) for position, statement in enumerate(statements)
+                if position not in ran and position not in empty])
         if (complete and restated is None and request_id is not None and statements
                 and forgets):
             # What another Add stored after this Add's messages were received was checked
@@ -8584,14 +11274,16 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             scope, every_name if complete and statements else names, ties=name_ties,
             within=within) for row in rows_}
         stamped, recorded = self._record_kept(
-            scope, started, memories=(kept | read | bystanders) - set(targets), judged=left,
-            cover=[span for row in targets.values() for span in row.quotes])
+            scope, started, memories=(kept | read | bystanders) - set(to_forget), judged=left,
+            cover=[span for row in to_forget.values() for span in row.quotes])
         # The request turn's own names hide what shows them too (`_hidden`'s ``asked``).
         asked_names = {self._writer.bind_content(SHADOW_PURPOSE, name)
-                       for statement in statements
+                       for position, statement in enumerate(statements)
+                       if position not in empty
                        for name in shadow_terms(statement).names} if complete else set[str]()
         removed, affected = self._lost(scope, before, kept, self._hidden(
-            scope, before, stamped, recorded, prior=prior, since=started, asked=asked_names))
+            scope, before, stamped, recorded, prior=prior, since=started, asked=asked_names),
+            reworded)
         # The Add's answer has no separate list: a kept memory this forget changed is
         # counted with what it removed, so nothing it did is silent.
         removed |= {row.memory_id for row in affected}
@@ -8599,17 +11291,189 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         # (`recall._agent_scope`), but for what this Add stored: nothing the user had stored
         # leaves their list unreported.
         if confirmed or removed or told:
-            removed |= self._hidden_by_words(scope, statements) & before - own
+            obscured = self._hidden_by_words(scope, [
+                statement for position, statement in enumerate(statements)
+                if position not in empty]) & before - own
+            # A kept head can survive the tombstone yet disappear from the
+            # list through the request's own words. Count and name it once.
+            affected.extend(ForgetStatementAffectedV1(memory_id=mid, effect="unreadable")
+                            for mid in sorted(obscured - removed))
+            removed |= obscured
         read_seq = self._commit_seq()
+        # What the store recorded of the people it took, still readable: never reported done.
+        names_left = bool(people) and self._person_left(
+            scope, people, whole_people, named_people) or any(
+                self._unrecorded_spans(scope, statement) for statement in raw_asked)
+        told_left = self._told_left(scope, people, whole_people | named_people, told_sentences)
+        for position in unsettled if told_left else ():
+            unchecked_requests[position] = unchecked_requests.get(position, 0) + len(told_left)
+        contrasts = self._namesake_left(scope, names, name_ties) if asks and not nick else ()
+        forget_hooks.applied(contrasts)
+        losses = _other_losses(before_rows, affected, done_ids, whole=bool(whole_asks))
+        if losses and not done_ids:
+            # A sentence-only pick can hide the memory that quotes it verbatim.
+            # Match the entire quote and its span, never just a shared message.
+            losses = losses.difference(
+                row.memory_id for row in before_rows if row.memory_id in losses
+                for entry in taken_judged if entry.role == "same_fact"
+                and [_key(q) for q in row.quotes] == [_key(entry.span)]
+                and entry.text.strip() and row.statement.endswith(entry.text.strip()))
+        if taught:
+            losses |= frozenset(self.lost_assertions(scope, taught))
+        loss_refs = forget_hooks.lost_memories(losses | (judged_parts & done_ids))
+        forget_hooks.applied(loss_refs)
+        lost = {position: tuple(row.row_ref for row in loss_refs
+                                if position in serving(row.row_ref)) for position in everyone}
+        survivors = self._current_heads(scope) if any(questions.values()) else {}
+        possible: dict[int, set[str]] = {}
+        for index, matches in questions.items():
+            for key, entity in matches.items():
+                if key in survivors and entity in survivors[key].anchors:
+                    possible.setdefault(index, set()).update(self._written_match(entity) or [
+                        entry.name for head in survivors.values() for entry in head.naming
+                        if entry.entity_id == entity])
+        for index, asked_spellings in spellings.items():
+            for group in self._spelling_evidence(
+                    scope, asked_spellings, corrections[index]).values():
+                possible.setdefault(index, set()).update(group)
         requests = self._outcomes(
             scope, said, handled, confirmed, read_seq, removed=removed - records,
-            asked=asked, done_ids=done_ids, seeds=seeds, told=told, takers=takers)
+            asked=asked, done_ids=done_ids, bundles=set(seeds) | judged_parts, told=told,
+            takers=takers, lost=lost,
+            unchecked=unchecked_requests,
+            hidden=(unsettled if names_left or contrasts else set[int]()) | {
+                position for memory_id in hidden for position in serving(memory_id)}
+            | set(possible))
+        for index, choices in possible.items():
+            requests[index] = replace(requests[index], possible_matches=tuple(sorted(choices)))
+        if ambiguous:
+            requests = [replace(row, status=WHICH_ONE) for row in requests]
         taken = len(own - {row.memory_id for row in self._memories(scope)})
-        merged, taken = self._record_add(scope, request_id, requests, taken)
+        if request_parts is None:
+            request_parts = self._request_parts(scope, session_id, request_id)
+        nothing = {" ".join(statements[position].split()) for position in empty}
+        request_parts = [part.model_copy(update={"requests": [
+            found.model_copy(update={"asked": []})
+            if asked_words.get((part.ordinal, found.start)) in nothing else found
+            for found in part.requests]}) for part in request_parts] if nothing else request_parts
+        merged, taken = self._record_add(scope, request_id, requests, taken, request_parts)
         return ChatForgetOutcome(forgotten=len(removed), changed=changed, marked=added,
                                  withdrawn=withdrawn_count, calls=calls, withheld=withheld,
                                  cascaded=cascaded, affected=len(affected),
                                  requests=tuple(merged), taken=taken)
+
+    def _chat_person_spans(
+        self, scope: ScopeV1, active: Sequence[str], targets: Mapping[str, _Candidate],
+        carry: list[QuoteSpanV1], people: Mapping[str, PersonRecord],
+        whole_people: Set[str], named_people: Set[str], *, complete: bool,
+        asks: bool, nick: bool, unbound: bool,
+    ) -> tuple[list[QuoteSpanV1], list[str], list[ToldSentence]]:
+        """Use the same name and clause boundaries as a statement preview.
+
+        Keep the raw requests and their sentences for the final read after
+        the writer has removed the names that identified the subjects.
+        """
+        if complete and asks and unbound:
+            carry.extend(self._naming_source(scope, targets.values(), active))
+        raw_asked: dict[str, list[QuoteSpanV1]] = {}
+        if complete and not (targets or nick):
+            for words in active:
+                if shown := self._unrecorded_spans(scope, words):
+                    raw_asked[words] = shown
+        told_sentences = self._told_sentences(scope, people, whole_people)
+        for statement in raw_asked:
+            if not (asks or asks_name(statement)):
+                told_sentences += self._told_sentences(
+                    scope, {}, frozenset(), self._unrecorded_name(scope, statement))
+        raw_names = [span for spans in raw_asked.values() for span in spans]
+        if raw_names and len(active) == 1:
+            local = [*raw_names, *(part.span for part in told_sentences)]
+            carry = [span for span in carry if not _overlaps(span, local)]
+        carry = list({_key(span): span for span in (
+            *carry, *self._person_spans(scope, people, whole_people | named_people),
+            *raw_names)}.values())
+        return carry, list(raw_asked), told_sentences
+
+    def _chat_bound_name(
+        self, scope: ScopeV1, statement: str,
+    ) -> tuple[list[_Candidate], frozenset[tuple[str, str]], Within, list[QuoteSpanV1]]:
+        """Resolve one name request and read any exact ranges from its as-written link."""
+        rows, names, uncertain, within = self._referent_namers(scope, [statement])
+        if uncertain:
+            return [], frozenset(), {}, []
+        resolved = rows, names, within, list[QuoteSpanV1]()
+        request = given_request(statement)
+        if (names and (rows or within)) or request is None or request.given is None:
+            return resolved
+        # An owned occurrence can resolve the bearer without a naming memory. Its
+        # recorded as-written range still selects the neutral wording for that bearer.
+        heads = self._current_heads(scope)
+        anchors = {entity for head in heads.values() for entity in head.anchors} - {USER}
+        asked = name_norm(without_title(request.given))
+        exact = frozenset(
+            (entity, written) for entity, (_, written) in self._held_apart(scope, anchors).items()
+            if written is not None and name_norm(without_title(written)) == asked
+        )
+        if len(exact) != 1 or self._rivals(scope, exact):
+            return resolved
+        ((entity, name),) = exact
+        if any(owner != entity or name_norm(without_title(given)) != asked
+               for owner, given in names):
+            return resolved
+        row = self._writer.get_row("entity", entity)
+        if row is None or row.get("identity") is None:
+            return resolved
+        candidates = self._rows(scope, [memory_id for memory_id, head in heads.items()
+                                       if entity in head.anchors])
+        record = IdentityFieldsV1.model_validate(row["identity"])
+        spans = [QuoteSpanV1(evidence_id=span.evidence_id, byte_start=span.byte_start,
+                             byte_end=span.byte_end) for span in record.as_written]
+        spans = [span for span, text in zip(spans, self._quote_texts(spans), strict=True)
+                 if text and name_norm(without_title(text)) == name_norm(without_title(name))
+                 and any(_meets(span, candidate.quotes) for candidate in candidates)]
+        if not spans:
+            return resolved
+        return [row for row in candidates if shows(row.statement, name)], exact, {}, spans
+
+    def _chat_written_wordings(
+        self, scope: ScopeV1, statement: str, targets: Mapping[str, _Candidate],
+        written: Sequence[QuoteSpanV1], names: Set[tuple[str, str]], sender: Send,
+    ) -> tuple[dict[str, ForgetRewordV1], dict[str, list[QuoteSpanV1]], int]:
+        """Render a stored as-written name without borrowing the other bearer's description."""
+        ((entity, name),) = names
+        heads = self._heads(scope, list(targets))
+        current = self._current_statement_keys(scope)
+        plans: dict[str, ForgetRewordPlanV1] = {}
+        parts: dict[str, list[QuoteSpanV1]] = {}
+        for memory_id, row in targets.items():
+            head = heads.get(memory_id)
+            if (head is None or head.erased or head.sensitivity_classes
+                    or entity not in head.anchors or naming_only(head)):
+                continue
+            spans = [span for span in written if _meets(span, row.quotes)]
+            if not _rewordable(row, spans):
+                continue
+            text = said_neutrally(head.statement, [name])
+            if text is None or text.casefold() in current:
+                continue
+            parts[memory_id] = spans
+            plans[memory_id] = ForgetRewordPlanV1(
+                memory_id=memory_id, base_digest=head.statement_digest, statement=text, tie=NEUTRAL)
+            if len(plans) >= MAX_REWORDINGS:
+                break
+        if not plans:
+            return {}, {}, 0
+        told = tells(statement, [plan.statement for plan in plans.values()], sender,
+                     rounds=_rounds, rewordings=True)
+        if told is None:
+            return {}, {}, 0
+        answers, calls = told
+        admitted, _ = self._embedded(scope, {
+            memory_id: plan
+            for (memory_id, plan), stated in zip(plans.items(), answers, strict=True)
+            if stated is False
+        })
+        return admitted, {memory_id: parts[memory_id] for memory_id in admitted}, calls
 
     def _revised_since(self, scope: ScopeV1, memory_ids: Sequence[str], after: int) -> set[str]:
         """The memories of ``memory_ids`` a forget revised after commit ``after``: their head is
@@ -8635,8 +11499,9 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         self, scope: ScopeV1, statements: Sequence[str], handled: Sequence[str],
         confirmed: Mapping[int, Forgotten], read_seq: int, *, removed: Set[str],
         asked: Mapping[int, Mapping[int, _Candidate]], done_ids: Set[str],
-        seeds: Mapping[str, ForgetSeedV1], told: Set[tuple[str, int, int]],
-        takers: Mapping[tuple[str, int, int], Set[int]],
+        bundles: Set[str], told: Set[tuple[str, int, int]],
+        takers: Mapping[tuple[str, int, int], Set[int]], unchecked: Mapping[int, int],
+        lost: Mapping[int, tuple[str, ...]], hidden: Set[int] = frozenset(),
     ) -> list[ChatForgetRequest]:
         """What each in-chat request came to, recorded with both paths' record.
 
@@ -8653,7 +11518,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         I won't remember that your sister is pregnant.") still does. A request that forgot
         nothing itself and changed nothing is ``nothing_matched``,
         ``pending`` while the plugin's plan for it waits for confirmation, and
-        ``forgotten`` with ``earlier`` when the plugin's confirmation forgot it first.
+        ``forgotten`` with ``earlier`` when the plugin's confirmation forgot it first. One that
+        only ``hidden`` a memory about someone else too is ``incomplete``.
         """
         picked = {position: {row.memory_id for row in rows.values()}
                   for position, rows in asked.items()}
@@ -8673,6 +11539,15 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             facts[first] += extra_facts
         requests: list[ChatForgetRequest] = []
         for position, key in enumerate(handled):
+            bundled = sum(1 for row in asked.get(position, {}).values()
+                          if row.memory_id in bundles and row.memory_id in done_ids)
+            missing = lost.get(position, ())
+            if (unchecked_evidence := unchecked.get(position, 0)) or position in hidden or missing:
+                requests.append(ChatForgetRequest(
+                    statement=statements[position], status="incomplete",
+                    forgotten=mine[position], withheld=facts[position], bundled=bundled,
+                    earlier=False, lost=missing, unchecked_evidence=unchecked_evidence))
+                continue
             prior = self._entry(scope, key=key)
             self._record_handled(
                 scope, key, chat_seq=read_seq,
@@ -8694,8 +11569,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 statement=statements[position], status=status,
                 forgotten=entry.forgotten if earlier else mine[position],
                 withheld=entry.withheld if earlier else facts[position],
-                bundled=sum(1 for row in asked.get(position, {}).values()
-                            if row.memory_id in seeds and row.memory_id in done_ids),
+                bundled=bundled,
                 earlier=earlier))
         return requests
 
@@ -8719,6 +11593,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         skip: Set[tuple[str, int, int]] = frozenset(), after: int | None = None,
         told_after: Forgotten | None = None, memory_picks: bool = True,
         against_request: bool = False,
+        own: tuple[str | None, Sequence[ForgetAddPartV1]] | None = None,
     ) -> _Picked:
         """A complete forget's second picks: the other memories and the sentences that state it.
 
@@ -8754,8 +11629,9 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         quoted = [span for row in targets.values() for span in row.quotes]
         probes = [*statements, *(row.statement for row in targets.values()),
                   *self._quoted(scope, quoted)]
-        requests, sentences = self._scan(scope, statements, probes, quoted, phrases=phrases,
-                                         after=after, told_after=told_after)
+        requests, sentences, unchecked = self._scan(
+            scope, statements, probes, quoted, phrases=phrases, after=after,
+            told_after=told_after, own=own)
         sentences = [entry for entry in sentences
                      if (entry[0].evidence_id, entry[0].byte_start, entry[0].byte_end)
                      not in skip]
@@ -8765,8 +11641,11 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                        or not relearns(self._tolds(row), told_after, row.statement))]
         jobs: list[tuple[str, str, list[_Candidate] | list[tuple[QuoteSpanV1, str]]]] = []
         judging: set[str] = set()
+        # What a target about someone else too says of them is not asked (`_shared`), so no
+        # other memory is judged to state it.
+        beside = self._shared(scope, list(targets), _AskedPerson(_people_asked(statements)))
         for statement in dict.fromkeys(row.statement for row in targets.values()
-                                       if memory_picks):
+                                       if memory_picks and row.memory_id not in beside):
             if not against_request:
                 if shared := _shared_terms(statement, others):
                     jobs.append(("memory", statement, shared))
@@ -8783,7 +11662,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         taken = [_Judged(span, text, None, True) for span, text in zip(
             requests, self._quoted(scope, requests), strict=True)]
         if not jobs:
-            return [], requests, 0, taken, set()
+            return [], requests, 0, taken, set(), unchecked
 
         def decide(job: tuple[str, str, list[_Candidate] | list[tuple[QuoteSpanV1, str]]]
                    ) -> ForgetPickV1:
@@ -8833,7 +11712,62 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 sum(pick.calls for pick in decided),
                 [*taken, *(replace(entry, asked=frozenset(takers.get(key, ())))
                            for key, entry in judged.items())],
-                read - set(memories))
+                read - set(memories), unchecked)
+
+    def local_memory_remains(self, scope: ScopeV1, memory_id: str,
+                             outcome: ForgetOutcome) -> list[RemainRef]:
+        """Check the committed scope, including Adds since prepare, without asking the judge.
+
+        The ordinary verdict still scans strict values and names. Treat every candidate
+        the sentence scan or relearn comparison would send to a judge as unresolved.
+        A replay only has the receipt, so reopen the controller's tombstones.
+        """
+        writer = self._writer
+        with writer.write_scope():
+            read_seq = _commit_seq(writer)
+            times = dict.fromkeys(outcome.tombstone_ids, 0)
+            if not times:
+                txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+                times = {row["object_id"]: 0 for row in txn.pages(
+                    ForgetTombstoneRows(forget_run_id=outcome.controller_run_id))}
+            stones = self._stones(scope, times)
+        if (not stones or len(times) != outcome.receipt.internal_retention.tombstones
+                or any(stone.unit is None for stone in stones)):
+            return [RemainRef("memory_head", memory_id, "unchecked")]
+        words = [stone.statement for stone in stones]
+        phrases = [_Phrase(unit, stone.raw, stone.space) for stone in stones
+                   if (unit := stone.unit) is not None]
+        # A different person's fact can share the topic ("bike model"). Only its
+        # own exact sentence can be cleared with it. A shared value or a close
+        # paraphrase still needs review, whatever the recorded subject.
+        own = all(stone.entity_id == USER for stone in stones)
+        mentions = _value_test(words)
+        other: dict[tuple[str, int, int], str] = {}
+        remains: list[RemainRef] = []
+        terms = [content_terms(word) for word in words]
+        for row in self._memories(scope, past=True):
+            vector = unit_vector(row.vector) if any(row.vector) else None
+            if (vector is None or any(phrase.space != row.space for phrase in phrases)
+                    or mentions(row.statement)):
+                remains.append(RemainRef("memory_head", row.memory_id, "unchecked"))
+                continue
+            score = max(cosine(phrase.vector, vector) for phrase in phrases)
+            if (own and row.other_only and score < CLAUSE_COSINE
+                    and one_clause(row.statement.rstrip(".。"))):
+                other.update((_key(span), row.statement) for span in row.quotes)
+            elif score >= DENSE_FLOOR or _restates(row.statement, terms):
+                remains.append(RemainRef("memory_head", row.memory_id, "unchecked"))
+        requests, sentences, missed = self._scan(
+            scope, words, words, (), phrases=phrases, local_others=other,
+            local_value=mentions)
+        refs = {span.evidence_id for span, _ in sentences}
+        refs.update(span.evidence_id for span in requests)
+        remains.extend(RemainRef("evidence", ref, "unchecked") for ref in sorted(refs))
+        if missed:
+            remains.append(RemainRef("evidence", "evidence", "unchecked", missed))
+        if self._commit_seq() != read_seq:
+            remains.append(RemainRef("evidence", "evidence", "unchecked"))
+        return remains
 
     def memory_sentences(self, scope: ScopeV1, memory_ids: Sequence[str],
                          chain: Sequence[str] = ()) -> MemorySentences:
@@ -8870,7 +11804,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         summaries = {row.memory_id for row in self._summaries(scope)}
         unjudged: QuoteMemError | None = None
         try:
-            _, spans, _, judged, _ = self._complete_picks(
+            _, spans, _, judged, _, _ = self._complete_picks(
                 scope, statements, rows, summaries, self._pick_sender(), veto=exclusion,
                 memory_picks=False)
         except QuoteMemError as error:
@@ -8881,7 +11815,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                    for part in _naming_clauses(entry.span, entry.text, naming)),
                  *self._naming_sentences(scope, naming)]
         taken = [span for row in self._rows(scope, chain) for span in row.quotes]
-        echoes = self._echoes(scope, [*quotes, *taken, *spans, *named], values)
+        echoes = self._echoes(scope, [*quotes, *taken, *spans, *named], values,
+                              sources=statements)
         if unjudged is not None and self._unsettled(
                 scope, statements, rows, [*quotes, *taken, *named, *echoes], naming):
             raise QuoteMemError("provider_unavailable",
@@ -8902,7 +11837,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         quoted = [span for row in rows.values() for span in row.quotes]
         probes = [*statements, *(row.statement for row in rows.values()),
                   *self._quoted(scope, quoted)]
-        _, sentences = self._scan(scope, statements, probes, quoted)
+        _, sentences, _ = self._scan(scope, statements, probes, quoted)
         held: dict[str, list[tuple[int, int]]] = {}
         for span in withheld:
             held.setdefault(span.evidence_id, []).append((span.byte_start, span.byte_end))
@@ -8925,12 +11860,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         not its judge read the sentence ("Since the move I go climbing at a gym near West Lake
         instead of playing badminton." shares only the value word with the user's "I play
         badminton every Saturday morning")."""
-        writer = self._writer
-        with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            rows = [row for row in _evidence_pages(txn, EvidenceRows(scope_kind=scope.scope_kind,
-                                                          scope_id=scope.scope_id))
-                    if row["state"] == "active"]
+        rows = self._active_parts(scope)
         found: list[QuoteSpanV1] = []
         for row in rows:
             text: str = row["text"]
@@ -8967,24 +11897,33 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 *self._quoted(scope, [span for row in own for span in row.quotes])]
 
     def _echoes(self, scope: ScopeV1, withheld: Sequence[QuoteSpanV1],
-                values: Sequence[str]) -> list[QuoteSpanV1]:
+                values: Sequence[str], *, sources: Iterable[str]) -> list[QuoteSpanV1]:
         """The clauses of the assistant's replies, in the sessions of the Evidence a complete
         forget withholds (``withheld``), that say nothing but the forgotten fact
         (``forget_admission.echoes``): "Shanghai" of "Shanghai, noted." once "I live in
         Shanghai." is forgotten, never "数据平台开发很有意思" for a forgotten interview at
         青川数据. Such an echo states the fact as the user's sentence did;
         a reply saying more is the judge's to read, as every sentence is. A clause already
-        withheld, or inside ``withheld``, is left out."""
+        withheld, or inside ``withheld``, is left out. A whole identifier from a taken
+        statement can be repeated by any role, in any session. Withhold just its bytes
+        outside quotes. The verdict reports copies that support a separate memory."""
+        identifiers = {key for source in sources for key in copied_identifiers(source)}
+        quoted: dict[str, list[tuple[int, int]]] = {}
+        if identifiers:
+            for memory in self._memories(scope, past=True):
+                for quote in memory.quotes:
+                    quoted.setdefault(quote.evidence_id, []).append(
+                        (quote.byte_start, quote.byte_end))
         writer = self._writer
         with writer.write_scope():
             sessions = {row["session_id"] for evidence_id in {span.evidence_id
                                                               for span in withheld}
-                        if (row := _evidence(writer, evidence_id)) is not None}
+                        if (row := original_evidence(writer, evidence_id)) is not None}
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
             rows = [row for row in _evidence_pages(txn, EvidenceRows(scope_kind=scope.scope_kind,
                                                           scope_id=scope.scope_id))
-                    if row["state"] == "active" and row["kind"] == "assistant_message"
-                    and row["session_id"] in sessions]
+                    if _active_evidence(row) and (identifiers or (
+                        row["kind"] == "assistant_message" and row["session_id"] in sessions))]
         planned: dict[str, list[tuple[int, int]]] = {}
         for span in withheld:
             planned.setdefault(span.evidence_id, []).append((span.byte_start, span.byte_end))
@@ -8993,6 +11932,18 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             text: str = row["text"]
             held = [(span["byte_start"], span["byte_end"]) for span in row["withheld_spans"]]
             held += planned.get(row["object_id"], [])
+            if identifiers:
+                occupied = held + quoted.get(row["object_id"], [])
+                for key, low, high in identifier_spans(text):
+                    if key not in identifiers:
+                        continue
+                    first = row["byte_start"] + len(text[:low].encode("utf-8"))
+                    last = first + len(text[low:high].encode("utf-8"))
+                    if not any(first < end and start < last for start, end in occupied):
+                        found.append(QuoteSpanV1(evidence_id=row["object_id"],
+                                                 byte_start=first, byte_end=last))
+            if row["kind"] != "assistant_message" or row["session_id"] not in sessions:
+                continue
             start = 0
             for end in [*(match.start() for match in _CLAUSE_MARKS.finditer(text)), len(text)]:
                 clause = text[start:end]
@@ -9018,9 +11969,12 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
     def _scan(
         self, scope: ScopeV1, statements: Sequence[str], probes: Sequence[str],
         quoted: Sequence[QuoteSpanV1], *, phrases: Sequence[_Phrase] = (),
+        local_others: Mapping[tuple[str, int, int], str] | None = None,
+        local_value: Callable[[str], bool] | None = None,
         after: int | None = None, told_after: Forgotten | None = None,
-    ) -> tuple[list[QuoteSpanV1], list[tuple[QuoteSpanV1, str]]]:
-        """The user's sentences that are these requests, and the sentences to judge.
+        own: tuple[str | None, Sequence[ForgetAddPartV1]] | None = None,
+    ) -> tuple[list[QuoteSpanV1], list[tuple[QuoteSpanV1, str]], int]:
+        """The request sentences, the bounded candidates and the count outside the scan.
 
         Every sentence of the scope's active Evidence is read. A sentence that is a forget
         request is one of these requests (its asked statement is one of ``statements``, a
@@ -9039,7 +11993,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         those by terms the rest, and either takes what the other leaves; they are returned
         with their text. With ``after``, only the parts ingested after that commit are read;
         with ``told_after``, a sentence the user told as their own statement after it,
-        restating it, is no candidate.
+        restating it, is no candidate. A local check also reads unscored sentences and
+        value matches. It can clear exact quotes of distinct third-party facts.
         """
         wanted = [terms for probe in probes if (terms := content_terms(probe))]
         # Every sentence naming a name the forget's shadow will hold is read, so what that
@@ -9055,7 +12010,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
             rows = [row for row in _evidence_pages(txn, EvidenceRows(scope_kind=scope.scope_kind,
                                                           scope_id=scope.scope_id))
-                    if row["state"] == "active"
+                    if _active_evidence(row)
                     and (after is None or row["ingested_commit_seq"] > after)]
         complete = self._complete()
         near: dict[str, float] = {}
@@ -9065,13 +12020,18 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 # remainder's vector (``ForgetRemainderV1``), never by the stored one.
                 vector = (stored_remainder(row) if complete and row["withheld_spans"]
                           else row["embedding"])
-                if vector is not None and row["embedding_space"] == phrase.space and any(
+                if local_others is not None and (not vector or not any(vector)
+                                                 or row["embedding_space"] != phrase.space):
+                    # With no comparable vector, every readable sentence needs review.
+                    near[row["object_id"]] = 1.0
+                elif vector is not None and row["embedding_space"] == phrase.space and any(
                         vector) and (score := cosine(phrase.vector, unit_vector(vector))
                                      ) >= max(DENSE_FLOOR, near.get(row["object_id"], 0.0)):
                     near[row["object_id"]] = score
         requests: list[QuoteSpanV1] = []
         found: list[tuple[float, QuoteSpanV1, str]] = []
         dense: list[tuple[float, QuoteSpanV1, str]] = []
+        read_requests = add_parsed(writer, scope, writer.bind_content)
         for row in rows:
             text: str = row["text"]
             withheld = [(span["byte_start"], span["byte_end"]) for span in row["withheld_spans"]]
@@ -9096,12 +12056,34 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                         for statement in asked):
                     requests.append(QuoteSpanV1(evidence_id=row["object_id"], byte_start=first,
                                                 byte_end=last))
+            # Nor is one the request parse read in the part's Add, whatever its wording; that
+            # of ``own`` (an in-chat forget's Add and its parts) is taken as they are.
+            mine = own is not None and row["request_id"] == own[0]
+            read_here: Sequence[ParsedRange] = ()
+            if row["kind"] == _USER_MESSAGE:
+                read_here = [(found_.start, found_.end, found_.stop, tuple(
+                    (low, high) for low, high in found_.asked))
+                    for part in own[1] if part.ordinal == row["ordinal"]
+                    for found_ in part.requests] if own is not None and mine else \
+                    read_requests(str(row["request_id"])).get(int(row["ordinal"]), ())
+            raw, base = text.encode("utf-8"), int(row["byte_start"])
+            for first, last, _, quoted_ranges in read_here:
+                low, high = max(first, base), min(last, base + len(raw))
+                words = " ".join(raw[start - base:end - base].decode("utf-8", "ignore")
+                                 for start, end in quoted_ranges if base <= start)
+                if (mine and low < high and words in asked
+                        and not _covered(low, high, withheld) and not any(
+                            span.evidence_id == row["object_id"] and span.byte_start < high
+                            and low < span.byte_end for span in requests)):
+                    requests.append(QuoteSpanV1(evidence_id=row["object_id"], byte_start=low,
+                                                byte_end=high))
             for start, end in request_sentences(text):
                 first = row["byte_start"] + len(text[:start].encode("utf-8"))
                 last = row["byte_start"] + len(text[:end].encode("utf-8"))
                 sentence = text[start:end]
                 span = QuoteSpanV1(evidence_id=row["object_id"], byte_start=first, byte_end=last)
-                if any(low < end and start < high for low, high in asking_ranges):
+                if any(low < end and start < high for low, high in asking_ranges) or any(
+                        low < last and first < high for low, high, *_ in read_here):
                     continue
                 if any(first < high and low < last for low, high in held):
                     # A complete forget judges the readable rest of a sentence an earlier
@@ -9113,6 +12095,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     sentence = readable_text(sentence, first, [
                         (max(low, first), min(high, last)) for low, high in withheld
                         if first < high and low < last])
+                    if local_others is not None and not sentence.strip().rstrip(".。"):
+                        continue  # A withheld quote can leave just the sentence stop.
                 # What a message making a forget request says besides restates nothing anew.
                 if told_after is not None and restates(told_quote(
                         _Part.of(row), first, last, asserts), told_after) and not (
@@ -9124,7 +12108,10 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                             default=0.0)
                 if not share and named and not named.isdisjoint(sparse_terms(sentence)):
                     share = NAMED_SHARE
-                if share:
+                if (local_others is not None and local_others.get(_key(span)) == sentence
+                        and near.get(row["object_id"], 0.0) < CLAUSE_COSINE):
+                    continue
+                if share or local_value is not None and local_value(sentence):
                     found.append((share, span, sentence))
                 elif row["object_id"] in near:
                     dense.append((near[row["object_id"]], span, sentence))
@@ -9132,14 +12119,15 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         dense.sort(key=lambda entry: (-entry[0], entry[1].evidence_id, entry[1].byte_start))
         bound = CHAT_SCAN_CHUNKS * MAX_FORGET_CANDIDATES
         by_vector = min(len(dense), max(bound // 2, bound - len(found)))
-        return requests, [(span, sentence) for _, span, sentence in
-                          (*found[:bound - by_vector], *dense[:by_vector])]
+        selected = [*found[:bound - by_vector], *dense[:by_vector]]
+        unchecked = len(found) + len(dense) - len(selected)
+        return requests, [(span, sentence) for _, span, sentence in selected], unchecked
 
     def _said_fact(self, span: QuoteSpanV1) -> bool:
         """Whether a span lies in a user message and is no forget request."""
         writer = self._writer
         with writer.write_scope():
-            row = _evidence(writer, span.evidence_id)
+            row = original_evidence(writer, span.evidence_id)
         return row is not None and row["role"] == "user" and not self._quoted_request(
             span)
 
@@ -9148,7 +12136,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         mode's forms too: "别记我小时候住哪了")."""
         writer = self._writer
         with writer.write_scope():
-            row = _evidence(writer, span.evidence_id)
+            row = original_evidence(writer, span.evidence_id)
         if row is None:
             return False
         raw = row["text"].encode("utf-8")
@@ -9199,9 +12187,176 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             return [], [], None, 0, {}
         written = self._memories(scope, after=max(
             0, min(row["ingested_commit_seq"] for row in parts) - 1))
-        found, spans, seeded, calls, enforced = self._restated(
-            stones, self._entries(written, parts), sender, asked=_asking(parts))
-        return list(found.values()), spans, seeded, calls, enforced
+        words, spared = self._carried_requests(scope, request_id, parts, stones, written)
+        local_echoes: list[ReplyEchoV1] = []
+        # A value hidden before extraction can be the evidence linking a
+        # paraphrase to the forget. Read it here only, never in a judge job.
+        for part in parts:
+            hidden = [item for item in part["withheld_spans"]
+                      if item["reason"] == "forgotten_value"]
+            if not hidden:
+                continue
+            source = original_text(writer, part)
+            base = part["byte_start"]
+            # Keep linked clauses together, but stop at sentence boundaries.
+            for start, end in request_sentences(source.replace(";", ",").replace("；", "，")):
+                low = base + len(source[:start].encode())
+                high = base + len(source[:end].encode())
+                if not any(low < item["byte_end"] and item["byte_start"] < high for item in hidden):
+                    continue
+                tokens = fact_terms(source[start:end])
+                for stone in stones:
+                    fact = fact_terms(stone.statement)
+                    shared = tokens & fact
+                    # A projected reply has no intact sentence for the judge.
+                    # Apply the local restatement threshold to its original words.
+                    echo = (_reply_evidence(part) and len(shared) >= CHAT_SCAN_SHARED
+                            and len(shared) >= RESTATED_SHARE * len(fact))
+                    if not echo and len(shared) < 3:
+                        continue
+                    # A restatement or an assistant echo can carry a consequence
+                    # in the same sentence. Preserve separately supported facts.
+                    span = QuoteSpanV1(evidence_id=part["object_id"], byte_start=low, byte_end=high)
+                    if ((shared == fact or echo)
+                            and not any(_overlaps(span, row.quotes) for row in written)):
+                        words.append((span, stone))
+                        if echo and stone.object_id:
+                            local_echoes.append(ReplyEchoV1(span=span, tombstone=stone.object_id))
+                    else:
+                        for piece, text in self._readable(part):
+                            if (low <= piece.byte_start and piece.byte_end <= high
+                                    and shared.intersection(fact_terms(text))
+                                    and not any(_overlaps(piece, row.quotes) for row in written)):
+                                words.append((piece, stone))
+                    break
+        held = [span for span, _ in words]
+        cleared: set[tuple[str, int, int]] = set()
+        found, spans, seeded, calls, enforced = self._restated(stones, [
+            entry for entry in self._entries(written, parts)
+            if isinstance(entry[0], _Candidate) or not any(
+                span.evidence_id == entry[0][0].evidence_id
+                and span.byte_start < entry[0][0].byte_end
+                and entry[0][0].byte_start < span.byte_end for span in held)],
+            sender, asked=_asking(parts), spared=spared, cleared=cleared,
+            replies=frozenset(row["object_id"] for row in parts if _reply_evidence(row)))
+        if cleared:
+            # Only one fully shown target, and every readable sentence was cleared.
+            # Its name alone must not hide an unrelated answer about the same place.
+            names = shadow_terms(stones[0].statement).names
+            stamps = self.shadow_times(scope)
+            times = {stamps[key] for name in names
+                     if (key := writer.bind_content(SHADOW_PURPOSE, name)) in stamps}
+            kept = sorted(row["object_id"] for row in parts
+                          if _reply_evidence(row) and _active_evidence(row)
+                          and not row["withheld_spans"] and row["text"].strip()
+                          and all(_key(span) in cleared for span, _ in self._readable(row)))
+            if kept and len(times) == 1:
+                at = next(iter(times))
+                entry = ForgetKeptEntryV1(start=at, end=at, parts=kept[:MAX_FORGET_KEPT_HITS])
+                self._write_kept(scope, lambda value: ForgetKeptV1(
+                    entries=[*value.entries, entry][-MAX_FORGET_KEPT:]))
+        seed = seeded or (words[0][1] if words else None)
+        if seed is not None and local_echoes:
+            seed = replace(seed, echoes=(*seed.echoes, *local_echoes))
+        return list(found.values()), [*held, *spans], seed, calls, enforced
+
+    def _verified_sequences(self, plan: ForgetPlanV2) -> set[int]:
+        """The tombstone sequences this Add's own verified erasures wrote.
+
+        A reused tombstone retains its earlier sequence, so the Add must still
+        check its replacement against that independent forget.
+        """
+        if (not plan.from_add or plan.state != "verified" or plan.read_tombstone_seq is None
+                or plan.receipt is None or plan.receipt.statement is None):
+            return set()
+        with self._writer.write_scope():
+            sequences = {ForgetReceiptV3.model_validate(self._writer.read_logical(
+                outcome.receipt_ref, "receipt").model_dump(mode="json")).tombstone_seq
+                for outcome in plan.receipt.statement.outcomes
+                if outcome.outcome == "verified" and outcome.receipt_ref is not None}
+
+        return {seq for seq in sequences if seq > plan.read_tombstone_seq}
+
+    def _carried_requests(
+        self, scope: ScopeV1, request_id: str, parts: Iterable[Mapping[str, object]],
+        stones: Sequence[_Stone], written: Sequence[_Candidate],
+    ) -> tuple[list[tuple[QuoteSpanV1, _Stone]], dict[int, set[str]]]:
+        """The readable words an Add's tagged requests asked to forget (``forget_add:{s}``),
+        of each request whose plan took something (`ForgetLedger.turn`), with the tombstone
+        nearest in words, the latest first: the Add's own message keeps them no more than the
+        message that told them ("忘掉河源" after "The user grew up in Heyuan." was forgotten).
+        Also return the memories each confirmation reworded or kept by the settled
+        replacement range. Only its own fresh tombstones spare them in the fuzzy check.
+        Earlier forgets and exact restatements still apply."""
+        recorded = add_parsed(self._writer, scope, self._writer.bind_content)(request_id)
+        ledger = ledger_of(self._writer, self._clock)
+        spared: dict[int, set[str]] = {}
+        applied: dict[str, dict[int, ForgetPlanV2]] = {}
+        independent: set[str] | None = None
+
+        def carried(binding: str) -> dict[int, ForgetPlanV2]:
+            if binding not in applied:
+                turn = ledger.turn(scope.scope_id, ContentBindingDigest(binding))
+                applied[binding] = {
+                    entry.request_start: plan for entry in (() if turn is None else turn.requests)
+                    if (plan := ledger.lookup_request(
+                        scope.scope_id, ContentBindingDigest(entry.request_key))) is not None
+                    and plan.receipt is not None and plan.receipt.taken + plan.receipt.withheld}
+            return applied[binding]
+
+        found: list[tuple[QuoteSpanV1, _Stone]] = []
+        for part in parts:
+            binding = cast(Mapping[str, str | None], part["source_descriptor"] or {}).get(
+                "forget_turn_binding")
+            ranges = recorded.get(cast(int, part["ordinal"]), ())
+            if not _active_evidence(part) or binding is None or not ranges:
+                continue
+            base, raw = cast(int, part["byte_start"]), cast(str, part["text"]).encode("utf-8")
+            held = [(cast(int, span["byte_start"]), cast(int, span["byte_end"]))
+                    for span in cast(list[dict[str, object]], part["withheld_spans"])]
+            for start, end, stop, quoted in ranges:
+                plan = carried(binding).get(start)
+                if plan is None:
+                    continue
+                kept = set[str]()
+                if start >= base and start < end < stop <= base + len(raw):
+                    request = raw[start - base:end - base].decode("utf-8")
+                    kept = self._bound_replacements(
+                        written, binding, end, stop, content_terms(request))
+                if plan.receipt is not None and plan.receipt.statement is not None:
+                    kept.update(item.memory_id for item in plan.receipt.statement.affected
+                                if item.effect == "reworded")
+                # A clean head needs no rewrite, so the receipt need not
+                # list it. Its own new quote is still independent evidence.
+                # Never ask the same Add's fuzzy sweep to vote it away.
+                if independent is None:
+                    independent = {
+                        row.memory_id for row, span, _, values in self._add_assertions(
+                            scope, cast(str, part["session_id"]), request_id)
+                        if all(_within(q, [span]) for q in row.quotes)
+                        and not any(shows(row.statement, value)
+                                    or code_forms(value, row.statement) for value in values)}
+                kept.update(independent)
+                asks_old = any(old_value(raw[low - base:high - base].decode("utf-8"))
+                               for low, high in quoted if base <= low < high <= base + len(raw))
+                if kept or asks_old:
+                    for sequence in self._verified_sequences(plan):
+                        safe = spared.setdefault(sequence, set())
+                        safe.update(kept)
+                        if asks_old:
+                            for stone in stones:
+                                if stone.tombstone_seq == sequence:
+                                    safe.update(_changed_codes(
+                                        written, part, ranges, stone.statement))
+                low, high = max(start, base), min(end, base + len(raw))
+                if low >= high or _covered(low, high, held):
+                    continue
+                terms = content_terms(raw[low - base:high - base].decode("utf-8", "ignore"))
+                found.append((QuoteSpanV1(
+                    evidence_id=cast(str, part["object_id"]), byte_start=low, byte_end=high),
+                    max(stones, key=lambda stone: (
+                        len(terms & content_terms(stone.statement)), stone.created_at))))
+        return found, spared
 
     def _entries(self, written: Sequence[_Candidate],
                  parts: Iterable[Mapping[str, object]]) -> list[_Entry]:
@@ -9213,7 +12368,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
              self._tolds(row))
             for row in written]
         for part in parts:
-            if part["state"] != "active":
+            if not _active_evidence(part):
                 continue
             embedding = cast(Sequence[float], part["embedding"])
             unit = unit_vector(embedding) if any(embedding) else None
@@ -9226,6 +12381,9 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
     def _restated(
         self, stones: Sequence[_Stone], rest: Sequence[_Entry], sender: Send, *,
         asked: Callable[[Sequence[str], _Stone], bool], picks: int | None = RELEARN_PICKS,
+        spared: Mapping[int, set[str]] = MappingProxyType({}),
+        replies: frozenset[str] = frozenset(),
+        cleared: set[tuple[str, int, int]] | None = None,
     ) -> tuple[dict[str, _Candidate], list[QuoteSpanV1], _Stone | None, int, dict[str, int]]:
         """What of ``rest`` restates one of ``stones``, as a relearn check judges it
         (`_relearned`): the memories (by id), the sentences, the tombstone the first sentence
@@ -9237,18 +12395,22 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         taken when the judge finds it states it or part of it and it states no other fact
         (`forget_match.exclusion`). What the user told again after a tombstone's time, as
         their own statement restating it (`relearns`), is never taken for it, unless every
-        part it lies in is a message asking to forget it (``asked``). With ``picks``, the
+        part it lies in is a message asking to forget it (``asked``); nor is a memory the Add
+        judge found told again after the tombstone's forget (``told_again``), whatever its
+        words. With ``picks``, the
         ``MAX_FORGET_CANDIDATES`` nearest entries of each of that many tombstones are judged,
         those restated in words first; without, every scored entry of every tombstone is, in
         picks of ``MAX_FORGET_CANDIDATES``, each entry once per tombstone.
         """
         exact = {_words(stone.statement): stone for stone in stones}
+        others = [stone.statement for stone in stones]
         found: dict[str, _Candidate] = {}
         enforced: dict[str, int] = {}
         for entry, _, _, _, when in rest:
             if isinstance(entry, _Candidate) and (
                     stone := exact.get(_words(entry.statement))) is not None and (
-                    not relearns(when, stone.forgotten(), entry.statement)
+                    not (relearns(when, stone.forgotten(), entry.statement)
+                         or stone.object_id in entry.told_again)
                     or asked([span.evidence_id for span in entry.quotes], stone)):
                 found[entry.memory_id] = entry
                 enforced[entry.memory_id] = stone.created_at
@@ -9258,11 +12420,27 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         for stone in stones:
             terms, vector = content_terms(stone.statement), stone.unit
             forgotten = stone.forgotten()
+            kept = spared.get(stone.tombstone_seq, set[str]())
+            quotes: set[tuple[str, int, int]] = {
+                _key(span) for row, *_ in rest if isinstance(row, _Candidate)
+                and row.memory_id in kept for span in row.quotes} if kept else set()
             for position, (entry, text, unit, space, when) in enumerate(rest):
+                if isinstance(entry, _Candidate):
+                    if entry.memory_id in kept:
+                        continue
+                elif quotes:
+                    # The quote may omit final punctuation. Every word of the
+                    # sentence must still lie inside the spared replacement.
+                    span = entry[0]
+                    end = span.byte_start + len(_CLAUSE_END.sub("", text).encode("utf-8"))
+                    if any(key == span.evidence_id and start <= span.byte_start < end <= stop
+                           for key, start, stop in quotes):
+                        continue
                 # A memory the user's later words state in full is relearned for the part
                 # of the tombstone it tells; a sentence only when its words restate it.
-                if relearns(when, forgotten,
-                            text if isinstance(entry, _Candidate) else None) and not asked(
+                if (relearns(when, forgotten, text if isinstance(entry, _Candidate) else None)
+                        or isinstance(entry, _Candidate)
+                        and stone.object_id in entry.told_again) and not asked(
                         [span.evidence_id for span in entry.quotes]
                         if isinstance(entry, _Candidate) else [entry[0].evidence_id], stone):
                     continue
@@ -9284,7 +12462,11 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             return found, [], None, 0, enforced
 
         def decide(job: tuple[_Stone, list[int]]) -> ForgetPickV1:
-            return pick_targets(job[0].statement, [rest[position][1] for position in job[1]],
+            # The judge reads the tombstone with its value hidden and decides only whether a
+            # text states its fact; whether the text carries the forgotten value is read here
+            # (`carries_forgotten`): nothing forgotten is sent after the forget answered.
+            texts = [rest[position][1] for position in job[1]]
+            return pick_targets(masked_forgotten(job[0].statement, texts, others), texts,
                                 sender, rounds=_rounds, minimal=False)
 
         with ThreadPoolExecutor(max_workers=max(1, min(len(jobs), MAX_JUDGE_CONCURRENCY)),
@@ -9294,11 +12476,23 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             decided = [future.result() for future in futures]
         spans: dict[tuple[str, int, int], QuoteSpanV1] = {}
         seeded: _Stone | None = None
+        echoes: list[ReplyEchoV1] = []
         for (stone, positions), pick in zip(jobs, decided, strict=True):
+            shown = [rest[position][1] for position in positions]
+            if cleared is not None and len(stones) == 1 and not pick.fallbacks and (
+                    masked_forgotten(stone.statement, shown, others) == stone.statement):
+                for position, role in zip(positions, pick.roles, strict=True):
+                    item = rest[position][0]
+                    if role == "unrelated" and not isinstance(item, _Candidate):
+                        cleared.add(_key(item[0]))
             for i in sorted({*pick.targets, *(i for i, role in enumerate(pick.roles)
                                               if role in _PARTS)}):
-                entry, text, _, _, _ = rest[positions[i]]
-                if exclusion(stone.statement, text) is not None:
+                entry, text, unit, space, _ = rest[positions[i]]
+                close = _close(stone, unit, space)
+                reply = not isinstance(entry, _Candidate) and entry[0].evidence_id in replies
+                if exclusion(stone.statement, text) is not None or not (
+                        reply and close or carries_forgotten(
+                            stone.statement, shown, text, close=close, near=self._near(stone))):
                     continue
                 if isinstance(entry, _Candidate):
                     found.setdefault(entry.memory_id, entry)
@@ -9307,6 +12501,10 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     spans.setdefault((entry[0].evidence_id, entry[0].byte_start,
                                       entry[0].byte_end), entry[0])
                     seeded = seeded or stone
+                    if stone.object_id and entry[0].evidence_id in replies:
+                        echoes.append(ReplyEchoV1(span=entry[0], tombstone=stone.object_id))
+        if seeded is not None and echoes:
+            seeded = replace(seeded, echoes=tuple(echoes))
         return (found, [spans[key] for key in sorted(spans)], seeded,
                 sum(pick.calls for pick in decided), enforced)
 
@@ -9351,7 +12549,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     continue
                 sources = {(cast(str, part["session_id"]), cast(str, part["request_id"]))
                            for span in row.quotes
-                           if (part := _evidence(writer, span.evidence_id)) is not None}
+                           if (part := original_evidence(writer, span.evidence_id)) is not None}
                 if own_request is not None and sources and all(
                         request == own_request for _, request in sources):
                     continue
@@ -9362,7 +12560,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             parts = list(original_rows(writer, (
                 part for part in txn.pages(EvidenceRows(
                     scope_kind=scope.scope_kind, scope_id=scope.scope_id))
-                if part["state"] == "active" and part["request_id"] != own_request and (
+                if _active_evidence(part) and part["request_id"] != own_request and (
                     (since.seq is not None and part["ingested_commit_seq"] > since.seq)
                     or (part["session_id"], part["request_id"]) in requests))))
         return memories, parts
@@ -9418,7 +12616,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                                          or at > found[row["statement"]].created_at):
                     found[row["statement"]] = _Stone(
                         row["statement"], tuple(row["embedding"]), row["embedding_space"],
-                        at, row["entity_id"])
+                        at, row["entity_id"], scope_id=row["scope_id"],
+                        object_id=row["object_id"])
         return list(found.values())
 
     def _ran_stones(self, ran: _Ran) -> dict[str, int]:
@@ -9483,6 +12682,60 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         return self._bundle_seed(words, _Phrase(
             unit_vector(kept.embedding), tuple(kept.embedding), kept.embedding_space))
 
+    def _prepared_claim_spans(
+        self, scope: ScopeV1, request: MemoryForgetStatementRequestV1, record: _PlanRecord,
+    ) -> list[QuoteSpanV1]:
+        """Read late Evidence against the sealed claim at its original read point.
+
+        The kept sequence exists only for a bound fact or value reading. The
+        existing sweep still owns incomplete attempts and their tombstones.
+        """
+        words = record.words
+        if record.read_seq is None or words is None or len(request.targets) != 1:
+            return []
+        target = request.targets[0]
+        rows = self._rows(scope, [target.memory_id])
+        if not rows:
+            return []
+        try:
+            ask = self._writer.withheld_seal().open_words(
+                scope.scope_id, str(request.plan_binding), words.statement)
+        except QuoteMemError:
+            return []
+        raw, space = words.embedding, words.embedding_space
+        phrases = [_Phrase(unit_vector(raw), tuple(raw), space)] if (
+            raw is not None and space is not None) else []
+        _, _, _, judged, _, _ = self._complete_picks(
+            scope, [ask], {target.memory_id: rows[0]}, frozenset(), self._pick_sender(),
+            phrases=phrases, veto=exclusion, after=record.read_seq, memory_picks=False)
+        verified = [entry.span for entry in judged
+                    if entry.target and entry.role == "same_fact"]
+        verified.extend(self._late_bound_mailbox(scope, ask, record, rows[0], judged, verified))
+        return verified
+
+    def _late_bound_mailbox(
+        self, scope: ScopeV1, ask: str, record: _PlanRecord, target: _Candidate,
+        judged: Sequence[_Judged], verified: Sequence[QuoteSpanV1],
+    ) -> list[QuoteSpanV1]:
+        """Read the one literal address the plan's value digest binds to its target.
+
+        Egress masks addresses before a pick. The target's validated statement
+        grounds the full address. Keep bytes outside that exact value readable.
+        """
+        mailbox = self._bound_mailbox(record.named, target)
+        if mailbox is None:
+            return []
+        late = [entry.span for entry in judged if exclusion(ask, entry.text) is None]
+        return [
+            span for span in self._value_token_spans(scope, [mailbox])
+            if any(entry.evidence_id == span.evidence_id
+                   and entry.byte_start <= span.byte_start < span.byte_end <= entry.byte_end
+                   for entry in late)
+            and not any(entry.evidence_id == span.evidence_id
+                        and entry.byte_start <= span.byte_start < span.byte_end <= entry.byte_end
+                        for entry in verified)
+        ]
+
     def _words_seed(self, statement: str | None) -> ForgetSeedV1 | None:
         """The user's words with their vector by one embedding call (`_bundle_seed`); None
         without words or a vector, the embedder failing with one of ``_SEED_FALLBACK``
@@ -9501,12 +12754,47 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             phrase = None
         return self._bundle_seed(statement, phrase)
 
+    def _plan_text(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
+                   record: _PlanRecord | None) -> str | None:
+        """The user's words of a confirmation's fact as `_plan_words` reads them: those its
+        prepare kept sealed in its record, else a bundle's ``statement``."""
+        kept = None if record is None else record.words
+        if kept is None:
+            return request.statement
+        try:
+            return self._writer.withheld_seal().open_words(
+                scope.scope_id, str(request.plan_binding), kept.statement)
+        except QuoteMemError:
+            return request.statement
+
+    @staticmethod
+    def _naming_seed(words: str | None, told: Sequence[str],
+                     vector: Callable[[], ForgetSeedV1 | None]) -> ForgetSeedV1 | None:
+        """The name a request for it, or for all of who or what its ``words`` name, asks
+        ("忘掉瑞金医院")
+        as a tombstone of its own (``ForgetIntentV1.naming``): "A
+        thing is named 瑞金医院." under an entity of its own, with the words' vector
+        (``vector``, `_plan_words`'s or a phrase's), so a later Add withholds the name. None
+        without words (a request for a fact, "forget that I work at 瑞金医院", gives none: by
+        design it forgets no name),
+        for words no statement of ``told`` (what the forget takes) shows as a name
+        (`asked_name`), or without a vector."""
+        if words is None:
+            return None
+        name = asked_name(words, told)
+        statement = None if name is None else naming_statement(name)
+        seed = None if statement is None else vector()
+        if statement is None or seed is None:
+            return None
+        return ForgetSeedV1(statement=statement, embedding=seed.embedding,
+                            embedding_space=seed.embedding_space, entity_id=new_ulid())
+
     def _tolds(self, row: _Candidate) -> list[Told | None]:
         """What each support group of a memory says as the user's own statement
         (`relearn.group_told`)."""
         writer = self._writer
         with writer.write_scope():
-            parts = {span.evidence_id: _evidence(writer, span.evidence_id)
+            parts = {span.evidence_id: original_evidence(writer, span.evidence_id)
                      for span in row.quotes}
         return [group_told(
             ((None if (part := parts[row.quotes[index].evidence_id]) is None
@@ -9520,7 +12808,11 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         base = cast(int, part["byte_start"])
         held = [(cast(int, span["byte_start"]), cast(int, span["byte_end"]))
                 for span in cast(list[dict[str, object]], part["withheld_spans"])]
-        for start, end in request_sentences(text):
+        # A semicolon separates requests but can join two parts of one reply sentence.
+        # Keep those parts together for the vote, retaining the original byte coordinates.
+        boundaries = (text.replace(";", ",").replace("；", "，")
+                      if _reply_evidence(part) else text)
+        for start, end in request_sentences(boundaries):
             first = base + len(text[:start].encode("utf-8"))
             last = base + len(text[:end].encode("utf-8"))
             if not any(first < high and low < last for low, high in held):
@@ -9581,13 +12873,12 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         writer = self._writer
         ids: list[str] = []
         with writer.write_scope():
-            read = readability(TxnRows(writer, scope.scope_kind, scope.scope_id, 0,
-                                       self._clock(), ""))
-            for item in writer.iter_rows("item"):
-                if (item["scope_kind"], item["scope_id"]) != (scope.scope_kind, scope.scope_id) \
-                        or item["object_id"] in targets or item["lifecycle_state"] == "erased":
-                    continue
-                head = writer.get_row("revision", item["current_revision_id"])
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            read = readability(txn)
+            query = MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
+            items = (item for item in txn.pages(query)
+                     if item["object_id"] not in targets and item["lifecycle_state"] != "erased")
+            for item, head in txn.heads(items):
                 if head is None:
                     continue
                 snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
@@ -9639,22 +12930,41 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                                         tuple(map(tuple, snapshot.support_groups))))
         return found
 
+    def _known_current(self, scope: ScopeV1) -> dict[str, MemorySnapshotV2]:
+        """Previously validated current heads, under the Writer and only at the same epoch."""
+        kept = _READ.get()
+        key = ("heads", self._writer, scope.scope_kind, scope.scope_id)
+        known = None if kept is None else kept.get(key)
+        if known is not None and known[1] == self._writer.storage_epoch:
+            return cast(dict[str, MemorySnapshotV2], known[2])
+        return {}
+
     def _current_heads(self, scope: ScopeV1) -> dict[str, MemorySnapshotV2]:
         """The head snapshot of each of the scope's current (``p_mem``) memories, by id."""
         writer = self._writer
         found: dict[str, MemorySnapshotV2] = {}
         with writer.write_scope():
+            if current := self._known_current(scope):
+                return dict(current)
+            epoch = writer.storage_epoch
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
             read = readability(txn)
-            for item in txn.pages(MemoryTableRows(scope_kind=scope.scope_kind,
-                                                  scope_id=scope.scope_id)):
-                head = writer.get_row("revision", item["current_revision_id"])
+            query = MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
+            for item, head in txn.heads(txn.pages(query), sources=True):
                 if head is None:
                     continue
                 snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
                 if read.p_mem(item["lifecycle_state"], snapshot):
                     found[item["object_id"]] = snapshot
+            kept = _READ.get()
+            if kept is not None and writer.storage_epoch == epoch:
+                key = ("heads", writer, scope.scope_kind, scope.scope_id)
+                kept[key] = (_commit_seq(writer), epoch, dict(found))
         return found
+
+    def _current_statement_keys(self, scope: ScopeV1) -> set[str]:
+        """The exact case-folded statements already current in the scope."""
+        return {row.statement.casefold() for row in self._memories(scope)}
 
     def _memories(self, scope: ScopeV1, *, after: int | None = None,
                   past: bool = False) -> list[_Candidate]:
@@ -9674,9 +12984,9 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             epoch = writer.storage_epoch
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
             read = readability(txn)
-            for item in txn.pages(MemoryTableRows(scope_kind=scope.scope_kind,
-                                                  scope_id=scope.scope_id, after_commit_seq=after)):
-                head = writer.get_row("revision", item["current_revision_id"])
+            query = MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                                    after_commit_seq=after)
+            for item, head in txn.heads(txn.pages(query), sources=True):
                 if head is None:
                     continue
                 snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
@@ -9688,25 +12998,16 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                                             tuple(snapshot.quote_spans),
                                             tuple(snapshot.embedding), snapshot.embedding_space,
                                             tuple(snapshot.keywords),
-                                            tuple(map(tuple, snapshot.support_groups))))
+                                            tuple(map(tuple, snapshot.support_groups)),
+                                            frozenset(snapshot.told_again),
+                                            other_only=USER not in snapshot.anchors))
             if kept is not None and seq >= 0 and _commit_seq(writer) == seq:
                 kept[key] = (seq, epoch, tuple(found))
         return found
 
     def _quoted(self, scope: ScopeV1, quotes: Sequence[QuoteSpanV1]) -> list[str]:
         """The text of every quote that lies in the scope's Evidence, in order."""
-        texts: list[str] = []
-        writer = self._writer
-        with writer.write_scope():
-            for span in quotes:
-                row = _evidence(writer, span.evidence_id)
-                if row is None or (row["scope_kind"], row["scope_id"]) != (
-                        scope.scope_kind, scope.scope_id):
-                    continue
-                raw = row["text"].encode("utf-8")
-                texts.append(raw[span.byte_start - row["byte_start"]:
-                                 span.byte_end - row["byte_start"]].decode("utf-8", "replace"))
-        return texts
+        return scoped_quote_texts(self._writer, scope, quotes)
 
     def _leftovers(self, scope: ScopeV1, cover: Sequence[QuoteSpanV1],
                    names: Set[tuple[str, str]] = frozenset(),
@@ -9771,16 +13072,15 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
             read = readability(txn)
             live: list[tuple[dict[str, Any], dict[str, Any], MemorySnapshotV2]] = []
-            for item in txn.pages(MemoryTableRows(scope_kind=scope.scope_kind,
-                                                  scope_id=scope.scope_id)):
-                if item["lifecycle_state"] == "erased":
-                    continue
-                head = writer.get_row("revision", item["current_revision_id"])
+            query = MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
+            items = (item for item in txn.pages(query) if item["lifecycle_state"] != "erased")
+            for item, head in txn.heads(items):
                 if head is not None:
                     live.append((item, head, MemorySnapshotV2.model_validate(head["snapshot"])))
             about = _told(snapshot for _, _, snapshot in live
                           if read.p_ver(snapshot) and not naming_only(snapshot))
-            known = {entry.name for _, _, snapshot in live for entry in snapshot.naming}
+            known = {entry.name for _, _, snapshot in live
+                     for entry in given_naming(snapshot.naming)}
             tied = names_tied((snapshot.statement, snapshot.entity_id, snapshot.about_entity_ids)
                               for _, _, snapshot in live)
             for item, head, snapshot in live:
@@ -9798,17 +13098,24 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                     # "The user's tabby cat is named Pixel.") shares the forgotten statement's
                     # description but shows none of what it says of it.
                     # A rewording already showed none of it (``ForgetOwner``).
-                    restates = (head["op"], head["reason_code"]) == (
-                        "requote", "privacy_requote") and not self._reworded_head(head) and any(
-                        _restates(snapshot.statement, [terms]) and support_words(
-                            snapshot.statement) & _said(statement, snapshot.statement,
-                                                        modifier=modifier)
+                    restates = _privacy_requote(head) and not self._reworded_head(head) and any(
+                        _restates(snapshot.statement, [terms]) and (
+                            same := support_words(snapshot.statement) & _said(
+                                statement, snapshot.statement, modifier=modifier))
                         # Over a Han quote, another person's name restates no forgotten one
-                        # ("A person is named 小王." after "A person is named 小李.").
+                        # ("A person is named 小王." after "A person is named 小李."), nor
+                        # does one that only names them over any quote (`names_apart`).
+                        and not names_apart(statement, snapshot.statement)
                         and not (names_another(statement, snapshot.statement) and not all(
                             text.isascii() for text in self._quote_texts(
                                 list(snapshot.quote_spans))))
+                        # Nor does a word of its own person's name ("Xiao Li is a designer."
+                        # after "Xiao Wang is the user's colleague.").
+                        and not same <= own_name_terms(txn, [statement], snapshot)
                         for statement, terms in stones)
+                    if restates and names and ties and _kept_namesake(
+                            writer, head["object_id"], names, ties):
+                        restates = False
                     if not restates and (not bare or not all(
                             self._forget_withheld(span, naming_cover)
                             for span in snapshot.quote_spans)):
@@ -9850,10 +13157,24 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                 if row["statement"] and (
                         row["statement"] not in found
                         or row["created_at"] > found[row["statement"]].created_at):
-                    found[row["statement"]] = _Stone(row["statement"], tuple(row["embedding"]),
-                                                     row["embedding_space"], row["created_at"],
-                                                     row["entity_id"])
+                    found[row["statement"]] = _Stone(
+                        row["statement"], tuple(row["embedding"]), row["embedding_space"],
+                        row["created_at"], row["entity_id"], scope_id=row["scope_id"],
+                        object_id=row["object_id"], tombstone_seq=row["tombstone_seq"])
         return list(found.values())
+
+    def _near(self, stone: _Stone) -> Callable[[str], bool] | None:
+        """Whether what a text says instead of ``stone``'s value lies near one of the values it
+        keeps (`value_near`): the user's own words embedded by the workspace's embedder, the
+        tombstone's sealed vectors opened only when asked (``store.forget_values``). None
+        without an embedder."""
+        embedder, writer = self._embedder, self._writer
+        if embedder is None:
+            return None
+        return value_near(
+            lambda texts: workspace_embedding(writer, embedder, texts),
+            lambda: stored_values(writer, stone.scope_id, stone.object_id)
+            if stone.object_id else None)
 
     def _tombstone_facts(self, scope: ScopeV1) -> list[ForgottenFact]:
         """The facts the scope's forgets took, from their tombstones: each statement, with its
@@ -9882,8 +13203,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
     ) -> bool:
         """Whether ranges a forget withheld, with ``cover``'s, cover the span (under the
         Writer scope)."""
-        row = _evidence(self._writer, span.evidence_id)
-        if row is None or row["state"] != "active":
+        row = original_evidence(self._writer, span.evidence_id)
+        if row is None or not _active_evidence(row):
             return False
         return _covered(span.byte_start, span.byte_end, [
             *((held["byte_start"], held["byte_end"]) for held in row["withheld_spans"]
@@ -9946,7 +13267,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             shown = {row.memory_id for row in self._memories(scope)} if asked else set[str]()
             grown = names | {(entry.entity_id, entry.name) for snapshot in self._heads(
                 scope, [row.memory_id for row in leftovers if row.memory_id in shown]).values()
-                if naming_only(snapshot) for entry in snapshot.naming}
+                if naming_only(snapshot) for entry in given_naming(snapshot.naming)}
             if grown != names:
                 names = grown
                 leftovers = left(names, reworded)
@@ -10010,13 +13331,12 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
             ForgetWithdrawnV1.model_validate(stored["value"]).memory_ids)
         found: list[_Candidate] = []
         with writer.write_scope():
-            read = readability(TxnRows(writer, scope.scope_kind, scope.scope_id, 0,
-                                       self._clock(), ""))
-            for item in writer.iter_rows("item"):
-                if (item["scope_kind"], item["scope_id"]) != (
-                        scope.scope_kind, scope.scope_id) or item["object_id"] in withdrawn:
-                    continue
-                head = writer.get_row("revision", item["current_revision_id"])
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            read = readability(txn)
+            query = MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
+            items = (item for item in txn.pages(query)
+                     if item["object_id"] not in withdrawn)
+            for item, head in txn.heads(items):
                 if head is None or head["snapshot"].get("origin") not in SUMMARY_ONLY_ORIGINS:
                     continue
                 snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
@@ -10083,7 +13403,7 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         texts: list[str] = []
         with writer.write_scope():
             for span in quotes:
-                row = _evidence(writer, span.evidence_id)
+                row = original_evidence(writer, span.evidence_id)
                 if row is None or (row["scope_kind"], row["scope_id"]) != (
                         scope.scope_kind, scope.scope_id):
                     return False
@@ -10105,9 +13425,9 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
         found: list[tuple[float, QuoteSpanV1, str]] = []
         writer = self._writer
         with writer.write_scope():
-            rows = [_evidence(writer, hit_id) for hit_id in dict.fromkeys(hit_ids)]
+            rows = [original_evidence(writer, hit_id) for hit_id in dict.fromkeys(hit_ids)]
         for row in rows:
-            if row is None or row["state"] != "active" or (row["scope_kind"], row["scope_id"]) != (
+            if row is None or not _active_evidence(row) or (row["scope_kind"], row["scope_id"]) != (
                     scope.scope_kind, scope.scope_id):
                 continue
             text: str = row["text"]
@@ -10241,7 +13561,8 @@ class StatementForget(StatementConfirm, StatementIdentity, StatementKept, Statem
                      for wording in sorted(wordings, key=lambda wording: wording.memory_id)
                      if wording.memory_id in before and wording.memory_id in current
                      and current[wording.memory_id].statement == wording.statement
-                     and wording.base_digest != statement_digest(wording.statement)]
+                     and (wording.support or wording.base_digest
+                          != statement_digest(wording.statement))]
         return lost - set(kept), affected
 
     def _wordings(self, scope: ScopeV1, plan: ContentBindingDigest,
@@ -10292,6 +13613,7 @@ def forget_pick_sender(
     provider: StructuredInferenceProvider, binding: InferenceBindingV1,
     bind: Callable[[str, object], ContentBindingDigest], *, thinking: bool = False,
     timeout_ms: int = FORGET_PICK_TIMEOUT_MS, hedge_seconds: float | None = None,
+    once: bool = False,
 ) -> Send:
     """Send forget-pick votes through the judge's provider under its binding.
 
@@ -10313,6 +13635,7 @@ def forget_pick_sender(
         thinking: Send each vote with its reasoning disabled.
         timeout_ms: Each vote's call timeout.
         hedge_seconds: When a vote is sent again; None never.
+        once: Disable provider retries for a single receipt check.
 
     Returns:
         Send: The sender `pick_targets` takes.
@@ -10337,6 +13660,8 @@ def forget_pick_sender(
                       Message(role="user", content=message)],
             timeout_ms=timeout_ms,
             retry_policy=binding.retry_policy.model_copy(update={
+                "max_attempts": 1, "max_read_timeouts": None,
+            } if once else {
                 "max_read_timeouts": FORGET_PICK_MAX_READ_TIMEOUTS,
             }),
             reasoning_effort=binding.reasoning_effort,

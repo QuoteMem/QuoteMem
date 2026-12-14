@@ -3,7 +3,7 @@
 The console page holds no token. ``quotemem open`` and the tray icon ask the service, with
 its bearer token, for a code (``POST /agent/console/code``) and open the console with the
 code in the URL fragment; the page trades it once (``POST /console/api/session``) for a
-session: a cookie and a page key. Every later request carries both, the key in the header
+session: a cookie and a page key. Every later API request carries both, the key in the header
 ``x-quotemem-console``. Cookies are shared by every port of a host, so another program on
 this computer that a browser visits may receive the cookie; the key lives only in the
 page (its origin includes the port), so the cookie alone is not a session. The code is in
@@ -28,13 +28,17 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Sequence
-from typing import Final
+from typing import Final, TypeGuard
 
 CODE_TTL_MS: Final = 60_000
 MAX_CODES: Final = 16
 SESSION_TTL_MS: Final = 43_200_000
 MAX_SESSIONS: Final = 32
 _SECRET = re.compile(r"[0-9a-f]{64}")
+
+
+def _valid_secret(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and _SECRET.fullmatch(value) is not None
 
 
 def _same(held: str, presented: str) -> bool:
@@ -105,10 +109,17 @@ class ConsoleAuth:
             del self._sessions[:-MAX_SESSIONS]
             return session, key
 
+    def signed_in(self, session: object) -> bool:
+        """Check a cookie for a same-origin, read-only place file request."""
+        if not _valid_secret(session):
+            return False
+        with self._lock:
+            index = _find([entry[0] for entry in self._sessions], session)
+            return index is not None and self._sessions[index][2] > self._clock_ms()
+
     def session_ok(self, session: object, key: object) -> bool:
         """Whether ``session`` is a live session id and ``key`` its page key."""
-        if not isinstance(session, str) or not _SECRET.fullmatch(session) \
-                or not isinstance(key, str) or not _SECRET.fullmatch(key):
+        if not _valid_secret(session) or not _valid_secret(key):
             return False
         with self._lock:
             index = _find([entry[0] for entry in self._sessions], session)
@@ -119,7 +130,7 @@ class ConsoleAuth:
 
     def drop(self, session: object) -> None:
         """End a session (sign out); an unknown one is ignored."""
-        if not isinstance(session, str) or not _SECRET.fullmatch(session):
+        if not _valid_secret(session):
             return
         with self._lock:
             index = _find([entry[0] for entry in self._sessions], session)

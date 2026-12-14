@@ -11,13 +11,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
 from typing import Literal, Protocol, assert_never, cast
 
 from pydantic import TypeAdapter, ValidationError
 
-from quotemem.core.entities import ActivationMode, MemoryKind, MemoryLifecycle, SensitivityClass
+from quotemem.core.entities import ActivationMode, MemoryKind, MemoryLifecycle
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget_remainder import current_remainder, masked
+from quotemem.core.forget_remainder import after_reteach, current_remainder, masked
 from quotemem.core.identity import canonical_json
 from quotemem.core.query import ReturnedEvidenceV1, ReturnedItemV1, ReturnedMemoryV1, ScopeV1
 from quotemem.core.readability import (
@@ -30,7 +31,9 @@ from quotemem.core.readability import (
 from quotemem.core.recall_corpora import MemoryDocument, memory_corpus
 from quotemem.core.recall_snapshot import RecallSnapshot, SourceRowV2
 from quotemem.core.semantic import SecurityLevel, TimeGranularity, TrustTier
+from quotemem.core.sensitivity import SensitivityClass
 from quotemem.core.time_zone import wall_clock, window_label
+from quotemem.core.tool_names import DIARY_SESSION_NAMESPACE
 
 _RETURNED: TypeAdapter[ReturnedItemV1] = TypeAdapter(ReturnedItemV1)
 
@@ -188,16 +191,18 @@ class RenderedQuote:
     byte_end: int
     role: str | None = None
     speaker: str | None = None
+    continues: bool = False
     quote: str = field(default="", compare=False)
     """The quoted text alone, for renderings other than delivery's; not part of equality."""
 
 
 @dataclass(frozen=True, slots=True)
 class RenderedQuotes:
-    """At most four lines, plus the count for the omitted-quote notice."""
+    """Four compact lines at most, or a complete support with exact join boundaries."""
 
     lines: tuple[RenderedQuote, ...]
     omitted: int
+    join_parts: bool = False
 
 
 _MONTHS = (
@@ -223,6 +228,16 @@ def instant(value: int) -> datetime | None:
         return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=value)
     except OverflowError:
         return None
+
+
+def diary_date(kind: str, session_id: str, observed_at: int | None,
+               offset: int | None) -> str | None:
+    """The local date of a readable diary quote, even after replay lost the client row."""
+    if kind != "user_message" or observed_at is None or not session_id.startswith(
+            DIARY_SESSION_NAMESPACE):
+        return None
+    moment = instant(wall_clock(observed_at, offset))
+    return moment.date().isoformat() if moment is not None else None
 
 
 def format_date(value: int | None, granularity: TimeGranularity) -> str:
@@ -289,6 +304,7 @@ def rendered_quotes(
     scope_kind: str,
     scope_id: str,
     now: int,
+    join_parts: bool = False,
 ) -> RenderedQuotes:
     """Select and render the single shared delivery quote sequence.
 
@@ -302,9 +318,11 @@ def rendered_quotes(
         scope_kind: Kind of the caller's exact authorized scope.
         scope_id: Id of that scope.
         now: Trusted current clock for readability, including as-of reads.
+        join_parts: Keep a split citation from the newest complete support in source order.
 
     Returns:
-        At most four quote lines and the number not shown. The complete usable
+        A split citation can use its entire group in source order. Compact
+        returns at most four lines and a count of omissions. The complete usable
         group with the greatest maximum source time comes first. Its spans,
         and then the other ``p_quote`` spans, sort by ascending source time,
         evidence id and byte_start (byte_end breaks an otherwise equal key).
@@ -348,9 +366,40 @@ def rendered_quotes(
     for position in ordered:
         span = version.quote_spans[position]
         unique.setdefault((span.evidence_id, span.byte_start, span.byte_end), position)
+
+    def source_order(position: int) -> tuple[str, str, int, int, int]:
+        span = version.quote_spans[position]
+        part = sources[span.evidence_id]
+        return part.session_id, part.request_id, part.ordinal, part.part_no, span.byte_start
+
+    def adjacent(left: int, right: int) -> bool:
+        a, b = version.quote_spans[left], version.quote_spans[right]
+        previous, current = sources[a.evidence_id], sources[b.evidence_id]
+        return (
+            (previous.session_id, previous.request_id, previous.ordinal)
+            == (current.session_id, current.request_id, current.ordinal)
+            and previous.part_no + 1 == current.part_no
+            and a.byte_end == previous.byte_end == current.byte_start == b.byte_start
+            and previous.role == current.role
+            and speakers.get((a.evidence_id, a.byte_start, a.byte_end))
+            == speakers.get((b.evidence_id, b.byte_start, b.byte_end))
+        )
+
     positions = list(unique.values())
+    selected = positions[:4]
+    continuations: set[int] = set()
+    # A readable citation can still be part of a partly withheld message.
+    # Keep compact delivery for that support, including on the delivery recheck.
+    if join_parts and len(first) > 1 and not any(
+        sources[version.quote_spans[p].evidence_id].withheld_spans for p in first
+    ):
+        # Only a complete group selected by p_quote can grow beyond the compact cap.
+        group = sorted((p for p in positions if p in first), key=source_order)
+        continuations = {b for a, b in pairwise(group) if adjacent(a, b)}
+        if continuations:
+            selected = group
     lines: list[RenderedQuote] = []
-    for number, position in enumerate(positions[:4], 1):
+    for number, position in enumerate(selected, 1):
         span = version.quote_spans[position]
         source = sources[span.evidence_id]
         data = source.text.encode("utf-8")
@@ -375,8 +424,8 @@ def rendered_quotes(
             f"{canonical_json(quote)}"
         )
         lines.append(RenderedQuote(text, *key, role=source.role, speaker=speakers.get(key),
-                                   quote=quote))
-    return RenderedQuotes(tuple(lines), max(0, len(positions) - len(lines)))
+                                   continues=position in continuations, quote=quote))
+    return RenderedQuotes(tuple(lines), max(0, len(positions) - len(lines)), join_parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,6 +475,7 @@ def delivery_projections(
     speakers: Mapping[QuoteKey, str | None],
     as_of: int | None = None,
     remainders: bool = False,
+    join_parts: bool = False,
     replaced: bool = False,
 ) -> tuple[DeliveryProjection, ...]:
     """Validate exact locators, eligibility, ends and quote lines at one pin.
@@ -442,6 +492,7 @@ def delivery_projections(
         at_time: Trusted current expiry clock.
         speakers: Frozen labels resolved for the same pin's spans.
         as_of: Explicit world instant; required in world mode.
+        join_parts: Join adjacent cited message parts in the newest readable support.
         remainders: Whether an Evidence part a complete forget withheld bytes of may be
             delivered by its current remainder (the interactive Search of an ``agent``
             workspace, ``core.forget_remainder``): its source then shows its readable bytes
@@ -574,7 +625,7 @@ def delivery_projections(
             speakers=speakers,
             scope_kind=scope.scope_kind,
             scope_id=scope.scope_id,
-            now=at_time,
+            now=at_time, join_parts=join_parts,
         )
         end = None
         if mode == "plain" and not p_mem(read, row.lifecycle_state, version):
@@ -679,6 +730,10 @@ def recheck_delivery(
     Raises:
         QuoteMemError: delivery_stale when any locator, end or rendered bytes changed.
     """
+    if any(value.source is not None and not value.source.withheld_spans
+           and (stored := root.get_source(value.source.object_id)) is not None
+           and stored.withheld_spans for value in previous):
+        root, _ = after_reteach(root, scope.scope_id, at_time)
     current = delivery_projections(
         root,
         scope=scope,
@@ -687,6 +742,7 @@ def recheck_delivery(
         at_time=at_time,
         speakers=speakers,
         as_of=as_of,
+        join_parts=any(p.memory is not None and p.memory.quotes.join_parts for p in previous),
         # A part delivered by its remainder showed its readable bytes alone: the same part
         # must still show the same, no more.
         remainders=any(value.source is not None and value.source.withheld_spans

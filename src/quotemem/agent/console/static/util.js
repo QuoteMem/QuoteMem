@@ -355,6 +355,34 @@
     return el("span.chip" + (tone ? ".chip-" + tone : ""), iconName ? icon(iconName) : null, el("span", { text: text }));
   }
 
+  /* A hint over `node` while the pointer is on it or the keyboard is at it: `head`, and a quieter
+     `line` under it. One node for the page, found by the attributes, so a redraw takes it along. */
+  var tipNode = null, tipping = false;
+  function hideTip() {
+    if (tipNode && tipNode.parentNode) { tipNode.parentNode.removeChild(tipNode); }
+    tipNode = null;
+  }
+  function showTip(event) {
+    var at = event.target && event.target.closest ? event.target.closest("[data-tip]") : null;
+    hideTip();
+    if (!at || event.pointerType === "touch" || (event.type === "focusin" && !at.matches(":focus-visible"))) { return; }
+    tipNode = el("div.tip", { "aria-hidden": "true" }, el("strong", { text: at.getAttribute("data-tip") }),
+      at.getAttribute("data-tip-line") ? el("span", { text: at.getAttribute("data-tip-line") }) : null);
+    document.body.appendChild(tipNode);
+    var r = at.getBoundingClientRect(), w = tipNode.offsetWidth, h = tipNode.offsetHeight;
+    tipNode.style.left = Math.round(Math.max(8, Math.min(r.left + r.width / 2 - w / 2, document.documentElement.clientWidth - w - 8))) + "px";
+    tipNode.style.top = Math.round(r.top - h - 6 < 8 ? r.bottom + 6 : r.top - h - 6) + "px";
+  }
+  function tip(node, head, line) {
+    node.setAttribute("data-tip", head || line || "");
+    if (head && line) { node.setAttribute("data-tip-line", line); }
+    if (tipping || !document.addEventListener) { return; }
+    tipping = true;
+    document.addEventListener("pointerover", showTip);
+    document.addEventListener("focusin", showTip);
+    ["focusout", "pointerdown", "scroll"].forEach(function (name) { document.addEventListener(name, hideTip, true); });
+  }
+
   /* Tools: one display name and monogram per client id, for the Agents page, the activity feed
      and each memory's source (no third-party logos) ------------------------------------------ */
   var TOOLS = {
@@ -390,8 +418,10 @@
       return QM.t("agent.mcp_named", { name: knownTool(rest) ? knownTool(rest)[0] : rest });
     }
     if (id === "quotemem-cli") { return QM.t("agent.cli"); }
+    if (id === "quotemem-diary") { return QM.t("agent.diary"); }
     if (id === "console") { return QM.t("agent.console"); }
     if (id === "unknown") { return QM.t("agent.unknown"); }
+    if (id === "other") { return QM.t("agent.other"); }  /* a label the service does not show */
     return id;
   }
 
@@ -400,8 +430,9 @@
     id = String(id || "unknown");
     var letters, color;
     if (knownTool(id)) { letters = knownTool(id)[1]; color = knownTool(id)[2]; }
-    else if (id === "console" || id === "quotemem-cli") { letters = "QM"; color = 0; }
+    else if (id === "console" || id === "quotemem-cli" || id === "quotemem-diary") { letters = "QM"; color = 0; }
     else if (id === "unknown") { letters = "?"; color = 7; }
+    else if (id === "other") { letters = "\u2026"; color = 7; }  /* a label the service does not show */
     else if (id.indexOf("mcp:") === 0 && knownTool(id.slice(4))) { letters = knownTool(id.slice(4))[1]; color = knownTool(id.slice(4))[2]; }
     else if (id.indexOf("mcp") === 0) {
       var name = id.slice(4).replace(/[^0-9a-z]/gi, "");
@@ -514,6 +545,7 @@
   QM.toMs = toMs;
   QM.absTime = absTime;
   QM.shortDate = shortDate;
+  QM.locale = locale;
   QM.clock = clock;
   QM.relTime = relTime;
   QM.duration = duration;
@@ -533,5 +565,6 @@
   QM.skeletonLines = skeletonLines;
   QM.emptyState = emptyState;
   QM.chip = chip;
+  QM.tip = tip;
   QM.now = function () { return Date.now() + (QM.clockSkew || 0); };
 })();

@@ -1,0 +1,306 @@
+"""One private, replaceable pack per place in the agent data directory."""
+
+from __future__ import annotations
+
+import errno
+import os
+import shutil
+import threading
+import time
+from contextlib import ExitStack, suppress
+from enum import StrEnum
+from pathlib import Path
+from typing import BinaryIO
+
+import httpx
+
+from quotemem.core import platform_files as fs
+from quotemem.core.errors import QuoteMemError
+
+from .archive import BLOCK, Pack, Refusal, installed_size, unpack
+from .archive import PACKS as PACKS
+from .archive import asset as asset
+from .download import download as fetch_pack
+
+
+class Action(StrEnum):
+    INSTALL = "install"
+    REMOVE = "remove"
+    CANCEL = "cancel"
+
+
+class State(StrEnum):
+    READY = "ready"
+    ABSENT = "absent"
+    DOWNLOADING = "downloading"
+    CHECKING = "checking"
+    FAILED = "failed"
+
+
+class Failure(StrEnum):
+    NETWORK = "network"
+    CHECKSUM = "checksum"
+    DISK_FULL = "disk_full"
+    CANCELLED = "cancelled"
+    REFUSED = "refused"
+
+
+WATERFRONT = {"id": "waterfront", "built_in": True, "state": State.READY, "installed_bytes": 0}
+
+
+def _file(path: Path) -> BinaryIO:
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NONBLOCK", 0)
+    return os.fdopen(fs.open_private_file(path, flags), "r+b")
+
+
+def _try_lock(file: BinaryIO) -> bool:
+    try:
+        fs.lock_exclusive(file.fileno())
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _wait_lock(file: BinaryIO) -> None:
+    end = time.monotonic() + 15
+    while not _try_lock(file):
+        if time.monotonic() > end:
+            raise Refusal(Failure.REFUSED)
+        time.sleep(0.025)
+
+
+def _failure(error: Exception) -> str:
+    if isinstance(error, Refusal) and str(error) in Failure:
+        return str(error)
+    if isinstance(error, httpx.HTTPError):
+        return Failure.NETWORK
+    if isinstance(error, OSError) and error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
+        return Failure.DISK_FULL
+    return Failure.REFUSED
+
+
+class Place:
+    """Serialize commands across services while the worker holds a separate native lock.
+
+    Lock files stay in place. Only a live worker can make progress or publish a
+    generation. Its descriptor closes on process death, leaving a resumable partial.
+    """
+
+    def __init__(self, data_dir: Path, pack: Pack) -> None:
+        self.root = data_dir
+        self.pack = pack
+        self.folder = data_dir / "places" / pack.name
+        self.ready = self.folder / pack.sha256
+        self.partial = self.folder / (pack.sha256 + ".part")
+        self.stage = self.folder / ".stage"
+        self.status = self.folder / ".status"
+
+    def _row(
+        self, state: State, error: str | None = None, *, verify: bool = False
+    ) -> dict[str, object]:
+        row: dict[str, object] = {
+            "id": self.pack.name,
+            "built_in": False,
+            "version": self.pack.version,
+            "credit": self.pack.credit,
+            "bytes": self.pack.size,
+            "state": state,
+            "installed_bytes": self.pack.installed,
+            "error": error,
+        }
+        if state == State.READY:
+            row["installed_bytes"] = installed_size(self.root, self.pack, verify=verify)
+        if state == State.DOWNLOADING:
+            row["bytes_done"] = self._done()
+        if error == Failure.DISK_FULL:
+            with suppress(OSError):
+                missing = self._required() - shutil.disk_usage(self.folder).free
+                if missing > 0:
+                    row["bytes_needed"] = missing
+        return row
+
+    def _done(self) -> int:
+        try:
+            return min(self.partial.lstat().st_size, self.pack.size)
+        except FileNotFoundError:
+            return 0
+
+    def _required(self) -> int:
+        return self.pack.size - self._done() + self.pack.installed
+
+    def _ready(self) -> bool:
+        try:
+            fs.validate_private_path(self.ready, directory=True)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def _busy(self) -> dict[str, object]:
+        return self._row(State.CHECKING if self._done() == self.pack.size else State.DOWNLOADING)
+
+    def view(self) -> dict[str, object]:
+        """Finish abandoned cleanup and report status without starting a download."""
+        try:
+            for folder in (self.root, self.folder.parent, self.folder):
+                fs.validate_private_path(folder, directory=True)
+            # A status probe must never look like an install to a competing
+            # command. Take the short command lock before probing the job.
+            with ExitStack() as stack:
+
+                def existing(path: Path) -> BinaryIO:
+                    fd = fs.open_private_file(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+                    return stack.enter_context(os.fdopen(fd, "rb"))
+
+                _wait_lock(existing(self.folder / ".control"))
+                if not _try_lock(existing(self.folder / ".job")):
+                    return self._busy()
+                if self._recover():
+                    return self._row(State.READY)
+                code = existing(self.status).read(32).strip().decode("ascii")
+                return self._row(State.FAILED, code if code in Failure else Failure.CANCELLED)
+        except FileNotFoundError:
+            return self._row(State.ABSENT)
+        except (OSError, ValueError) as error:
+            return self._row(State.FAILED, _failure(error))
+
+    def _check(self) -> None:
+        if not self.status.exists():
+            raise Refusal(Failure.CANCELLED)
+
+    def _recover(self, *, resume: bool = False) -> bool:
+        """With both locks held, finish cleanup without discarding a resumable job."""
+        published = self._ready()
+        self._discard_staging()
+        if published or (not resume and not self.status.exists()):
+            self.partial.unlink(missing_ok=True)
+            self.status.unlink(missing_ok=True)
+        return published
+
+    def _discard_staging(self) -> None:
+        retired = self.folder / ".retired"
+        for path in (retired, self.stage):
+            if path.exists():
+                fs.validate_private_path(path, directory=True)
+                shutil.rmtree(path)
+
+    def _clean(self, *, keep: Path | None = None) -> None:
+        """Unpublish by rename before deleting the first file."""
+        self._discard_staging()
+        retired = self.folder / ".retired"
+        for path in self.folder.iterdir():
+            if path == keep or path.name.startswith("."):
+                continue
+            name = path.name.removesuffix(".part")
+            if len(name) != 64 or any(c not in "0123456789abcdef" for c in name):
+                continue
+            if path.suffix == ".part":
+                path.unlink()
+            else:
+                fs.validate_private_path(path, directory=True)
+                path.rename(retired)
+                shutil.rmtree(retired)
+
+    def _transfer(self, local: Path | None) -> None:
+        self._discard_staging()
+        with _file(self.partial) as file:
+            if local is not None:
+                file.truncate(0)
+            if self._required() > shutil.disk_usage(self.folder).free:
+                raise Refusal(Failure.DISK_FULL)
+            if local is None:
+                fetch_pack(self.pack, file, self._check)
+            else:
+                with os.fdopen(fs.open_regular_file(local, os.O_RDONLY), "rb") as source:
+                    if os.fstat(source.fileno()).st_size != self.pack.size:
+                        raise Refusal(Failure.CHECKSUM)
+                    while piece := source.read(BLOCK):
+                        self._check()
+                        if file.tell() + len(piece) > self.pack.size:
+                            raise Refusal(Failure.CHECKSUM)
+                        file.write(piece)
+            file.flush()
+            fs.ensure_private_directory(self.stage)
+            unpack(self.pack, file, self.stage, self._check)
+        self._check()
+        self.stage.rename(self.ready)
+        self._clean(keep=self.ready)
+        self.status.unlink(missing_ok=True)
+
+    def _write(self, code: str) -> None:
+        with _file(self.status) as status:
+            status.write(code.ljust(32).encode("ascii"))
+            status.truncate()
+
+    def _worker(self, job: BinaryIO, local: Path | None) -> dict[str, object]:
+        with job:
+            try:
+                self._transfer(local)
+                return self._row(State.READY)
+            except Exception as error:  # One content-free failure at the thread boundary.
+                code = _failure(error)
+                with suppress(OSError, QuoteMemError):
+                    if self.stage.exists():
+                        fs.validate_private_path(self.stage, directory=True)
+                        shutil.rmtree(self.stage)
+                    if code in (Failure.CHECKSUM, Failure.REFUSED) or local is not None:
+                        self.partial.unlink(missing_ok=True)
+                with suppress(OSError, QuoteMemError):
+                    if self.status.exists():
+                        self._write(code)
+                return self._row(State.FAILED, code)
+
+    def change(
+        self, action: str, *, local: Path | None = None, background: bool = False
+    ) -> dict[str, object]:
+        """Install, cancel or remove under the command lock; workers can outlive pages."""
+        try:
+            self.root.parent.mkdir(parents=True, exist_ok=True)
+            for folder in (self.root, self.folder.parent, self.folder):
+                fs.ensure_private_directory(folder)
+            with _file(self.folder / ".control") as control, ExitStack() as owned:
+                _wait_lock(control)
+                job = owned.enter_context(_file(self.folder / ".job"))
+                if action in (Action.CANCEL, Action.REMOVE):
+                    active = not _try_lock(job)
+                    self.status.unlink(missing_ok=True)
+                    if active:
+                        _wait_lock(job)
+                    self.status.unlink(missing_ok=True)
+                    if action == Action.REMOVE:
+                        self._clean()
+                    elif active and self._ready():
+                        # Cancellation raced the final publication rename.
+                        self.ready.rename(self.folder / ".retired")
+                        shutil.rmtree(self.folder / ".retired")
+                    return self._row(State.READY if self._recover() else State.ABSENT)
+                if action != Action.INSTALL:
+                    raise Refusal(Failure.REFUSED)
+                if not _try_lock(job):
+                    return self._busy()
+                if self._recover(resume=True):
+                    try:
+                        current = self._row(State.READY, verify=True)
+                    except (FileNotFoundError, Refusal):
+                        # The current generation is incomplete. Keep old generations
+                        # until the replacement has passed all of its checks.
+                        self.ready.rename(self.folder / ".retired")
+                    else:
+                        self._clean(keep=self.ready)
+                        return current
+                self._write(Failure.CANCELLED)
+                if background:
+                    row = self._busy()
+                    threading.Thread(
+                        target=self._worker, args=(job, local), name="place-install", daemon=True
+                    ).start()
+                    owned.pop_all()
+                    return row
+                owned.pop_all()
+            return self._worker(job, local)
+        except (OSError, ValueError, RuntimeError) as error:
+            return self._row(State.FAILED, _failure(error))
+
+
+def listing(data_dir: Path) -> dict[str, object]:
+    """List built-in and optional places for the console and CLI."""
+    return {"places": [WATERFRONT, *(Place(data_dir, pack).view() for pack in PACKS.values())]}

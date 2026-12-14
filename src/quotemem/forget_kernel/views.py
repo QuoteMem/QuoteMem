@@ -22,8 +22,7 @@ The views, in order (at most eight):
   names and date marks).
 
 The tables come from Unicode, CLDR and WHATWG files (``data/``; their generator records the
-versions). ``integrations/core/views.mjs`` is the same functions in JavaScript; a corpus of
-strings with this module's outputs keeps the two equal.
+versions). A golden corpus records the views' text and offsets.
 """
 
 from __future__ import annotations
@@ -40,6 +39,8 @@ from enum import Enum, StrEnum, auto
 from functools import cache
 from importlib import resources
 from typing import Any, Final, cast
+
+from quotemem.core import privacy_epoch
 
 
 class View(StrEnum):
@@ -102,6 +103,9 @@ _PROTOTYPE: Final = "prototype"
 _NAMED_KEY: Final = "named"
 _MONTHS_KEY: Final = "months"
 _MARKS_KEY: Final = "marks"
+_ORDINALS_KEY: Final = "ordinals"
+_COMPACT_KEY: Final = "compact"
+_POINT: Final = "."
 _MAX_REFERENCE: Final = 40
 
 
@@ -154,7 +158,7 @@ def _ranges(stem: str, key: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
     return tuple(span[0] for span in spans), tuple(span[1] for span in spans)
 
 
-@cache
+@privacy_epoch.memo(maxsize=65_536)
 def _in(char: str, key: str) -> bool:
     lows, highs = _ranges(_UCD, key)
     code = ord(char)
@@ -162,8 +166,14 @@ def _in(char: str, key: str) -> bool:
     return index >= 0 and code <= highs[index]
 
 
-def _is_mark(char: str) -> bool:
+def is_mark(char: str) -> bool:
+    """Whether the character is a Unicode combining mark."""
     return _in(char, _MARK_KEY)
+
+
+def is_cased_letter(char: str) -> bool:
+    """Whether a character belongs to a script that distinguishes case."""
+    return char.lower() != char.upper()
 
 
 def is_letter_number(char: str) -> bool:
@@ -200,13 +210,13 @@ def _clusters(text: str) -> Iterator[tuple[int, int]]:
     count = len(text)
     while index < count:
         end = index + 1
-        while end < count and text[end] != BARRIER and _is_mark(text[end]):
+        while end < count and text[end] != BARRIER and is_mark(text[end]):
             end += 1
         yield index, end
         index = end
 
 
-@cache
+@privacy_epoch.memo(maxsize=16_384)
 def _fold_piece(piece: str) -> tuple[str, ...]:
     """The folded characters of one cluster; ``" "`` stands for a White_Space character."""
     folded: list[str] = []
@@ -292,7 +302,7 @@ def _refold(name: ViewName, source: ViewText) -> ViewText:
 # --- skeleton and hanfold -----------------------------------------------------------------
 
 
-@cache
+@privacy_epoch.memo(maxsize=16_384)
 def _prototype(char: str) -> str:
     mapping = cast("dict[str, str]", _table(_CONFUSABLES)[_PROTOTYPE])
     mapped = "".join(mapping.get(part, part) for part in unicodedata.normalize(_NFD, char))
@@ -548,6 +558,7 @@ class _Tok(Enum):
     NUM = auto()
     HAN = auto()
     MONTH = auto()
+    ORDINAL = auto()
     MARK_YEAR = auto()
     MARK_MONTH = auto()
     MARK_DAY = auto()
@@ -568,8 +579,11 @@ class _Part(Enum):
 _MARK_TOKENS: Final = (_Tok.MARK_YEAR, _Tok.MARK_MONTH, _Tok.MARK_DAY)
 _ISO_SHAPE: Final = [_Tok.NUM, _Tok.SEP, _Tok.NUM, _Tok.SEP, _Tok.NUM]
 _Token = tuple[_Tok, int, int, int]
-"""(kind, value, first view index, end view index); kinds: num, han, month, mark-<field>,
-glue (a letter right after a number), sep (one joiner), break."""
+"""(kind, value, first view index, end view index); kinds: num, han, month, ordinal (a day's
+ordinal word), mark-<field>, glue (a letter right after a number), sep (one joiner), break."""
+_ORDINAL_GAP: Final = 5
+"""How far a month may follow a day's ordinal word, in tokens: one short word between ("the
+fourth of March")."""
 
 
 @cache
@@ -586,6 +600,34 @@ def _month_index() -> dict[str, tuple[tuple[str, int], ...]]:
     for name, number in _months():
         index.setdefault(name[0], []).append((name, number))
     return {char: tuple(names) for char, names in index.items()}
+
+
+@cache
+def _ordinal_index() -> dict[str, tuple[tuple[str, int], ...]]:
+    """The CLDR ordinal words of the days 1 to 31, folded, by first character, longest first."""
+    days = cast("list[list[str]]", _table(_CLDR)[_ORDINALS_KEY])
+    named = sorted({(fold(word), day + 1) for day, words in enumerate(days) for word in words},
+                   key=lambda pair: (-len(pair[0]), pair[0]))
+    index: dict[str, list[tuple[str, int]]] = {}
+    for word, day in named:
+        index.setdefault(word[0], []).append((word, day))
+    return {char: tuple(words) for char, words in index.items()}
+
+
+@cache
+def _compact() -> dict[str, int]:
+    """The CLDR short compact decimal suffixes, folded, with the multiplier each stands for."""
+    return {fold(suffix): int(multiplier) for suffix, multiplier in cast(
+        "list[list[Any]]", _table(_CLDR)[_COMPACT_KEY])}
+
+
+def _word_at(text: str, index: int, words: tuple[tuple[str, int], ...]) -> tuple[str, int] | None:
+    """The first of ``words`` written at ``index`` as a whole word: no letter touches an ASCII
+    end of it."""
+    return next(((word, value) for word, value in words
+                 if text.startswith(word, index)
+                 and not (word[0].isascii() and _letter_at(text, index - 1))
+                 and not (word[-1].isascii() and _letter_at(text, index + len(word)))), None)
 
 
 @cache
@@ -614,7 +656,9 @@ def _han_value(text: str) -> int:
             section += (number or 1) * value
             number = 0
         else:
-            total = (total + section + number) * value
+            # A large unit alone counts one of it (the Han ten-thousand after "2.5" is
+            # ten thousand).
+            total = ((total + section + number) or 1) * value
             section = number = 0
     return total + section + number
 
@@ -631,14 +675,15 @@ def _tokens(text: str) -> list[_Token]:
     count = len(text)
     while index < count:
         char = text[index]
-        month = next(((name, number) for name, number in _month_index().get(char, ())
-                      if text.startswith(name, index)
-                      and not (name[0].isascii() and _letter_at(text, index - 1))
-                      and not (name[-1].isascii() and _letter_at(text, index + len(name)))),
-                     None)
+        month = _word_at(text, index, _month_index().get(char, ()))
         if month is not None:
             tokens.append((_Tok.MONTH, month[1], index, index + len(month[0])))
             index += len(month[0])
+            continue
+        ordinal = _word_at(text, index, _ordinal_index().get(char, ()))
+        if ordinal is not None:
+            tokens.append((_Tok.ORDINAL, ordinal[1], index, index + len(ordinal[0])))
+            index += len(ordinal[0])
             continue
         if char in _ASCII_DIGITS:
             end = index
@@ -743,11 +788,14 @@ def _emit_date(values: _Values, parts: dict[_Part, int], first: int, last: int) 
 
 
 def _date_named(values: _Values, index: int) -> int | None:
-    """``d MMMM [y]`` and ``MMMM d[, y]`` with a CLDR month name."""
+    """``d MMMM [y]`` and ``MMMM d[, y]`` with a CLDR month name; the day in digits or as a
+    CLDR ordinal word ("the fourth of March 2016")."""
     tokens = values.tokens
-    if values.kind(index) == _Tok.NUM and tokens[index][1] <= 31:
+    ordinal = values.kind(index) == _Tok.ORDINAL
+    if (values.kind(index) == _Tok.NUM or ordinal) and tokens[index][1] <= 31:
         month_at = values.skip(values.skip(index + 1, _Tok.GLUE), _Tok.SEP, _Tok.BREAK)
-        if values.kind(month_at) != _Tok.MONTH or month_at - index > 3:
+        if values.kind(month_at) != _Tok.MONTH or month_at - index > (
+                _ORDINAL_GAP if ordinal else 3):
             return None
         parts = {_Part.DAY: tokens[index][1], _Part.MONTH: tokens[month_at][1]}
         last = month_at
@@ -760,7 +808,8 @@ def _date_named(values: _Values, index: int) -> int | None:
         return last + 1
     if values.kind(index) == _Tok.MONTH:
         day_at = values.skip(index + 1, _Tok.SEP, _Tok.BREAK)
-        if values.kind(day_at) != _Tok.NUM or day_at - index > 2 or tokens[day_at][1] > 31:
+        if values.kind(day_at) not in (_Tok.NUM, _Tok.ORDINAL) or day_at - index > 2 or (
+                tokens[day_at][1] > 31):
             return None
         parts = {_Part.MONTH: tokens[index][1], _Part.DAY: tokens[day_at][1]}
         last = values.skip(day_at + 1, _Tok.GLUE) - 1
@@ -788,6 +837,40 @@ def _date_iso(values: _Values, index: int) -> int | None:
     return index + 5
 
 
+def _multiplier(values: _Values, text: str, at: int) -> int | None:
+    """What the token at ``at`` multiplies the number right before it by: a Han numeral of
+    at least ten (45 and the Han ten-thousand), or a CLDR compact suffix written right after it
+    ("450k")."""
+    tokens = values.tokens
+    if at >= len(tokens) or tokens[at][2] != tokens[at - 1][3]:
+        return None
+    if tokens[at][0] == _Tok.HAN and tokens[at][1] >= 10:
+        return tokens[at][1]
+    if tokens[at][0] == _Tok.GLUE:
+        return _compact().get(text[tokens[at][2]:tokens[at][3]])
+    return None
+
+
+def _scaled(values: _Values, text: str, value: int, index: int) -> tuple[int, int]:
+    """The amount a number at ``index`` writes with its multiplier ("450k", "2.5M", 2.5 and
+    the Han ten-thousand), and its last token; the number itself when none follows or a
+    fraction is left over."""
+    tokens = values.tokens
+    point = index + 1
+    if (values.kind(point) == _Tok.SEP and text[tokens[point][2]] == _POINT
+            and values.kind(point + 1) == _Tok.NUM and tokens[point + 1][2] == tokens[point][3]
+            and tokens[point][2] == tokens[index][3]):
+        multiplier = _multiplier(values, text, point + 2)
+        if multiplier is None:
+            return value, index
+        digits = text[tokens[point + 1][2]:tokens[point + 1][3]]
+        whole, left = divmod((value * 10 ** len(digits) + int(digits)) * multiplier,
+                             10 ** len(digits))
+        return (value, index) if left else (whole, point + 2)
+    multiplier = _multiplier(values, text, index + 1)
+    return (value, index) if multiplier is None else (value * multiplier, index + 1)
+
+
 def _amounts(values: _Values, text: str) -> None:
     tokens = values.tokens
     index = 0
@@ -803,11 +886,7 @@ def _amounts(values: _Values, text: str) -> None:
                    and tokens[index + 2][3] - tokens[index + 2][2] == 3):
                 value = value * 1000 + tokens[index + 2][1]
                 index += 2
-            following = index + 1
-            if (values.kind(following) == _Tok.HAN and tokens[following][2] == tokens[index][3]
-                    and tokens[following][1] >= 10):
-                value *= tokens[following][1]
-                index = following
+            value, index = _scaled(values, text, value, index)
         values.emit(str(value), first, index)
         index += 1
 
@@ -838,6 +917,14 @@ def _numeric_of(folded: ViewText) -> ViewText:
 def numeric_values(text: str) -> list[str]:
     """The canonical amounts and dates ``text`` writes, in order."""
     return [value for value, _, _ in _numeric_values(fold(text))]
+
+
+def numeric_written(text: str) -> list[tuple[str, str]]:
+    """Each canonical amount and date ``text`` writes, with the raw text that writes it:
+    ``("450000", "450,000")``, ``("2016-03-04", "4 March 2016")``."""
+    folded = fold_mapped(text)
+    return [(value, text[folded.starts[start]:folded.ends[end - 1]])
+            for value, start, end in _numeric_values(folded.text)]
 
 
 def numeric_cover(text: str) -> tuple[list[str], bool]:
@@ -940,12 +1027,25 @@ class _Prototypes(dict[int, str]):
     """The skeleton piece of each character, filled on first use."""
 
     def __missing__(self, code: int) -> str:
+        epoch = privacy_epoch.current()
         value = BARRIER if code == 0 else _prototype(chr(code))
-        self[code] = value
+        with _cache_lock:
+            if epoch == privacy_epoch.current():
+                self[code] = value
         return value
 
 
 _PROTOTYPES: Final = _Prototypes()
+
+
+def _clear_view_cache() -> None:
+    with _cache_lock:
+        _text_cache.clear()
+        _text_cache_size[0] = 0
+        _PROTOTYPES.clear()
+
+
+privacy_epoch.owned(_clear_view_cache)
 
 
 @cache
@@ -975,12 +1075,15 @@ def view_text(view: View, text: str) -> str:
     """One view's text of ``text``, kept in a bounded cache across scans."""
     key = (view, text)
     with _cache_lock:
+        epoch = privacy_epoch.current()
         known = _text_cache.get(key)
         if known is not None:
             _text_cache.move_to_end(key)
             return known
     found = _text_of(view, text)
     with _cache_lock:
+        if epoch != privacy_epoch.current():
+            return found
         _text_cache[key] = found
         _text_cache_size[0] += len(text) + len(found)
         while _text_cache_size[0] > _TEXT_CACHE_CHARS and _text_cache:

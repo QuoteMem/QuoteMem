@@ -1,6 +1,6 @@
 /* QuoteMem memory universe: the Memory web's scene kit, kept apart from common.js so the
-   Memory web keeps its own look. Its additions to the shared vocabulary below: the user's star
-   (createPlanet hands it to sun.js: the living sun, shared with the Universe), a picked planet's
+   Memory web keeps its own look. Its additions to the shared vocabulary below: the user's home
+   planet (createPlanet hands it to home.js, shared with the Universe), a picked planet's
    rim colour (setEmphasis(value, color)), its numbered label badge (mark), a bolder selected label
    (strong), names trying the other sides of their body (around, for the web in 2D), labels keeping
    off the star's disc (keepOff, for the free orbit), stage.flying (the free orbit waits on a
@@ -37,14 +37,15 @@
 
 import * as THREE from "./three.js";
 import { OrbitControls } from "./three.js";
-import { createSun } from "./sun.js";
+import { createHome, SUN_GLSL } from "./home.js"; // the user: a home planet in the Cosmos look
 import { EffectComposer } from "./three.js";
 import { RenderPass } from "./three.js";
-import { UnrealBloomPass } from "./three.js";
 import { OutputPass } from "./three.js";
 import { ShaderPass } from "./three.js";
 import { Pass, FullScreenQuad } from "./three.js";
-import { COMIC, stageTime } from "./skin.js";
+import { COMIC, PIXEL, stageTime } from "./skin.js";
+import { ISLES } from "./skin.js";
+import { createBloom, phonePanels } from "./common.js";
 
 /* The comic skin's drawing (comic.js) is fetched only when that skin is on: the cosmos skin
    loads nothing of it, and every use below sits behind COMIC. */
@@ -52,6 +53,19 @@ const {
   COMIC_U, comicFrame, comicPassFrame, installComicPass, ensureComicStyles, comicRibbon,
   createComicPlanet, createComicSun, ARC_FRAG, FILAMENT_FRAG, SPRITE_FRAG, COMIC_TYPE,
 } = COMIC ? await import("./comic.js") : {};
+
+/* The pixel skin's drawing (pixel.js) likewise, only when that skin is on; every use sits behind PIXEL. */
+const {
+  installPixelPass, ensurePixelStyles, pixelFrame, pixelArt, pixelHead, createPixelPlanet, createPixelSky, createPixelStars,
+  PIXEL_TYPE, PIXEL_ARC_FRAG, PIXEL_FILAMENT_FRAG, pixelRibbon, createPixelChatter, PIXEL_FABRIC_FRAG, PIXEL_U, PIXEL_BRIDGE_GLSL,
+  createPixelClouds, CONE_CAP, plankSlot, deckSlot, calendarKeys, layIsles, relaxOnScreen,
+} = PIXEL ? await import("./pixel.js") : {};
+
+/* The Cloud Isles skin: its palette (isles-skin.js) and the Memory web as a low-poly diorama of
+   floating islands (isles.js), likewise only when that skin is on; every use sits behind ISLES. */
+const { ISLES_TYPE } = ISLES ? await import("./isles-skin.js") : {};
+const { createIslePlanet, setupIsleRenderer, isleFacing, isleRender, isleSoftwareGL } = ISLES ? await import("./isles.js") : {};
+const ISLE_ICONS = ISLES ? await import("./isles-icons.js") : null; // the name plates' type icons
 
 export { THREE };
 
@@ -69,11 +83,12 @@ export const PALETTE = Object.freeze({
   amberSoft: "#f0c879",
   past: "#7f8d94",        // past memories fade toward this
   hazy: "#a7b8bf",        // possibly outdated memories blur toward this
-  type: COMIC ? COMIC_TYPE : Object.freeze({ // the comic skin prints its own inks (comic.js COMIC_TYPE), same mapping
+  type: COMIC ? COMIC_TYPE : PIXEL ? PIXEL_TYPE : Object.freeze({ // the comic skin prints its own inks (comic.js COMIC_TYPE), same mapping
     user: "#f7ecd0", person: "#7fb6c4", pet: "#9cc9a3", place: "#8fa2dc",
     organization: "#cf9bb0", project: "#6fc8c4", group: "#ab9fd6", activity: "#d3bd92",
     object: "#9fb0bb", event: "#dc9f8b", other: "#9fb0bb",
   }),
+  ...(ISLES ? { type: ISLES_TYPE } : {}), // the Cloud Isles skin paints its own colours (isles-skin.js), same mapping
 });
 
 export function typeColor(type) {
@@ -375,7 +390,10 @@ const LensShader = {
    stage.flyTo(target, distance, ms)        eased move of the orbit target and camera
    stage.intro(target, distance, ms, direction, far)  a cinematic fly-in from deep space (from `far` × distance, default 5.5), ending along `direction`
                                             (default: the scaffold's view direction; skipped with reduced motion)
+   stage.retargetIntro(target, distance)     a running fly-in ends there instead, its camera kept at the same share
+                                            of the new distance (a view first framed at a hidden stage's size)
    stage.setIdleDrift(bool)                 slow auto-orbit after 8 s untouched (never with reduced motion)
+   stage.settle()                           ends a fly-to or an intro at once, where it was going
    stage.setReducedMotion(bool) · stage.reducedMotion · stage.dispose() */
 export function hasWebGL() {
   try {
@@ -384,8 +402,16 @@ export function hasWebGL() {
   } catch (e) { return false; }
 }
 
+// a phone, a small screen or a device with little memory (navigator.deviceMemory, where the browser tells it)
+function lightDevice() {
+  const coarse = typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+  const small = Math.min(window.innerWidth || 0, window.innerHeight || 0) < 600;
+  const memory = Number(navigator.deviceMemory) || 8;
+  return coarse || small || memory <= 4;
+}
 export function createStage(container, opts = {}) {
-  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+  // the Parallel City look draws its scene into its own multisampled target (real-post.js): its canvas needs no samples and no depth
+  const renderer = new THREE.WebGLRenderer({ antialias: !opts.real, depth: !opts.real, powerPreference: "high-performance" });
   renderer.setClearColor(new THREE.Color(PALETTE.space), 1);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = opts.exposure ?? 1.05;
@@ -411,7 +437,7 @@ export function createStage(container, opts = {}) {
 
   const composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
-  const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), opts.bloomStrength ?? 0.85, 0.4, 0.7);
+  const bloom = createBloom(opts.bloomStrength);
   composer.addPass(bloom);
   composer.addPass(new OutputPass());
   const lens = new ShaderPass(LensShader);
@@ -420,6 +446,12 @@ export function createStage(container, opts = {}) {
   // the comic skin: no bloom, no lens; one combined print pass (comic.js)
   const comic = COMIC ? installComicPass(renderer, scene, composer, ShaderPass, { grain: opts.grain !== false }) : null;
   if (COMIC) { ensureComicStyles(); }
+  // the pixel skin: no bloom, no lens; the scene drawn small, then palette, dither and outline (pixel.js)
+  const pixel = PIXEL ? installPixelPass(renderer, scene) : null;
+  if (PIXEL) { ensurePixelStyles(); }
+  // the Cloud Isles skin: its Memory web (opts.isles) is a full-resolution diorama: no bloom, no lens, soft shadows (isles.js)
+  const DIORAMA = ISLES && Boolean(opts.isles);
+  if (DIORAMA) { setupIsleRenderer(renderer); }
 
   const uniforms = { uTime: { value: 0 } };
   const frameFns = new Set();
@@ -438,15 +470,23 @@ export function createStage(container, opts = {}) {
   let tier = QUALITY.high;
   let auto = !opts.quality || opts.quality === "auto";
   if (!auto && QUALITY[opts.quality]) { tier = QUALITY[opts.quality]; }
+  if (DIORAMA && auto && isleSoftwareGL(renderer)) { tier = QUALITY.low; } // the Cloud Isles skin: a software renderer starts low (no real-time shadows)
+  // the Parallel City look (opts.real): its scene costs what its pixels do, so it starts at medium and the
+  // frame times move it up or down from there (opts.tiers, real-budget.js). Its plants and town are made
+  // once, in full detail unless this is a phone, a small screen or a device with little memory
+  if (opts.real && auto) { tier = QUALITY.medium; }
+  const detail = opts.real && auto && !lightDevice() ? "high" : tier.name;
+  let tierHeld = false; // while a heavy view loads, its frame times say nothing of the GPU
   const sampler = { n: 0, sum: 0, warm: 0, lo: Infinity, hi: 0, slow: 0, fast: 0, downs: 0 };
   const meter = createFrameMeter(container, Boolean(opts.debug), renderer, () => tier.name);
   let idle = false;
+  let idleReady = opts.idleReady;
   let lastInput = performance.now();
 
   function applyQuality() {
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, tier.dpr));
-    lens.enabled = COMIC ? false : tier.lens;
-    bloom.enabled = COMIC ? false : tier.bloom;
+    if (!opts.canvasRatio) { renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, tier.dpr)); }
+    lens.enabled = COMIC || PIXEL ? false : tier.lens;
+    bloom.enabled = COMIC || PIXEL ? false : tier.bloom;
     resize();
     qualityFns.forEach((fn) => fn(tier));
   }
@@ -463,20 +503,29 @@ export function createStage(container, opts = {}) {
     const rect = container.getBoundingClientRect();
     width = Math.max(1, Math.round(rect.width));
     height = Math.max(1, Math.round(rect.height));
-    renderer.setSize(width, height, false);
+    if (PIXEL) { // one art pixel is a whole block of CSS px: the canvas is a whole number of them
+      const art = pixelArt(width);
+      renderer.setPixelRatio(1 / art);
+      width = Math.max(art, Math.floor(width / art) * art);
+      height = Math.max(art, Math.floor(height / art) * art);
+    }
+    // the Parallel City look: every tier keeps its canvas (and its cards' text) sharp and spends fewer pixels on the scene
+    if (opts.canvasRatio) { renderer.setPixelRatio(opts.canvasRatio(width, height, window.devicePixelRatio)); }
+    renderer.setSize(width, height, PIXEL);
     composer.setPixelRatio(renderer.getPixelRatio());
     composer.setSize(width, height);
+    if (PIXEL) { pixel.setSize(); }
     lens.uniforms.uResolution.value.set(width * renderer.getPixelRatio(), height * renderer.getPixelRatio());
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
     // Setting the size clears the canvas. Draw again at once, or the browser shows that cleared
     // (black) canvas for a frame: the flash seen when the quality tier or the window size changed.
-    if (rendered) { renderOnce(); }
+    if (rendered && (!opts.real || running)) { renderOnce(); }
   }
 
   function pxPerUnit(pos) {
     const dist = camera.position.distanceTo(pos);
-    return height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * Math.max(dist, 1e-3));
+    return camera.zoom * height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * Math.max(dist, 1e-3));
   }
 
   const tmp = new THREE.Vector3();
@@ -518,6 +567,15 @@ export function createStage(container, opts = {}) {
     controls.target.copy(target);
     flight = { from: target.clone(), fromCam, to: target.clone(), toCam, t: 0, ms, ease: easeOut };
   }
+  function retargetIntro(target, distance) {
+    if (!flight || flight.ease !== easeOut) { return; }
+    const k = distance / Math.max(1e-6, flight.toCam.distanceTo(flight.to));
+    const dir = flight.toCam.clone().sub(flight.to);
+    flight.fromCam.sub(flight.from).multiplyScalar(k).add(target);
+    flight.toCam.copy(target).addScaledVector(dir, k);
+    flight.from.copy(target);
+    flight.to.copy(target);
+  }
 
   // The automatic tier judges the GPU from 2 s windows of frame intervals. It waits out the
   // start (shader compiles and first layouts are not the GPU's pace), drops a tier only after
@@ -527,6 +585,12 @@ export function createStage(container, opts = {}) {
   // 80 s, so it never flips between two tiers, and a passing slow stretch, early or late, never
   // leaves the view on a low tier for good.
   function sampleFrame(dt) {
+    if (opts.tiers) {
+      if (!auto || document.hidden || tierHeld) { opts.tiers.reset(); return; }
+      const next = opts.tiers.sample(dt, tier.name);
+      if (next) { tier = QUALITY[next]; applyQuality(); }
+      return;
+    }
     if (!auto || document.hidden) { sampler.sum = 0; sampler.n = 0; sampler.lo = Infinity; sampler.hi = 0; return; }
     sampler.warm += dt;
     if (sampler.warm < 4) { return; }
@@ -571,11 +635,16 @@ export function createStage(container, opts = {}) {
     const cpuStart = performance.now();
     const raw = last ? (now - last) / 1000 : 0;
     const dt = Math.min(0.1, raw || 0.016);
+    // Loading the town, time away and the flight back do not count as idle viewing.
+    if (opts.real && (!last || flight || idleReady)) {
+      lastInput = now;
+      if (idleReady && idleReady()) { idleReady = null; }
+    }
     last = now;
     renderer.info.reset();
     elapsed += dt;
     if (!reduced) {
-      uniforms.uTime.value = COMIC ? stageTime(elapsed, reduced) : elapsed;
+      uniforms.uTime.value = COMIC || PIXEL ? stageTime(elapsed, reduced) : elapsed;
       lens.uniforms.uTime.value = elapsed;
     }
     if (COMIC) { comicFrame(renderer, width, height, elapsed, reduced); comicPassFrame(comic, renderer, width, height, reduced); }
@@ -587,22 +656,30 @@ export function createStage(container, opts = {}) {
       if (flight.t >= 1) { flight = null; }
     }
     controls.autoRotate = idle && !reduced && !flight && now - lastInput > 8000;
+    if (PIXEL) { pixel.bind(); } // this stage's size in the shared pixel uniforms before any frame function reads them
     frameFns.forEach((fn) => fn(dt, elapsed));
     controls.update(dt);
     renderFns.forEach((fn) => fn());
     const jsEnd = performance.now();
-    composer.render(dt);
+    if (DIORAMA) { isleFacing(camera); isleRender(renderer, scene, camera); } else // the Cloud Isles Memory web: no post pass
+    if (PIXEL) { pixelFrame(camera); pixel.render(camera); } else { composer.render(dt); }
     sampleFrame(raw || dt);
     meter.frame(raw, jsEnd - cpuStart, performance.now() - jsEnd);
     if (!rendered) { rendered = true; firstFrameFns.forEach((fn) => fn()); }
   }
 
   function renderOnce() {
+    if (opts.real) {
+      if (container.hidden || document.hidden || renderer.getContext().isContextLost()) { return; }
+      renderer.info.reset();
+    }
+    if (PIXEL) { pixel.bind(); }
     if (COMIC) { comicFrame(renderer, width, height, elapsed, reduced); comicPassFrame(comic, renderer, width, height, reduced); }
     controls.update();
     frameFns.forEach((fn) => fn(0, elapsed));
     renderFns.forEach((fn) => fn());
-    composer.render(0);
+    if (DIORAMA) { isleFacing(camera); isleRender(renderer, scene, camera, true); } else // the Cloud Isles Memory web: no post pass
+    if (PIXEL) { pixelFrame(camera); pixel.render(camera); } else { composer.render(0); }
   }
 
   function start() {
@@ -665,6 +742,7 @@ export function createStage(container, opts = {}) {
 
   return {
     scene, camera, controls, renderer, composer, bloom, lens, canvas, uniforms,
+    isles: DIORAMA, // the Cloud Isles Memory web (createPlanet draws its subjects as islands)
     get flying() { return Boolean(flight); }, // the Memory web's free orbit waits while an intro or fly-to owns the camera
     onFrame(fn) { frameFns.add(fn); return () => frameFns.delete(fn); },
     onRender(fn) { renderFns.add(fn); return () => renderFns.delete(fn); },
@@ -674,9 +752,18 @@ export function createStage(container, opts = {}) {
     stats: () => meter.stats(),
     resetStats: () => meter.reset(),
     get quality() { return tier; },
+    detail, // the tier what is made once at load is made for
+    holdTier(value) { tierHeld = Boolean(value); },
     setQuality,
-    start, stop, resize, size, pxPerUnit, project, flyTo, intro, render: renderOnce,
+    start, stop, resize, size, pxPerUnit, project, flyTo, intro, retargetIntro, render: renderOnce,
     setIdleDrift(value) { idle = Boolean(value); },
+    // end a fly-to or an intro at once, where it was going
+    settle() {
+      if (!flight) { return; }
+      controls.target.copy(flight.to);
+      camera.position.copy(flight.toCam);
+      flight = null;
+    },
     get running() { return running; },
     get reducedMotion() { return reduced; },
     setReducedMotion(value) {
@@ -845,13 +932,17 @@ export function createBackdrop(stage, { seed = 3.7 } = {}) {
    createPlanet(stage, {color, radius, star, seed}) → planet
    planet.object (Group at the planet's position) · radius · setRadius(r) · setColor(c)
    planet.setEmphasis(0..1) (amber rim: hover, selection) · setDim(0..1) (out of focus) · dispose()
-   A star (the user) is self-luminous: granulated, limb-darkened, HDR so it blooms. */
+   The user (star: true) is the home planet (home.js), lit like every body by one distant sun out of
+   view; the comic look keeps its sun. */
 const SPHERE = new THREE.SphereGeometry(1, 64, 40);
 const QUAD = new THREE.PlaneGeometry(2, 2);
 
-export function createPlanet(stage, { color = PALETTE.type.other, radius = 1, star = false, seed = "" } = {}) {
-  // the user's star is a living sun (sun.js), the same in both views; the star branches below stay unused
-  if (star) { return COMIC ? createComicSun(stage, { radius, seed: hash01(seed || "planet") * 40, amber: PALETTE.amber }) : createSun(stage, { radius, seed: hash01(seed || "planet") * 40, glow: glowTexture(), amber: PALETTE.amber }); }
+export function createPlanet(stage, { color = PALETTE.type.other, radius = 1, star = false, seed = "", type = "other", figure } = {}) { // figure(free): the figure a look that has people draws (figures.js)
+  if (ISLES && stage.isles) { return createIslePlanet(stage, { type, hue: color, radius, id: seed, star, figure }); } // the Cloud Isles skin: a figure on its floating island (isles.js)
+  if (PIXEL) { return createPixelPlanet(stage, { color, radius, id: seed, star, cone: true, figure }); } // a character on its floating island (pixel.js)
+  // the user: a home planet (home.js) in the Cosmos look, the same in both views; the comic look keeps its
+  // sun; the star branches below stay unused
+  if (star) { return COMIC ? createComicSun(stage, { radius, seed: hash01(seed || "planet") * 40, amber: PALETTE.amber }) : createHome(stage, { radius }); }
   if (COMIC) { return createComicPlanet(stage, { color, radius, seed: hash01(seed || "planet") * 40, amber: PALETTE.amber }); }
   const group = new THREE.Group();
   const base = new THREE.Color(color);
@@ -885,7 +976,7 @@ export function createPlanet(stage, { color = PALETTE.type.other, radius = 1, st
       void main() {
         vec3 n = normalize(vN);
         float facing = clamp(dot(n, normalize(vView)), 0.0, 1.0);
-        vec3 L = normalize(vec3(-0.55, 0.5, 0.65));
+        vec3 L = normalize(${SUN_GLSL}); // one distant sun for every body (home.js)
         float diff = clamp(dot(normalize(vWorldN), L) * 0.6 + 0.4, 0.0, 1.0);
         vec3 p = vObj * 1.8 + vec3(uSeed, uSeed * 0.37, uTime * 0.015);
         float warp = qmFbm(p * 1.4);
@@ -923,7 +1014,7 @@ export function createPlanet(stage, { color = PALETTE.type.other, radius = 1, st
         vec4 mv = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
         mv.xy += position.xy * s;
         vP = position.xy * mix(1.75, 2.2, uStar);
-        vLight = normalize((viewMatrix * vec4(normalize(vec3(-0.55, 0.5, 0.65)), 0.0)).xyz);
+        vLight = normalize((viewMatrix * vec4(normalize(${SUN_GLSL}), 0.0)).xyz);
         gl_Position = projectionMatrix * mv;
       }`,
     fragmentShader: `
@@ -1024,7 +1115,7 @@ export function stageHaze(stage) {
   return stage.uniforms.uHaze;
 }
 
-const RIBBON_GLSL = COMIC ? comicRibbon(RIBBON_GLSL_COSMOS) : RIBBON_GLSL_COSMOS;
+const RIBBON_GLSL = COMIC ? comicRibbon(RIBBON_GLSL_COSMOS) : PIXEL ? pixelRibbon(RIBBON_GLSL_COSMOS) : RIBBON_GLSL_COSMOS;
 
 function ribbonUniforms(stage, { maxPx = 1e6, nearFade = 0 } = {}) {
   return {
@@ -1049,7 +1140,8 @@ const BIRTH_GLSL = `
     float front = grow * 1.12;
     float drawn = 1.0 - smoothstep(front - 0.08, front, u);
     float fresh = 1.0 - smoothstep(0.0, 1.6, age);
-    float spark = exp(-pow((u - front) * 16.0, 2.0)) * (1.0 - grow) * 3.0;
+    float offset = (u - front) * 16.0;
+    float spark = exp(-offset * offset) * (1.0 - grow) * 3.0;
     float glint = fresh * (0.55 + 0.45 * sin(time * 31.0 + u * 70.0 + seed * 40.0));
     flare = (spark + glint * 0.9) * drawn;
     return drawn;
@@ -1061,7 +1153,7 @@ function trackPxScale(stage, uniforms) {
     const { height } = stage.size();
     const dpr = stage.renderer.getPixelRatio();
     uniforms.uPxScale.value = (height * dpr) / (2 * Math.tan(THREE.MathUtils.degToRad(stage.camera.fov) / 2));
-    uniforms.uMinPx.value = MIN_PX * dpr;
+    uniforms.uMinPx.value = PIXEL ? (uniforms.uPixMin ? uniforms.uPixMin.value : 1) : MIN_PX * dpr; // the pixel skin: whole art pixels
     if (uniforms.uMaxCss) { uniforms.uMaxPx.value = uniforms.uMaxCss.value * dpr; }
   });
 }
@@ -1094,10 +1186,10 @@ function distToSegment(px, py, ax, ay, bx, by) {
 
 /* Bodies over lines: the Memory web's lines never cross a body -----------------------------
    Every body's screen disc and its rim cover the lines round it (the bonds and their knots, the
-   arcs, the wakes, the dust), whatever their depth: a line passes behind any body it crosses, and
-   a body's own lines start at its outline, so a planet (the user's star above all) always reads
-   whole. Bodies and labels draw as before.
-   createBodyMask(stage, eachBody) → mask; eachBody(visit) calls visit(position, radius) for every
+   arcs, the wakes, the dust), whatever their depth: a line passes behind any body it has nothing to
+   do with. A body's own lines are where they would be in space: the near half of its rings passes in
+   front of it (ringsRound), and its bonds leave its surface, narrow there (bondsJoin). Bodies draw as before.
+   createBodyMask(stage, eachBody) → mask; eachBody(visit) calls visit(position, radius, body) for every
    body drawn (world units). Just before each render (stage.onRender, the camera of that frame)
    the mask measures every body's disc on screen and prints the discs into a screen-sized mask in
    one instanced draw; a line reads it once per pixel, whatever the number of bodies. A line
@@ -1107,6 +1199,10 @@ function distToSegment(px, py, ax, ay, bx, by) {
 // outside the silhouette, CSS px: Comic covers its ink rim (2.8 px) and ends in a hard print edge;
 // Cosmos lets its faint additive dust fade out from the silhouette, more widely round a large body
 const MASK_EDGE = COMIC ? { pad: 3, ramp: 1, grow: 0 } : { pad: 0.5, ramp: 2, grow: 0.12 };
+const ROOT_SPREAD = 0.8; // how far from a ball's centre its bonds start, in radii (side to side)
+const FOOT = COMIC ? 0.06 : 0.4; // how wide a bond is where it touches its ball (of its width on screen), and how far up it widens, in radii
+const FOOT_UP = 2.4;
+const COMIC_INK = "vec3(0.042, 0.005, 0.112)"; // the bonds' ink (comic.js INK.inkViolet, linear)
 const BODY_MASK_GLSL = `
   uniform sampler2D uBodyMask; uniform vec4 uBodyVp; // the mask; this render's viewport (device px)
   float bodyMask() { return 1.0 - texture2D(uBodyMask, (gl_FragCoord.xy - uBodyVp.xy) / uBodyVp.zw).r; }
@@ -1116,13 +1212,15 @@ export function createBodyMask(stage, eachBody) {
   const target = new THREE.WebGLRenderTarget(1, 1, {
     depthBuffer: false, generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
   });
-  const uniforms = { uBodyMask: { value: target.texture }, uBodyVp: { value: new THREE.Vector4(0, 0, 1, 1) } };
+  const uniforms = { uBodyMask: { value: target.texture }, uBodyVp: { value: new THREE.Vector4(0, 0, 1, 1) }, uBodyDpr: { value: 1 } };
   const v = new THREE.Vector3();
+  const depthOf = []; // of each disc measured: its distance, its silhouette, its body
   function measure(camera, width, height, dpr) {
+    depthOf.length = 0;
     const ortho = Boolean(camera.isOrthographicCamera);
     const p11 = camera.projectionMatrix.elements[5];
     const discs = [];
-    eachBody((pos, radius) => {
+    eachBody((pos, radius, body) => {
       v.copy(pos).applyMatrix4(camera.matrixWorldInverse);
       const w = -v.z;
       if (!(radius > 0) || (!ortho && w <= radius)) { return; }
@@ -1135,8 +1233,27 @@ export function createBodyMask(stage, eachBody) {
       const far = edge + ramp;
       if (x + far < 0 || x - far > width || y + far < 0 || y - far > height) { return; }
       discs.push([x, y, edge, ramp]);
+      depthOf.push({ w, r, body });
     });
     return discs;
+  }
+  // How far each body stands clear of the nearer ones on screen, 1 (clear) to 0 (mostly hidden by one):
+  // a ring stops at a clear body, so it can be seen, and passes by depth over what is left of a hidden one
+  // (ringMask). A body more than half hidden says so (body.covered), so its name does not float on whatever hides it.
+  function clearOf(discs) {
+    return discs.map(([x, y], i) => {
+      const me = depthOf[i];
+      let hidden = 0; // the share of it that the nearer body before it most hides
+      for (let j = 0; j < discs.length; j++) {
+        if (depthOf[j].w >= me.w) { continue; }
+        const r = depthOf[j].r;
+        const d = Math.hypot(discs[j][0] - x, discs[j][1] - y);
+        const along = Math.min(me.r, d + r) - Math.max(-me.r, d - r); // of its width, on the line between the two
+        hidden = Math.max(hidden, along / (2 * me.r) * Math.min(1, r / me.r));
+      }
+      if (me.body) { me.body.covered = hidden > (me.body.covered ? 0.42 : 0.52); }
+      return 1 - THREE.MathUtils.smoothstep(hidden, 0.4, 0.65);
+    });
   }
 
   // the print: one quad per disc, its coverage kept at the maximum where discs overlap
@@ -1145,19 +1262,20 @@ export function createBodyMask(stage, eachBody) {
   const material = new THREE.ShaderMaterial({
     uniforms: { uRes: { value: new THREE.Vector2(1, 1) } },
     vertexShader: `
-      attribute vec4 iDisc; uniform vec2 uRes; varying vec4 vDisc;
+      attribute vec4 iDisc; attribute float iClear; uniform vec2 uRes; varying vec4 vDisc; varying float vClear;
       void main() {
-        vDisc = iDisc;
+        vDisc = iDisc; vClear = iClear;
         gl_Position = vec4((iDisc.xy + position.xy * (iDisc.z + iDisc.w + 1.0)) / uRes * 2.0 - 1.0, 0.0, 1.0);
       }`,
     fragmentShader: `
-      varying vec4 vDisc;
+      varying vec4 vDisc; varying float vClear;
       void main() {
         float cover = 1.0 - smoothstep(vDisc.z, vDisc.z + vDisc.w, distance(gl_FragCoord.xy, vDisc.xy));
-        gl_FragColor = vec4(cover, cover, cover, 1.0);
+        gl_FragColor = vec4(cover, cover, cover, cover * vClear * 0.25);
       }`,
     depthTest: false, depthWrite: false, transparent: true,
     blending: THREE.CustomBlending, blendEquation: THREE.MaxEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+    blendEquationAlpha: THREE.AddEquation, blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneFactor, // the sum, a quarter each: what covers a ring besides its own body (ringMask)
   });
   let quads = null;
   function quadsFor(n) {
@@ -1168,6 +1286,7 @@ export function createBodyMask(stage, eachBody) {
     geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
     const capacity = Math.max(64, 2 ** Math.ceil(Math.log2(n)));
     geo.setAttribute("iDisc", new THREE.InstancedBufferAttribute(new Float32Array(capacity * 4), 4).setUsage(THREE.DynamicDrawUsage));
+    geo.setAttribute("iClear", new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1).setUsage(THREE.DynamicDrawUsage));
     quads = new THREE.Mesh(geo, material);
     quads.frustumCulled = false;
     scene.add(quads);
@@ -1185,6 +1304,9 @@ export function createBodyMask(stage, eachBody) {
     const at = mesh.geometry.attributes.iDisc;
     discs.forEach((d, i) => at.setXYZW(i, d[0], d[1], d[2], d[3]));
     at.needsUpdate = true;
+    const clear1 = mesh.geometry.attributes.iClear;
+    clearOf(discs).forEach((c, i) => clear1.setX(i, c));
+    clear1.needsUpdate = true;
     mesh.geometry.instanceCount = discs.length;
     material.uniforms.uRes.value.copy(size);
     const prev = renderer.getRenderTarget();
@@ -1202,22 +1324,110 @@ export function createBodyMask(stage, eachBody) {
   return {
     uniforms,
     measure,
-    watch(object) { object.onBeforeRender = (renderer) => { renderer.getCurrentViewport(vp); uniforms.uBodyVp.value.copy(vp); }; },
+    clearOf,
+    watch(object) { object.onBeforeRender = (renderer) => { renderer.getCurrentViewport(vp); uniforms.uBodyVp.value.copy(vp); uniforms.uBodyDpr.value = vp.w / Math.max(1, stage.canvas ? stage.canvas.clientHeight : vp.w); }; },
     dispose() { off(); target.dispose(); material.dispose(); if (quads) { quads.geometry.dispose(); } },
   };
 }
 
+/* A body's own rings go round it: the near half of a ring passes in front of its body, the far half
+   behind it. Every other body standing clear still covers both; one that is itself mostly hidden by a
+   nearer body takes its true place in depth (clearOf), or a ring would break on a body behind it. The
+   vertex shader hands over the body's disc (the same measure as the mask's) and whether this point of
+   the ring is nearer than the body. */
+const RING_BODY_VERT = `
+  attribute float iBody; varying vec4 vDisc; varying float vNear;
+  uniform vec4 uBodyVp; uniform float uBodyDpr;
+  void ringBody(vec3 center, float viewZ) {
+    vec4 c = modelViewMatrix * vec4(center, 1.0);
+    vec4 p = projectionMatrix * c;
+    float ortho = step(0.5, projectionMatrix[3][3]);
+    float far = mix(sqrt(max(c.z * c.z - iBody * iBody, 1e-4)), 1.0, ortho);
+    float r = iBody * projectionMatrix[1][1] * 0.5 * uBodyVp.w / far;
+    vDisc = vec4((p.xy / p.w * 0.5 + 0.5) * uBodyVp.zw, r + ${MASK_EDGE.pad.toFixed(2)} * uBodyDpr, ${MASK_EDGE.ramp.toFixed(2)} * uBodyDpr + ${MASK_EDGE.grow.toFixed(2)} * r);
+    vNear = viewZ - c.z;
+  }
+`;
+const RING_BODY_FRAG = `
+  varying vec4 vDisc; varying float vNear;
+  float ringMask() {
+    vec2 at = gl_FragCoord.xy - uBodyVp.xy;
+    vec4 m = texture2D(uBodyMask, at / uBodyVp.zw);
+    float own = 1.0 - smoothstep(vDisc.z, vDisc.z + vDisc.w, distance(at, vDisc.xy));
+    float others = clamp((m.a * 4.0 - own - 0.03) / 0.94, 0.0, 1.0) * (1.0 - own); // over its own body the depth test decides
+    return 1.0 - max(others, own * step(vNear, 0.0));
+  }
+`;
+function ringsRound(frag) {
+  return `${BODY_MASK_GLSL}${RING_BODY_FRAG}${frag.replace("void main()", "void qmLine()")}
+  void main() { qmLine(); gl_FragColor.a *= ringMask(); }
+`;
+}
+/* A bond joins its bodies where it would in space: it comes out of the ball at the point that faces the
+   other end, each memory at a spot of its own there (the curve starts inside the ball, a little off its
+   centre). A bond that comes toward the viewer leaves from the face one sees, one that goes away is
+   hidden by the ball until it clears its edge. Bodies it does not join still cover it. A radius given
+   below zero: this bond keeps off that ball's face and starts at its edge (so a ball with thousands of
+   bonds is not buried under them; web.js FACE_BONDS). */
+const BOND_BODY_VERT = `
+  attribute vec2 iBody; varying vec4 vBodyA; varying vec4 vBodyB; varying vec3 vDiscA; varying vec3 vDiscB; varying vec3 vMv; varying vec2 vEdge;
+  uniform vec4 uBodyVp;
+  vec3 bodyDisc(vec4 b) { // a ball (view centre, radius) on screen: its centre and silhouette, px
+    vec4 p = projectionMatrix * vec4(b.xyz, 1.0);
+    float far = mix(sqrt(max(b.z * b.z - b.w * b.w, 1e-4)), 1.0, step(0.5, projectionMatrix[3][3]));
+    return vec3((p.xy / p.w * 0.5 + 0.5) * uBodyVp.zw, b.w * projectionMatrix[1][1] * 0.5 * uBodyVp.w / far);
+  }
+  float foot(vec3 p, vec3 c, float r) { // narrow where it touches the ball, its full width a little way out
+    return r > 1e-4 ? mix(${FOOT.toFixed(2)}, 1.0, smoothstep(0.0, ${FOOT_UP.toFixed(2)} * r, distance(p, c) - r)) : 1.0;
+  }
+  vec3 footed(vec3 offset, vec3 p, float viewZ, vec3 a, vec3 b) { // never thinner than a hairline
+    float px = 2.0 * length(offset) * uPxScale / max(-viewZ, 1e-3);
+    return offset * max(min(foot(p, a, abs(iBody.x)), foot(p, b, abs(iBody.y))), min(1.0, 1.6 / max(px, 1e-3)));
+  }
+  vec3 bondRoot(float seed, float k) { // where in the ball this memory's bond starts, in radii
+    return (fract(sin(vec3(12.9898, 78.233, 37.719) * (seed * 91.7 + k)) * 43758.5453) - 0.5) * ${ROOT_SPREAD.toFixed(2)};
+  }
+`;
+const BOND_BODY_FRAG = `
+  varying vec4 vBodyA; varying vec4 vBodyB; varying vec3 vDiscA; varying vec3 vDiscB; varying vec3 vMv; varying vec2 vEdge;
+  uniform float uBodyDpr;
+  float discCover(vec2 at, vec4 b, vec3 d) {
+    float edge = d.z + ${MASK_EDGE.pad.toFixed(2)} * uBodyDpr;
+    return step(1e-4, b.w) * (1.0 - smoothstep(edge, edge + ${MASK_EDGE.ramp.toFixed(2)} * uBodyDpr + ${MASK_EDGE.grow.toFixed(2)} * d.z, distance(at, d.xy)));
+  }
+  float behind(vec4 b) { return 1.0 - smoothstep(-0.15, 0.15, (vMv.z - b.z) / max(b.w, 1e-4)); }
+  float above(vec4 b) { return b.w > 1e-4 ? (length(vMv - b.xyz) - b.w) / b.w : 1e3; } // over the surface, in radii
+  float bondMask() {
+    vec2 at = gl_FragCoord.xy - uBodyVp.xy;
+    float a = discCover(at, vBodyA, vDiscA);
+    float b = discCover(at, vBodyB, vDiscB);
+    float others = clamp((texture2D(uBodyMask, at / uBodyVp.zw).a * 4.0 - a - b - 0.03) / 0.94, 0.0, 1.0) * (1.0 - max(a, b));
+    return 1.0 - max(others, max(a * max(behind(vBodyA), vEdge.x), b * max(behind(vBodyB), vEdge.y)));
+  }
+  void bondSkin(inout vec4 c) { // at the surface
+    float d = min(above(vBodyA), above(vBodyB));
+    ${COMIC ? `float fw = max(fwidth(d), 1e-4);
+    c.rgb = mix(${COMIC_INK}, c.rgb, smoothstep(1.5, 2.5, d / (fw * max(uBodyDpr, 1.0)))); // the stroke's ink edge closes round its foot
+    c.a *= smoothstep(0.0, 1.0, d / fw);` : `c.rgb *= 1.0 + 2.2 * exp(-max(d, 0.0) * 8.0); // the light gathers where it touches
+    c *= smoothstep(0.0, 0.07, d);`}
+  }
+`;
+function bondsJoin(frag) {
+  return `${BODY_MASK_GLSL}${BOND_BODY_FRAG}${frag.replace("void main()", "void qmLine()")}
+  void main() { qmLine(); gl_FragColor.a *= bondMask(); bondSkin(gl_FragColor); }
+`;
+}
 // a line's fragment shader under the bodies: its alpha is cut inside every disc (additive and
 // normal blending alike take the colour through the alpha); without a mask it is unchanged
 export function underBodies(frag, mask) {
   if (!mask) { return frag; }
   return `${BODY_MASK_GLSL}${frag.replace("void main()", "void qmLine()")}
-  void main() { qmLine(); gl_FragColor.a *= bodyMask(); }
+  void main() { qmLine(); gl_FragColor.a *= bodyMask();${PIXEL ? " if (gl_FragColor.a < 0.5) { discard; }" : ""} }
 `;
 }
 
 /* Ring arcs: memories about one entity ------------------------------------------
-   createArcField(stage, capacity, {mask}) → field (mask: createBodyMask, the arcs pass behind bodies)
+   createArcField(stage, capacity, {mask}) → field (mask: createBodyMask, the arcs pass behind bodies, and round their own)
    field.set(i, {center, orbit, look, color, highlight, id, birth})
        center     Vector3, the planet's position (field.setCenter moves one arc cheaply)
        orbit      {radius, theta0, sweep, axisX, axisY} from arcOrbit()
@@ -1248,9 +1458,13 @@ export function createArcField(stage, capacity = 512, { mask = null } = {}) {
   const iColor = attr("iColor", 3);
   const iBirth = attr("iBirth", 1);   // stage time the memory appeared (materialize shimmer); -1e6: always there
   iBirth.array.fill(-1e6);
+  const round = Boolean(mask) && !PIXEL; // the near half of a ring passes in front of its own body (ringsRound)
+  const iBody = round ? attr("iBody", 1) : null; // the body's radius
+  const iOwnW = PIXEL ? attr("iOwnW", 1) : null; // the pixel skin: 1 for the user's own words (gold coins), told by the caller, never by the hue
   geo.instanceCount = 0;
 
   const uniforms = ribbonUniforms(stage, { maxPx: 18, nearFade: 1.4 });
+  if (PIXEL) { uniforms.uPixMin = { value: 3 }; } // coins: at least three art pixels across
   if (mask) { Object.assign(uniforms, mask.uniforms); }
   const material = new THREE.ShaderMaterial({
     uniforms,
@@ -1259,8 +1473,9 @@ export function createArcField(stage, capacity = 512, { mask = null } = {}) {
       attribute vec3 iCenter; attribute vec3 iAxisX; attribute vec3 iAxisY; attribute vec3 iColor;
       attribute vec4 iOrbit; attribute vec4 iLook; attribute float iBirth;
       varying vec2 vUV; varying vec3 vColor; varying float vAlpha; varying float vHaze;
-      varying float vHi; varying float vSeed; varying float vLen; varying float vBirth;
+      varying float vHi; varying float vSeed; varying float vLen; varying float vBirth;${PIXEL ? " attribute float iOwnW; varying float vOwnW;" : ""}
       ${RIBBON_GLSL}
+      ${round ? RING_BODY_VERT : ""}
       void main() {
         vBirth = iBirth;
         float th = iOrbit.y + aUV.x * iOrbit.z;
@@ -1274,9 +1489,9 @@ export function createArcField(stage, capacity = 512, { mask = null } = {}) {
         gl_Position = projectionMatrix * mv;
         vUV = aUV; vColor = iColor; vHaze = iLook.y; vHi = iLook.z; vSeed = iLook.w;
         vAlpha = iLook.x * energy;
-        vLen = iOrbit.x * iOrbit.z;
+        vLen = iOrbit.x * iOrbit.z;${PIXEL ? " vOwnW = iOwnW;" : ""}${round ? " ringBody(iCenter, mv.z);" : ""}
       }`,
-    fragmentShader: underBodies(COMIC ? ARC_FRAG : `
+    fragmentShader: (round ? ringsRound : underBodies)(PIXEL ? PIXEL_ARC_FRAG : COMIC ? ARC_FRAG : `
       uniform float uTime; uniform vec3 uAmber;
       varying vec2 vUV; varying vec3 vColor; varying float vAlpha; varying float vHaze;
       varying float vHi; varying float vSeed; varying float vLen; varying float vBirth;
@@ -1286,7 +1501,8 @@ export function createArcField(stage, capacity = 512, { mask = null } = {}) {
         float v = vUV.y;
         float core = exp(-v * v * mix(34.0, 4.0, vHaze));
         float glow = exp(-v * v * 3.2) * 0.38;
-        float ends = pow(sin(3.14159265 * vUV.x), mix(0.9, 1.8, vHaze));
+        // At a rasterized tip the sine can dip below zero. A fractional power would poison bloom.
+        float ends = pow(max(0.0, sin(3.14159265 * vUV.x)), mix(0.9, 1.8, vHaze));
         float n = qmNoise(vec3(vUV.x * vLen * 2.2 + vSeed * 17.0, v * 1.3, uTime * 0.22 + vSeed));
         float aurora = mix(0.55 + 0.75 * n, 1.0, vHaze * 0.7);
         float flow = pow(fract(vUV.x * 1.6 - uTime * 0.11 + vSeed), 7.0);
@@ -1298,7 +1514,7 @@ export function createArcField(stage, capacity = 512, { mask = null } = {}) {
         c += vec3(core * core * 0.18);
         gl_FragColor = vec4(c * a, a);
       }`, mask),
-    transparent: true, depthWrite: false, blending: COMIC ? THREE.NormalBlending : THREE.AdditiveBlending,
+    transparent: true, depthWrite: false, blending: COMIC || PIXEL ? THREE.NormalBlending : THREE.AdditiveBlending, // the pixel skin: coins write no depth, so no ink ring round each one on the grass
   });
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
@@ -1322,7 +1538,9 @@ export function createArcField(stage, capacity = 512, { mask = null } = {}) {
   const field = {
     object: mesh,
     pickedU: 0.5,
-    set(i, { center, orbit, look, color, highlight = 0, id = null, birth = -1e6 }) {
+    set(i, { center, orbit, look, color, highlight = 0, id = null, birth = -1e6, own = false, body = 0 }) { // body: the radius of the body it goes round
+      if (iBody) { iBody.setX(i, body); }
+      if (iOwnW) { iOwnW.setX(i, own ? 1 : 0); }
       const p = params[i] || (params[i] = { center: new THREE.Vector3(), seedOf: undefined, seed: 0 });
       if (p.seedOf !== (id || i)) { p.seedOf = id || i; p.seed = hash01(String(id || i), 9); } // hashed once per memory in this slot
       p.center.copy(center); p.orbit = orbit; p.look = look; p.id = id;
@@ -1334,14 +1552,15 @@ export function createArcField(stage, capacity = 512, { mask = null } = {}) {
       iLook.setXYZW(i, look.brightness, look.haze, highlight, p.seed);
       iColor.setXYZ(i, color.r, color.g, color.b);
     },
-    setCenter(i, center) {
+    setCenter(i, center, body = 0) {
       params[i].center.copy(center);
+      if (iBody) { iBody.setX(i, body); }
       iCenter.setXYZ(i, center.x, center.y, center.z);
     },
     setHighlight(i, highlight) { if (i >= 0 && i < count) { iLook.setZ(i, highlight); iLook.needsUpdate = true; } },
     setCount(n) { count = Math.min(n, capacity); geo.instanceCount = count; },
     get count() { return count; },
-    commit() { [iCenter, iAxisX, iAxisY, iOrbit, iLook, iColor, iBirth].forEach((a) => { a.needsUpdate = true; }); },
+    commit() { [iCenter, iAxisX, iAxisY, iOrbit, iLook, iColor, iBirth].forEach((a) => { a.needsUpdate = true; }); [iOwnW, iBody].forEach((a) => { if (a) { a.needsUpdate = true; } }); },
     pointOn,
     idOf(i) { return params[i] ? params[i].id : null; },
     pick(x, y, tolPx = 7) {
@@ -1385,30 +1604,48 @@ export function createArcField(stage, capacity = 512, { mask = null } = {}) {
    hover pulse. Junctions are drawn by the field itself as soft knots of light. */
 export function createFilamentField(stage, capacity = 512, { mask = null } = {}) {
   const SEG = 48;
-  const maxSegments = capacity * 3;
-  const geo = new THREE.InstancedBufferGeometry();
-  geo.setIndex(stripIndex(SEG));
-  geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array((SEG + 1) * 2 * 3), 3));
-  geo.setAttribute("aUV", new THREE.BufferAttribute(stripUV(SEG), 2));
-  const attr = (name, size) => {
-    const a = new THREE.InstancedBufferAttribute(new Float32Array(maxSegments * size), size);
-    a.setUsage(THREE.DynamicDrawUsage);
-    geo.setAttribute(name, a);
-    return a;
-  };
-  const iP0 = attr("iP0", 3);
-  const iP1 = attr("iP1", 3);
-  const iP2 = attr("iP2", 3);
-  const iColA = attr("iColA", 3);
-  const iColB = attr("iColB", 3);
-  const iLook = attr("iLook", 4); // width, brightness, haze, highlight
-  const iEnds = attr("iEnds", 2); // fade at the start (planet), fade at the end (1 planet, 0 junction)
-  const iSeed = attr("iSeed", 2); // seed, reach (1 full; below 1 a stub that fades out by that fraction)
-  const iBirth = attr("iBirth", 1); // materialize shimmer, as for arcs
-  iBirth.array.fill(-1e6);
-  geo.instanceCount = 0;
+  const round = Boolean(mask) && !PIXEL; // a bond joins its bodies at their surface (bondsJoin)
+  const maxSegments = capacity * (PIXEL ? 5 : 3); // the pixel skin: a junction's memory also draws its deck board (and one its rock)
+  // One instance set per geometry: the curves (48 segments) and, in the pixel skin, the planks and
+  // deck boards (a plank is a short slice of its bridge and a board a screen cell: 4 segments do)
+  function instanceSet(seg) {
+    const geo = new THREE.InstancedBufferGeometry();
+    geo.setIndex(stripIndex(seg));
+    geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array((seg + 1) * 2 * 3), 3));
+    geo.setAttribute("aUV", new THREE.BufferAttribute(stripUV(seg), 2));
+    const attr = (name, size) => {
+      const a = new THREE.InstancedBufferAttribute(new Float32Array(maxSegments * size), size);
+      a.setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute(name, a);
+      return a;
+    };
+    const s = {
+      geo, n: 0,
+      iP0: attr("iP0", 3), iP1: attr("iP1", 3), iP2: attr("iP2", 3), iColA: attr("iColA", 3), iColB: attr("iColB", 3),
+      iLook: attr("iLook", 4), // width, brightness, haze, highlight
+      iEnds: attr("iEnds", 2), // fade at the start (planet), fade at the end (1 planet, 0 junction)
+      iSeed: attr("iSeed", 2), // seed, reach (1 full; below 1 a stub that fades out by that fraction)
+      iBirth: attr("iBirth", 1), // materialize shimmer, as for arcs
+      // the pixel skin's plank bridges: this memory's plank (index, count, width in art px, dimmed),
+      // the part of the curve the planks cover (outside both bodies), its calendar buckets
+      // (pixel.js PIXEL_BRIDGE_GLSL) and when it became past while time played; zero for every
+      // other filament
+      iBody: round ? attr("iBody", 2) : null, // the radius of the body at each end, 0 at a junction, below zero: at its edge only
+      iPlank: PIXEL ? attr("iPlank", 4) : null,
+      iTrim: PIXEL ? attr("iTrim", 4) : null, // trim start, trim end, when it became past, 1 for the user's own words (packed: at most 16 attributes)
+      iCal: PIXEL ? attr("iCal", 4) : null, // per level: bucket + 4096 x buckets (packed: the vertex stage has 14 attributes, the most the slowest GPUs take here)
+    };
+    s.iBirth.array.fill(-1e6);
+    s.all = Object.values(s).filter((a) => a && a.isInstancedBufferAttribute);
+    geo.instanceCount = 0;
+    return s;
+  }
+  const curves = instanceSet(SEG);
+  const planks = PIXEL ? instanceSet(4) : null;
+  const geo = curves.geo;
 
   const uniforms = ribbonUniforms(stage, { maxPx: 26, nearFade: 3.0 });
+  if (PIXEL) { uniforms.uPixMin = { value: 2 }; uniforms.uMaxCss.value = 6; uniforms.uPxBuf = PIXEL_U.uPxBuf; } // a junction branch: at least one row of bricks, at most a narrow path (three art px: the walkways to the decks stay light, the bridges carry the weight)
   if (mask) { Object.assign(uniforms, mask.uniforms); }
   const material = new THREE.ShaderMaterial({
     uniforms,
@@ -1419,28 +1656,34 @@ export function createFilamentField(stage, capacity = 512, { mask = null } = {})
       attribute vec2 iSeed; attribute float iBirth;
       varying vec2 vUV; varying vec3 vColor; varying float vAlpha; varying float vHaze;
       varying float vHi; varying float vSeed; varying float vLen; varying vec2 vEnds; varying float vBirth;
-      varying float vReach;
-      ${RIBBON_GLSL}
+      varying float vReach;${PIXEL ? " varying float vOwnW;" : ""}
+      ${RIBBON_GLSL}${PIXEL ? PIXEL_BRIDGE_GLSL : ""}${round ? BOND_BODY_VERT : ""}
       void main() {
         vBirth = iBirth;
-        float t = aUV.x; float s = 1.0 - t;
-        vec3 p = s * s * iP0 + 2.0 * s * t * iP1 + t * t * iP2;
-        vec3 tangent = 2.0 * s * (iP1 - iP0) + 2.0 * t * (iP2 - iP1);
+        float t = aUV.x;${PIXEL ? " vBridge = 0.0; vDown = 0.0; vPostA = 0.0; vPostB = 0.0; vStack = 1.0; vHide = 0.0; vWeather = 1.0; if (iPlank.y > 0.5) { if (iTrim.x < -0.5) { vBridge = iTrim.y > 0.5 ? 3.0 : 2.0; } else { t = bridgeT(aUV.x); vBridge = 1.0; } }" : ""} float s = 1.0 - t;
+        vec3 from = iP0${round ? " + bondRoot(iSeed.x, 1.0) * abs(iBody.x)" : ""};
+        vec3 to = iP2${round ? " + bondRoot(iSeed.x, 2.0) * abs(iBody.y)" : ""};
+        vec3 p = s * s * from + 2.0 * s * t * iP1 + t * t * to;
+        vec3 tangent = 2.0 * s * (iP1 - from) + 2.0 * t * (to - iP1);
         vec4 mv = modelViewMatrix * vec4(p, 1.0);
         vec3 tv = normalize((modelViewMatrix * vec4(tangent, 0.0)).xyz);
         float energy;
         // Tapered like a tidal bridge: widest at its planets, waisted between them; a branch
         // narrows into its junction.
         float taper = iEnds.y > 0.5 ? 0.5 + 0.5 * pow(abs(2.0 * t - 1.0), 1.4) : 1.0 - 0.45 * t;
-        float width = iLook.x * (5.0 + iLook.z * 2.0) * taper;
-        mv.xyz += ribbonOffset(mv, tv, aUV.y, width, energy);
+        float width = iLook.x * (5.0 + iLook.z * 2.0) * taper;${PIXEL ? " width *= 0.4; // the pixel skin: a narrow brick path (picking keeps the data width)" : ""}
+        ${PIXEL ? "if (vBridge > 0.5) { mv.xyz += bridgeOffset(mv, tv, aUV.y, iPlank.z, energy) + normalize(mv.xyz) * bridgeSink(); vDimmed = iPlank.w; } else { mv.xyz += ribbonOffset(mv, tv, aUV.y, width, energy); vDimmed = 0.0; }" : round ? "mv.xyz += footed(ribbonOffset(mv, tv, aUV.y, width, energy), p, mv.z, iP0, iP2);" : "mv.xyz += ribbonOffset(mv, tv, aUV.y, width, energy);"}
         gl_Position = projectionMatrix * mv;
         vUV = aUV; vHaze = iLook.z; vHi = iLook.w; vSeed = iSeed.x; vReach = iSeed.y; vEnds = iEnds;
         vColor = mix(iColA, iColB, smoothstep(0.0, 1.0, t));
         vAlpha = iLook.y * energy;
-        vLen = length(iP2 - iP0);
+        vLen = length(iP2 - iP0);${round ? `
+        vMv = mv.xyz; vEdge = step(iBody, vec2(-1e-4));
+        vBodyA = vec4((modelViewMatrix * vec4(iP0, 1.0)).xyz, abs(iBody.x)); vDiscA = bodyDisc(vBodyA);
+        vBodyB = vec4((modelViewMatrix * vec4(iP2, 1.0)).xyz, abs(iBody.y)); vDiscB = bodyDisc(vBodyB);` : ""}${PIXEL ? " vOwnW = iTrim.w; if (vBridge > 1.5) { gl_Position = deckPosition(aUV, step(2.5, vBridge)); } else if (vBridge > 0.5) { gl_Position = bridgeLift(gl_Position); }" : ""}
       }`,
-    fragmentShader: underBodies(COMIC ? FILAMENT_FRAG : `
+    defines: { END_FADE: round ? "0.0" : "1.0" }, // a bond that meets a surface does not fade out before it
+    fragmentShader: (round ? bondsJoin : underBodies)(PIXEL ? PIXEL_FILAMENT_FRAG : COMIC ? FILAMENT_FRAG : `
       uniform float uTime; uniform vec3 uAmber;
       varying vec2 vUV; varying vec3 vColor; varying float vAlpha; varying float vHaze;
       varying float vHi; varying float vSeed; varying float vLen; varying vec2 vEnds; varying float vBirth;
@@ -1460,8 +1703,8 @@ export function createFilamentField(stage, capacity = 512, { mask = null } = {})
         float speck = smoothstep(0.86, 1.0, hash2(floor(cellUV) + vSeed)) * exp(-dot(inCell, inCell) * 16.0);
         float cloud = qmNoise(vec3(along * 0.7 + vSeed * 7.0, v * 2.0, uTime * 0.1));
         float clump = smoothstep(0.25, 0.85, cloud);
-        float startFade = mix(1.0, smoothstep(0.0, 0.12, vUV.x), vEnds.x);
-        float endFade = mix(1.0, smoothstep(1.0, 0.88, vUV.x), vEnds.y);
+        float startFade = mix(1.0, smoothstep(0.0, 0.12, vUV.x), vEnds.x * END_FADE);
+        float endFade = mix(1.0, smoothstep(1.0, 0.88, vUV.x), vEnds.y * END_FADE);
         // Into a junction the core dissolves first, so branches meet in a soft knot, never a corner.
         float knotFade = mix(smoothstep(1.0, 0.78, vUV.x), 1.0, vEnds.y);
         float stub = vReach > 0.999 ? 1.0 : 1.0 - smoothstep(vReach * 0.35, vReach, vUV.x);
@@ -1475,7 +1718,8 @@ export function createFilamentField(stage, capacity = 512, { mask = null } = {})
         c += vec3(core * 0.2);
         gl_FragColor = vec4(c * a, a);
       }`, mask),
-    transparent: true, depthWrite: false, blending: COMIC ? THREE.NormalBlending : THREE.AdditiveBlending,
+    transparent: true, depthWrite: PIXEL, blending: COMIC || PIXEL ? THREE.NormalBlending : THREE.AdditiveBlending,
+    side: PIXEL ? THREE.DoubleSide : THREE.FrontSide, // the pixel skin: a deck board is laid out in screen pixels, either winding
   });
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
@@ -1483,11 +1727,16 @@ export function createFilamentField(stage, capacity = 512, { mask = null } = {})
   if (mask) { mask.watch(mesh); }
   const group = new THREE.Group();
   group.add(mesh);
+  const plankMesh = planks ? new THREE.Mesh(planks.geo, material) : null; // the pixel skin: planks and deck boards, same material
+  if (plankMesh) { plankMesh.frustumCulled = false; plankMesh.renderOrder = 1; group.add(plankMesh); }
   const knots = createSpriteField(stage, capacity, { renderOrder: 1, mask });
   group.add(knots.object);
   const offFrame = trackPxScale(stage, uniforms);
 
   const bonds = new Array(capacity);
+  const ghosts = []; // the pixel skin: planks being lifted away ({p0, p1, p2, plank, trim, cal, haze, width, own, at}), 64 at most
+  let ghostAt = 0;
+  const offGhosts = PIXEL ? stage.onFrame(() => { if (ghosts.length && stage.uniforms.uTime.value - ghostAt > 0.6) { rebuild(); } }) : null; // gone: draw without them once
   let count = 0;
   let segCount = 0;
   const paper = new THREE.Color(PALETTE.paper);
@@ -1505,30 +1754,55 @@ export function createFilamentField(stage, capacity = 512, { mask = null } = {})
     return mid.addScaledVector(u, Math.cos(angle) * amount).addScaledVector(w, Math.sin(angle) * amount);
   }
 
+  // the pixel skin's rope bridge: every memory of the set on one curve with a gentle sag; between
+  // islands at different heights the sag gives way to the drop, so the deck ramps down evenly and
+  // never dips below its lower end
+  function archFor(a, b, lift = 0) { // lift: raises (or lowers) the middle so the bridge clears an island between its ends (web.js clearIsles)
+    const sag = Math.max(0.03, 0.1 - (0.5 * Math.abs(a.y - b.y)) / Math.max(a.distanceTo(b), 1e-6)) * a.distanceTo(b);
+    return a.clone().add(b).multiplyScalar(0.5).add(tmpArch.set(0, lift - sag, 0));
+  }
+  const tmpArch = new THREE.Vector3();
+  const NO_CAL = new Float32Array(12);
+
   function rebuild() {
     segCount = 0;
+    curves.n = 0;
+    if (planks) { planks.n = 0; }
     let knotCount = 0;
+    let deckBoard = false; // the pixel skin: the segment being pushed is this memory's board of its junction's deck
+    let deckRock = 0; // ... or (1) the rock under the deck, drawn once per deck
     for (let i = 0; i < count; i++) {
       const b = bonds[i];
       if (!b) { continue; }
       b.segments = [];
-      const push = (p0, p1, p2, colA, colB, endsA, endsB) => {
-        const j = segCount++;
-        iP0.setXYZ(j, p0.x, p0.y, p0.z);
-        iP1.setXYZ(j, p1.x, p1.y, p1.z);
-        iP2.setXYZ(j, p2.x, p2.y, p2.z);
-        iColA.setXYZ(j, colA.r, colA.g, colA.b);
-        iColB.setXYZ(j, colB.r, colB.g, colB.b);
-        iLook.setXYZW(j, b.look.width, b.look.brightness, b.look.haze, b.highlight);
-        iEnds.setXY(j, endsA, endsB);
-        iSeed.setXY(j, hash01(String(b.id), 41 + (j % 7)), b.look.reach ?? 1);
-        iBirth.setX(j, b.birth);
+      const push = (p0, p1, p2, colA, colB, endsA, endsB, bodyA = 0, bodyB = 0) => {
+        const pl = PIXEL ? (deckBoard ? b.deck : b.plank) : null;
+        const S = pl && (deckBoard || !b.junctionAt) ? planks : curves; // the pixel skin: a plank or a deck board
+        const j = S.n++;
+        segCount += 1;
+        S.iP0.setXYZ(j, p0.x, p0.y, p0.z);
+        S.iP1.setXYZ(j, p1.x, p1.y, p1.z);
+        S.iP2.setXYZ(j, p2.x, p2.y, p2.z);
+        S.iColA.setXYZ(j, colA.r, colA.g, colA.b);
+        S.iColB.setXYZ(j, colB.r, colB.g, colB.b);
+        S.iLook.setXYZW(j, b.look.width, b.look.brightness, b.look.haze, b.highlight);
+        S.iEnds.setXY(j, endsA, endsB);
+        if (S.iBody) { S.iBody.setXY(j, bodyA, bodyB); }
+        if (!pl) { S.iSeed.setXY(j, hash01(String(b.id), 41 + (b.segments.length % 7)), b.look.reach ?? 1); } // a plank or board reads no seed (its bucket sizes ride there)
+        S.iBirth.setX(j, b.birth);
+        if (S.iPlank) { // a plank bridge, a deck board (iTrim.x -1) or neither
+          S.iPlank.setXYZW(j, pl ? pl[0] : 0, pl ? pl[1] : 0, pl ? pl[2] : 0, pl ? pl[3] : 0);
+          S.iTrim.setXYZW(j, deckBoard ? -1 : pl ? b.trim[0] : 0, deckBoard ? deckRock : pl ? b.trim[1] : 1, b.past, b.own ? 1 : 0);
+          const cal = pl && !deckBoard && b.cal ? b.cal : NO_CAL;
+          S.iCal.setXYZW(j, cal[0] + 4096 * cal[4], cal[1] + 4096 * cal[5], cal[2] + 4096 * cal[6], cal[3] + 4096 * cal[7]);
+          if (pl && !deckBoard) { S.iEnds.setXY(j, cal[8], cal[9]); S.iSeed.setXY(j, cal[10], cal[11]); } // a plank's bucket sizes ride on iEnds and iSeed, which a plank does not read
+        }
         b.segments.push([p0, p1, p2]);
       };
       if (b.ends.length === 2 && !b.junctionAt) {
         const [a, c] = b.ends;
-        push(a, bendFor(a, c, b.id, 0, b.look.bow || 1), c,
-          b.colors[0].clone().lerp(paper, 0.3), b.colors[1].clone().lerp(paper, 0.3), 1, 1);
+        push(a, b.plank ? archFor(a, c, b.arch) : bendFor(a, c, b.id, 0, b.look.bow || 1), c,
+          b.colors[0].clone().lerp(paper, 0.3), b.colors[1].clone().lerp(paper, 0.3), 1, 1, b.radii ? b.radii[0] : 0, b.radii ? b.radii[1] : 0);
         b.junction = null;
       } else {
         const j = new THREE.Vector3();
@@ -1542,10 +1816,17 @@ export function createFilamentField(stage, capacity = 512, { mask = null } = {})
             hash01(String(b.id), 53) - 0.5).multiplyScalar(spread * 0.25));
         }
         b.ends.forEach((p, k) => {
-          push(p, bendFor(p, j, b.id, k + 1, (b.look.bow || 1) * 0.7), j,
-            b.colors[k].clone().lerp(paper, 0.3), paper.clone(), 1, 0);
+          push(p, b.deck ? archFor(p, j) : bendFor(p, j, b.id, k + 1, (b.look.bow || 1) * 0.7), j,
+            b.colors[k].clone().lerp(paper, 0.3), paper.clone(), 1, 0, b.radii ? b.radii[k] : 0, 0);
         });
         b.junction = j;
+        if (b.deck) { // the pixel skin: this memory's board of the junction's deck, no soft knot
+          deckBoard = true;
+          if (b.deck[0] === 0) { deckRock = 1; push(j, j, j, paper, paper, 0, 0); deckRock = 0; }
+          push(j, j, j, paper, paper, 0, 0);
+          deckBoard = false;
+          continue;
+        }
         knots.set(knotCount, {
           position: j, size: 0.55 + b.look.width * 7, alpha: (0.14 + 0.3 * b.look.brightness) * (b.look.reach ?? 1),
           color: b.highlight === 2 ? new THREE.Color(PALETTE.amber) : paper,
@@ -1553,14 +1834,87 @@ export function createFilamentField(stage, capacity = 512, { mask = null } = {})
         knotCount += 1;
       }
     }
-    geo.instanceCount = segCount;
-    [iP0, iP1, iP2, iColA, iColB, iLook, iEnds, iSeed, iBirth].forEach((a) => { a.needsUpdate = true; });
+    if (planks) { // the pixel skin: planks being lifted away (time moved back past their memory)
+      const now = stage.uniforms.uTime.value;
+      let w = 0;
+      for (const g of ghosts) {
+        if (now - g.at > 0.6 || planks.n >= maxSegments) { continue; }
+        ghosts[w++] = g;
+        const j = planks.n++;
+        segCount += 1;
+        const cal = g.cal || NO_CAL;
+        planks.iP0.setXYZ(j, g.p0.x, g.p0.y, g.p0.z);
+        planks.iP1.setXYZ(j, g.p1.x, g.p1.y, g.p1.z);
+        planks.iP2.setXYZ(j, g.p2.x, g.p2.y, g.p2.z);
+        planks.iColA.setXYZ(j, paper.r, paper.g, paper.b);
+        planks.iColB.setXYZ(j, paper.r, paper.g, paper.b);
+        planks.iLook.setXYZW(j, g.width, g.at, g.haze, 0); // a leaving plank carries when it left in place of its brightness
+        planks.iEnds.setXY(j, cal[8], cal[9]);
+        planks.iSeed.setXY(j, cal[10], cal[11]);
+        planks.iBirth.setX(j, -1e6);
+        planks.iPlank.setXYZW(j, g.plank[0], g.plank[1], g.plank[2], 2); // 2: leaving
+        planks.iTrim.setXYZW(j, g.trim[0], g.trim[1], -1e6, g.own ? 1 : 0);
+        planks.iCal.setXYZW(j, cal[0] + 4096 * cal[4], cal[1] + 4096 * cal[5], cal[2] + 4096 * cal[6], cal[3] + 4096 * cal[7]);
+      }
+      ghosts.length = w;
+    }
+    for (const S of planks ? [curves, planks] : [curves]) {
+      S.geo.instanceCount = S.n;
+      for (const a of S.all) {
+        if (PIXEL) { a.clearUpdateRanges(); a.addUpdateRange(0, Math.max(1, S.n) * a.itemSize); } // the pixel skin: upload only the instances drawn (the buffers hold capacity x 5)
+        a.needsUpdate = true;
+      }
+    }
     knots.setCount(knotCount);
     knots.commit();
   }
 
   const tmp = new THREE.Vector3();
   const screen = {};
+  // The pixel skin: the part of a bridge's curve that a memory's plank covers, as PIXEL_BRIDGE_GLSL
+  // lays it out (the oldest plank at the screen-left end; on a bridge too short for one plank per
+  // memory, calendar buckets drawn by their newest memory, pixel.js plankSlot); null when this
+  // memory draws no plank of its own (another memory of its bucket draws it).
+  const plankEnd = {};
+  const plankOut = [0, 1];
+  const slotOut = {};
+  function plankRange(b, seg) {
+    stage.project(seg[0], screen);
+    const ax = screen.x;
+    const ay = screen.y;
+    stage.project(seg[2], plankEnd);
+    const dx = (plankEnd.x - ax) / pixelArt(0);
+    const dy = (ay - plankEnd.y) / pixelArt(0);
+    const flip = Math.abs(dx) > Math.abs(dy) * 0.3 ? dx < 0 : dy > 0;
+    const span = b.trim[1] - b.trim[0];
+    const room = Math.max(1, Math.floor((Math.hypot(dx, dy) * span) / 3));
+    const s = plankSlot(b.plank[0], b.plank[1], b.cal, room, slotOut);
+    s.room = room;
+    if (s.hide) { return null; }
+    let u0 = s.k / s.n;
+    let u1 = (s.k + 1) / s.n;
+    if (flip) { const f = 1 - u1; u1 = 1 - u0; u0 = f; }
+    plankOut[0] = b.trim[0] + u0 * span;
+    plankOut[1] = b.trim[0] + u1 * span;
+    return plankOut;
+  }
+  // The pixel skin: is (x, y) on this memory's board of its junction's deck (deckPosition)?
+  const deckOut = {};
+  function onDeckBoard(b, x, y) {
+    if (!b.junction) { return false; }
+    stage.project(b.junction, screen);
+    if (!screen.visible) { return false; }
+    const art = pixelArt(0);
+    const H = PIXEL_U.uPxBuf.value.y;
+    const s = deckSlot(b.deck[0], b.deck[1], deckOut);
+    const ox = Math.floor(screen.x / art - s.cols * 2 + 0.5);
+    const oy = Math.floor(H - screen.y / art - s.rows * 1.5 + 0.5);
+    const x0 = ox + s.col * 4;
+    const y0 = oy + (s.rows - 1 - s.row) * 3;
+    const mx = x / art;
+    const my = H - y / art;
+    return mx >= x0 - 0.5 && mx <= x0 + 4.5 && my >= y0 - 0.5 && my <= y0 + 3.5;
+  }
   function bezier(seg, t, out) {
     const s = 1 - t;
     return out.set(0, 0, 0).addScaledVector(seg[0], s * s).addScaledVector(seg[1], 2 * s * t).addScaledVector(seg[2], t * t);
@@ -1569,8 +1923,11 @@ export function createFilamentField(stage, capacity = 512, { mask = null } = {})
   const field = {
     object: group,
     pickedPoint: new THREE.Vector3(),
-    setBond(i, { ends, colors, look, highlight = 0, id = null, junction = null, birth = -1e6 }) {
-      bonds[i] = { ends: ends.map((p) => p.clone()), colors, look, highlight, id, junctionAt: junction ? junction.clone() : null, birth };
+    pickedSlot: { level: 0, size: 1, k: 0, n: 1, room: 1 }, // the pixel skin: the plank or bucket of the last pick
+    // plank, trim, deck: the pixel skin's bridges and decks; cal: the memory's calendar buckets
+    // (12 numbers, pixel.js plankSlot); past: when it became past while time played
+    setBond(i, { ends, colors, look, highlight = 0, id = null, junction = null, birth = -1e6, own = false, plank = null, trim = null, deck = null, cal = null, past = -1e6, arch = 0, radii = null }) { // radii: the bodies' at the ends
+      bonds[i] = { ends: ends.map((p) => p.clone()), colors, look, highlight, id, junctionAt: junction ? junction.clone() : null, birth, own, plank, trim, deck, cal, past, arch, radii };
     },
     setHighlight(i, highlight) { if (bonds[i]) { bonds[i].highlight = highlight; } },
     setCount(n) { count = Math.min(n, capacity); },
@@ -1578,6 +1935,25 @@ export function createFilamentField(stage, capacity = 512, { mask = null } = {})
     commit: rebuild,
     idOf(i) { return bonds[i] ? bonds[i].id : null; },
     junctionOf(i) { return bonds[i] ? bonds[i].junction : null; },
+    // the pixel skin: each plank bridge on screen as four segments (x0, y0, x1, y1 in CSS px) into
+    // out (a Float32Array), once per bridge (its newest memory's bond); returns how many
+    screenLines(out) {
+      let n = 0;
+      const max = Math.floor(out.length / 4);
+      for (let i = 0; i < count && n < max; i++) {
+        const b = bonds[i];
+        if (!b || !b.plank || !b.segments || !b.segments.length || b.plank[0] !== b.plank[1] - 1) { continue; }
+        let px = 0;
+        let py = 0;
+        let ok = false;
+        for (let k = 0; k <= 4 && n < max; k++) {
+          stage.project(bezier(b.segments[0], k / 4, tmp), screen);
+          if (ok && screen.visible) { out[n * 4] = px; out[n * 4 + 1] = py; out[n * 4 + 2] = screen.x; out[n * 4 + 3] = screen.y; n += 1; }
+          ok = screen.visible; px = screen.x; py = screen.y;
+        }
+      }
+      return n;
+    },
     midpointOf(i, out = new THREE.Vector3()) {
       const b = bonds[i];
       if (!b || !b.segments) { return out.set(0, 0, 0); }
@@ -1589,19 +1965,32 @@ export function createFilamentField(stage, capacity = 512, { mask = null } = {})
       for (let i = 0; i < count; i++) {
         const b = bonds[i];
         if (!b || !b.segments) { continue; }
+        if (PIXEL && b.deck) { // the pixel skin: a deck's memory is its board (the walkways carry none)
+          if (onDeckBoard(b, x, y) && bestD > 0) {
+            bestD = 0; best = i; field.pickedPoint.copy(b.junction);
+            Object.assign(field.pickedSlot, { level: 0, size: 1, k: b.deck[0], n: b.deck[1], room: 1 });
+          }
+          continue;
+        }
         for (const seg of b.segments) {
-          const tol = tolPx + Math.min(10, b.look.width * stage.pxPerUnit(seg[1]) * 0.6);
+          const plank = PIXEL && b.plank ? plankRange(b, seg) : null; // the pixel skin: only this memory's plank of the bridge
+          if (PIXEL && b.plank && !plank) { continue; }
+          const tol = plank ? 2 + b.plank[2] * pixelArt(0) * 0.5 : tolPx + Math.min(10, b.look.width * stage.pxPerUnit(seg[1]) * 0.6);
           const r = b.look.reach ?? 1;
-          const reach = r >= 0.999 ? 0.94 : Math.max(0.12, r * 0.7);
+          const reach = plank ? 1 : r >= 0.999 ? 0.94 : Math.max(0.12, r * 0.7);
+          const t0 = plank ? 0 : 0.06; // a plank bridge runs rim to rim: every plank can be picked
+          const steps = plank ? 24 : 14;
           let prev = null;
-          for (let k = 1; k <= 14; k++) { // skip t = 0: inside the planet; a stub only as far as it is drawn
-            const t = 0.06 + (k / 14) * (reach - 0.06);
+          for (let k = 1; k <= steps; k++) { // skip t = 0: inside the planet; a stub only as far as it is drawn
+            const t = t0 + (k / steps) * (reach - t0);
             stage.project(bezier(seg, t, tmp), screen);
             if (prev && screen.visible) {
               const hit = distToSegment(x, y, prev.x, prev.y, screen.x, screen.y);
-              if (hit.d < tol && hit.d < bestD) {
+              const th = t - (1 - hit.k) * ((reach - t0) / steps);
+              if (hit.d < tol && (hit.d < bestD || (plank && hit.d === bestD)) && (!plank || (th >= plank[0] && th <= plank[1]))) {
                 bestD = hit.d; best = i;
-                bezier(seg, t - (1 - hit.k) * ((reach - 0.06) / 14), field.pickedPoint);
+                bezier(seg, th, field.pickedPoint);
+                if (plank) { Object.assign(field.pickedSlot, { level: slotOut.level, size: slotOut.size, k: slotOut.k, n: slotOut.n, room: slotOut.room }); } else { Object.assign(field.pickedSlot, { level: 0, size: 1, k: 0, n: 1, room: 1 }); }
               }
             }
             prev = screen.visible ? { x: screen.x, y: screen.y } : null;
@@ -1610,7 +1999,16 @@ export function createFilamentField(stage, capacity = 512, { mask = null } = {})
       }
       return best;
     },
-    dispose() { offFrame(); geo.dispose(); material.dispose(); knots.dispose(); },
+    // the pixel skin: bond i's plank is lifted away (its memory stops existing as time moves back);
+    // call before the bond is replaced, then commit
+    leave(i) {
+      const b = bonds[i];
+      if (!planks || !b || !b.plank || !b.segments || !b.segments.length || ghosts.length >= 64) { return; }
+      const s = b.segments[0];
+      ghostAt = stage.uniforms.uTime.value;
+      ghosts.push({ p0: s[0].clone(), p1: s[1].clone(), p2: s[2].clone(), plank: b.plank.slice(), trim: b.trim.slice(), cal: b.cal ? Float32Array.from(b.cal) : null, haze: b.look.haze, width: b.look.width, own: b.own, at: ghostAt });
+    },
+    dispose() { offFrame(); if (offGhosts) { offGhosts(); } geo.dispose(); if (planks) { planks.geo.dispose(); } material.dispose(); knots.dispose(); },
   };
   return field;
 }
@@ -1659,6 +2057,7 @@ export function createSpriteField(stage, capacity = 128, { texture = glowTexture
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
   mesh.renderOrder = renderOrder;
+  if (PIXEL) { mesh.visible = false; } // the pixel skin: far memories become twinkling pixels on their own (the coins), not a glow
   if (mask) { mask.watch(mesh); }
   let count = 0;
   return {
@@ -1728,7 +2127,7 @@ export function createTrace(stage, { points, color = PALETTE.inkLight, width = 0
         float pulse = pow(fract(vLen * 0.35 - uTime * 0.6), 12.0);
         float streak = pow(fract(vLen * 0.09 - uTime * 0.21 + 0.37), 30.0) * 1.2;
         float head = exp(-behind * 140.0) * 2.4;
-        float base = 0.04 + 0.55 * pow(vTail, 2.4);
+        float base = 0.04 + 0.55 * pow(max(0.0, vTail), 2.4);
         float a = ((base + (pulse + streak) * (0.15 + 0.85 * vTail)) * (core + halo) + head * core) * vEnergy;
         vec3 c = mix(uColor, vec3(1.0, 0.97, 0.92), clamp(0.25 + 0.5 * pulse + head * 0.3, 0.0, 1.0)) + uAmber * uEmphasis * 0.6;
         gl_FragColor = vec4(c * a, a);
@@ -1936,14 +2335,270 @@ export function createLightStream(stage, { from, to, radius = 6, count = 12000, 
    default for planet kinds) leaves a small dot marker where its name would be, so a culled
    planet is never silently nameless (the hover HUD names it). Labels also keep clear of the
    page's panels marked data-label-avoid (the view caption, the telemetry, the gesture hint):
-   their boxes are re-measured twice a second, not every frame. The placed boxes are shared
+   their boxes are re-measured twice a second (every frame in the city, where panels move). The placed boxes are shared
    with the HUDs of the same container (labelBoxes), which put their own label in the
    emptiest place. */
 const LABEL_BOXES = new WeakMap(); // container → {boxes, n}
 export function labelBoxes(container) { return LABEL_BOXES.get(container) || null; }
+
+/* The pixel skin's "…" bubbles between two characters while time plays (pixel.js); null in the other skins. */
+export function createChatter(stage, container) { return PIXEL ? createPixelChatter(stage, container, () => labelBoxes(container)) : null; }
+/* The pixel skin's tile grid for the Memory web's time fabric (pixel.js); null in the other skins. */
+export const PIXEL_FABRIC = PIXEL ? PIXEL_FABRIC_FRAG : null;
+/* The pixel skin's clouds between the floating islands and the land far below (null otherwise). */
+export function createCloudLayer(stage, opts) { return PIXEL ? createPixelClouds(stage, opts) : null; }
+/* The pixel skin: how far a floating island's grass cap reaches, in body radii. */
+export const ISLAND_CAP = PIXEL ? CONE_CAP : 1;
+export const calendarKeysOf = PIXEL ? calendarKeys : null; // the pixel skin: a memory's day, week, month and year (its bridge's buckets)
+export const layIslesOf = PIXEL ? layIsles : null; // the pixel skin: the Memory web arranged for its low view (pixel.js layIsles)
+export const relaxOnScreenOf = PIXEL ? relaxOnScreen : null; // the pixel skin: the same, for the live camera (pixel.js relaxOnScreen)
+export const plankSlotOf = PIXEL ? plankSlot : null; // the pixel skin: a memory's plank or bucket on its bridge (pixel.js)
+
+/* The pixel skin's count plates (the Memory web): a small wooden plate (earth, paper letters; gold
+   is kept for the user's own words) at a bridge's middle with its number of memories, shown for
+   the bridges the caller names (the hovered one, those of a picked or selected end, the few
+   heaviest); never over a name (the label layer's placed boxes), an island's cap or the figure
+   on it (`islands()`: [{ pos, r }], r the cap's world radius) and never off screen. The text is a
+   number (textContent). null in the other skins.
+   plates.set(list) list: [{ at(out) → Vector3, n }] (at most 6) · plates.dispose() */
+export function createCountPlates(stage, container, islands = () => []) {
+  if (!PIXEL) { return null; }
+  const layer = document.createElement("div");
+  layer.className = "px-plates";
+  layer.setAttribute("aria-hidden", "true");
+  Object.assign(layer.style, { position: "absolute", left: "0", top: "0", right: "0", bottom: "0", pointerEvents: "none", overflow: "hidden" });
+  container.appendChild(layer);
+  const plates = [0, 1, 2, 3, 4, 5].map(() => {
+    const el = document.createElement("div");
+    el.className = "px-plate";
+    Object.assign(el.style, {
+      position: "absolute", left: "0", top: "0", display: "none", whiteSpace: "nowrap",
+      font: "700 11px/1 var(--px-letter, monospace)", color: "var(--px-paper, #fff7e2)", background: "var(--px-earth, #86512c)",
+      border: "2px solid var(--px-ink, #1f1a30)", padding: "2px 3px 1px", boxShadow: "2px 2px 0 var(--px-ink, #1f1a30)",
+    });
+    layer.appendChild(el);
+    return { el, item: null, text: "", shown: false, w: 0 };
+  });
+  const at = new THREE.Vector3();
+  const scr = {};
+  const isleBoxes = []; // this frame's islands on screen: the cap and the figure standing on it
+  function boxIsles() {
+    let n = 0;
+    for (const b of islands()) {
+      stage.project(b.pos, scr);
+      if (!scr.visible) { continue; }
+      const r = b.r * stage.pxPerUnit(b.pos);
+      const box = isleBoxes[n] || (isleBoxes[n] = { x: 0, y: 0, w: 0, h: 0 });
+      const half = Math.max(r, 14);
+      const up = Math.max(40, r * 0.6 + 34); // the figure stands on the cap
+      box.x = scr.x - half; box.y = scr.y - up; box.w = half * 2; box.h = up + Math.max(8, r * 0.45);
+      n += 1;
+    }
+    isleBoxes.length = n;
+  }
+  function free(x, y, w, h) {
+    for (const r of isleBoxes) {
+      if (x < r.x + r.w && r.x < x + w && y < r.y + r.h && r.y < y + h) { return false; }
+    }
+    const s = labelBoxes(container);
+    if (!s) { return true; }
+    for (let i = 0; i < s.n; i++) {
+      const r = s.boxes[i];
+      if (x < r.x + r.w && r.x < x + w && y < r.y + r.h && r.y < y + h) { return false; }
+    }
+    return true;
+  }
+  const SPOTS = [[-0.5, -22], [0.5, -9], [-1.5, -9], [-0.5, 6]]; // above the deck, right, left, below (x in plate widths)
+  const off = stage.onFrame(() => {
+    const W = container.clientWidth;
+    const H = container.clientHeight;
+    if (plates.some((p) => p.item)) { boxIsles(); }
+    for (const p of plates) {
+      if (!p.item) { if (p.shown) { p.el.style.display = "none"; p.shown = false; } continue; }
+      if (p.shown && !p.w) { p.w = p.el.offsetWidth; } // a new number on a shown plate: its own width
+      stage.project(p.item.at(at), scr);
+      const w = p.w || 24;
+      let x = 0;
+      let y = 0;
+      let ok = false;
+      for (let s = 0; s < SPOTS.length && scr.visible && !ok; s++) {
+        x = Math.round(scr.x + SPOTS[s][0] * w + (SPOTS[s][0] > 0 ? 6 : SPOTS[s][0] < -1 ? -6 : 0));
+        y = Math.round(scr.y + SPOTS[s][1]);
+        ok = x > 2 && y > 2 && x + w < W - 2 && y + 16 < H - 2 && free(x, y, w, 16);
+      }
+      if (ok !== p.shown) { p.el.style.display = ok ? "block" : "none"; p.shown = ok; if (ok && !p.w) { p.w = p.el.offsetWidth; } }
+      if (ok) { p.el.style.transform = `translate(${x}px, ${y}px)`; }
+    }
+  });
+  return {
+    set(list) {
+      plates.forEach((p, i) => {
+        const item = list[i] || null;
+        p.item = item;
+        const text = item ? String(item.n) : "";
+        if (text !== p.text) { p.text = text; p.el.textContent = text; p.w = 0; }
+      });
+    },
+    dispose() { off(); layer.remove(); },
+  };
+}
+
+/* The pixel skin's bucket list (the Memory web): clicking a plank that holds several memories (a
+   calendar bucket of a heavy bridge) opens a small panel by the pointer listing them, newest
+   first; choosing one selects it; Escape, the close button or a press outside closes it. Text
+   only through textContent. null in the other skins.
+   list.open({ x, y, title, items: [{ id, text, meta }] }) · close() · isOpen · dispose() */
+export function createBucketList(container, { onPick, closeLabel }) {
+  if (!PIXEL) { return null; }
+  const panel = document.createElement("div");
+  panel.className = "px-bucket";
+  panel.setAttribute("role", "dialog");
+  Object.assign(panel.style, {
+    position: "absolute", left: "0", top: "0", display: "none", zIndex: "6", width: "300px", maxHeight: "260px",
+    overflowY: "auto", boxSizing: "border-box", padding: "6px 8px 8px", background: "var(--px-paper, #fff7e2)",
+    color: "var(--px-ink, #1f1a30)", border: "2px solid var(--px-ink, #1f1a30)", boxShadow: "3px 3px 0 var(--px-ink, #1f1a30)",
+    font: "12px/1.35 var(--font, sans-serif)",
+  });
+  const head = document.createElement("div");
+  Object.assign(head.style, { display: "flex", alignItems: "center", gap: "8px", marginBottom: "4px", fontWeight: "700", font: "700 11px/1.2 var(--px-letter, monospace)" });
+  const title = document.createElement("span");
+  title.style.flex = "1";
+  const close = document.createElement("button");
+  close.type = "button";
+  close.textContent = "×";
+  Object.assign(close.style, { border: "2px solid var(--px-ink, #1f1a30)", background: "var(--px-gold, #ffd35a)", color: "inherit", font: "700 12px/1 monospace", padding: "1px 5px", cursor: "pointer" });
+  head.append(title, close);
+  const list = document.createElement("ul");
+  Object.assign(list.style, { listStyle: "none", margin: "0", padding: "0" });
+  panel.append(head, list);
+  container.appendChild(panel);
+  let open = false;
+  function hide() {
+    if (!open) { return; }
+    open = false;
+    panel.style.display = "none";
+    list.replaceChildren();
+  }
+  const onKey = (ev) => { if (open && ev.key === "Escape") { ev.stopPropagation(); hide(); } };
+  const onDown = (ev) => { if (open && !panel.contains(ev.target)) { hide(); } };
+  panel.addEventListener("keydown", onKey);
+  document.addEventListener("pointerdown", onDown, true);
+  close.addEventListener("click", hide);
+  return {
+    open({ x, y, title: text, items }) {
+      title.textContent = text;
+      close.setAttribute("aria-label", closeLabel());
+      panel.setAttribute("aria-label", text);
+      const rows = items.map((it) => {
+        const li = document.createElement("li");
+        const b = document.createElement("button");
+        b.type = "button";
+        Object.assign(b.style, { display: "block", width: "100%", textAlign: "left", background: "none", border: "0", borderTop: "1px dashed var(--px-stone, #7c8398)", padding: "4px 2px", font: "inherit", color: "inherit", cursor: "pointer" });
+        const meta = document.createElement("span");
+        Object.assign(meta.style, { display: "block", font: "10px/1.3 var(--px-letter, monospace)", color: "var(--px-slate, #5b6275)" });
+        meta.textContent = it.meta;
+        const line = document.createElement("span");
+        line.textContent = it.text;
+        b.append(meta, line);
+        b.addEventListener("click", () => { hide(); onPick(it.id); });
+        li.appendChild(b);
+        return li;
+      });
+      list.replaceChildren(...rows);
+      panel.style.display = "block";
+      open = true;
+      const W = container.clientWidth;
+      const H = container.clientHeight;
+      const w = panel.offsetWidth;
+      const h = panel.offsetHeight;
+      const px = Math.max(4, Math.min(W - w - 4, Math.round(x + 12)));
+      const py = Math.max(4, Math.min(H - h - 4, Math.round(y - h / 2)));
+      panel.style.transform = `translate(${px}px, ${py}px)`;
+      const first = list.querySelector("button");
+      if (first) { first.focus({ preventScroll: true }); }
+    },
+    close: hide,
+    get isOpen() { return open; },
+    dispose() { document.removeEventListener("pointerdown", onDown, true); panel.remove(); },
+  };
+}
+
 const DOT_KINDS = new Set(["planet", "focus", "upartner"]);
 const MAJOR_NAMES = 12; // the comic skin: this many names (by priority, i.e. mass) in full caption boxes; the rest inked text
-export function createLabelLayer(container) {
+/* Does the segment (ax, ay)-(bx, by) touch the box (x, y, w, h)? (Liang-Barsky clipping) */
+function segmentHitsBox(ax, ay, bx, by, x, y, w, h) {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const p = [-dx, dx, -dy, dy];
+  const q = [ax - x, x + w - ax, ay - y, y + h - ay];
+  for (let i = 0; i < 4; i++) {
+    if (Math.abs(p[i]) < 1e-9) { if (q[i] < 0) { return false; } continue; }
+    const r = q[i] / p[i];
+    if (p[i] < 0) { if (r > t1) { return false; } if (r > t0) { t0 = r; } } else { if (r < t0) { return false; } if (r < t1) { t1 = r; } }
+  }
+  return true;
+}
+
+// Parallel City. Try above the head, a little to either side above it, then
+// beside it. The name, including a pick badge, must still read as this head's.
+// A higher row can clear a neighbour's crown on a diagonal. Keep the
+// horizontal reach short even for a long name or a wide count line.
+const HEAD_SLOTS = [
+  [0, 0], [10, 0], [-10, 0], [18, 0], [-18, 0],
+  [16, 7], [-16, 7], [20, 7], [-20, 7], [12, 7], [-12, 7],
+  [1, null], [-1, null],
+];
+export function placeHeadName(item, heads, free, placed, now) {
+  const head = item.head;
+  const held = item.slot;
+  item.slot = null;
+  if (!head.visible || now < head.retryAt) { return null; }
+  const pad = held ? 0 : 1;
+  const gap = head.r + 4;
+  for (let i = 0; i < (held ? 1 : HEAD_SLOTS.length); i++) {
+    const at = held ? held.at : i;
+    const [dx, lift] = HEAD_SLOTS[at];
+    const above = lift !== null;
+    for (let line = held ? held.line : 0; line <= (item.sub ? 1 : 0); line++) {
+      const w = line ? item.wMain : item.w;
+      const h = line ? item.hMain : item.h;
+      if ((!above || lift) && !line && item.sub) { continue; }
+      const x = Math.round(head.x + dx * (above ? 1 : gap + w / 2) - w / 2);
+      const y = Math.round(head.y - (above ? gap + h + lift : item.hMain / 2));
+      if (free(x - pad, y - pad, w + 2 * pad, h + 2 * pad, placed, false)
+          && ownsName(head, heads, x, y, w, h, item.hMain, pad)) {
+        const slot = held || { at, line };
+        slot.x = x; slot.y = y; slot.w = w; slot.h = h;
+        item.slot = slot;
+        return slot;
+      }
+      if (held) { break; }
+    }
+  }
+  // Hold one offset through a turn or walk. After a collision, wait for a
+  // clear gap instead of hopping across the head or blinking at a boundary.
+  if (held) { head.retryAt = now + 180; }
+  return null;
+}
+
+function ownsName(head, heads, x, y, w, h, mainH, pad) {
+  const cx = x + w / 2;
+  const cy = y + mainH / 2;
+  const own = Math.hypot(cx - head.x, cy - head.y);
+  for (const other of heads) {
+    if (other === head) { continue; }
+    // Allow for fractional font metrics and the rounding of the CSS transform.
+    if (Math.hypot(cx - other.x, cy - other.y) < own + 0.5 * pad) { return false; }
+    const dx = Math.max(x - other.x, other.x - x - w, 0);
+    const dy = Math.max(y - other.y, other.y - y - h, 0);
+    if (dx * dx + dy * dy < (other.r + 0.5 * pad) ** 2) { return false; }
+  }
+  return true;
+}
+
+export function createLabelLayer(container, { heads = null } = {}) {
   const layer = document.createElement("div");
   layer.className = "label-layer";
   layer.setAttribute("aria-hidden", "true");
@@ -1953,6 +2608,7 @@ export function createLabelLayer(container) {
   let order = [];
   let dirty = false;
   const boxes = [];
+  const nameAnchors = [];
   const shared = labelBoxes(container) || { boxes, n: 0, huds: [] };
   shared.boxes = boxes; shared.n = 0;
   LABEL_BOXES.set(container, shared);
@@ -1966,8 +2622,9 @@ export function createLabelLayer(container) {
     avoidN = 0;
     const base = layer.getBoundingClientRect();
     const root = layer.closest("main") || document;
-    root.querySelectorAll("[data-label-avoid]").forEach((node) => {
-      if (node.offsetParent === null) { return; } // hidden (another view's panel)
+    const panels = heads ? document.querySelectorAll("#card-panel, .u-assist") : [];
+    [...root.querySelectorAll("[data-label-avoid]"), ...phonePanels(root), ...panels].forEach((node) => {
+      if (!node.offsetWidth) { return; } // hidden (another view's panel)
       if (getComputedStyle(node).opacity === "0") { return; } // faded out (the gesture hint once dismissed)
       const r = node.getBoundingClientRect();
       if (!r.width || !r.height) { return; }
@@ -1982,7 +2639,7 @@ export function createLabelLayer(container) {
   // around ({position, radius}, world): the body the name belongs to; when the place below it is taken,
   // the name tries the other places round the body (AROUND) before it gives up (the web in 2D:
   // every name readable)
-  function set(id, { text, sub = "", position, priority = 0, kind = "planet", dot = DOT_KINDS.has(kind), mark = null, strong = false, around = null }) {
+  function set(id, { text, sub = "", position, priority = 0, kind = "planet", dot = DOT_KINDS.has(kind), mark = null, strong = false, around = null, keepBright = false, head = null, behind = false, type = null }) {
     let item = items.get(id);
     if (!item) {
       const el = document.createElement("div");
@@ -2004,6 +2661,16 @@ export function createLabelLayer(container) {
       dirty = true;
     }
     if (item.kind !== kind) { item.el.className = "label label-" + kind; item.kind = kind; item.strong = undefined; item.w = 0; item.shown = null; item.mode = ""; } // className reset drops the state classes: re-apply
+    if (PIXEL && (kind === "planet" || kind === "focus") && !item.el.classList.contains("px-name")) { item.el.classList.add("px-name"); } // the pixel skin: a name plate
+    if (ISLES && (kind === "planet" || kind === "focus") && !item.el.classList.contains("isl-name")) { item.el.classList.add("isl-name"); } // the Cloud Isles skin: a name plate
+    if (ISLES) { // the Cloud Isles skin: a name plate starts with its type's icon on a disc in the type's colour (isles-icons.js)
+      const isleKind = item.el.classList.contains("isl-name") ? ISLE_ICONS.isleIconKind(type) : null;
+      if (item.isleKind !== isleKind) {
+        item.isleKind = isleKind;
+        item.isleIcon = ISLE_ICONS.placeIsleIcon(item.main, item.isleIcon, isleKind, isleKind && ISLES_TYPE[isleKind]);
+        item.w = 0;
+      }
+    }
     if (item.strong !== strong) { item.strong = strong; item.el.classList.toggle("is-strong", strong); item.w = 0; } // the selected body's name, bolder
     if (item.text !== text) { item.textNode.nodeValue = text; item.text = text; item.w = 0; }
     const markKey = mark ? mark.color + mark.text : "";
@@ -2016,14 +2683,54 @@ export function createLabelLayer(container) {
     }
     if (item.sub !== sub) { item.small.textContent = sub; item.sub = sub; item.w = 0; }
     item.dot = dot;
+    item.keepBright = keepBright;
+    item.behind = behind; // hidden by what stands before it: no name, and no place kept for it
     item.position.copy(position);
     item.around = around;
+    item.head = head;
+    if (head && priority >= 3 && (item.priority === undefined || priority > item.priority || !item.w)) {
+      item.slot = null; head.retryAt = 0;
+    }
     if (item.priority !== priority) { item.priority = priority; dirty = true; }
   }
 
   let gapX = 6; // the clear space between two names (closer for a name placed round its body: AROUND)
+  const sprites = []; // the pixel skin: the characters' boxes this frame (spriteN of them), picked or not
+  let spriteN = 0;
+  let curItem = null; // the label being placed
+  let linesOf = null; // the pixel skin: the bridges on screen (setLines), read only while something is picked
+  const lineBuf = PIXEL ? new Float32Array(4096) : null;
+  let lineN = 0;
   let gapY = 3;
+  // the Cloud Isles web: a name lying on another island (its middle part on the grass, or its middle on
+  // the rock below), or far closer to it than to its own, reads as that island's: it looks for another
+  // place, or waits for the pointer
+  let others = 0; // islands looked at (0: elsewhere, and a picked name with no other place)
+  function onOther(x, y, w) {
+    let own = Infinity;
+    for (let b = 0; b < others; b += 1) { const o = sprites[b]; if (o.item === curItem) { own = Math.max(0, Math.hypot(x - o.cx, y - o.cy) - o.rx); } }
+    for (let b = 0; b < others; b += 1) {
+      const o = sprites[b];
+      if (o.item === curItem) { continue; }
+      const dx = Math.abs(x - o.cx); const dy = y - o.cy;
+      if ((Math.max(0, dx - 0.3 * w) / o.rx) ** 2 + (dy / o.ry) ** 2 < 1 || (dy > 0 && dy < o.rx && dx < o.rx * (1 - dy / o.rx))) { return true; }
+      const d = Math.hypot(dx, dy); // ... and from its middle to the island's rim
+      if (d * (1 - 1 / Math.hypot(dx / o.rx, dy / o.ry)) < 0.5 * own) { return true; }
+    }
+    return false;
+  }
   function free(x, y, w, h, placed, kept = true) {
+    if (others && curItem.around && onOther(x + w / 2, y + h / 2, w)) { return false; }
+    for (let b = 0; b < spriteN; b += 1) { // the pixel skin: a name never covers another picked character (two close picks)
+      const o = sprites[b];
+      if (o.item !== curItem && x < o.x + o.w && x + w > o.x && y < o.y + o.h && y + h > o.y) { return false; }
+    }
+    if (lineN && curItem && curItem.markKey && curItem.sub && h > curItem.hMain + 0.5) { // the pixel skin: a picked plate's sub-line never runs into a bridge
+      const sy = y + curItem.hMain;
+      for (let b = 0; b < lineN; b += 1) {
+        if (segmentHitsBox(lineBuf[b * 4], lineBuf[b * 4 + 1], lineBuf[b * 4 + 2], lineBuf[b * 4 + 3], x, sy, w, y + h - sy)) { return false; }
+      }
+    }
     if (x < 4 || x + w > layerW - 4 || y < 2 || y + h > layerH - 2) { return false; }
     if (kept && keep.r > 0) { // the star's disc (and a small margin): the box's nearest point keeps outside it
       const dx = keep.x - Math.max(x, Math.min(keep.x, x + w));
@@ -2035,6 +2742,7 @@ export function createLabelLayer(container) {
       if (x < o.x + o.w + 4 && x + w + 4 > o.x && y < o.y + o.h + 2 && y + h + 2 > o.y) { return false; }
     }
     for (let b = 0; b < shared.huds.length; b += 1) { // a HUD label on screen: labels under it step aside
+      if (curItem.head && curItem.keepBright) { break; } // the HUD places itself around a pick, a hover or You
       const o = shared.huds[b];
       if (o.on && x < o.x + o.w + 4 && x + w + 4 > o.x && y < o.y + o.h + 2 && y + h + 2 > o.y) { return false; }
     }
@@ -2059,22 +2767,65 @@ export function createLabelLayer(container) {
   const aroundAt = {};
   // the places a name tries round its body when the place below it is taken, nearest first: [toward x,
   // toward y (unit, × the body's radius + gap), the box's own offset (× its width, height), gap px]
-  const AROUND = [
+  // the pixel skin's farther places (px beyond the body's radius), nearest first, and their sides:
+  // [x, y direction, box offset x, y] as in AROUND (above, beside, below and the corners)
+  const CALLOUT = [18, 34, 52];
+  const CALLOUT_DIRS = [
+    [0, -1, -0.5, -1], [1, 0, 0, -0.5], [-1, 0, -1, -0.5], [0.7, -0.7, 0, -1], [-0.7, -0.7, -1, -1],
+    [0, 1, -0.5, 0], [0.7, 0.7, 0, 0], [-0.7, 0.7, -1, 0],
+  ];
+  // A name placed farther out gets a short dashed leader from the plate's nearest edge to its
+  // island's rim (never over the character); any other name hides its leader.
+  function leader(item, r, x, y, w, h) {
+    if (!r) { if (item.leader && !item.leader.hidden) { item.leader.hidden = true; } return; }
+    if (!item.leader) { item.leader = document.createElement("i"); item.leader.className = "label-leader"; layer.appendChild(item.leader); }
+    const px = Math.max(x, Math.min(item.lx, x + w));
+    const py = Math.max(y, Math.min(item.ly, y + h));
+    const dx = item.lx - px;
+    const dy = item.ly - py;
+    const d = Math.hypot(dx, dy);
+    const len = Math.max(0, d - r * 0.9); // stop at the island's rim
+    item.leader.hidden = len < 4;
+    if (len < 4) { return; }
+    item.leader.style.width = `${Math.round(len)}px`;
+    item.leader.style.transform = `translate(${Math.round(px)}px, ${Math.round(py)}px) rotate(${Math.atan2(dy, dx)}rad)`;
+  }
+  // (the Cloud Isles web: below and beside first, where a name reads as its own island's, then above; a
+  // little farther out before it goes over another island's figure)
+  const AROUND = ISLES ? [
+    [0.7, 0.7, 0, 0, 0], [-0.7, 0.7, -1, 0, 0], [1, 0, 0, -0.5, 2], [-1, 0, -1, -0.5, 2], [0, 1, -0.5, 0, 10],
+    [0, -1, -0.5, -1, 0], [0.7, -0.7, 0, -1, 0], [-0.7, -0.7, -1, -1, 0], [0, -1, -0.5, -1, 10], [0.7, 0.7, 0, 0, 12],
+    [-0.7, 0.7, -1, 0, 12], [1, 0, 0, -0.5, 14], [-1, 0, -1, -0.5, 14], [0, 1, -0.5, 0, 20], [0, -1, -0.5, -1, 20],
+  ] : [
     [0, -1, -0.5, -1, 0], [1, 0, 0, -0.5, 2], [-1, 0, -1, -0.5, 2], [0.7, -0.7, 0, -1, 0], [-0.7, 0.7, -1, 0, 0],
     [0.7, 0.7, 0, 0, 0], [-0.7, -0.7, -1, -1, 0], [0, -1, -0.5, -1, 10], [0, 1, -0.5, 0, 10],
   ];
+  // the Cloud Isles web: how tall an island's figure stands on screen over its feet (around.figure: its
+  // height in the world; none elsewhere), lower as the view looks down on it
+  const headDir = new THREE.Vector3();
+  function isleHead(stage, around) {
+    if (!ISLES || !around.figure) { return 0; }
+    headDir.subVectors(stage.camera.position, around.position).normalize();
+    return around.figure * stage.pxPerUnit(around.position) * Math.max(0.25, Math.sqrt(Math.max(0, 1 - headDir.y * headDir.y)));
+  }
   // Labels whose text changed are measured together: each shown whole, every size read, then each
   // put back. Reading one label's size right after another's class changed would lay the page out
   // once per label (time scrubbing changes many counts in one frame).
   const toMeasure = [];
   function measureChanged() {
     toMeasure.length = 0;
-    for (const item of order) { if (!item.w) { toMeasure.push(item); } }
+    for (const item of order) { if (!item.w || item.unsized) { toMeasure.push(item); } } // (the Cloud Isles plates: measured again once shown)
     if (!toMeasure.length) { return; }
     for (const item of toMeasure) { item.was = item.mode; if (item.was !== "full") { mark(item, "full"); } }
     for (const item of toMeasure) {
       item.w = item.el.offsetWidth || 80; item.h = item.el.offsetHeight || 18;
+      item.unsized = ISLES && !item.el.offsetWidth; // a hidden view's plate has no size yet: the default holds until it shows
       item.wMain = Math.max(item.main.offsetWidth || 40, 8) ; item.hMain = item.main.offsetHeight || 16;
+      if (item.head) { // a fraction of a pixel can decide whose head is closest
+        const b = item.el.getBoundingClientRect();
+        const m = item.main.getBoundingClientRect();
+        if (m.width) { item.w = b.width; item.h = b.height; item.wMain = m.width; item.hMain = m.height; }
+      }
     }
     for (const item of toMeasure) { if (item.was !== "full") { mark(item, item.was || "hidden"); } }
   }
@@ -2084,29 +2835,59 @@ export function createLabelLayer(container) {
     const { width, height } = stage.size();
     layerW = width; layerH = height;
     avoidAge += 1;
-    if (avoidAge > 30) { measureAvoid(); avoidAge = 0; }
+    if (heads || avoidAge > 30) { measureAvoid(); avoidAge = 0; }
     keep.r = 0;
     if (keep.on) {
       stage.project(keep.position, screen);
       if (screen.visible) { keep.x = screen.x; keep.y = screen.y; keep.r = keep.radius * stage.pxPerUnit(keep.position); }
     }
+    spriteN = 0;
+    lineN = 0;
+    let picked = false;
+    if (PIXEL || ISLES) { // the pixel skin and the Cloud Isles web: where each character stands (from its feet up to its head): no name covers another one
+      for (const item of order) {
+        if (!item.around) { continue; }
+        stage.project(item.around.position, screen);
+        if (!screen.visible) { continue; }
+        const head = PIXEL ? pixelHead(item.around.position, item.around.radius * stage.pxPerUnit(item.around.position), width) : isleHead(stage, item.around);
+        if (!head) { continue; }
+        const s = sprites[spriteN] || (sprites[spriteN] = { item: null, x: 0, y: 0, w: 0, h: 0 });
+        const w = Math.max(24, Math.round(head * 0.8));
+        s.item = item; s.x = screen.x - w / 2; s.y = screen.y - head; s.w = w; s.h = head;
+        if (ISLES) { s.cx = screen.x; s.cy = screen.y; s.rx = item.around.radius * stage.pxPerUnit(item.around.position); s.ry = s.rx * Math.max(0.2, Math.abs(headDir.y)); }
+        if (item.markKey) { picked = true; }
+        spriteN += 1;
+      }
+      if (picked && linesOf) { lineN = linesOf(lineBuf); } // the bridges, only while a picked plate is placed
+    }
     let placed = 0;
+    let brightNames = 0;
     let majorN = 0; // the comic: the names shown, by priority; the first MAJOR_NAMES are full caption boxes
     for (let k = 0; k < order.length; k += 1) {
       const item = order[k];
+      curItem = item;
       stage.project(item.position, screen);
-      const onScreen = screen.visible && screen.x > -40 && screen.x < width + 40 && screen.y > -20 && screen.y < height + 20;
+      const onScreen = screen.visible && !item.behind && screen.x > -40 && screen.x < width + 40 && screen.y > -20 && screen.y < height + 20;
       let mode = "hidden";
+      let callout = 0; // the pixel skin: a name placed farther out (its body's radius on screen, px)
       let x = 0;
       let y = 0;
       let w = 0;
       let h = 0;
-      if (onScreen) {
-        if (!item.w) {
+      let crowded = false;
+      if (item.head) {
+        const slot = onScreen && placeHeadName(item, heads, free, placed, performance.now());
+        if (slot) {
+          mode = slot.line ? "main" : "full";
+          x = slot.x; y = slot.y; w = slot.w; h = slot.h;
+        }
+      } else if (onScreen) {
+        if (!item.w || item.unsized) {
           // Measure with the sub line shown, then the name alone.
           const was = item.mode;
           if (was !== "full") { mark(item, "full"); }
           item.w = item.el.offsetWidth || 80; item.h = item.el.offsetHeight || 18;
+          item.unsized = ISLES && !item.el.offsetWidth; // a hidden view's plate has no size yet: the default holds until it shows
           item.wMain = Math.max(item.main.offsetWidth || 40, 8) ; item.hMain = item.main.offsetHeight || 16;
           if (was !== "full") { mark(item, was || "hidden"); }
         }
@@ -2114,32 +2895,71 @@ export function createLabelLayer(container) {
         // A label is shown whole or not at all: never cut by the edge of the view.
         x = Math.round(screen.x - item.w / 2);
         const kept = item.id !== keep.id;
-        if (free(x, y, item.w, item.h, placed, kept)) { mode = "full"; w = item.w; h = item.h; }
-        else if (item.sub) {
-          const xm = Math.round(screen.x - item.wMain / 2);
-          if (free(xm, y, item.wMain, item.hMain, placed, kept)) { mode = "main"; x = xm; w = item.wMain; h = item.hMain; }
-        }
-        if (mode === "hidden" && item.around) { // the other places round the body (AROUND): whole, then the name alone
-          stage.project(item.around.position, aroundAt);
-          if (aroundAt.visible) {
-            const r = item.around.radius * stage.pxPerUnit(item.around.position) + 3;
-            for (let s = 0; s < 2 && mode === "hidden"; s += 1) {
-              const bw = s ? item.wMain : item.w;
-              const bh = s ? item.hMain : item.h;
-              if (s && !item.sub) { break; }
-              gapX = 3; gapY = 1;
-              for (const [kx, ky, ox, oy, gap] of AROUND) {
-                const cx = Math.round(aroundAt.x + kx * (r + gap) + ox * bw);
-                const cy = Math.round(aroundAt.y + ky * (r + gap) + oy * bh);
-                if (free(cx, cy, bw, bh, placed, kept)) { mode = s ? "main" : "full"; x = cx; y = cy; w = bw; h = bh; break; }
+        const figures = spriteN; // (the Cloud Isles web, no place left clear of every figure: tried again over one, close beside its own island; not in a crowd, whose names come with a hover)
+        for (let turn = 0; turn < (ISLES && figures && figures <= 30 ? 2 : 1) && mode === "hidden"; turn += 1) {
+          spriteN = turn ? 0 : figures;
+          others = !ISLES || (turn && (item.strong || item.markKey)) ? 0 : figures;
+          if (free(x, y, item.w, item.h, placed, kept)) { mode = "full"; w = item.w; h = item.h; }
+          else if (item.sub) {
+            const xm = Math.round(screen.x - item.wMain / 2);
+            if (free(xm, y, item.wMain, item.hMain, placed, kept)) { mode = "main"; x = xm; w = item.wMain; h = item.hMain; }
+          }
+          if (mode === "hidden" && item.around) { // the other places round the body (AROUND): whole, then the name alone
+            stage.project(item.around.position, aroundAt);
+            if (aroundAt.visible) {
+              const r = item.around.radius * stage.pxPerUnit(item.around.position) + 3;
+              // the pixel skin: the body's character stands above it (head px tall); a name never takes a place over it
+              const head = PIXEL ? pixelHead(item.around.position, r - 3, width) : isleHead(stage, item.around);
+              for (let s = 0; s < 2 && mode === "hidden"; s += 1) {
+                const bw = s ? item.wMain : item.w;
+                const bh = s ? item.hMain : item.h;
+                if (s && !item.sub) { break; }
+                gapX = 3; gapY = ISLES && width > 430 ? 8 : 1; // (two plates close together read as one island's)
+                for (const [kx, ky, ox, oy, gap] of AROUND) {
+                  if (turn && gap > 2) { continue; }
+                  const cx = Math.round(aroundAt.x + kx * (r + gap) + ox * bw);
+                  const cy = Math.round(aroundAt.y + ky * (r + gap) + oy * bh);
+                  if (head && cx < aroundAt.x + 20 && aroundAt.x - 20 < cx + bw && cy < aroundAt.y && aroundAt.y - head < cy + bh) { continue; }
+                  if (free(cx, cy, bw, bh, placed, kept)) { mode = s ? "main" : "full"; x = cx; y = cy; w = bw; h = bh; break; }
+                }
+              }
+              gapX = 6; gapY = 3;
+              // the pixel skin: no place beside the body is free (a crowd, a narrow phone): the name alone a
+              // little farther out (CALLOUT rings), joined to its island by a short dashed leader
+              if (PIXEL && mode === "hidden") {
+                for (const ring of CALLOUT) {
+                  for (const [kx, ky, ox, oy] of CALLOUT_DIRS) {
+                    const cx = Math.round(aroundAt.x + kx * (r + ring) + ox * item.wMain);
+                    const cy = Math.round(aroundAt.y + ky * (r + ring) + oy * item.hMain);
+                    if (head && cx < aroundAt.x + 20 && aroundAt.x - 20 < cx + item.wMain && cy < aroundAt.y && aroundAt.y - head < cy + item.hMain) { continue; } // not over its own character
+                    if (free(cx, cy, item.wMain, item.hMain, placed, kept)) { mode = "main"; x = cx; y = cy; w = item.wMain; h = item.hMain; callout = r; item.lx = aroundAt.x; item.ly = aroundAt.y; break; }
+                  }
+                  if (mode !== "hidden") { break; }
+                }
               }
             }
-            gapX = 6; gapY = 3;
           }
         }
+        spriteN = figures;
+        others = 0;
         if (mode === "hidden" && item.dot && x > -10 && x < width + 10 && !(kept && keep.r > 0 && Math.hypot(screen.x - keep.x, screen.y - keep.y) < keep.r + 3)) { mode = "dot"; } // no dot on the sun
       }
       if (mode === "full" || mode === "main") {
+        if (item.head) {
+          // Use the screen anchors even where labels move sideways to fit their boxes.
+          for (let i = 0; !item.keepBright && item.head.r <= 4 && i < brightNames; i++) {
+            const at = nameAnchors[i];
+            if (Math.hypot(at.x - screen.x, at.y - screen.y) < 1.2 * Math.max(at.h, h)) {
+              crowded = true;
+              break;
+            }
+          }
+          if (!crowded) {
+            const at = nameAnchors[brightNames] || (nameAnchors[brightNames] = {});
+            at.x = screen.x; at.y = screen.y; at.h = h;
+            brightNames += 1;
+          }
+        }
         if (!boxes[placed]) { boxes[placed] = { x: 0, y: 0, w: 0, h: 0 }; }
         const box = boxes[placed];
         box.x = x; box.y = y; box.w = w; box.h = h;
@@ -2148,6 +2968,10 @@ export function createLabelLayer(container) {
       if (mode === "dot") { x = Math.round(screen.x - 2); y = Math.round(screen.y); }
       if (mode !== "hidden" && (x !== item.x || y !== item.y)) { item.el.style.transform = `translate(${x}px, ${y}px)`; item.x = x; item.y = y; }
       mark(item, mode);
+      if (item.head && item.el.classList.contains("is-crowded") !== crowded) {
+        item.el.classList.toggle("is-crowded", crowded);
+      }
+      if (PIXEL) { leader(item, callout, x, y, w, h); }
       if (COMIC && (item.kind === "planet" || item.kind === "focus")) { // a class only: the box keeps its size, so placing is unchanged
         const shownName = mode === "full" || mode === "main";
         const major = shownName && (item.strong || majorN < MAJOR_NAMES);
@@ -2156,15 +2980,39 @@ export function createLabelLayer(container) {
       }
     }
     shared.n = placed;
+    if (heads) { shared.heads = heads; shared.avoid = avoid; shared.avoidN = avoidN; }
   }
 
   return {
     element: layer,
     set,
-    remove(id) { const item = items.get(id); if (item) { item.el.remove(); items.delete(id); dirty = true; } },
+    // inspection (#debug=1): names shown over another character (the pixel skin), as the last update placed them
+    figureHits() {
+      let n = 0;
+      for (const item of items.values()) {
+        if (item.mode !== "full" && item.mode !== "main") { continue; }
+        const w = item.mode === "full" ? item.w : item.wMain;
+        const h = item.mode === "full" ? item.h : item.hMain;
+        for (let b = 0; b < spriteN; b += 1) {
+          const o = sprites[b];
+          if (o.item !== item && item.x < o.x + o.w && item.x + w > o.x && item.y < o.y + o.h && item.y + h > o.y) { n += 1; }
+        }
+      }
+      return n;
+    },
+    remove(id) {
+      const item = items.get(id);
+      if (!item) { return; }
+      if (item.head && item.slot) { item.head.retryAt = performance.now() + 180; }
+      item.el.remove();
+      if (item.leader) { item.leader.remove(); }
+      items.delete(id);
+      dirty = true;
+    },
     has(id) { return items.has(id); },
+    setLines(fn) { linesOf = fn; }, // the pixel skin: fn(out) fills screen segments (x0, y0, x1, y1) of the bridges and returns how many
     keepOff(id, position = null, radius = 0) { keep.id = id; keep.on = Boolean(position); if (position) { keep.position.copy(position); keep.radius = radius; } },
-    clear() { items.forEach((item) => item.el.remove()); items.clear(); dirty = true; },
+    clear() { items.forEach((item) => { item.el.remove(); if (item.leader) { item.leader.remove(); } }); items.clear(); dirty = true; },
     update,
     dispose() { layer.remove(); items.clear(); LABEL_BOXES.delete(container); },
   };
@@ -2172,10 +3020,11 @@ export function createLabelLayer(container) {
 
 /* HUD: sci-fi hover and selection feedback ----------------------------------------------
    createHud(container, {variant}) → hud      variant "hover" (paper-white) or "selection" (amber)
-   hud.show({position, radius, meta, title, sub, avoid})
+   hud.show({position, headY, radius, meta, title, sub, avoid})
        position  world point: a planet's centre, field.pointOn(i, field.pickedU) for an arc,
                  or field.pickedPoint for a filament (copied; follow a moving body by calling
                  show() again or hud.track(vector) once with a vector you keep updating)
+       headY     Pixel only: from the projected centre to the sprite's top screen coordinate (CSS px)
        radius    world radius of the body (0 for a point on an arc or filament)
        meta      short monospace line, e.g. "PLANET · PERSON" or "MEMORY · CURRENT · 0.78"
        title     the name or the statement (cut to two lines by CSS); sub: an optional line
@@ -2203,6 +3052,8 @@ export function createHud(container, { variant = "hover" } = {}) {
   ["tl", "tr", "bl", "br"].forEach((c) => {
     const corner = document.createElement("span");
     corner.className = "hud-corner hud-" + c;
+    if (PIXEL) { corner.classList.add("px-hud"); }
+    if (ISLES) { corner.classList.add("isl-hud"); }
     reticle.appendChild(corner);
   });
   const dot = document.createElement("span");
@@ -2212,6 +3063,16 @@ export function createHud(container, { variant = "hover" } = {}) {
   leader.className = "hud-leader";
   const label = document.createElement("div");
   label.className = "hud-label";
+  let pxArrow = null;
+  if (PIXEL) { // the pixel skin: the label is a speech bubble with a stepped tail, a small arrow over the body
+    label.classList.add("px-bubble");
+    const tail = document.createElement("span");
+    tail.className = "px-bubble-tail";
+    label.appendChild(tail);
+    pxArrow = document.createElement("span");
+    pxArrow.className = "px-arrow";
+    reticle.appendChild(pxArrow);
+  }
   const meta = document.createElement("span");
   meta.className = "hud-meta";
   const title = document.createElement("span");
@@ -2219,6 +3080,17 @@ export function createHud(container, { variant = "hover" } = {}) {
   const sub = document.createElement("span");
   sub.className = "hud-sub";
   label.append(meta, title, sub);
+  // the Cloud Isles skin: how many more memories a plank's bucket holds, and a line naming the
+  // earlier memory a hovered one replaced (each a row of its own, hidden when empty)
+  const more = ISLES ? document.createElement("span") : null;
+  const note = ISLES ? document.createElement("span") : null;
+  if (ISLES) {
+    more.className = "hud-sub isl-more";
+    note.className = "hud-sub isl-note";
+    more.hidden = true; note.hidden = true;
+    title.after(more);
+    label.append(note);
+  }
   root.append(reticle, leader, label);
   container.appendChild(root);
   const target = { on: false, position: new THREE.Vector3(), tracked: null, radius: 0, title: "", meta: "", avoid: null };
@@ -2237,11 +3109,13 @@ export function createHud(container, { variant = "hover" } = {}) {
   return {
     element: root,
     show(t) {
-      const changed = !target.on || target.title !== (t.title || "") || target.meta !== (t.meta || "");
+      const changed = !target.on || target.title !== (t.title || "") || target.meta !== (t.meta || "")
+        || (ISLES && (more.textContent !== (t.more || "") || note.textContent !== (t.note || "")));
       if (changed) { inset.age = 1e9; } // re-measure the panels at once (the card may just have opened)
       target.on = true;
       target.position.copy(t.position);
       target.tracked = null;
+      target.headY = t.headY;
       target.radius = t.radius || 0;
       target.avoid = t.avoid || null; // [{position, radius}]: bodies the label must not cover (the planet of a hovered arc)
       if (changed) {
@@ -2250,6 +3124,10 @@ export function createHud(container, { variant = "hover" } = {}) {
         meta.textContent = target.meta;
         title.textContent = target.title;
         sub.textContent = t.sub || "";
+        if (ISLES) {
+          more.textContent = t.more || ""; more.hidden = !t.more;
+          note.textContent = t.note || ""; note.hidden = !t.note;
+        }
         last.lw = 0;
         root.classList.remove("is-on");
         last.visible = false;
@@ -2260,7 +3138,7 @@ export function createHud(container, { variant = "hover" } = {}) {
     track(vector) { target.tracked = vector; },
     hide() { target.on = false; target.tracked = null; setVisible(false); },
     get visible() { return target.on; },
-    update(stage) {
+    update(stage, space) {
       if (!target.on) { return; }
       stage.project(target.tracked || target.position, screen);
       if (!screen.visible) { setVisible(false); return; }
@@ -2268,13 +3146,18 @@ export function createHud(container, { variant = "hover" } = {}) {
       const { width, height } = stage.size();
       // Keep the label off panels marked data-hud-avoid (the card): re-measured every 20 frames.
       if (++inset.age > 20) { measureInset(); }
-      const right = width - inset.r;
+      const left = space && space.left ? space.left + 8 : 0;
+      const right = space && space.right < width ? space.right - 8 : width - inset.r;
       const bottom = height - inset.b;
       const r = Math.round(target.radius ? Math.max(12, target.radius * stage.pxPerUnit(target.tracked || target.position) * 1.22) : 9);
       const rx = Math.round(screen.x - r);
       const ry = Math.round(screen.y - r);
       if (rx !== last.rx || ry !== last.ry) { reticle.style.transform = `translate(${rx}px, ${ry}px)`; last.rx = rx; last.ry = ry; }
       if (r !== last.rs) { reticle.style.width = reticle.style.height = `${2 * r}px`; last.rs = r; }
+      if (pxArrow) { // the pixel skin: the arrow just above the character's head (none for a point)
+        const top = target.headY ? Math.round(target.headY(screen) - ry - 12) : 0;
+        if (top !== last.arrow) { pxArrow.style.top = `${top}px`; last.arrow = top; }
+      }
       if (!last.lw) { last.lw = label.offsetWidth || 160; last.lh = label.offsetHeight || 40; }
       const lw = last.lw;
       const lh = last.lh;
@@ -2295,7 +3178,7 @@ export function createHud(container, { variant = "hover" } = {}) {
         const rawX = cd > 0 ? clx + 4 : clx - lw - 4;
         const rawY = cu < 0 ? cly - lh + 6 : cly - 6;
         let score = 0;
-        if (rawX < 4 || rawX + lw > right - 4) { score += 1e6; }
+        if (rawX < left + 4 || rawX + lw > right - 4) { score += 1e6; }
         if (rawY < 4 || rawY + lh > bottom - 4) { score += 1e6; }
         if (lb) {
           for (let b = 0; b < lb.n; b++) {
@@ -2327,6 +3210,7 @@ export function createHud(container, { variant = "hover" } = {}) {
         if (score < bestScore) { bestScore = score; dir = cd; up = cu; last.next = c; }
       }
       last.choice = last.next;
+      if (PIXEL && last.choice !== last.tailAt) { last.tailAt = last.choice; label.dataset.tail = (up < 0 ? "b" : "t") + (dir > 0 ? "l" : "r"); } // the pixel bubble's tail points back at its speaker
       const ax = Math.round(screen.x + dir * r * 0.72);
       const ay = Math.round(screen.y + up * r * 0.72);
       const lx = ax + dir * 46;
@@ -2338,7 +3222,7 @@ export function createHud(container, { variant = "hover" } = {}) {
         leader.style.transform = `translate(${ax}px, ${ay}px) rotate(${ang}rad)`;
         last.ax = ax; last.ay = ay; last.ang = ang;
       }
-      const bx = Math.round(Math.max(4, Math.min(right - lw - 4, dir > 0 ? lx + 4 : lx - lw - 4)));
+      const bx = Math.round(Math.max(left + 4, Math.min(right - lw - 4, dir > 0 ? lx + 4 : lx - lw - 4)));
       const by = Math.round(Math.max(4, Math.min(bottom - lh - 4, up < 0 ? ly - lh + 6 : ly - 6)));
       if (bx !== last.bx || by !== last.by) { label.style.transform = `translate(${bx}px, ${by}px)`; last.bx = bx; last.by = by; }
       sharedBox.on = !(width < 761 && document.body.classList.contains("has-card")); // phones hide it under the card sheet
@@ -2361,6 +3245,7 @@ export function pickPlanet(stage, planets, x, y, marginPx = 6) {
     p.object.getWorldPosition(pos);
     stage.project(pos, screen);
     if (!screen.visible) { return; }
+    if (p.pickAt) { const d = p.pickAt(screen, x, y, marginPx); if (d < bestD) { bestD = d; best = i; } return; } // the Cloud Isles skin's islands: their own shape on screen
     const r = Math.max(8, p.radius * stage.pxPerUnit(pos)) + marginPx;
     const d = Math.hypot(screen.x - x, screen.y - y);
     if (d < r && d < bestD) { bestD = d; best = i; }
@@ -3156,7 +4041,7 @@ export function createStarFlare(stage, { color = PALETTE.paper } = {}) {
       uniform vec3 uStreak; uniform float uStrength;
       varying vec2 vP;
       void main() {
-        float x = abs(vP.x);
+        float x = min(abs(vP.x), 1.0);
         float y = abs(vP.y);
         float a = exp(-y * 5.0) * pow(1.0 - x, 3.0) * 0.18 + exp(-y * 26.0) * pow(1.0 - x, 6.0) * 0.4;
         a *= uStrength;

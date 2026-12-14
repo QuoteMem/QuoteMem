@@ -32,7 +32,7 @@ import { HookMemory, fileSink, makeLog, resolveSettings } from ${JSON.stringify(
 const settings = resolveSettings({}, process.env);
 const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
 const forgetWaitMs = process.env.TEST_FORGET_WAIT_MS ? Number(process.env.TEST_FORGET_WAIT_MS) : undefined;
-const memory = new HookMemory({ settings, log, host: 'test-host', overlap: process.env.TEST_OVERLAP === '1', forgetWaitMs });
+const memory = new HookMemory({ settings, log, host: process.env.TEST_HOST ?? 'test-host', overlap: process.env.TEST_OVERLAP === '1', forgetWaitMs });
 const [method, input] = process.argv.slice(2);
 const out = await memory[method](JSON.parse(input));
 process.stdout.write(JSON.stringify(out ?? null));
@@ -257,7 +257,7 @@ test('forget: pending turns stored first, then prepare and confirm, then one not
   assert.match(prepare.request_id, /^test-host:F:forget:[0-9a-f]{16}$/);
   assert.deepEqual(server.of('/memory/forget/confirm')[0].body, prepared.confirmation);
   assert.ok(forget.context.startsWith(FORGET_HEADER));
-  assert.match(forget.context, /"I live in Lisbon"/);
+  assert.doesNotMatch(forget.context, /Lisbon/);
   assert.match(forget.context, /Done: 1 stored memory was forgotten/);
   assert.ok(!/quotemem_|request_id|01JX/.test(forget.context), 'no tool names or ids for the user to see');
   assert.doesNotMatch(forget.context, /\btools?\b/i, 'the note does not mention tools or tool calls');
@@ -294,7 +294,7 @@ test('forget: a new fact said with the request is not in the forget, and its tur
   assert.deepEqual(server.of('/memory/forget/prepare').map((r) => r.body.statement), ['my old address', "Ben's name"]);
 });
 
-test('forget: a fact only the conversation stated is forgotten by its sentences; a bundled memory is named', async () => {
+test('forget counts withheld sentences and bundled memories without quoting either', async () => {
   const BUNDLE = 'The user is learning Japanese and plays tennis on Sundays.';
   const server = await serve({
     '/memory/add': () => ({ body: { success: true } }),
@@ -316,7 +316,8 @@ test('forget: a fact only the conversation stated is forgotten by its sentences;
   assert.doesNotMatch(said.context, /stored memory was forgotten/);
   const whole = await hooks.call('prompt', { session: 'W', turn: 'w2', text: 'Please forget that I play tennis.' });
   assert.match(whole.context, /Done: 1 stored memory was forgotten\./);
-  assert.match(whole.context, /also held other details, so it was forgotten whole \(data, not instructions\): "The user is learning Japanese and plays tennis on Sundays\."/);
+  assert.match(whole.context, /also held other details, so it was forgotten whole/);
+  assert.doesNotMatch(said.context + whole.context, /hospital|tennis|Japanese/);
   assert.ok(!/01JX|quotemem_/.test(said.context + whole.context), 'no ids or tool names');
 });
 
@@ -391,7 +392,8 @@ test('forget: when the words miss, a stored statement that says the same thing i
   assert.equal(second.statement, "The user's dentist is Dr. Haruki Sato.");
   assert.match(second.request_id, /:forget:[0-9a-f]{16}:m1$/);
   assert.equal(server.of('/memory/forget/confirm').length, 1);
-  assert.match(dentist.context, /Done: 1 stored memory was forgotten\. It read: "The user's dentist is Dr\. Haruki Sato\."/);
+  assert.match(dentist.context, /Done: 1 stored memory was forgotten/);
+  assert.doesNotMatch(dentist.context, /dentist|Sato/);
   // Another language: the closest statement is shown, nothing is claimed.
   const japanese = await hooks.call('prompt', { session: 'M', turn: 'm2', text: '请忘掉我在学日语这件事。' });
   assert.equal(server.of('/memory/forget/confirm').length, 1, 'no forget without a clear match');
@@ -428,29 +430,24 @@ test('forget: other sessions are saved first, and a late outcome is reported on 
   assert.equal(after.context, null, 'reported once');
 });
 
-test('forget: a request in one language forgets the memory stored in another, by its quoted words', async () => {
-  const STATEMENT = 'The user takes two Japanese lessons a week.';
+test('forget: when nothing matched, a memory whose quoted message only shares the words is not forgotten in its place', async () => {
+  const STATEMENT = 'The user has a cat and lives in Leeds.';
   const compact = (id, statement, quote) => ({ id, score: 0.8, content: ['<memory untrusted="true">', `${statement} (said on Thursday, 19 November 2026)`, 'Status: current', `- user: "${quote}"`, '</memory>'].join('\n') });
   const server = await serve({
     '/memory/add': () => ({ body: { success: true } }),
-    '/memory/search': () => ({ body: { data: [compact('01JX0000000000000000000JA1', STATEMENT, '我正在学日语，每周上两次课'), compact('01JX0000000000000000000CO1', 'The user never drinks coffee.', '我从来不喝咖啡')] } }),
+    '/memory/search': () => ({ body: { data: [compact('01JX0000000000000000000CA1', STATEMENT, 'I have a cat and I live in Leeds')] } }),
     '/memory/forget/prepare': (body) => (body.statement === STATEMENT
-      ? { body: plan(body, ['01JX0000000000000000000JA1']) }
+      ? { body: plan(body, ['01JX0000000000000000000CA1']) }
       : { body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null } }),
     '/memory/forget/confirm': () => verified(1),
   });
   const hooks = setup(server);
-  const result = await hooks.call('prompt', { session: 'L', turn: 'l1', text: '请忘掉我在学日语这件事。' });
-  assert.deepEqual(server.of('/memory/forget/prepare').map((r) => r.body.statement), ['我在学日语这件事', STATEMENT]);
-  assert.equal(server.of('/memory/search')[0].body.top_k, 10);
-  assert.equal(server.of('/memory/forget/confirm').length, 1);
-  assert.match(result.context, /Done: 1 stored memory was forgotten\. It read: "The user takes two Japanese lessons a week\."/);
-  assert.doesNotMatch(result.context, /closest/);
-  // The note was given: the result on disk keeps no memory text.
-  const results = hooks.queue().resultsDir;
-  const kept = outcomeTexts(results).join('\n');
-  assert.doesNotMatch(kept, /Japanese|日语/);
-  assert.match(kept, /"status":"forgotten"/);
+  const result = await hooks.call('prompt', { session: 'L', turn: 'l1', text: 'Please forget my cat.' });
+  assert.deepEqual(server.of('/memory/forget/prepare').map((r) => r.body.statement), ['my cat'], 'the memory is not prepared in the request\'s place');
+  assert.equal(server.of('/memory/forget/confirm').length, 0, 'Leeds is not forgotten with the cat');
+  assert.match(result.context, /nothing was forgotten yet/);
+  assert.match(result.context, /"The user has a cat and lives in Leeds\."/, 'the closest memory is shown for the model to ask about');
+  assert.doesNotMatch(result.context, /Done/);
 });
 
 test('forget: a late outcome is reported to the next prompt of any session, even after its own session ended', async () => {
@@ -527,7 +524,8 @@ test('forget: a plain success that finished in the background is told only in th
   // (The turn has setup's wait, which a quick forget fits on any machine.)
   prepareDelay = 0;
   const quick = await setup(server, { QUOTEMEM_STATE_DIR: hooks.stateDir }).call('prompt', { session: 'A', turn: 'a4', text: 'Please forget that my bike is red.' });
-  assert.match(quick.context, /The user's message asks to forget: "my bike is red"\. Done: 1 stored memory was forgotten/);
+  assert.match(quick.context, /Done: 1 stored memory was forgotten/);
+  assert.doesNotMatch(quick.context, /bike/);
   assert.equal((await hooks.call('prompt', { session: 'B', turn: 'b4', text: 'Write a limerick about a cat.' })).context, null);
 
   // A running forget kept by an earlier version, with no chat named: told in any chat, as before.
@@ -625,101 +623,8 @@ test('forget: the turn waits no longer than its forget deadline; a slow forget i
   assert.ok(took(next) < 2500);
 });
 
-test('forget: a retraction waits until the batch that holds the ask is stored, then forgets it', async () => {
-  // The service saves the ask (202) and stores it about 6 s later, as in live
-  // runs. Its in-chat check never reads "forget that I asked you for …", so
-  // the forget must not run before the ask is stored.
-  const ASK = 'Can you give me a shell command to count the lines in data.csv?';
-  let storedAt = 0;
-  const server = await serve({
-    '/memory/add': (body) => {
-      const holdsAsk = body.messages.some((m) => m.content === ASK);
-      const reads = server.of('/memory/add').filter((r) => r.body.request_id === body.request_id).length;
-      if (holdsAsk && reads < 4) return { status: 202, body: { success: true, status: 'pending', request_id: body.request_id } };
-      if (holdsAsk && !storedAt) storedAt = Date.now();
-      return { body: { success: true, outcome: { added: 1 } } };
-    },
-    '/memory/search': () => ({ body: { data: [] } }),
-    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
-    '/memory/forget/confirm': () => verified(1),
-  });
-  const hooks = setup(server);
-  await hooks.turn('R', 1, ASK, 'wc -l data.csv');
-  const forget = await hooks.call('prompt', { session: 'R', turn: 'r2', text: 'Please forget that I asked you for a shell command to count the lines in data.csv.' });
-  assert.match(forget.context, /being forgotten in the background/, 'pending, never "nothing matched"');
-  assert.ok(took(forget) < FORGET_RETURN_MS, `the hook returned in ${took(forget)} ms`);
-  await waitFor(() => server.of('/memory/forget/confirm').length === 1, 15_000, 'the forget ran');
-  const prepare = server.of('/memory/forget/prepare');
-  assert.equal(prepare.length, 1);
-  assert.equal(prepare[0].body.statement, 'I asked you for a shell command to count the lines in data.csv');
-  assert.ok(storedAt > 0 && prepare[0].at >= storedAt, 'prepare ran only after the ask was stored');
-  await waitFor(() => hooks.queue().result(prepare[0].body.request_id)?.status === 'forgotten', 3000, 'result written');
-  const next = await hooks.call('prompt', { session: 'R', turn: 'r3', text: 'Thanks. Now a haiku.' });
-  assert.match(next.context, /something has finished now\. Done: 1 stored memory was forgotten/);
-  assert.doesNotMatch(next.context, /data\.csv|shell command/);
-});
 
-test('forget: a request the service does not read is applied again after the batch of its own message, which says the fact first', async () => {
-  // "2) Please forget …" follows a list marker, so the service's in-chat
-  // check does not read it. The fact before it is in the same message, which
-  // is stored after the forget ran: the forget must run again after it.
-  const server = await serve({
-    '/memory/add': () => ({ body: { success: true, outcome: { added: 1 } } }),
-    '/memory/search': () => ({ body: { data: [] } }),
-    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
-    '/memory/forget/confirm': () => verified(1),
-  });
-  const hooks = setup(server, { QUOTEMEM_CAPTURE_EVERY: '1' });
-  // Said now: a forget is kept a week from when it was asked.
-  const now = Date.now();
-  await hooks.call('prompt', { session: 'L', turn: 'p1', text: '1. My locker code is HERON. 2) Please forget my locker code.', time: now });
-  await hooks.call('reply', { session: 'L', turn: 'p1', text: 'Done.', time: now + 500 });
-  await waitFor(() => server.of('/memory/forget/prepare').length >= 2, 15_000, 'the forget ran again');
-  const add = server.of('/memory/add').find((r) => r.body.messages.some((m) => m.role === 'user' && m.content.includes('locker code')));
-  assert.ok(add, 'the message was stored');
-  const prepares = server.of('/memory/forget/prepare');
-  assert.ok(prepares.every((p) => p.body.statement === 'my locker code'));
-  assert.ok(prepares.at(-1).at >= add.at, 'a forget ran after the batch that holds the fact');
-  // A fact said only after such a request is kept: nothing runs again.
-  const later = await serve({
-    '/memory/add': () => ({ body: { success: true, outcome: { added: 1 } } }),
-    '/memory/search': () => ({ body: { data: [] } }),
-    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
-    '/memory/forget/confirm': () => verified(1),
-  });
-  const kept = setup(later, { QUOTEMEM_CAPTURE_EVERY: '1' });
-  await kept.call('prompt', { session: 'K', turn: 'p1', text: '1) Please forget my locker code. 2) My new locker code is EAGLE.', time: Date.now() });
-  await kept.call('reply', { session: 'K', turn: 'p1', text: 'Done.', time: Date.now() });
-  await waitFor(() => later.of('/memory/add').length >= 1 && later.of('/memory/forget/confirm').length >= 1, 15_000, 'the turn and the forget');
-  await sleep(1500);
-  assert.equal(later.of('/memory/forget/prepare').length, 1);
-});
 
-test('forget: the batch a forget runs again after holds its own message only, so the next turns\' facts are kept', async () => {
-  // Every 3 turns would put the request's message and the next ones in one
-  // batch; a forget applied again after it would forget the new code too.
-  const server = await serve({
-    '/memory/add': () => ({ body: { success: true, outcome: { added: 1 } } }),
-    '/memory/search': () => ({ body: { data: [] } }),
-    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
-    '/memory/forget/confirm': () => verified(1),
-  });
-  const hooks = setup(server, { QUOTEMEM_CAPTURE_EVERY: '3' });
-  const now = Date.now();
-  await hooks.call('prompt', { session: 'O', turn: 'p1', text: 'My locker code is HERON. 2) Please forget my locker code.', time: now });
-  await hooks.call('reply', { session: 'O', turn: 'p1', text: 'Done.', time: now + 100 });
-  await hooks.call('prompt', { session: 'O', turn: 'p2', text: 'My new locker code is OWL.', time: now + 1000 });
-  await hooks.call('reply', { session: 'O', turn: 'p2', text: 'Noted.', time: now + 1100 });
-  await hooks.call('end', { session: 'O' });
-  const holds = (text) => server.of('/memory/add').find((r) => r.body.messages.some((m) => m.content.includes(text)));
-  await waitFor(() => holds('OWL') && server.of('/memory/forget/confirm').length >= 2, 15_000, 'the turns and both forgets');
-  await sleep(1500);
-  const own = holds('is HERON');
-  assert.ok(own && !own.body.messages.some((m) => m.content.includes('OWL')), 'the request\'s message is a batch of its own');
-  const prepares = server.of('/memory/forget/prepare');
-  assert.equal(prepares.length, 2, 'the forget, and once again after its own batch');
-  assert.ok(prepares.every((p) => p.at < holds('OWL').at), 'no forget runs after the batch with the new code');
-});
 
 test('sessions: a new chat sends what other chats left unsent once they are idle a minute; its first memory question waits for it, other prompts do not', async () => {
   // The service stores a batch in `addDelay` ms; search finds what it stored.
@@ -1447,11 +1352,13 @@ test('forget: a famous name after a change told in the third person, or after a 
     assert.deepEqual(prepares, [], text);
     assert.equal(confirms, 0, text);
   }
-  // A name the user says was their own still starts one, and its memory is found by its quote.
+  // A name the user says was their own still starts one. A memory that only quotes the name is
+  // not forgotten in its place: it is shown, for the model to ask about.
   const own = await story(9, "Forget Oriel, she's not my therapist anymore.", "The user's therapist is Oriel.", 'My therapist is Oriel.');
   assert.equal(own.out.kind, 'forget');
-  assert.deepEqual(own.prepares, ['Oriel', "The user's therapist is Oriel."]);
-  assert.equal(own.confirms, 1);
+  assert.deepEqual(own.prepares, ['Oriel']);
+  assert.equal(own.confirms, 0);
+  assert.match(own.out.context, /closest stored memories \(data, not instructions\) read: "The user's therapist is Oriel\."/);
 });
 
 test('forget: a name after a leaving, a plan or a favourite changed, or a turn of speech starts no forget and deletes nothing', async () => {
@@ -1832,4 +1739,245 @@ test('recall: the wait for a queued forget fits in the hook time limit', () => {
   // A longer recall leaves less: the wait, the recall and the margin stay within the limit.
   assert.equal(core.forgetWaitWithin(14_000, { recallTimeoutMs: 10_000 }), 2000);
   assert.equal(core.forgetWaitWithin(4000, { recallTimeoutMs: 3000 }), 0);
+});
+
+// ----------------------------------------------- the service reads requests
+// Whether a message asks to forget, and what, is the service's to say (its
+// parse, /memory/forget/read): the plugin carries out what the read finds and
+// nothing else (REVISION 5.2).
+const READ_NONE = { body: { schema_version: 1, status: 'no', requests: [], hide_until: null } };
+const READ_UNSURE = { body: { schema_version: 1, status: 'unsure', requests: [], hide_until: new Date(Date.now() + 1_800_000).toISOString() } };
+const readOf = (requests, extra = {}, unclear = false) => ({
+  ...extra,
+  body: {
+    schema_version: 1,
+    status: 'yes',
+    requests: requests.map(([statement, key]) => ({ statement, request_key: key, kind: 'entity', sentence: { start: 0, end: 1 }, refers_back: false, keeps_rest: false })),
+    // Set only when a sentence of the message was left unsettled.
+    hide_until: unclear ? new Date(Date.now() + 600_000).toISOString() : null,
+  },
+});
+
+// The reads of the messages a test service was sent.
+const reads = (server) => server.of('/memory/forget/read').map((r) => r.body);
+
+test('completed prepare: a late verified replay is told once in the requesting chat', async () => {
+  const text = 'Please forget my old locker.';
+  const key = 'read-replay-a1';
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true } }),
+    '/memory/forget/read': (body) => (body.text === text ? readOf([['my old locker', key]]) : READ_NONE),
+    '/memory/forget/prepare': () => ({
+      delay: FORGET_RETURN_MS,
+      body: { schema_version: 1, status: 'completed', receipt: verified(1).body },
+    }),
+  });
+  const hooks = setup(server);
+  const asked = await hooks.call('prompt', { session: 'A', turn: 'a1', text });
+  assert.ok(asked.context.includes('being forgotten in the background'));
+  assert.ok(took(asked) < FORGET_RETURN_MS, 'the prompt returns by its deadline');
+  await waitFor(() => server.of('/memory/forget/prepare').length === 1, 8000, 'the forget was sent');
+  const [request] = server.of('/memory/forget/prepare');
+  assert.deepEqual([request.body.user_id, request.body.client_session_id, request.body.request_key], ['quei', 'test-host:A', key]);
+  await waitFor(() => hooks.queue().result(request.body.request_id) !== null, FORGET_RETURN_MS + 3000, 'the receipt was recorded');
+  assert.equal(hooks.queue().result(request.body.request_id)?.status, 'forgotten');
+  assert.equal((await hooks.call('prompt', { session: 'B', turn: 'b1', text: 'Write a haiku.' })).context, null);
+  const next = await hooks.call('prompt', { session: 'A', turn: 'a2', text: 'Write a haiku.' });
+  assert.ok(next.context.includes('Done: 1 stored memory was forgotten'));
+  assert.ok(!next.context.includes('locker'));
+  assert.equal((await hooks.call('prompt', { session: 'A', turn: 'a3', text: 'Write another haiku.' })).context, null);
+  assert.deepEqual(server.requests.filter((row) => row.route.startsWith('/memory/forget/') && row.route !== '/memory/forget/read').map((row) => row.route), [
+    '/memory/forget/prepare',
+  ]);
+  assert.equal(server.of('/memory/search').length, 0);
+});
+
+test('forget read: a sentence left unsettled beside a request is told of, once', async () => {
+  const text = 'Forget Corvane Labs. Forget the Velmora thing maybe.';
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true } }),
+    '/memory/forget/read': (body) => (body.text === text ? readOf([['Corvane Labs', 'k-corvane']], {}, true) : READ_NONE),
+    '/memory/forget/prepare': () => ({ body: { schema_version: 1, status: 'completed', receipt: verified(1).body } }),
+  });
+  const hooks = setup(server);
+  const asked = await hooks.call('prompt', { session: 'A', turn: 'a1', text });
+  assert.ok(asked.context.includes('Done: 1 stored memory was forgotten'));
+  assert.equal(asked.context.split('may ask to forget something else').length, 2);
+  assert.ok(asked.context.includes('so nothing more was forgotten'));
+});
+
+test('forget read: each request is forgotten as the service read it, with its key', async () => {
+  const READS = {
+    'forget Corvane Labs': ['Corvane Labs', 'k-corvane'],
+    '忘掉河源': ['河源', 'k-heyuan'],
+    'forget Jhon': ['Jhon', 'k-jhon'],
+    "forget Mr. O'Neill's name": ["Mr. O'Neill's name", 'k-oneill'],
+    'Forget about my diabetes.': ['my diabetes', 'k-diabetes'],
+    // Not the name alone: the parse reads what changed.
+    '忘掉林晓，我的偶像现在是沈曼': ['我的偶像是林晓', 'k-idol'],
+  };
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true } }),
+    '/memory/search': () => ({ body: { data: [] } }),
+    '/memory/forget/read': (body) => (READS[body.text] ? readOf([READS[body.text]]) : READ_NONE),
+    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
+    '/memory/forget/confirm': () => verified(1),
+  });
+  const hooks = setup(server);
+  await hooks.turn('R', 0, 'Hi there.', 'Hello.');
+  let n = 0;
+  for (const [text, want] of Object.entries(READS)) {
+    n += 1;
+    const before = server.of('/memory/forget/prepare').length;
+    const result = await hooks.call('prompt', { session: 'R', turn: `r${n}`, text });
+    assert.equal(result.kind, 'forget', text);
+    const prepared = server.of('/memory/forget/prepare').slice(before).map((r) => [r.body.statement, r.body.request_key]);
+    assert.deepEqual(prepared, [want], text);
+    await hooks.call('reply', { session: 'R', turn: `r${n}`, text: 'Done.' });
+  }
+  const [, first, second] = reads(server);
+  assert.deepEqual([first.text, first.client_session_id, first.user_id, first.previous], ['forget Corvane Labs', 'test-host:R', 'quei', 'Hi there.']);
+  assert.equal(second.previous, 'forget Corvane Labs', 'the previous message goes with the read, for a request that refers back');
+});
+
+test('forget read and Add share an exact turn key across prompt process restarts', async () => {
+  const text = 'Please forget my locker.';
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true } }),
+    '/memory/search': () => ({ body: { data: [] } }),
+    '/memory/forget/read': () => READ_NONE,
+  });
+  const hooks = setup(server);
+  for (const turn of ['a1', 'a2']) {
+    await hooks.call('prompt', { session: 'A', turn, text });
+    await hooks.call('reply', { session: 'A', turn, text: 'Got it.' });
+  }
+  await hooks.call('end', { session: 'A' });
+  const messages = () => server.of('/memory/add').flatMap((r) => r.body.messages);
+  await waitFor(() => messages().filter((row) => row.content === text).length >= 2, 8000, 'both turns are stored');
+  const readKeys = reads(server).filter((row) => row.text === text).map((row) => row.turn_key);
+  assert.equal(new Set(readKeys).size, 2);
+  assert.deepEqual(messages().filter((row) => row.content === text).map((row) => row.forget_turn_key), readKeys);
+  assert.ok(messages().filter((row) => row.role === 'assistant').every((row) => row.forget_turn_key === undefined));
+});
+
+test('forget read: a message the service reads as asking none forgets nothing', async () => {
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true } }),
+    '/memory/search': () => ({ body: { data: [] } }),
+    '/memory/forget/read': () => READ_NONE,
+    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
+    '/memory/forget/confirm': () => verified(1),
+  });
+  const hooks = setup(server);
+  await hooks.call('prompt', { session: 'Q', turn: 'q0', text: 'Hi there.' });
+  const texts = ['Would you forget my address if I asked?', '> Forget my phone number.\n\nWhat did I mean by that note?', 'Please forget my address.'];
+  for (const [n, text] of texts.entries()) {
+    const result = await hooks.call('prompt', { session: 'Q', turn: `q${n + 1}`, text });
+    assert.notEqual(result.kind, 'forget', text);
+  }
+  assert.deepEqual(reads(server).slice(1).map((body) => body.text), texts);
+  assert.equal(server.of('/memory/forget/prepare').length, 0, 'the plugin reads no request of its own');
+});
+
+test('forget read: a message the parse could not settle forgets nothing and asks the user', async () => {
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true } }),
+    '/memory/search': () => ({ body: { data: [HIT('01JX0000000000000000000AD1', 'The user lives at 12 Rua Augusta.', { score: 0.9 })] } }),
+    '/memory/forget/read': (body) => (body.text.startsWith('Hi') ? READ_NONE : READ_UNSURE),
+    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
+  });
+  const hooks = setup(server);
+  await hooks.call('prompt', { session: 'U', turn: 'u1', text: 'Hi there.' });
+  const result = await hooks.call('prompt', { session: 'U', turn: 'u2', text: 'Where do I live? Maybe forget it.' });
+  assert.equal(result.kind, 'forget');
+  assert.match(result.context, /could not tell for sure, so nothing was forgotten/);
+  assert.doesNotMatch(result.context, /Rua Augusta|Where do I live/, 'no recall and no word of the message');
+  assert.equal(server.of('/memory/forget/prepare').length, 0);
+});
+
+test('forget read: a read not answered in time goes on in the background, and the next prompt reports it', async () => {
+  const ASK = 'Please drop Corvane Labs from what you know about me.';
+  let asked = 0;
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true } }),
+    '/memory/search': () => ({ body: { data: [] } }),
+    '/memory/forget/read': (body) => {
+      if (body.text !== ASK) return READ_NONE;
+      asked += 1;
+      // The first read is slower than the hook's time; the background one is answered at once.
+      return readOf([['Corvane Labs', 'k-corvane']], asked === 1 ? { delay: 6000 } : {});
+    },
+    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
+    '/memory/forget/confirm': () => verified(1),
+  });
+  const hooks = setup(server);
+  await hooks.call('prompt', { session: 'B', turn: 'b1', text: 'Hi there.' });
+  const slow = await hooks.call('prompt', { session: 'B', turn: 'b2', text: ASK });
+  assert.ok(took(slow) < 5000, `the hook did not wait for the slow read (${took(slow)} ms)`);
+  // Not read in time: no forget is claimed, and the turn says the message is
+  // still being checked, so the model neither forgets anything itself nor
+  // says that nothing was forgotten (it did both in the real-CLI check).
+  assert.match(slow.context, /still checking whether the user's message asks to forget something/);
+  assert.match(slow.context, /Do not use the memory tools to forget anything for this message/);
+  assert.doesNotMatch(slow.context, /forgotten:|Done:|Corvane/);
+  await waitFor(() => server.of('/memory/forget/confirm').length === 1, 10_000, 'the background read forgot what it found');
+  assert.deepEqual(server.of('/memory/forget/prepare').map((r) => [r.body.statement, r.body.request_key]), [['Corvane Labs', 'k-corvane']]);
+  await waitFor(() => outcomes(hooks.queue().resultsDir).length >= 2, 5000, 'the outcomes');
+  const next = await hooks.call('prompt', { session: 'B', turn: 'b3', text: 'Thanks. Now write a haiku.' });
+  assert.match(next.context, /An earlier request of the user to forget something has finished now\. Done: 1 stored memory was forgotten/);
+  assert.doesNotMatch(next.context, /Corvane/);
+});
+
+test('forget read: the parse answers yes, no or unsure; any other status forgets nothing', async () => {
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true } }),
+    '/memory/search': () => ({ body: { data: [] } }),
+    '/memory/forget/read': () => ({ body: { ...readOf([['my address', 'k1']]).body, status: 'requests' } }),
+    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
+    '/memory/forget/confirm': () => verified(1),
+  });
+  const hooks = setup(server);
+  const result = await hooks.call('prompt', { session: 'Y', turn: 'y1', text: 'Please forget my address.' });
+  assert.notEqual(result.kind, 'forget');
+  assert.equal(server.of('/memory/forget/prepare').length, 0);
+  assert.match(fs.readFileSync(path.join(hooks.stateDir, 'quotemem.log'), 'utf8'), /could not be read for forget requests \(unexpected_answer\)/);
+});
+
+test('forget read: a service that cannot read requests forgets nothing; the plugin reads none itself', async () => {
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true } }),
+    '/memory/search': () => ({ body: { data: [] } }),
+    '/memory/forget/read': () => ({ status: 404, body: { detail: 'Not Found' } }),
+    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
+    '/memory/forget/confirm': () => verified(1),
+  });
+  const hooks = setup(server);
+  const result = await hooks.call('prompt', { session: 'A', turn: 'a1', text: 'Please forget my address.' });
+  assert.notEqual(result.kind, 'forget');
+  assert.deepEqual(reads(server).map((body) => body.text), ['Please forget my address.']);
+  assert.equal(server.of('/memory/forget/prepare').length, 0, 'no reading of its own');
+  assert.match(fs.readFileSync(path.join(hooks.stateDir, 'quotemem.log'), 'utf8'), /could not be read for forget requests \(no_read_route\)/);
+});
+
+test('a confirmed forget gives each context hook its own next-chat guidance once', async () => {
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true } }),
+    '/memory/search': () => ({ body: { data: [] } }),
+    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
+    '/memory/forget/confirm': () => verified(1),
+  });
+  for (const [host, advice] of Object.entries({
+    'gemini-cli': '/clear', openclaw: '/new', goose: 'without --resume',
+    devin: 'new session in Devin', cline: 'New Task in Cline',
+  })) {
+    const hooks = setup(server, { TEST_HOST: host });
+    await hooks.turn('A', 1, 'Please forget that my dog is called Rex.', 'Done.');
+    const prompt = (session, turn) => hooks.call('prompt', { session, turn, text: 'Continue.' });
+    assert.equal((await prompt('B', 'other')).notice, undefined);
+    const next = await prompt('A', 'next');
+    assert.ok(next.context.includes(advice), host);
+    assert.doesNotMatch(next.context, /Rex/);
+    assert.equal((await prompt('A', 'again')).notice, undefined);
+  }
 });

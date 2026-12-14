@@ -2,12 +2,9 @@
 //
 // node:http rather than fetch: /memory/add answers only when the memories are
 // searchable, which can outlast fetch's default header timeout.
-import http from 'node:http';
-import https from 'node:https';
-
 import { ensureService, refused, replaceOlder } from './autostart.mjs';
 import { CLIENT_HEADER } from './config.mjs';
-import { checkListener, listenerConnection, onThisComputer, pinnedUrl, requestOn } from './listener.mjs';
+import { checkListener, listenerConnection, onThisComputer, requestOn } from './listener.mjs';
 import { declaredHeaders, noteSecrets, SECRETS_HEADER } from './secrets.mjs';
 import { serviceToken } from './token.mjs';
 
@@ -161,7 +158,11 @@ async function postOnce(settings, route, body, signal, headers) {
         maxBytes: MAX_RESPONSE_BYTES,
       });
     } catch (error) {
-      throw startOnRefusal(settings, error);
+      // `sent`: the request went to a service that proved itself (a read
+      // that then took too long is still being answered there).
+      const failure = startOnRefusal(settings, error);
+      if (failure && typeof failure === 'object') failure.sent = true;
+      throw failure;
     }
     let data = null;
     try {
@@ -184,26 +185,24 @@ async function postOnce(settings, route, body, signal, headers) {
 }
 
 /**
- * Whether the service answers `GET /health` with 2xx within `timeoutMs`. No
- * token is sent, and nothing is started. Never throws.
+ * Whether the service answers `GET /health` with 2xx within `timeoutMs`.
+ * A local listener must first prove the token on the same connection. No
+ * token is sent and nothing is started.
  */
-export function healthOk(settings, timeoutMs) {
-  return new Promise((resolve) => {
-    let url;
-    try {
-      url = new URL(`${onThisComputer(settings.url) ? pinnedUrl(settings.url) : settings.url}/health`);
-    } catch {
-      resolve(false);
-      return;
-    }
-    const client = url.protocol === 'https:' ? https : http;
-    const request = client.request(url, { method: 'GET', signal: AbortSignal.timeout(timeoutMs), headers: { accept: 'application/json' } }, (response) => {
-      response.resume();
-      resolve(response.statusCode >= 200 && response.statusCode < 300);
-    });
-    request.on('error', () => resolve(false));
-    request.end();
-  });
+export async function healthOk(settings, timeoutMs) {
+  const connection = onThisComputer(settings.url) ? listenerConnection(settings.url) : null;
+  try {
+    const signal = AbortSignal.timeout(timeoutMs);
+    const token = settings.token || (settings.localService && serviceToken(process.env, settings.localService));
+    const verdict = await checkListener({ ...settings, token }, { signal, connection });
+    if (!verdict.ok) return false;
+    const answer = await requestOn(connection, `${verdict.url}/health`, { signal, maxBytes: 4096 });
+    return answer.status >= 200 && answer.status < 300;
+  } catch {
+    return false;
+  } finally {
+    connection?.close();
+  }
 }
 
 /** A short, content-free name for an error, for logs. */

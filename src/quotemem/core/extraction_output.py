@@ -16,10 +16,18 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal, NoReturn, Protocol, Self, cast, get_args
 
-from pydantic import Field, StringConstraints, ValidationError, model_validator
+from pydantic import (
+    Field,
+    SerializerFunctionWrapHandler,
+    StringConstraints,
+    ValidationError,
+    model_serializer,
+    model_validator,
+)
 
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_bounds import OUTPUT_CANONICAL_CHARS, canonical_limit
@@ -32,8 +40,8 @@ from quotemem.core.extraction_structure import (
     structure_enabled,
 )
 from quotemem.core.extraction_template_agent import (
-    WORKFLOW_EXTRACTION_TEMPLATE_AGENT_V1,
-    WORKFLOW_TEMPLATE_AGENT_V1_DIGEST,
+    WORKFLOW_EXTRACTION_TEMPLATE_AGENT_V2,
+    WORKFLOW_TEMPLATE_AGENT_V2_DIGEST,
 )
 from quotemem.core.extraction_template_v50 import (
     WORKFLOW_EXTRACTION_TEMPLATE_V50,
@@ -83,11 +91,17 @@ SourceRole = Literal["user", "assistant", "tool", "system", "unknown", "particip
 """A source's wire role; ``participant`` is a labelled participant's envelope transcript line."""
 SourceBatch = Literal["previous", "tail", "current"]
 EntityKind = Literal["user", "participant", "entity"]
+USER_HANDLE: Final = "user"
+"""The handle the request issues the user under (``EntityKind`` ``user``)."""
 NameKind = Literal["name", "alias", "former"]
+CatalogNameKind = Literal["name", "alias", "former", "label"]
+"""A catalog name's wire kind: a `NameKind`, or ``label``, a descriptive name that only
+labels an entity with no proper name (``core/entities.StoredNameKind``)."""
 MemoryKind = Literal["state", "event"]
 ExtractReplyFault = Literal["provider_schema_invalid", "output_bound"]
 
-WIRE_DATE_PATTERN = r"^(?:[0-9]{4}|[+-][0-9]{4,})(?:-[0-9]{2}(?:-[0-9]{2}(?:T[0-9]{2}Z)?)?)?$"
+_WIRE_DAY = r"^(?:[0-9]{4}|[+-][0-9]{4,})(?:-[0-9]{2}(?:-[0-9]{2}"
+WIRE_DATE_PATTERN = _WIRE_DAY + r"(?:T[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2}))?)?)?$"
 WireDate = Annotated[str, StringConstraints(pattern=WIRE_DATE_PATTERN)]
 SourceId = Annotated[str, StringConstraints(pattern=r"^S[1-9][0-9]*$")]
 EntityHandle = Annotated[str, StringConstraints(pattern=r"^(?:user|E[1-9][0-9]*)$")]
@@ -115,18 +129,24 @@ def _civil_date(days: int) -> tuple[int, int, int]:
     return year_of_era + era * 400 + (1 if month <= 2 else 0), month, day
 
 
-def render_wire_date(value: int | None, granularity: TimeGranularity) -> str | None:
+def render_wire_date(value: int | None, granularity: TimeGranularity,
+                     utc_offset_minutes: int | None = None) -> str | None:
     """Render one stored time at its own granularity, as extraction and judge inputs show dates.
 
     Args:
         value: Epoch milliseconds (any signed 64-bit value), or None when absent.
         granularity: The stored granularity of that value.
+        utc_offset_minutes: The sender's offset, or None. An HOUR value is an instant,
+            shown on the sender's clock with that offset (``2027-01-01T06+08:00`` for
+            22:00 UTC on 31 December in UTC+8). A DAY, MONTH or YEAR value is already a
+            date on the clock it was read in (`quotemem.core.time_zone.window_label`),
+            so the offset leaves it as it is.
 
     Returns:
-        str | None: UTC ``YYYY``, ``YYYY-MM``, ``YYYY-MM-DD`` or ``YYYY-MM-DDTHHZ``
-            for YEAR, MONTH, DAY or HOUR; a year outside 0..9999 takes the signed
-            ISO 8601 expanded form (``-0753``). None when the value is absent or
-            its granularity is ``unanchored``.
+        str | None: ``YYYY``, ``YYYY-MM``, ``YYYY-MM-DD`` or ``YYYY-MM-DDTHHZ`` (UTC) or
+            ``YYYY-MM-DDTHH+08:00`` for YEAR, MONTH, DAY or HOUR; a year outside
+            0..9999 takes the signed ISO 8601 expanded form (``-0753``). None when the
+            value is absent or its granularity is ``unanchored``.
     """
     if value is None or granularity == "unanchored":
         return None
@@ -141,6 +161,10 @@ def render_wire_date(value: int | None, granularity: TimeGranularity) -> str | N
     text += f"-{day:02d}"
     if granularity == "DAY":
         return text
+    if utc_offset_minutes:  # An hour, shown on the sender's clock.
+        shown = cast(str, render_wire_date(value + utc_offset_minutes * 60_000, granularity))
+        zone = timezone(timedelta(minutes=utc_offset_minutes))
+        return shown[:-1] + datetime(2000, 1, 1, tzinfo=zone).isoformat()[-6:]
     return f"{text}T{remainder // _HOUR_MS:02d}Z"
 
 
@@ -170,7 +194,7 @@ class ExtractNameV12(StrictModel):
     """One readable name of a catalog entity, from a live naming memory (``p_name``)."""
 
     name: Annotated[str, Field(min_length=1, max_length=MAX_NAME_CHARS)]
-    kind: NameKind
+    kind: CatalogNameKind
 
 
 class ExtractEntityV12(StrictModel):
@@ -306,10 +330,10 @@ class ExtractRequestV12(StrictModel):
 
 EXTRACTION_TEMPLATES: Final[Mapping[IntegrityDigest, str]] = MappingProxyType({
     WORKFLOW_TEMPLATE_V50_DIGEST: WORKFLOW_EXTRACTION_TEMPLATE_V50,
-    WORKFLOW_TEMPLATE_AGENT_V1_DIGEST: WORKFLOW_EXTRACTION_TEMPLATE_AGENT_V1,
+    WORKFLOW_TEMPLATE_AGENT_V2_DIGEST: WORKFLOW_EXTRACTION_TEMPLATE_AGENT_V2,
 })
 """Every extraction template a policy may name, by its pinned digest: v50, and the
-``agent`` Add mode's agent-v1 (``core/extraction_template_agent.py``)."""
+``agent`` Add mode's agent-v2 (``core/extraction_template_agent.py``)."""
 
 
 def extraction_messages(
@@ -458,7 +482,8 @@ def advertise_extract_v12(request: AdvertisedRequest) -> dict[str, Any]:
     Returns:
         dict[str, Any]: The request's strict schema.
 
-    A request whose system message asks for the extraction structure
+    A request to the ``agent`` template gets each new entity's ``name_type``
+    (`with_name_type`), and one whose system message asks for the extraction structure
     (``core/extraction_structure.requests_structure``) gets the structure arrays on each fact.
 
     Raises:
@@ -471,19 +496,74 @@ def advertise_extract_v12(request: AdvertisedRequest) -> dict[str, Any]:
                             "Extraction request lost its issued handles") from error
     issued = payload.issued()
     schema = extract_schema(issued)
+    if len(request.messages) > 1 and request.messages[0].content.startswith(
+            WORKFLOW_EXTRACTION_TEMPLATE_AGENT_V2):
+        schema = with_name_type(schema, [*issued.entity_handles, *NEW_ENTITY_HANDLES])
     if len(request.messages) > 1 and requests_structure(request.messages[0].content):
         return extend_schema(schema, [*issued.entity_handles, *NEW_ENTITY_HANDLES,
                                       *UNRESOLVED_HANDLES])
     return schema
 
 
+NameType = Literal["proper", "description"]
+"""What a declared ``name`` is, as the ``agent`` template's reply tags it (`NewEntityV12`):
+``proper``, a proper name (a person's or pet's given name, an organization's or project's
+name), or ``description``, words that only describe ("my neighbor", "the boys")."""
+NAME_TYPES: Final[tuple[NameType, ...]] = get_args(NameType)
+PROPER: Final[NameType] = NAME_TYPES[0]
+"""The ``proper`` tag of `NameType`."""
+
+
+def with_name_type(schema: dict[str, Any], handles: Sequence[str]) -> dict[str, Any]:
+    """A copy of an advertised extract-v12 schema whose ``NewEntity`` requires ``name_type``
+    (`NameType`), ``called``, ``distinct_from`` (nullable: one of ``handles``, the request's
+    issued entity handles and the new ones, other than the user's) and ``owner`` (nullable: one
+    of ``handles``, the user's included) after its own properties, for the ``agent`` template's
+    replies."""
+    extended = json.loads(json.dumps(schema))
+    entity = extended["$defs"]["NewEntity"]
+    entity["properties"]["name_type"] = _enum(NAME_TYPES)
+    entity["properties"]["called"] = _text(1, MAX_DESCRIPTOR_CHARS)
+    entity["properties"]["distinct_from"] = _nullable(_enum(
+        [handle for handle in handles if handle != USER_HANDLE]))
+    entity["properties"]["owner"] = _nullable(_enum(handles))
+    entity["required"] = [*entity["required"], "name_type", "called", "distinct_from", "owner"]
+    return extended
+
+
 class NewEntityV12(StrictModel):
-    """A declared new entity as returned; its bounds are admission rules."""
+    """A declared new entity as returned; its bounds are admission rules.
+
+    ``name_type`` tags ``name`` (`NameType`), and ``called`` gives the words the reply's
+    statements use for the entity ("Lisa" for a JacksonLisa), and ``distinct_from`` the handle of
+    another entity, listed or new, that shares its name but is someone else (the coworker Max
+    beside the user's cat Max), and ``owner`` the handle of whom the sources say it belongs to
+    (the user for "my red bike"); only a reply to the ``agent`` template is asked for them
+    (`with_name_type`), so any other reply has none of them.
+    """
 
     handle: str
     name: str | None
     descriptor: str
     type: str
+    name_type: NameType | None = None
+    called: str | None = None
+    distinct_from: str | None = None
+    owner: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_untagged(self, handler: SerializerFunctionWrapHandler) -> object:
+        """Leave ``name_type``, ``called``, ``distinct_from`` and ``owner`` out of a dump when
+        the reply has none, so a benchmark reply keeps the bytes and digests it had before they
+        existed."""
+        dumped: object = handler(self)
+        if isinstance(dumped, dict):
+            body = cast(dict[str, object], dumped)
+            for key in ("name_type", "called", "distinct_from", "owner"):
+                if body.get(key) is None:
+                    body.pop(key, None)
+            return body
+        return dumped
 
 
 class UnresolvedReferentV12(StrictModel):

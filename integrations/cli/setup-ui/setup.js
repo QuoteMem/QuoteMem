@@ -292,6 +292,11 @@ function renderAutostart() {
   if (other) $('autostartOther').textContent = t('autostartOther', { target: auto.target });
 }
 
+function loadAutostart() {
+  const auto = state.autostart;
+  $('autostart').checked = auto.supported && (auto.on || !state.configured);
+}
+
 function appChoices() {
   const out = {};
   for (const app of state.apps) {
@@ -486,8 +491,7 @@ async function load() {
   $('review').value = saved.review;
   $('review').disabled = saved.reviewFixed;
   $('reviewFixed').hidden = !saved.reviewFixed;
-  // Start at sign-in: on for a first setup, else as it is.
-  $('autostart').checked = state.autostart.current || (!state.configured && state.autostart.supported);
+  loadAutostart();
   showPreset();
   translate();
 }

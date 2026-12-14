@@ -15,18 +15,26 @@ what remains (surface, row, kind and count; never text) and the local state a
 from __future__ import annotations
 
 import hashlib
+import threading
+from collections import OrderedDict
 from collections.abc import Callable
-from typing import Annotated, Final, Literal, Self
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Annotated, Final, Literal, Self
 
 from pydantic import ConfigDict, Field, model_validator
 
+from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget import ForgetReceiptV3
 from quotemem.core.identity import ULID, ArtifactId, ContentBindingDigest, IntegrityDigest
 from quotemem.core.technical_types import ContentDigest, PositiveInt
 from quotemem.store.metadata import StrictModel
 
+if TYPE_CHECKING:
+    from quotemem.store.forget_ledger import ForgetTurnCoordinate, ForgetTurnRequestsV1
+
 REQUEST_KEY_PURPOSE: Final = "forget-request-key"
 """The keyed-digest purpose of a request key."""
+MAX_READINGS: Final = 1024
 MAX_REMAINS: Final = 256
 """Remains one answer lists; the count of the last says how many more."""
 
@@ -37,10 +45,12 @@ RemainKind = Literal["unchecked", "restated", "readable", "protected", "bundled"
 
 def mint(bind: Callable[[str, object], ContentBindingDigest], *, session_id: str,
          received_text: str, span: tuple[int, int], turn_key: str | None = None,
-         request_id: str | None = None) -> ContentBindingDigest:
-    """The key of the forget request at ``span`` (UTF-8 byte offsets) of ``received_text``,
-    the text the service received in ``session_id``'s turn ``turn_key``, or, for an API call
-    without a turn, under its ``request_id``.
+         request_id: str | None = None, scope_id: str = "", previous: str = "",
+         ) -> ContentBindingDigest:
+    """Bind one request to the scope, its source messages and its sentence byte range.
+
+    The client session and either its turn key or its direct operation id identify this input.
+    The source digests cover the full message and the previous message offered to the read.
 
     Raises:
         ValueError: Without exactly one of ``turn_key`` and ``request_id``, or for a span
@@ -58,11 +68,91 @@ def mint(bind: Callable[[str, object], ContentBindingDigest], *, session_id: str
         raise ValueError("A request key's span lies on character boundaries") from None
     del sentence
     return bind(REQUEST_KEY_PURPOSE, {
+        "scope": scope_id,
         "session": session_id,
         **({"turn": turn_key} if turn_key is not None else {"request": request_id}),
         "span": [start, end],
-        "bytes": hashlib.sha256(data[start:end]).hexdigest(),
+        "message": hashlib.sha256(data).hexdigest(),
+        "previous": hashlib.sha256(previous.encode("utf-8")).hexdigest(),
     })
+
+
+def prepare_binding(
+    bind: Callable[[str, object], ContentBindingDigest], *, scope_id: str,
+    user_id: str, session_id: str, statement: str,
+) -> ContentBindingDigest:
+    """Bind the authorized input that can rejoin a prepared request after a restart."""
+    return bind("forget-keyed-prepare", [scope_id, user_id, session_id, statement])
+
+
+def turn_context(
+    bind: Callable[[str, object], ContentBindingDigest], turn: str, previous: str,
+) -> ContentBindingDigest:
+    """Bind the previous message offered with one authenticated current turn."""
+    digest = hashlib.sha256(previous.encode("utf-8")).hexdigest()
+    return bind("forget-turn-context", [turn, digest])
+
+
+@dataclass(frozen=True, slots=True)
+class _IssuedKey:
+    scope_id: str
+    session_id: str
+    statement: ContentBindingDigest
+    turn: ForgetTurnCoordinate
+    read: ForgetTurnRequestsV1
+    expires_at: int
+
+
+class IssuedKeys:
+    """The request keys the service's reads issued within one workspace: which caller each was
+    issued to, for which words (a keyed digest), for which sentence of which turn and how that
+    turn was read. It keeps no text, so an erasure elsewhere takes no issued key with it."""
+
+    def __init__(self, bind: Callable[[str, object], ContentBindingDigest],
+                 clock: Callable[[], int], ttl_ms: int) -> None:
+        self._bind, self._clock, self._ttl_ms = bind, clock, ttl_ms
+        self._lock = threading.Lock()
+        self._issued: OrderedDict[RequestKey, _IssuedKey] = OrderedDict()
+
+    def _words(self, statement: str) -> ContentBindingDigest:
+        return self._bind("forget-issued-statement", statement)
+
+    def keep(self, key: RequestKey, *, scope_id: str, session_id: str, statement: str,
+             turn: ForgetTurnCoordinate, read: ForgetTurnRequestsV1) -> None:
+        """Keep whom this key was issued to and for what.
+
+        Raises:
+            QuoteMemError: If the key is live for other inputs.
+        """
+        issued = _IssuedKey(scope_id, session_id, self._words(statement), turn, read,
+                            self._clock() + self._ttl_ms)
+        with self._lock:
+            known = self._issued.get(key)
+            if known is not None and self._clock() < known.expires_at and replace(
+                    known, expires_at=issued.expires_at, read=read) != issued:
+                raise QuoteMemError("binding_mismatch", "The issued request read changed")
+            self._issued[key] = issued
+            self._issued.move_to_end(key)
+            while len(self._issued) > MAX_READINGS:
+                self._issued.popitem(last=False)
+
+    def resolve(self, key: RequestKey, *, scope_id: str, session_id: str,
+                statement: str) -> tuple[ForgetTurnCoordinate, ForgetTurnRequestsV1]:
+        """The sentence a key was issued for, and how its turn was read.
+
+        Raises:
+            QuoteMemError: If the key is stale, unknown, or was issued for other inputs.
+        """
+        with self._lock:
+            known = self._issued.get(key)
+            if known is not None and self._clock() >= known.expires_at:
+                self._issued.pop(key)
+                known = None
+        if known is None or (known.scope_id, known.session_id, known.statement) != (
+                scope_id, session_id, self._words(statement)):
+            raise QuoteMemError("binding_mismatch",
+                                "Prepare requires a matching read of the original message")
+        return known.turn, known.read
 
 
 class ForgetRemainV1(StrictModel):

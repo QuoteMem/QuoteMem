@@ -51,12 +51,15 @@ from quotemem.api.interactive_search import SEARCH_PROFILES
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
 
+PLACE_COMMAND = "place"
+
 
 def add_agent_commands(
     commands: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
 ) -> None:
     """Register the ``quotemem`` subcommands."""
-    from quotemem.agent.serve import DEFAULT_PORT, DEFAULT_REQUEST_TIMEOUT
+    from quotemem.agent.address import DEFAULT_PORT
+    from quotemem.agent.serve import DEFAULT_REQUEST_TIMEOUT
 
     url_help = (f"The service (default: $QUOTEMEM_URL, else the address the running service "
                 f"recorded in <data-dir>/service.json, else http://127.0.0.1:{DEFAULT_PORT})")
@@ -95,10 +98,11 @@ def add_agent_commands(
         command.add_argument("--add-mode", choices=get_args(AddMode), default=None,
                              help="Add mode of a new store (default: agent)")
         command.add_argument(
-            "--keep-secrets", choices=("on", "off"), default=None,
-            help="on: store passwords, keys, tokens, ID and card numbers as written and let "
-                 "Search find them; off: redact them (default: $QUOTEMEM_KEEP_SECRETS, else "
-                 "the setting saved in the data directory, else off)",
+            "--privacy-data", choices=("keep", "off"), default=None,
+            help="keep: store passwords, keys, tokens, ID and card numbers, email addresses "
+                 "and phone numbers as written and let Search find them; off: redact them "
+                 "and hide what was kept (default: $QUOTEMEM_PRIVACY_DATA, else the setting "
+                 "saved in the data directory, else off); either pins the console's switch",
         )
         command.add_argument(
             "--review", choices=get_args(ReviewMode), default=None,
@@ -151,9 +155,9 @@ def add_agent_commands(
                               "(default: $QUOTEMEM_REVIEW, else standard)")
     rebuild.add_argument("--request-timeout-seconds", type=float,
                          default=DEFAULT_REQUEST_TIMEOUT)
-    rebuild.add_argument("--keep-secrets", choices=("on", "off"), default="off",
-                         help="on: the new store keeps the secrets the old one kept; off "
-                              "(default): they are hidden as each Add is replayed")
+    rebuild.add_argument("--privacy-data", choices=("keep", "off"), default="off",
+                         help="keep: the new store keeps the privacy data the old one kept; "
+                              "off (default): it is hidden as each Add is replayed")
     rebuild.add_argument("--dry-run", action="store_true",
                          help="Export and print the plan and cost estimate, then stop")
     rebuild.add_argument(
@@ -218,7 +222,20 @@ def add_agent_commands(
     repair.add_argument("--inspect", action="store_true", help="Only report the owner's state")
     delete.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     from quotemem.agent.import_cli import add_import_command
+    from quotemem.agent.places import Action
     from quotemem.cloud.cli import add_cloud_commands
+
+    place = operations.add_parser(PLACE_COMMAND, help="Manage local Parallel City data")
+    place.set_defaults(agent_command=PLACE_COMMAND)
+    actions = place.add_subparsers(required=True)
+    for action in (None, Action.INSTALL, Action.REMOVE):
+        sub = actions.add_parser(action or "list")
+        sub.set_defaults(place_action=action)
+        sub.add_argument("--data-dir", type=Path)
+        if action is not None:
+            sub.add_argument("place")
+        if action == Action.INSTALL:
+            sub.add_argument("--file", type=Path, help="Install the official ZIP offline")
 
     cloud = add_cloud_commands(operations, url_help)
     add_import_command(operations, url_help).set_defaults(agent_command="import")
@@ -247,7 +264,7 @@ def _options(options: argparse.Namespace) -> object:
         request_timeout_seconds=cast(float, options.request_timeout_seconds),
         dimensions=options.embedding_dimensions, add_mode=options.add_mode,
         review=options.review, allow_remote=cast(bool, options.allow_remote),
-        keep_secrets=None if options.keep_secrets is None else options.keep_secrets == "on",
+        privacy_data=None if options.privacy_data is None else options.privacy_data == "keep",
     )
     if options.agent_command != "serve":
         return resolved
@@ -374,9 +391,13 @@ def _export(options: argparse.Namespace) -> int:
     result = export_store(
         data_dir.expanduser(), cast(Path, options.out).expanduser(),
         passphrase=None if variable is None else passphrase_from(os.environ, variable),
+        environment=os.environ,
     )
     notice({"status": "exported", "out": str(options.out), "sha256": result.end.sha256,
             **result.end.counts.model_dump(), "skipped": asdict(result.skips),
+            "photos": result.photos, "models": result.models,
+            **({"photos_left_out": result.photos_left_out} if result.photos_left_out else {}),
+            **({"photos_file": f"{options.out}.photos"} if result.photos else {}),
             "key_id": result.key_id,
             "key": f"passphrase in {variable}" if result.key_file is None
             else str(result.key_file),
@@ -413,8 +434,30 @@ def _rebuild(options: argparse.Namespace) -> int:
         dimensions=options.embedding_dimensions, add_mode=options.add_mode,
         review=options.review, dry_run=cast(bool, options.dry_run),
         request_timeout_seconds=cast(float, options.request_timeout_seconds),
-        keep_secrets=options.keep_secrets == "on",
+        privacy_data=options.privacy_data == "keep",
     ), os.environ, keys=keys)
+
+
+def _place(options: argparse.Namespace) -> int:
+    from quotemem.agent.places import PACKS, WATERFRONT, Action, Place, State, listing
+    from quotemem.agent.serve import notice
+    from quotemem.agent.settings import default_data_dir
+
+    root = (cast(Path | None, options.data_dir) or default_data_dir(os.environ)).expanduser()
+    if options.place_action is None:
+        notice(listing(root))
+        return 0
+    pack = PACKS.get(options.place)
+    if pack is None:
+        notice({"error": "built_in" if options.place == WATERFRONT["id"] else "unknown_place"},
+               error=True)
+        return 1
+    source = cast(Path | None, getattr(options, "file", None))
+    local = source.expanduser() if source else None
+    row = Place(root, pack).change(options.place_action, local=local)
+    notice(row)
+    expected = State.READY if options.place_action == Action.INSTALL else State.ABSENT
+    return int(row["state"] != expected)
 
 
 def run_agent_command(options: argparse.Namespace) -> int | None:
@@ -425,6 +468,8 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
     from quotemem.agent.serve import AgentServeOptions, notice, run_agent
 
     try:
+        if options.agent_command == PLACE_COMMAND:
+            return _place(options)
         if options.agent_command == "export":
             return _export(options)
         if options.agent_command == "rebuild":

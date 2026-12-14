@@ -101,7 +101,7 @@ export function newCaptureState() {
 /**
  * Record one finished user turn.
  * @param {object} state - a capture state (changed in place).
- * @param {{users: {text: string, time?: any}[], assistant?: {text: string, time?: any}|null,
+ * @param {{users: {text: string, time?: any, forgetTurnKey?: string}[], assistant?: {text: string, time?: any}|null,
  *   turn?: number|null, completed?: boolean}} input - what the user said in the
  *   turn and the final assistant reply. The reply is kept only for a
  *   completed turn; an interrupted or failed turn keeps the user's words.
@@ -121,7 +121,11 @@ export function recordTurn(settings, state, { users = [], assistant = null, turn
   // a batch already sent (the service reads that one as context).
   const answered = question !== null && question !== undefined;
   const said = users.filter((u) => (answered ? String(u.text ?? '').trim().length > 0 : !isTrivial(u.text)))
-    .map((u) => wireMessage(settings, 'user', u.text, u.time, label)).filter(Boolean);
+    .map((u) => {
+      const message = wireMessage(settings, 'user', u.text, u.time, label);
+      return message && u.forgetTurnKey && message.content === u.text
+        ? { ...message, forget_turn_key: u.forgetTurnKey } : message;
+    }).filter(Boolean);
   if (said.length === 0) return false; // nothing the user said is worth storing
   const messages = [];
   if (answered && !questionSent && said.every((m) => [...m.content].length <= SHORT_ANSWER_CHARS) && state.pending.at(-1)?.content !== question.content) {

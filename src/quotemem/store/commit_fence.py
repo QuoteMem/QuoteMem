@@ -1047,6 +1047,9 @@ class FenceMemberV1:
         siblings: Its issued siblings.
         relations: Its judged relation to each issued head, by memory id; an
             absent head was judged ``independent``.
+        told_again: The tombstones its standing verdict found the user told again after
+            their forget (``told_again``, the ``agent`` mode only), by object id: the only
+            ones the tombstone guard leaves.
         write_heads: The heads its write targets, ends or contradicts
             (C ∪ D ∪ S ∪ X, ``WriteV1.fence``); empty for a member that writes nothing.
         corrects: The retired versions its ``annotate`` corrects.
@@ -1059,6 +1062,7 @@ class FenceMemberV1:
     nomination: NominationV1
     siblings: frozenset[PositionKey]
     relations: Mapping[str, str] = field(default_factory=dict[str, str])
+    told_again: frozenset[str] = frozenset()
     write_heads: tuple[str, ...] = ()
     corrects: tuple[str, ...] = ()
     groups: tuple[tuple[QuoteSpanV1, ...], ...] = ()
@@ -1337,9 +1341,9 @@ class ComponentFence:
             return
         digest = final.statement_digest
         entity_id = self._entity(view, final.entity_id, final.mint_key, final.participant_key)
-        # A tombstone whose fact the member's user stated again after its forget is no
-        # guard (nomination left it out, the ``agent`` mode only).
-        relearned = frozenset(member.nomination.relearned)
+        # A tombstone the judge found the member's user told again after its forget is no
+        # guard (``told_again``, the ``agent`` mode only).
+        relearned = member.told_again
         exact = None if entity_id is None else view.tombstone(entity_id, digest)
         if exact is not None and exact.object_id not in relearned:
             found.tombstoned = True

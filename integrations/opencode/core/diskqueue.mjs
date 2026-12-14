@@ -70,9 +70,11 @@ import { createHmac } from 'node:crypto';
 
 import { ownerKey, sha16 } from './capture.mjs';
 import { CAPTURE_BUSY_MAX_WAIT_MS, publicSettings } from './config.mjs';
-import { carryOnDisk, effectCounts, requestKey, runForget } from './forget.mjs';
+import { bundledRuntime, SERVICE_RELEASE } from './autostart.mjs';
+import { beginWorker, cancelWorkerLaunch, lifecycleDir, paused, workerProgram } from './lifecycle.mjs';
+import { carryOnDisk, effectCounts, forgetBody, noteForgotten, readForgetRequests, requestKey, runForget } from './forget.mjs';
 import { errKind, healthOk } from './http.mjs';
-import { handLock, lockHeld, readJson, releaseLock, stateKey, touchLock, tryLock, withLock, writeFileAtomic } from './lock.mjs';
+import { handLock, lockHeld, lockStatus, readJson, releaseLock, stateKey, touchLock, tryLock, withLock, writeFileAtomic } from './lock.mjs';
 import { DIRECT_START_FILE, spawnDetached, spawnDetachedAsync } from './proc.mjs';
 import { AUTH_PAUSE_MS, backoffMs, pollDelayMs, rotateJob, sendAdd, validJob } from './send.mjs';
 import { serviceToken } from './token.mjs';
@@ -92,6 +94,8 @@ const FLUSHER_ADOPT_MS = 2000;
 export const IDLE_LOCK_STALE_MS = 180_000;
 const HEARTBEAT_MS = 10_000;
 const RESULT_KEEP_MS = 86_400_000;
+export const STOPPED_CAPTURE_AGE_MS = 30 * 86_400_000;
+export const STOPPED_CAPTURE_BYTES = 64 * 1024 * 1024;
 // How long past its forget deadline an outcome may keep memory text for the
 // hook that waits on it (a hook's clock and the flusher's run together).
 const RESULT_QUOTE_GRACE_MS = 2000;
@@ -266,7 +270,8 @@ export class DiskQueue {
       const stamp = Number(JOB_FILE.exec(entry.name)[1]);
       if (newest !== null && stamp <= newest) continue;
       const job = readJson(entry.file);
-      if (job?.kind === 'forget' && typeof job.request_id === 'string' && !this.result(job.request_id)) newest = stamp;
+      // A read (job.read) is no forget yet: the forgets it finds are queued as their own jobs.
+      if (job?.kind === 'forget' && job.read !== true && typeof job.request_id === 'string' && !this.result(job.request_id)) newest = stamp;
     }
     return newest;
   }
@@ -275,7 +280,7 @@ export class DiskQueue {
    * Append jobs in order; a job whose request id is already queued is skipped.
    * @returns {number} jobs written.
    */
-  enqueue(jobs) {
+  enqueue(jobs, { stopped = null } = {}) {
     const queued = new Set(this.entries({ every: true }).map((entry) => `${entry.owner}-${entry.key}`));
     let written = 0;
     for (const job of jobs) {
@@ -286,11 +291,61 @@ export class DiskQueue {
       lastStamp = stamp;
       seq = (seq + 1) % 1_000_000;
       const name = `${String(stamp).padStart(15, '0')}-${process.pid}-${String(seq).padStart(6, '0')}-${owner}-${key}.json`;
-      writeFileAtomic(path.join(this.dir, name), JSON.stringify({ version: 1, ...job, key }));
+      const retention = stopped && job.kind !== 'forget' ? { stoppedCapture: stopped } : {};
+      writeFileAtomic(path.join(this.dir, name), JSON.stringify({ version: 1, ...job, ...retention, key }));
       queued.add(`${owner}-${key}`);
       written += 1;
     }
+    if (stopped) this.trimStoppedCapture(stopped);
     return written;
+  }
+
+  captureLoss() {
+    return readJson(path.join(this.ownerDir, 'capture-loss.json'))?.id ?? null;
+  }
+
+  noteCaptureLoss(epoch) {
+    if (this.captureLoss() !== epoch) {
+      writeFileAtomic(path.join(this.ownerDir, 'capture-loss.json'), JSON.stringify({ id: epoch }));
+    }
+  }
+
+  trimStoppedCapture(epoch, maxBytes = STOPPED_CAPTURE_BYTES) {
+    const lock = tryLock(path.join(this.ownerDir, 'capture-retention.lock'), { staleMs: FLUSHER_STALE_MS });
+    if (!lock) return;
+    try {
+      let count = 0;
+      let bytes = 0;
+      let noted = false;
+      const cutoff = Date.now() - STOPPED_CAPTURE_AGE_MS;
+      for (const entry of this.entries().reverse()) {
+        const job = readJson(entry.file);
+        if (!validJob(job) || job.kind === 'forget' || job.accepted || job.sending) continue;
+        let size;
+        try { size = fs.statSync(entry.file).size; } catch (error) {
+          if (error?.code === 'ENOENT') continue;
+          throw error;
+        }
+        if (job.created >= cutoff && count < this.settings.captureQueueMax && bytes + size <= maxBytes) {
+          if (!job.stoppedCapture) {
+            job.stoppedCapture = epoch;
+            const retained = JSON.stringify(job);
+            size = Buffer.byteLength(retained);
+            if (bytes + size <= maxBytes) writeFileAtomic(entry.file, retained);
+          }
+          if (bytes + size <= maxBytes) {
+            count += 1;
+            bytes += size;
+            continue;
+          }
+        }
+        if (!noted) this.noteCaptureLoss(epoch);
+        noted = true;
+        drop(this, entry, job, 'stopped capture retention limit');
+      }
+    } finally {
+      releaseLock(lock);
+    }
   }
 
   resultFile(requestId) {
@@ -376,7 +431,10 @@ export class DiskQueue {
    * @returns {boolean} whether a flusher was started.
    */
   startFlusher({ env = process.env, execPath = process.execPath, sync = false, idle = false, launch = {} } = {}) {
+    const serviceDir = lifecycleDir(env);
+    const runtime = bundledRuntime()?.python;
     try {
+      if (paused(serviceDir, runtime, { env, release: SERVICE_RELEASE })) return false;
       // One start at a time; an exit handler starts one anyway (the other dies with the process).
       if (this.launching && !sync) {
         // The flusher on its way (on Windows PowerShell can take seconds to
@@ -401,7 +459,10 @@ export class DiskQueue {
         ? tryLock(this.idleLockFile, { staleMs: IDLE_LOCK_STALE_MS }) : null;
       if (!handle) {
         const entries = this.entries();
-        if (entries.length === 0 || this.flusherRunning()) return false;
+        if (entries.length === 0) return false;
+        // A detached flusher can wait for a partial record without holding up the hook.
+        const { held, retryAfterMs } = lockStatus(this.lockFile, { staleMs: FLUSHER_STALE_MS });
+        if (held && retryAfterMs === null) return false;
         // Nothing is due soon (a paused queue, a far retry): a flusher would
         // exit at once, so none is started; a later hook tries again.
         const head = readJson(entries[0].file);
@@ -412,6 +473,11 @@ export class DiskQueue {
       }
       // It starts while the hook goes on (on Windows PowerShell takes up to
       // half a second); the hook waits for it before it exits (settleLaunches).
+      const ticket = beginWorker(serviceDir, this.settings.stateDir, env, workerProgram(import.meta.url), SERVICE_RELEASE, runtime);
+      if (!ticket) {
+        releaseLock(handle);
+        return false;
+      }
       const options = {
         label: 'quotemem flusher',
         env: {
@@ -419,6 +485,8 @@ export class DiskQueue {
           QUOTEMEM_FLUSHER_SETTINGS: JSON.stringify({ ...publicSettings(this.settings), idleWait: Boolean(idle) }),
           QUOTEMEM_TOKEN: this.settings.token,
           QUOTEMEM_IDLE_LOCK: handle ? handle.nonce : '',
+          QUOTEMEM_WORKER_ID: ticket.id,
+          QUOTEMEM_WORKER_EPOCH: ticket.epoch,
         },
         log: this.log,
         mark: path.join(this.settings.stateDir, DIRECT_START_FILE),
@@ -429,6 +497,7 @@ export class DiskQueue {
       // start that failed leaves it to the next hook.
       const started = (child) => {
         if (handle && !(Number.isInteger(child?.pid) && handLock(handle, child.pid)) && !child?.started) releaseLock(handle);
+        if (!Number.isInteger(child?.pid) && !child?.started) cancelWorkerLaunch(this.settings.stateDir, ticket.id);
         return child;
       };
       if (sync) {
@@ -436,12 +505,17 @@ export class DiskQueue {
           started(spawnDetached(execPath, [FLUSHER_PATH], options)).on('error', failed);
         } catch (error) {
           releaseLock(handle);
+          cancelWorkerLaunch(this.settings.stateDir, ticket.id);
           throw error;
         }
         return true;
       }
       this.launching = spawnDetachedAsync(execPath, [FLUSHER_PATH], options)
-        .then((child) => { this.launchedAt = Date.now(); return started(child).on('error', failed); }, (error) => { releaseLock(handle); failed(error); })
+        .then((child) => { this.launchedAt = Date.now(); return started(child).on('error', failed); }, (error) => {
+          releaseLock(handle);
+          cancelWorkerLaunch(this.settings.stateDir, ticket.id);
+          failed(error);
+        })
         .finally(() => { this.launching = null; });
       return true;
     } catch (error) {
@@ -472,7 +546,9 @@ export class DiskQueue {
    * takeChatForgets then tells what that forget did not.
    */
   async addChatForgets(items) {
-    const fresh = items.filter((item) => !item.earlier || (item.key && removedBy(item) > 0))
+    const fresh = items.filter((item) => !item.earlier || (
+      item.key && (item.status === 'incomplete' || removedBy(item) > 0)
+    ))
       .map(({ earlier, key, ...item }) => ({ ...item, ...(earlier ? { earlier, key } : {}), at: Date.now() }));
     if (fresh.length === 0) return;
     try {
@@ -532,9 +608,14 @@ export class DiskQueue {
         const known = new Set(before.flatMap((entry) => (Array.isArray(entry.affectedKeys) ? entry.affectedKeys : []).map(([key]) => key)));
         const affected = (Array.isArray(item.affectedKeys) ? item.affectedKeys : []).filter(([key]) => key === null || !known.has(key));
         const others = effectCounts(affected.map(([, effect]) => effect));
-        if (memories + sentences + affected.length === 0) continue;
-        told.push({ key: item.key, memories, sentences, whole: bundled, affectedKeys: affected, at: item.at });
-        out.push({ status: 'forgotten', forgotten: memories, withheld: sentences, bundled, ...others, more: true, at: item.at });
+        const status = item.status === 'incomplete' ? item.status : 'forgotten';
+        const newIncomplete = status === 'incomplete' && !before.some((entry) => entry.status === status);
+        const photos = Number(item.photos) || 0;
+        if (memories + sentences + affected.length + photos === 0 && !newIncomplete) continue;
+        told.push({ key: item.key, status, memories, sentences, whole: bundled, affectedKeys: affected, at: item.at });
+        out.push({ status, forgotten: memories, withheld: sentences, bundled, ...others,
+          ...(item.photo_notice ? { photo_notice: item.photo_notice } : {}),
+          ...(photos ? { photos } : {}), more: true, at: item.at });
       }
       if (waiting.length === 0 && told.length === 0) {
         try { fs.unlinkSync(this.chatForgetsFile); } catch { /* gone */ }
@@ -560,7 +641,8 @@ export class DiskQueue {
     const found = [];
     let names = [];
     try {
-      names = fs.readdirSync(this.resultsDir);
+      // Only outcomes: a `.tmp` file is one being written, renamed into place when complete.
+      names = fs.readdirSync(this.resultsDir).filter((name) => name.endsWith('.json'));
     } catch {
       // no results yet
     }
@@ -569,6 +651,7 @@ export class DiskQueue {
       if (!result || result.key !== key || (Number(result.created) || 0) > at) continue;
       found.push({
         created: Number(result.created) || 0,
+        status: result.status,
         memories: (Number(result.forgotten) || 0) + (Number(result.earlier) || 0),
         sentences: (Number(result.sentences) || 0) + (Number(result.earlierSentences) || 0),
         whole: wholeOf(result),
@@ -642,7 +725,7 @@ export class DiskQueue {
 // the other memories it left unreadable or reworded.
 function removedBy(item) {
   return (Number(item.forgotten) || 0) + (Number(item.withheld) || 0) + (Number(item.dependents) || 0)
-    + (Number(item.unreadable) || 0) + (Number(item.reworded) || 0);
+    + (Number(item.unreadable) || 0) + (Number(item.reworded) || 0) + (Number(item.photos) || 0);
 }
 
 const sumOf = (list, field) => list.reduce((total, entry) => total + (Number(entry[field]) || 0), 0);
@@ -657,15 +740,17 @@ function wholeOf(result) {
  * memories forgotten whole; `dependents`, `unreadable`, `reworded`: other
  * memories the forget affected, and `affectedKeys`, those memories by
  * memoryKey), and for a request the in-chat check reads too, its `key` and
- * when its forget started (`created`).
+ * when its forget started (`created`); a background read's forgets by request id (`requests`).
  */
 function countsOf(result) {
-  const { status, forgotten, sentences, earlier, earlierSentences, changed, code, at, created, dependents, unreadable, reworded, affectedKeys, key } = result;
+  const { status, forgotten, sentences, earlier, earlierSentences, changed, code, at, created, dependents, unreadable, reworded, affectedKeys, key, requests } = result;
   const whole = wholeOf(result);
   return {
     status, forgotten, sentences, earlier, earlierSentences, changed, code, at, created, key, affectedKeys,
+    ...(result.photo_notice ? { photo_notice: result.photo_notice } : {}),
+    ...(result.photos > 0 ? { photos: result.photos } : {}),
     ...(whole > 0 ? { whole } : {}), ...(dependents > 0 ? { dependents } : {}), ...(unreadable > 0 ? { unreadable } : {}),
-    ...(reworded > 0 ? { reworded } : {}), read: true,
+    ...(reworded > 0 ? { reworded } : {}), ...(Array.isArray(requests) ? { requests } : {}), read: true,
   };
 }
 
@@ -684,7 +769,16 @@ function inChatTag(job) {
 function drop(queue, entry, job, why) {
   try { fs.unlinkSync(entry.file); } catch { /* gone */ }
   queue.log.warn(`memory ${job?.kind === 'forget' ? 'forget' : 'batch'} ${job?.request_id ?? entry.name} dropped: ${why}`);
-  if (job?.kind === 'forget') queue.writeResult(job.request_id, { status: 'failed', code: why.split(' ')[0], ...inChatTag(job) });
+  // A read that could not be made says nothing to the user: the service reads the message again when its turn is stored.
+  if (job?.kind === 'forget') queue.writeResult(job.request_id, job.read === true ? { status: 'unread', requests: [] } : { status: 'failed', code: why.split(' ')[0], ...inChatTag(job) });
+}
+
+// A batch the service saved (it answered 202) and never confirmed stored in
+// time: the service still holds it and completes it by itself, so it is not
+// lost; the queue only stops reading it, and says so.
+function letGo(queue, entry, job) {
+  try { fs.unlinkSync(entry.file); } catch { /* gone */ }
+  queue.log.warn(`memory batch ${job?.request_id ?? entry.name} is held by the service; no longer waiting for it to be confirmed stored`);
 }
 
 function save(queue, entry, job) {
@@ -701,6 +795,10 @@ function retryOrDrop(queue, entry, job, why, delay) {
     return;
   }
   job.nextAt = Date.now() + delay;
+  // Why the last try failed (an error kind or code): a forget tool waits for
+  // no job the service could not even be reached for (dsh/automem.mjs).
+  job.lastFailure = String(why ?? '');
+  job.lastFailureAt = Date.now();
   queue.log.debug(`retry ${job.request_id} in ${delay} ms (${why})`);
   save(queue, entry, job);
 }
@@ -714,6 +812,8 @@ function retryOrDrop(queue, entry, job, why, delay) {
 // other answer starts that clock again (endBusy).
 function waitBusy(queue, entry, job, delay) {
   const at = Date.now();
+  delete job.lastFailure;
+  delete job.lastFailureAt;
   job.attempts = Math.max(0, job.attempts - 1);
   job.busySince ??= at;
   job.busyTries = (job.busyTries || 0) + 1;
@@ -738,6 +838,8 @@ function holdForListener(queue, entry, job, why) {
   const at = Date.now();
   if (Number.isFinite(job.heldAt)) job.heldMs = (Number(job.heldMs) || 0) + Math.max(0, at - job.heldAt);
   job.heldAt = at;
+  delete job.lastFailure;
+  delete job.lastFailureAt;
   job.attempts = Math.max(0, job.attempts - 1);
   job.nextAt = Date.now() + backoffMs(queue.settings, { attempts: Math.min(job.held = (job.held || 0) + 1, 6) });
   save(queue, entry, job);
@@ -773,10 +875,15 @@ function dueAt(job, paused, contact) {
 }
 
 function capQueue(queue, entries) {
-  const adds = entries.filter((entry) => !(readJson(entry.file)?.kind === 'forget'));
+  const adds = entries.filter((entry) => {
+    const job = readJson(entry.file);
+    return job?.kind !== 'forget' && !job?.accepted && !job?.sending;
+  });
   const over = adds.length - queue.settings.captureQueueMax;
   if (over <= 0) return;
   for (const entry of adds.slice(0, over)) {
+    const epoch = readJson(entry.file)?.stoppedCapture;
+    if (epoch) queue.noteCaptureLoss(epoch);
     try { fs.unlinkSync(entry.file); } catch { /* gone */ }
   }
   queue.log.warn(`capture queue full; dropped ${over} oldest batch(es)`);
@@ -798,8 +905,9 @@ function leftElsewhere(queue, settings, log) {
 /**
  * Send the settings owner's queued jobs in order until none is left, the
  * next retry is further off than `settings.flusherMaxWaitMs`, or `signal`
- * aborts. Only one flusher runs per owner; a second returns `busy` at once,
- * and one that finds its lock taken over returns `busy` before its next job.
+ * aborts. Only one flusher runs per owner. A partial lock gets one retry
+ * after its write window. A held lock returns `busy`, as does a flusher
+ * that finds its lock taken over before its next job.
  * Other owners' jobs (another user, another service) are never sent: each
  * owner's own flusher sends them, with that owner's settings.
  * @returns {Promise<'empty'|'busy'|'waiting'|'stopped'|'foreign'>} `foreign`:
@@ -816,9 +924,18 @@ async function sleepUntilQueued(queue, entries, ms, signal) {
 }
 
 export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LIFETIME_MS } = {}) {
+  if (signal?.aborted) return 'stopped';
   const queue = new DiskQueue(settings, log);
-  let handle = tryLock(queue.lockFile, { staleMs: FLUSHER_STALE_MS });
-  if (!handle) return 'busy';
+  const lockOptions = { staleMs: FLUSHER_STALE_MS };
+  let handle = tryLock(queue.lockFile, lockOptions);
+  if (!handle) {
+    const { retryAfterMs } = lockStatus(queue.lockFile, lockOptions);
+    if (retryAfterMs === null) return 'busy';
+    await sleep(retryAfterMs, signal);
+    if (signal?.aborted) return 'stopped';
+    handle = tryLock(queue.lockFile, lockOptions);
+    if (!handle) return 'busy';
+  }
   const heartbeat = setInterval(() => { if (handle) touchLock(handle); }, HEARTBEAT_MS);
   heartbeat.unref?.();
   const started = Date.now();
@@ -886,8 +1003,13 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         // service starts its completion only on a resend after the reset.
         const capped = data.accepted ? Number(data.cappedMs) || 0 : 0;
         // Nor does its time held back by the listener check (heldOf).
-        if (now - data.created - capped - heldOf(data, now) > settings.captureMaxAgeMs) {
-          drop(queue, candidate, data, data.accepted ? 'saved by the service but not confirmed stored in time' : 'too old');
+        const maxAge = data.stoppedCapture ? Math.max(settings.captureMaxAgeMs, STOPPED_CAPTURE_AGE_MS) : settings.captureMaxAgeMs;
+        if (now - data.created - capped - heldOf(data, now) > maxAge) {
+          if (data.accepted) letGo(queue, candidate, data);
+          else {
+            if (data.stoppedCapture) queue.noteCaptureLoss(data.stoppedCapture);
+            drop(queue, candidate, data, 'too old');
+          }
           continue;
         }
         // A batch the service saved but has not confirmed while no batch was
@@ -896,7 +1018,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         // batches behind it must not wait for a day. A safety net only: a
         // service that answers a resend at once never gets here.
         if (data.accepted && now - Math.max(Number(data.acceptedAt) || data.created, progress) > (settings.acceptedMaxWaitMs ?? ACCEPTED_MAX_WAIT_MS)) {
-          drop(queue, candidate, data, 'saved by the service but not confirmed stored in time');
+          letGo(queue, candidate, data);
           continue;
         }
         const due = dueAt(data, paused, contact);
@@ -965,6 +1087,55 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
       const attempt = AbortSignal.timeout(reading ? readLimit : settings.captureTimeoutMs);
       const all = signal ? AbortSignal.any([attempt, signal]) : attempt;
       job.sending = false;
+      if (job.kind === 'forget' && job.read === true) {
+        // A message the hook could not have read in time (HookMemory.queueRead):
+        // the service reads it now, and each request it finds is queued as a
+        // forget of its own behind this job. The outcome lists them (`read`),
+        // or says the message asks none (`none`) or that the parse could not
+        // settle it (`unsure`): nothing is forgotten then.
+        const read = await readForgetRequests(settings, job.body, { signal: all });
+        if (signal?.aborted) return 'stopped';
+        const busy = read.status === 'retry' && read.code === 'delivery_busy';
+        if (!busy) endBusy(job);
+        if (!read.held) endHeld(job);
+        if (read.status === 'retry') {
+          if (busy) waitBusy(queue, entry, job, read.delay);
+          else if (read.held) holdForListener(queue, entry, job, read.code);
+          else retryOrDrop(queue, entry, job, read.code, read.delay ?? backoffMs(settings, job));
+          continue;
+        }
+        if (read.status === 'auth') {
+          queue.setState({ ...queue.state(), pausedUntil: Date.now() + AUTH_PAUSE_MS });
+          log.warnOnce('capture-auth', 'the service refused the token; memory writes pause for 10 minutes');
+          retryOrDrop(queue, entry, job, read.code, 0);
+          continue;
+        }
+        const ids = [];
+        if (read.status === 'requests') {
+          const session = job.body?.client_session_id;
+          const owner = { url: settings.url, userId: settings.userId };
+          const forgets = [];
+          for (const { statement, requestKey: key } of read.requests) {
+            const body = forgetBody(settings, session, job.request_id, statement, { requestKey: key });
+            if (!body) continue;
+            forgets.push({ kind: 'forget', request_id: body.request_id, body, inChat: true, quiet: true, url: settings.url, created: Date.now(), attempts: 0, nextAt: 0 });
+            ids.push(body.request_id);
+            try {
+              // Kept to apply again to the batches saved later with words from before it.
+              await noteForgotten(process.env, owner, statement, Number.isFinite(job.saidAt) ? job.saidAt : job.created);
+            } catch (error) {
+              log.warnOnce(`forgotten-write:${errKind(error)}`, `could not keep a forget to apply again (${errKind(error)})`);
+            }
+          }
+          queue.enqueue(forgets);
+        }
+        const status = read.status === 'requests' ? 'read' : ['none', 'unsure'].includes(read.status) ? read.status : 'unread';
+        if (status === 'unread') log.warn(`memory read ${job.request_id} not read: ${read.code ?? read.status}`);
+        queue.writeResult(job.request_id, { status, requests: ids });
+        try { fs.unlinkSync(entry.file); } catch { /* gone */ }
+        log.debug(`read ${job.request_id} ${status} requests=${ids.length}`);
+        continue;
+      }
       if (job.kind === 'forget') {
         // After an attempt that may have confirmed, "nothing matched" means
         // done: no stored statement is forgotten in its place.
@@ -975,7 +1146,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         if (!result.held) endHeld(job);
         if (result.status === 'retry' && result.transport) job.unreachableAt = Date.now();
         else delete job.unreachableAt;
-        if (['forgotten', 'incomplete', 'already', 'nothing'].includes(result.status)) {
+        if (['forgotten', 'incomplete', 'already', 'nothing', 'which_one'].includes(result.status)) {
           // An outcome keeps memory text only while the hook that asked may
           // still be waiting to quote it (until its forget deadline); one no
           // note quotes (applied again, from a transcript, too late) is kept
@@ -1041,6 +1212,11 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         } else {
           retryOrDrop(queue, entry, job, result.why, backoffMs(settings, job));
         }
+      } else if (result.kind === 'deleted') {
+        // Final: the service stored nothing (the user was deleted after these turns were
+        // said). Not noted as stored, so no prompt waits on it.
+        try { fs.unlinkSync(entry.file); } catch { /* gone */ }
+        log.warn(`memory batch ${job.request_id} not stored: its user was deleted after it was said`);
       } else if (result.kind === 'stored') {
         // Noted before the batch is removed: a reader that finds it gone
         // reads the time of its store (HookMemory.queuedFor), and of the
@@ -1090,6 +1266,9 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
       } else if (busy) {
         waitBusy(queue, entry, job, result.delay);
       } else if (result.kind === 'held') {
+        if (result.why === 'repair_required' || result.why === 'extraction_refused') {
+          log.warnOnce('capture-repair', 'memory batch kept: check provider settings and Add recovery before retrying');
+        }
         if (result.why === 'multi_user_required') {
           log.warnOnce('multi-user', `memory batches are kept on this computer and not sent: ${result.message ?? 'the memory service keeps one user; set QUOTEMEM_MULTI_USER=1 for it and restart it'}`);
         }

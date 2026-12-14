@@ -22,9 +22,12 @@
 // a slow or stopped QuoteMem never breaks or blocks OpenCode. Nothing is
 // written to stdout or stderr (it would corrupt the TUI); warnings go to
 // <state dir>/quotemem.log and never hold the token or message text.
+import { requestHistory } from './core/history.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { bundledRuntime } from './core/autostart.mjs';
+import { beginWorker, lifecycleDir, watchWorker } from './core/lifecycle.mjs';
 import { homeDir } from './core/proc.mjs';
 
 import {
@@ -190,7 +193,7 @@ export class OpenCodeMemory {
     this.env = env;
     this.runtime = runtime;
     this.memory = new HookMemory({
-      settings, log, host: HOST, label: LABEL, env, listFolder: true,
+      settings, log, host: HOST, label: LABEL, env, listFolder: true, keepsTranscript: true,
     });
     // HookMemory starts its flusher with this process's execPath; route it
     // through the runtime chosen here.
@@ -274,12 +277,24 @@ export class OpenCodeMemory {
   pumpInProcess() {
     if (this.pump || this.stop.signal.aborted) return false;
     if (this.memory.queue.entries().length === 0) return false;
-    this.pump = runFlusher(this.settings, this.log, { signal: this.stop.signal })
+    const dir = lifecycleDir(this.env);
+    const stateDir = this.settings.stateDir;
+    const program = 'OpenCode background worker';
+    const runtime = bundledRuntime()?.python;
+    const ticket = beginWorker(dir, stateDir, this.env, program, SERVICE_RELEASE, runtime);
+    if (!ticket) return false;
+    const stop = new AbortController();
+    const done = watchWorker(dir, { ...ticket, program, stateDir, env: this.env, runtime, inProcess: true }, () => stop.abort());
+    const signal = AbortSignal.any([this.stop.signal, stop.signal]);
+    this.pump = runFlusher(this.settings, this.log, { signal })
       .then((outcome) => {
         if (outcome === 'waiting' || outcome === 'busy') this.later();
       })
-      .catch((error) => this.log.warnOnce(`pump:${errKind(error)}`, `memory sender error (${errKind(error)})`))
-      .finally(() => { this.pump = null; });
+      .finally(() => {
+        this.pump = null;
+        done();
+      })
+      .catch((error) => this.log.warnOnce(`pump:${errKind(error)}`, `memory sender error (${errKind(error)})`));
     return true;
   }
 
@@ -771,7 +786,10 @@ export async function serverWith(input = {}, options = {}, overrides = {}) {
       });
     }),
     'experimental.chat.messages.transform': guard(adapter, 'messages.transform', async (_hookInput, output) => {
-      adapter.injectMessagesV1(output?.messages);
+      if (!adapter || !Array.isArray(output?.messages)) return;
+      const messages = await requestHistory(adapter.settings, output.messages);
+      if (messages !== output.messages) output.messages.splice(0, output.messages.length, ...messages);
+      adapter.injectMessagesV1(output.messages);
     }),
     'experimental.chat.system.transform': guard(adapter, 'system.transform', async (hookInput, output) => {
       adapter.injectSystemV1(hookInput?.sessionID, output?.system);
@@ -837,6 +855,7 @@ export async function setupWith(ctx, overrides = {}) {
     await adapter.userMessage({ sessionID: event?.sessionID, messageID: event?.messageID ?? null, text: event?.prompt?.text });
   });
   await hook('context', async (event) => {
+    if (Array.isArray(event?.messages)) event.messages = await requestHistory(adapter.settings, event.messages);
     const text = adapter.inject(event?.sessionID);
     if (text && Array.isArray(event?.system) && !event.system.some((part) => part?.text === text)) {
       event.system.push({ type: 'text', text });

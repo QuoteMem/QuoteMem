@@ -10,7 +10,10 @@ rows:
   (`ForgetPlanItemV1`);
 - ``forget_check:{scope}:{plan_id}``: its confirmation's judgments and progress
   (`ForgetCheckV1`);
-- ``reference_set:{scope}:{plan_id}``: what it forgets, sealed (`ReferenceSetV1`).
+- ``reference_set:{scope}:{plan_id}``: what it forgets, sealed (`ReferenceSetV1`);
+- ``forget_request_plan:{scope}:{request_key}``: its keyed lookup (`ForgetRequestPlanV1`);
+- ``forget_turn_requests:{scope}:{binding}``: how one message that asks to forget was read, with
+  its requests' keys (`ForgetTurnRequestsV1`), by its authenticated turn or its Add's own place.
 
 A plan lives until ``expires_at`` unless it reaches a terminal state first; a terminal plan
 is kept as its receipt (counts and ids only) for ``RECEIPT_MS``, then collected with its
@@ -23,26 +26,39 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self
 
 from pydantic import Field, ValidationError, model_validator
 
+from quotemem.api.memory_forget import MAX_READ_REQUESTS, ForgetStatementAffectedV1
 from quotemem.core.entities import MAX_SEALED_STATEMENT_CHARS, EntityRef
 from quotemem.core.forget_state import INTENT_TTL_MS
-from quotemem.core.identity import ContentBindingDigest
+from quotemem.core.identity import ULID, ArtifactId, ContentBindingDigest
 from quotemem.core.semantic import EmbeddingVector, ScopeKind
 from quotemem.core.statement import MAX_TOMBSTONE_SOURCES
-from quotemem.core.technical_types import ContentDigest, LocalId, NonNegativeInt, Timestamp
+from quotemem.core.technical_types import (
+    ContentDigest,
+    Integrity,
+    LocalId,
+    NonNegativeInt,
+    PositiveInt,
+    ReadAbout,
+    ReadKind,
+    Timestamp,
+)
 from quotemem.forget_kernel.fence import (
     EvidenceState,
     MemoryState,
     TombstoneState,
     WithheldRange,
 )
+from quotemem.service.request_key import ForgetRemainV1
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
 if TYPE_CHECKING:
+    from quotemem.core.controls import ForgetKeptPlanV1
     from quotemem.service.forget_hooks import (
         ApplyEffects,
         ForgetHooks,
@@ -52,6 +68,8 @@ if TYPE_CHECKING:
     from quotemem.service.forget_hooks import ArmEvent as ArmEventHook
     from quotemem.store.writer import Writer
 
+REQUEST_FAMILY: Final = "forget_request_plan"
+TURN_FAMILY: Final = "forget_turn_requests"
 PLAN_FAMILY: Final = "forget_plan"
 ITEM_FAMILY: Final = "forget_plan_item"
 CHECK_FAMILY: Final = "forget_check"
@@ -59,6 +77,8 @@ REFERENCE_FAMILY: Final = "reference_set"
 KEPT_FAMILY: Final = "forget_plan_kept"
 """``forget_plan_kept:{scope}:{plan_id}``: what a complete prepare judged and kept of its plan
 (``core.controls.ForgetKeptPlanV1``, registered there), one row per plan."""
+MAX_READING_QUOTES: Final = 16
+"""Quotes one settled reading keeps of what a request asks."""
 ITEMS_PER_PAGE: Final = 256
 """Rows one item page of a plan names."""
 PLAN_TTL_MS: Final = INTENT_TTL_MS
@@ -73,15 +93,63 @@ MAX_CHECK_CURSORS: Final = 64
 """Surfaces one check row keeps a cursor for."""
 
 PlanRoute = Literal["statement", "memory_id", "chat", "name", "secret"]
-PlanState = Literal[
-    "prepared", "armed", "applying", "checking", "verified", "incomplete", "expired"]
+_STATEMENT_ROUTE: Final[PlanRoute] = "statement"
+PlanState = (
+    Literal["prepared", "armed", "applying", "checking", "verified", "incomplete", "expired"]
+    | Literal["nothing_matched", "which_one"]
+)
+NOTHING_MATCHED: Final = "nothing_matched"
+WHICH_ONE: Final = "which_one"
 IncompleteKind = Literal["unchecked", "restated", "changed", "refused", "expired"]
 ItemKind = Literal["memory", "revision", "span", "entity_name", "secret", "run"]
-TERMINAL: Final[frozenset[str]] = frozenset({"verified", "incomplete", "expired"})
+TERMINAL: Final = frozenset({"verified", "incomplete", "expired", NOTHING_MATCHED, WHICH_ONE})
 _AFTER_ARM: Final[frozenset[str]] = frozenset({"armed", "applying", "checking", "verified"})
 _AFTER_FENCE: Final[frozenset[str]] = frozenset({"applying", "checking", "verified"})
 
 _Id = LocalId
+_ReceiptId = Annotated[ULID, OpaqueIdSpec("local")]
+
+
+class StatementOutcomeReceiptV1(StrictModel):
+    """The disposition of a target and the locator of its erasure receipt."""
+
+    memory_id: _ReceiptId | None
+    outcome: Literal["verified", "forgotten_earlier", "changed", "left_readable"]
+    withheld_spans: NonNegativeInt | None
+    controller_run_id: _ReceiptId | None
+    receipt_ref: Annotated[ArtifactId, OpaqueIdSpec("local")] | None
+
+
+class StatementAffectedReceiptV1(ForgetStatementAffectedV1):
+    """The disposition of a changed memory."""
+
+    memory_id: _ReceiptId
+
+    @model_validator(mode="after")
+    def ids_only(self) -> Self:
+        """Keep the disposition without the reworded statement."""
+        if self.statement is not None:
+            raise ValueError("A statement receipt must omit the wording of affected memories")
+        return self
+
+
+class StatementRemainReceiptV1(ForgetRemainV1):
+    """A remain's row locator, retained as an opaque identity."""
+
+    row_ref: Annotated[str, Field(min_length=1, max_length=256), OpaqueIdSpec("local")]
+
+
+class StatementPlanReceiptV1(StrictModel):
+    """The statement verdict's dispositions, counts and references."""
+
+    outcomes: list[StatementOutcomeReceiptV1]
+    affected: list[StatementAffectedReceiptV1]
+    remains: list[StatementRemainReceiptV1]
+    rejected_matches: Annotated[list[ContentDigest], Field(exclude_if=lambda value: not value)] = []
+    reports_counts: bool
+    request_digest: Annotated[Integrity | None, Field(
+        exclude_if=lambda value: value is None)] = None
+    recheck_verified: Annotated[bool | None, Field(exclude_if=lambda value: value is None)] = None
 
 
 class PlanReceiptV1(StrictModel):
@@ -90,6 +158,8 @@ class PlanReceiptV1(StrictModel):
     taken: NonNegativeInt = 0
     withheld: NonNegativeInt = 0
     remains: NonNegativeInt = 0
+    statement: Annotated[StatementPlanReceiptV1 | None,
+                         Field(exclude_if=lambda value: value is None)] = None
 
 
 class ForgetPlanV2(StrictModel):
@@ -99,6 +169,8 @@ class ForgetPlanV2(StrictModel):
         plan_id: The plan's keyed binding.
         route: The request route that prepared it.
         request_key: The service-assigned key of the request (``service.request_key``).
+        request_binding: The keyed authorization for the issued statement and session.
+        from_add: Whether the Add route reserved the plan for automatic application.
         read_seq: The read point, the commit the prepare read before it read the scope.
         read_epoch: The scope's ``erase_epoch`` at the read point, when the prepare read it.
         read_tombstone_seq: The scope's ``tombstone_seq`` at the read point, when the prepare read
@@ -119,6 +191,9 @@ class ForgetPlanV2(StrictModel):
     route: PlanRoute
     request_key: Annotated[ContentDigest | None,
                            Field(exclude_if=lambda value: value is None)] = None
+    request_binding: Annotated[ContentDigest | None,
+                               Field(exclude_if=lambda value: value is None)] = None
+    from_add: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     read_seq: NonNegativeInt
     read_epoch: Annotated[NonNegativeInt | None,
                           Field(exclude_if=lambda value: value is None)] = None
@@ -155,7 +230,10 @@ class ForgetPlanV2(StrictModel):
             raise ValueError("A plan applies at or after it is armed")
         if self.state in _AFTER_ARM and self.arm_seq is None:
             raise ValueError("An armed plan names its arm commit")
-        if self.state in _AFTER_FENCE and self.fence_seq is None:
+        statement_checked = self.route == _STATEMENT_ROUTE and self.receipt is not None and (
+            self.receipt.statement is not None
+        )
+        if self.state in _AFTER_FENCE and self.fence_seq is None and not statement_checked:
             raise ValueError("An applied plan names its fence commit")
         if (self.state == "incomplete") != (self.incomplete is not None):
             raise ValueError("An incomplete plan, and only one, says why")
@@ -163,6 +241,126 @@ class ForgetPlanV2(StrictModel):
             raise ValueError("A terminal plan, and only one, names when it ended")
         if self.receipt is not None and self.state not in TERMINAL:
             raise ValueError("Only a terminal plan keeps a receipt")
+        if self.state in (NOTHING_MATCHED, WHICH_ONE) and (
+                not self.request_key or not self.request_binding or self.route != _STATEMENT_ROUTE
+                or self.items or self.arm_seq is not None or self.fence_seq is not None
+                or self.receipt != PlanReceiptV1()):
+            raise ValueError("An unmatched request has only its bound empty receipt")
+        return self
+
+
+class ForgetTurnCoordinate(StrictModel):
+    """A sentence of an authenticated turn, proven by the caller from an issued reading.
+
+    Attributes:
+        binding: The workspace-keyed digest from ``core.identity.forget_turn_binding``.
+        context: The workspace-keyed context coordinate proven for the turn on both paths.
+        sentence_start: The sentence's original UTF-8 byte start in the received turn.
+    """
+
+    binding: ContentDigest
+    context: ContentDigest
+    sentence_start: NonNegativeInt
+
+
+class ForgetRequestPlanV1(StrictModel):
+    """The plan bound to a request key in this workspace and scope."""
+
+    plan_id: ContentDigest
+    turn: Annotated[ForgetTurnCoordinate | None,
+                    Field(exclude_if=lambda value: value is None)] = None
+
+
+class RequestQuoteV1(StrictModel):
+    """Where a settled reading quotes a request: UTF-8 bytes of the message or the previous one."""
+
+    previous: bool = False
+    byte_start: NonNegativeInt
+    byte_end: PositiveInt
+
+
+class RequestReadingV1(StrictModel):
+    """What the request parse settled of one sentence: offsets and closed codes, no word of it.
+
+    Attributes:
+        end: Where the request ends in its message: at the replacement told with it, if any.
+        stop: Where its sentence ends.
+        prefix_end: End of a replacement that comes before the request, in bytes.
+        asked: The quotes of what it asks; empty when the votes split on them.
+        kind: The settled kind.
+        about: Whose it is.
+        whole: Whether it asks for all of who or what its words name.
+        ready: Whether a keyed forget may be prepared from it as it is.
+    """
+
+    end: NonNegativeInt
+    stop: PositiveInt
+    prefix_end: Annotated[PositiveInt | None,
+                          Field(exclude_if=lambda value: value is None)] = None
+    asked: Annotated[list[RequestQuoteV1], Field(max_length=MAX_READING_QUOTES)] = []
+    kind: Annotated[ReadKind | None,
+                    Field(exclude_if=lambda value: value is None)] = None
+    about: Annotated[ReadAbout | None,
+                     Field(exclude_if=lambda value: value is None)] = None
+    whole: bool = False
+    ready: bool = False
+
+
+class UnsettledRangeV1(StrictModel):
+    """A sentence the request parse could not settle, in UTF-8 bytes of its message."""
+
+    byte_start: NonNegativeInt
+    byte_end: PositiveInt
+
+
+class TurnRequestV1(StrictModel):
+    """One request's key, its position in the original message and how it was read."""
+
+    sentence_start: NonNegativeInt
+    request_key: ContentDigest
+    reading: Annotated[RequestReadingV1 | None,
+                       Field(exclude_if=lambda value: value is None)] = None
+
+
+    @property
+    def request_start(self) -> int:
+        """First requested byte, keeping the whole sentence's identity for a keyed retry."""
+        if self.reading is not None and self.reading.prefix_end is not None:
+            return self.reading.prefix_end
+        return self.sentence_start
+
+
+class ForgetTurnRequestsV1(StrictModel):
+    """How one message was read: its proven context and its requests, in sentence order, with
+    the sentences left unsettled. Everything a later step needs of the reading is here, so no
+    erasure, restart or expiry of a cached reading changes what the message asked."""
+
+    context: ContentDigest
+    requests: Annotated[list[TurnRequestV1], Field(max_length=MAX_READ_REQUESTS)]
+    unsettled: Annotated[list[UnsettledRangeV1], Field(
+        max_length=MAX_READ_REQUESTS, exclude_if=lambda value: not value)] = []
+    length: Annotated[PositiveInt | None, Field(exclude_if=lambda value: value is None)] = None
+    """The message's UTF-8 bytes, which its offsets count."""
+    read_at: Annotated[Timestamp | None, Field(exclude_if=lambda value: value is None)] = None
+    add_taken: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
+    """An Add's separate settlement slot holds only its keyed context and how many
+    of its own additions it took. No message length, ranges or reading time."""
+
+    @model_validator(mode="after")
+    def validate_requests(self) -> Self:
+        """Require distinct request keys and strictly increasing sentence starts."""
+        for row in self.requests:
+            reading = row.reading
+            if reading is not None and reading.prefix_end is not None and (
+                    not row.sentence_start < reading.prefix_end < reading.end == reading.stop
+                    or not reading.asked or any(q.previous or q.byte_start < reading.prefix_end
+                                                for q in reading.asked)):
+                raise ValueError("A leading replacement must precede every requested quote")
+        starts = [row.sentence_start for row in self.requests]
+        if starts != sorted(set(starts)) or len({row.request_key for row in self.requests}) != len(
+            self.requests
+        ):
+            raise ValueError("A turn indexes each sentence and request key once, in order")
         return self
 
 
@@ -288,13 +486,15 @@ class ReferenceSetV1(StrictModel):
 
 
 CONTROL_FAMILIES: Final[dict[str, tuple[type[StrictModel], int]]] = {
+    REQUEST_FAMILY: (ForgetRequestPlanV1, 2),
+    TURN_FAMILY: (ForgetTurnRequestsV1, 2),
     PLAN_FAMILY: (ForgetPlanV2, 2),
     ITEM_FAMILY: (ForgetPlanItemV1, 3),
     CHECK_FAMILY: (ForgetCheckV1, 2),
     REFERENCE_FAMILY: (ReferenceSetV1, 2),
 }
 """Each Control family this module writes: its value model and how many colon-separated
-coordinates follow the family (scope, plan id, and a page number for items)."""
+coordinates follow the family (scope, request key or plan id, and a page number for items)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +505,16 @@ class LedgerKey:
     scope_id: str
     plan_id: str
     page: int | None = None
+
+
+def request_plan_key(scope_id: str, request_key: ContentBindingDigest) -> str:
+    """Return the Control key for the scoped request-to-plan lookup."""
+    return f"{REQUEST_FAMILY}:{scope_id}:{request_key}"
+
+
+def turn_requests_key(scope_id: str, binding: ContentBindingDigest) -> str:
+    """Return the Control key for an authenticated turn in the scope."""
+    return f"{TURN_FAMILY}:{scope_id}:{binding}"
 
 
 def plan_key(scope_id: str, plan_id: str) -> str:
@@ -335,11 +545,11 @@ def kept_key(scope_id: str, plan_id: str) -> str:
 
 
 def parse_key(key: str) -> LedgerKey | None:
-    """The coordinates of a ledger key, or None for another family or a noncanonical key
+    """The coordinates of a plan row key, or None for another family or a noncanonical key
     (an empty coordinate, a page number that is not canonical decimal)."""
     family, _, rest = key.partition(":")
     spec = CONTROL_FAMILIES.get(family)
-    if spec is None:
+    if spec is None or family in (REQUEST_FAMILY, TURN_FAMILY):
         return None
     parts = rest.split(":")
     if len(parts) != spec[1] or not all(parts):
@@ -360,6 +570,10 @@ class ControlStore(Protocol):
     (0 for a new row, the stored version + 1 otherwise) and the call fails without writing
     when any stored version differs. ``delete`` removes rows in one transaction.
     """
+
+    def locked(self) -> AbstractContextManager[None]:
+        """Serialize a ledger operation across its reads and writes."""
+        ...
 
     def read(self, key: str) -> tuple[int, object] | None:
         """The stored version and raw value of ``key``, or None."""
@@ -406,13 +620,219 @@ class ForgetLedger:
              references: ReferenceSetV1 | None = None) -> ForgetPlanV2:
         """Store a prepared plan with its items and references, or join the plan of the same id
         as it stands (a plan id names one prepare: one that ended or expired stays so)."""
+        self._check_draft(plan, references)
+        with self._store.locked():
+            stored = self.plan(scope_id, plan.plan_id)
+            if stored is not None:
+                return stored
+            return self._insert(scope_id, plan, items, references)
+
+    def lookup_request(
+        self, scope_id: str, request_key: ContentBindingDigest,
+        *, turn: ForgetTurnCoordinate | None = None,
+    ) -> ForgetPlanV2 | None:
+        """Read the plan for an authenticated request before sending provider inputs.
+
+        Args:
+            scope_id: The authenticated scope in this ledger's workspace.
+            request_key: The service-issued key already verified for this caller and request.
+            turn: The proof to recheck when resolving an entry returned by ``lookup_turn``.
+
+        Returns:
+            The original plan with its current state and retained receipt, or None when
+            unbound, outside the receipt window or bound to a different supplied coordinate.
+            An expired prepare answers as expired
+            through that same window.
+
+        Raises:
+            LedgerError: The lookup row cannot be read or its binding disagrees with the plan.
+        """
+        with self._store.locked():
+            binding = self._request_binding(scope_id, request_key)
+            if binding is None or (turn is not None and binding.turn != turn):
+                return None
+            plan = self._bound_plan(scope_id, request_key, binding)
+            return None if self._past_receipt(plan, self._clock()) else plan
+
+    def turn(
+        self, scope_id: str, binding: ContentBindingDigest,
+    ) -> ForgetTurnRequestsV1 | None:
+        """Return the message reading or Add settlement at this binding, if kept.
+
+        Raises:
+            LedgerError: The turn index row cannot be read.
+        """
+        with self._store.locked():
+            indexed = self._turn_requests(turn_requests_key(scope_id, binding))
+        return None if indexed is None else indexed[0]
+
+    def keep_turn(
+        self, scope_id: str, binding: ContentBindingDigest, reading: ForgetTurnRequestsV1,
+    ) -> ForgetTurnRequestsV1:
+        """Keep how a message was read before anything acts on it, and return the reading in
+        force: the first one, once a plan was reserved for any of its requests.
+
+        Raises:
+            LedgerError: The turn index row cannot be read.
+        """
+        key = turn_requests_key(scope_id, binding)
+        with self._store.locked():
+            stored = self._turn_requests(key)
+            if stored is not None and (stored[0].context == reading.context
+                                       or self._reserved(scope_id, stored[0])):
+                return stored[0]
+            self._store.write([(key, reading, 0 if stored is None else stored[1] + 1)])
+        return reading
+
+    def _reserved(self, scope_id: str, reading: ForgetTurnRequestsV1) -> bool:
+        return any(self._store.read(request_plan_key(
+            scope_id, ContentBindingDigest(entry.request_key))) is not None
+            for entry in reading.requests)
+
+    def lookup_turn(
+        self, scope_id: str, binding: ContentBindingDigest, context: ContentBindingDigest,
+    ) -> tuple[TurnRequestV1, ...]:
+        """Read the reserved request keys of a proven turn without examining other turns.
+
+        Args:
+            scope_id: The authenticated scope in this ledger's workspace.
+            binding: The digest from ``core.identity.forget_turn_binding`` for the received turn.
+            context: The context coordinate independently proven for the received turn.
+
+        Returns:
+            Reserved request keys and offsets in sentence order. For each entry, pass the
+            same binding and context with its offset to ``lookup_request`` to recheck the
+            proof and receipt window. The index cannot establish whether the whole turn
+            was handled.
+
+        Raises:
+            LedgerError: The turn index row cannot be read.
+        """
+        with self._store.locked():
+            indexed = self._turn_requests(turn_requests_key(scope_id, binding))
+            if indexed is None or indexed[0].context != context:
+                return ()
+            return tuple(indexed[0].requests)
+
+    def reserve_request(
+        self, scope_id: str, plan: ForgetPlanV2, items: Sequence[PlanItemV1] = (),
+        references: ReferenceSetV1 | None = None,
+        *, kept: ForgetKeptPlanV1 | None = None, turn: ForgetTurnCoordinate | None = None,
+    ) -> tuple[ForgetPlanV2, bool]:
+        """Bind a prepared draft or an empty result, or join the first committed plan.
+
+        Args:
+            scope_id: The authenticated scope in this ledger's workspace.
+            plan: A prepared draft carrying the authorized request key and original read point.
+            items: The draft's prepared effects, including its target and span locators.
+            references: The draft's reference set, when present.
+            kept: The draft's already sealed continuation and kept effects. It is
+                committed together with the request binding.
+            turn: The issued reading's turn and sentence coordinate, when independently
+                authenticated for this reservation.
+
+        Returns:
+            The authoritative plan and whether this call created it. Only a creator uses
+            the draft's effects. A join uses the winning plan and its stored receipt or
+            continues under the existing scope gate as authorized by the caller.
+
+        Raises:
+            LedgerError: The draft is invalid or expired, its plan id was opened separately,
+                its binding or turn coordinate conflicts, or its receipt awaits collection.
+        """
+        if plan.state not in (NOTHING_MATCHED, WHICH_ONE):
+            self._check_draft(plan, references)
+        elif items or references is not None or kept is not None:
+            raise LedgerError("An unmatched request has no plan effects")
+        if (request_key := plan.request_key) is None:
+            raise LedgerError("A keyed reservation requires a request key")
+        if kept is not None and (plan.route != _STATEMENT_ROUTE or kept.plan != plan.plan_id
+                                 or kept.expires_at != plan.expires_at):
+            raise LedgerError("The kept record does not match the statement draft")
+        with self._store.locked():
+            binding = self._request_binding(scope_id, request_key)
+            now = self._clock()
+            if binding is not None:
+                if binding.turn != turn:
+                    raise LedgerError("The request's turn coordinate does not match")
+                winner = self._bound_plan(scope_id, request_key, binding)
+                if self._past_receipt(winner, now):
+                    raise LedgerError("The request's plan is awaiting collection")
+                return winner, False
+            if plan.expires_at <= now:
+                raise LedgerError("A keyed reservation requires a live draft")
+            if self._store.read(plan_key(scope_id, plan.plan_id)) is not None:
+                raise LedgerError("The draft's plan id was opened separately")
+            return self._insert(scope_id, plan, items, references,
+                                request_key=request_key, kept=kept, turn=turn), True
+
+    def _request_binding(
+        self, scope_id: str, request_key: ContentBindingDigest,
+    ) -> ForgetRequestPlanV1 | None:
+        stored = self._store.read(request_plan_key(scope_id, request_key))
+        if stored is None:
+            return None
+        try:
+            return ForgetRequestPlanV1.model_validate(stored[1])
+        except ValidationError:
+            raise LedgerError("The request's plan binding is invalid") from None
+
+    def _bound_plan(
+        self, scope_id: str, request_key: ContentBindingDigest, binding: ForgetRequestPlanV1,
+    ) -> ForgetPlanV2:
+        plan = self.plan(scope_id, binding.plan_id)
+        if plan is None or plan.plan_id != binding.plan_id or plan.request_key != request_key:
+            raise LedgerError("The request's plan binding does not match")
+        return plan
+
+    def _turn_requests(self, key: str) -> tuple[ForgetTurnRequestsV1, int] | None:
+        stored = self._store.read(key)
+        if stored is None:
+            return None
+        try:
+            return ForgetTurnRequestsV1.model_validate(stored[1]), stored[0]
+        except ValidationError:
+            raise LedgerError("The turn request index is invalid") from None
+
+    def _index_turn(
+        self, scope_id: str, turn: ForgetTurnCoordinate, request_key: ContentBindingDigest,
+    ) -> tuple[str, ForgetTurnRequestsV1, int] | None:
+        """The turn's row with this reservation; None when its reading already lists it."""
+        key = turn_requests_key(scope_id, turn.binding)
+        stored = self._turn_requests(key)
+        entry = TurnRequestV1(sentence_start=turn.sentence_start, request_key=request_key)
+        if stored is None:
+            return key, ForgetTurnRequestsV1(context=turn.context, requests=[entry]), 0
+        index, version = stored
+        if index.context != turn.context:
+            raise LedgerError("The reserved turn context does not match")
+        if any((saved.sentence_start, saved.request_key) == (turn.sentence_start, request_key)
+               for saved in index.requests):
+            return None
+        if any(saved.sentence_start == turn.sentence_start or saved.request_key == request_key
+               for saved in index.requests):
+            raise LedgerError("The turn sentence already has a reservation")
+        if len(index.requests) >= MAX_READ_REQUESTS:
+            raise LedgerError("The turn request index is full")
+        requests = sorted([*index.requests, entry], key=lambda row: row.sentence_start)
+        return key, index.model_copy(update={"requests": requests}), version + 1
+
+    @staticmethod
+    def _past_receipt(plan: ForgetPlanV2, now: int) -> bool:
+        return plan.ended_at is not None and now >= plan.ended_at + RECEIPT_MS
+
+    @staticmethod
+    def _check_draft(plan: ForgetPlanV2, references: ReferenceSetV1 | None) -> None:
         if plan.state != "prepared" or plan.items:
             raise LedgerError("A plan opens prepared, its items counted by the ledger")
         if references is not None and references.plan_id != plan.plan_id:
             raise LedgerError("A plan's references name the plan")
-        stored = self.plan(scope_id, str(plan.plan_id))
-        if stored is not None:
-            return stored
+
+    def _insert(
+        self, scope_id: str, plan: ForgetPlanV2, items: Sequence[PlanItemV1],
+        references: ReferenceSetV1 | None, *, request_key: ContentBindingDigest | None = None,
+        kept: ForgetKeptPlanV1 | None = None, turn: ForgetTurnCoordinate | None = None,
+    ) -> ForgetPlanV2:
         pages = [list(items[at:at + ITEMS_PER_PAGE])
                  for at in range(0, len(items), ITEMS_PER_PAGE)]
         value = plan.model_copy(update={"items": len(items)})
@@ -424,6 +844,14 @@ class ForgetLedger:
                 plan_id=plan.plan_id, page=number, items=page), 0))
         if references is not None:
             rows.append((reference_key(scope_id, str(plan.plan_id)), references, 0))
+        if request_key is not None:
+            rows.append((request_plan_key(scope_id, request_key),
+                         ForgetRequestPlanV1(plan_id=plan.plan_id, turn=turn), 0))
+            if turn is not None and (
+                    indexed := self._index_turn(scope_id, turn, request_key)) is not None:
+                rows.append(indexed)
+        if kept is not None:
+            rows.append((kept_key(scope_id, plan.plan_id), kept, 0))
         self._store.write(rows)
         return value
 
@@ -445,6 +873,51 @@ class ForgetLedger:
         expired = _expired(plan_id, value, now)
         self._store.write([(key, expired, version + 1)])
         return expired
+
+    def statement_receipt(self, scope_id: str, plan_id: str) -> PlanReceiptV1 | None:
+        """Return a statement plan's verdict within its receipt window."""
+        plan = self._statement_receipted_plan(scope_id, plan_id)
+        return None if plan is None else plan.receipt
+
+    def _statement_receipted_plan(self, scope_id: str, plan_id: str) -> ForgetPlanV2 | None:
+        plan = self.plan(scope_id, plan_id)
+        if (
+            plan is None or plan.route != _STATEMENT_ROUTE
+            or plan.ended_at is None or self._clock() >= plan.ended_at + RECEIPT_MS
+            or plan.receipt is None or plan.receipt.statement is None
+        ):
+            return None
+        return plan
+
+    def match_answer(self, scope_id: str, plan_id: str, memory_id: str,
+                     key: ContentDigest, *, reject: bool) -> bool:
+        """Accept an answer only for an outstanding question on this receipt."""
+        with self._store.locked():
+            plan = self._statement_receipted_plan(scope_id, plan_id)
+            if (plan is None or plan.incomplete is None or (receipt := plan.receipt) is None
+                    or (statement := receipt.statement) is None
+                    or key in statement.rejected_matches or not any(
+                        row.memory_id == memory_id and row.outcome == "left_readable"
+                        for row in statement.outcomes)):
+                return False
+            if reject:
+                updated = statement.model_copy(update={
+                    "rejected_matches": [*statement.rejected_matches, key]})
+                self._put(scope_id, plan.model_copy(update={
+                    "receipt": receipt.model_copy(update={"statement": updated})}))
+            return True
+
+    def record_statement_recheck(self, scope_id: str, plan_id: str, *, verified: bool) -> None:
+        """Keep the post-sweep verdict without extending the receipt window."""
+        plan = self._statement_receipted_plan(scope_id, plan_id)
+        if (plan is None or (receipt := plan.receipt) is None
+                or (statement := receipt.statement) is None
+                or statement.recheck_verified is not None):
+            return
+        checked = statement.model_copy(update={"recheck_verified": verified})
+        self._put(scope_id, plan.model_copy(update={
+            "receipt": receipt.model_copy(update={"statement": checked}),
+        }))
 
     def items(self, scope_id: str, plan_id: str) -> list[PlanItemV1]:
         """The plan's items, page by page; a page that does not decode is skipped and the
@@ -551,14 +1024,20 @@ class ForgetLedger:
         An ended plan answers as stored.
 
         Raises:
-            LedgerError: ``verified`` for a plan never applied, or a missing kind.
+            LedgerError: A verdict without an apply point or a checked statement receipt,
+                or an incomplete verdict without a kind.
         """
         plan = self.plan(scope_id, plan_id)
         if plan is None:
             raise LedgerError("The plan is gone")
         if plan.state in TERMINAL:
             return plan
-        if verified and (plan.fence_seq is None or incomplete is not None):
+        statement_checked = plan.route == _STATEMENT_ROUTE and receipt is not None and (
+            receipt.statement is not None
+        )
+        if verified and (incomplete is not None or (
+            plan.fence_seq is None and not statement_checked
+        )):
             raise LedgerError("Only an applied plan verifies, and with no incomplete kind")
         if not verified and incomplete is None:
             raise LedgerError("An incomplete plan says why")
@@ -581,18 +1060,38 @@ class ForgetLedger:
                 parsed = parse_key(key)
                 if parsed is None:
                     continue
-                plan = self.plan(scope_id, parsed.plan_id)
-                if plan is None or plan.ended_at is None or now < plan.ended_at + RECEIPT_MS:
-                    continue
-                self._drop_children(scope_id, parsed.plan_id)
-                self._store.delete([key])
-                deleted += 1
+                with self._store.locked():
+                    plan = self.plan(scope_id, parsed.plan_id)
+                    if plan is None or not self._past_receipt(plan, now):
+                        continue
+                    self._drop_plan(scope_id, parsed.plan_id, plan.request_key)
+                    deleted += 1
                 if deleted >= limit:
                     break
             if len(keys) < limit:
                 break
             after = keys[-1]
+        self._collect_turns(scope_id, now, limit=limit)
         return deleted
+
+    def _collect_turns(self, scope_id: str, now: int, *, limit: int) -> None:
+        """Delete the readings no plan was reserved for, once their receipt time has passed."""
+        after: str | None = None
+        while True:
+            keys = self._store.keys(TURN_FAMILY, scope_id, after=after, limit=limit)
+            for key in keys:
+                with self._store.locked():
+                    try:
+                        stored = self._turn_requests(key)
+                    except LedgerError:
+                        continue
+                    if (stored is not None and stored[0].read_at is not None
+                            and now >= stored[0].read_at + RECEIPT_MS
+                            and not self._reserved(scope_id, stored[0])):
+                        self._store.delete([key])
+            if len(keys) < limit:
+                return
+            after = keys[-1]
 
     def drop_scope(self, scope_id: str, *, limit: int = 128) -> int:
         """Delete every plan of ``scope_id``, waiting or ended, with its items, check,
@@ -600,13 +1099,20 @@ class ForgetLedger:
         confirmation that comes later finds no plan, and none of the words a plan keeps
         sealed stays. How many plans were deleted."""
         deleted = 0
-        while keys := self._store.keys(PLAN_FAMILY, scope_id, after=None, limit=limit):
-            for key in keys:
-                parsed = parse_key(key)
-                if parsed is not None:
-                    self._drop_children(scope_id, parsed.plan_id)
-            self._store.delete(keys)
-            deleted += len(keys)
+        with self._store.locked():
+            while keys := self._store.keys(PLAN_FAMILY, scope_id, after=None, limit=limit):
+                for key in keys:
+                    parsed = parse_key(key)
+                    if parsed is None:
+                        self._store.delete([key])
+                        continue
+                    plan = self.plan(scope_id, parsed.plan_id)
+                    self._drop_plan(scope_id, parsed.plan_id,
+                                    None if plan is None else plan.request_key)
+                deleted += len(keys)
+            for family in (REQUEST_FAMILY, TURN_FAMILY):
+                while keys := self._store.keys(family, scope_id, after=None, limit=limit):
+                    self._store.delete(keys)
         return deleted
 
     def _live(self, scope_id: str, plan_id: str) -> ForgetPlanV2:
@@ -643,6 +1149,48 @@ class ForgetLedger:
             # Judgments that do not decode are judgments not made: their rows remain.
             return ForgetCheckV1(plan_id=ContentBindingDigest(plan_id)), stored[0] + 1
 
+    def _drop_plan(
+        self, scope_id: str, plan_id: str, request_key: ContentBindingDigest | None,
+    ) -> None:
+        self._drop_children(scope_id, plan_id)
+        keys = [plan_key(scope_id, plan_id)]
+        if request_key is not None:
+            key = request_plan_key(scope_id, request_key)
+            stored = self._store.read(key)
+            if stored is not None:
+                try:
+                    binding = ForgetRequestPlanV1.model_validate(stored[1])
+                except ValidationError:
+                    binding = None
+                if binding is not None and binding.plan_id == plan_id:
+                    keys.append(key)
+                    if binding.turn is not None:
+                        self._drop_turn_request(scope_id, binding.turn, request_key, keys)
+        self._store.delete(keys)
+
+    def _drop_turn_request(
+        self, scope_id: str, turn: ForgetTurnCoordinate, request_key: ContentBindingDigest,
+        delete: list[str],
+    ) -> None:
+        key = turn_requests_key(scope_id, turn.binding)
+        try:
+            stored = self._turn_requests(key)
+        except LedgerError:
+            # A malformed row answers no lookup and is discarded with the scope.
+            return
+        if stored is None or stored[0].context != turn.context:
+            return
+        index, version = stored
+        requests = [entry for entry in index.requests if
+                    (entry.sentence_start, entry.request_key) != (turn.sentence_start, request_key)]
+        if len(requests) == len(index.requests):
+            return
+        if requests:
+            self._store.write([(key, index.model_copy(update={"requests": requests}),
+                                version + 1)])
+        else:
+            delete.append(key)
+
     def _drop_children(self, scope_id: str, plan_id: str) -> None:
         prefix = f"{ITEM_FAMILY}:{scope_id}:{plan_id}:"
         after: str | None = prefix
@@ -676,7 +1224,7 @@ def _expired(plan_id: str, value: ForgetPlanV2 | None, now: int) -> ForgetPlanV2
 # The Writer, the index pages and the hooks are imported where they are used: the Control
 # registry (``core.controls``) imports this module's records.
 
-_ROUTES: Final[dict[str, PlanRoute]] = {"statement": "statement", "by_id": "memory_id",
+_ROUTES: Final[dict[str, PlanRoute]] = {"statement": _STATEMENT_ROUTE, "by_id": "memory_id",
                                         "in_chat": "chat"}
 _PLAN_PURPOSES: Final[dict[str, str]] = {"by_id": "forget-memory-plan",
                                          "in_chat": "forget-chat-plan"}
@@ -697,6 +1245,10 @@ class WriterControls:
 
     def __init__(self, writer: Writer) -> None:
         self._writer = writer
+
+    def locked(self) -> AbstractContextManager[None]:
+        """Hold the Writer across a lookup, reservation or retirement."""
+        return self._writer.write_scope()
 
     def read(self, key: str) -> tuple[int, object] | None:
         """The stored version and raw value of ``key``."""
@@ -722,8 +1274,15 @@ class WriterControls:
             writer.write_plan(plan)
 
     def delete(self, keys: Sequence[str]) -> None:
-        """Remove the rows of ``keys`` (`Writer.delete_controls`)."""
+        """Remove the rows of ``keys`` (`Writer.delete_controls`), then empty ``memory.db``'s
+        write-ahead log (``store.log_checkpoint``), whose older page images may still hold
+        them; readers holding the log leave it to the background."""
+        from quotemem.store.erasure_gate import on_event_loop
+
         self._writer.delete_controls(keys)
+        log = self._writer.runtime.log
+        if log is not None:
+            log.request(wait=not on_event_loop())
 
     def keys(self, family: str, scope_id: str, *, after: str | None, limit: int) -> list[str]:
         """The keys of ``family`` in ``scope_id`` after ``after``, in key order."""
@@ -817,7 +1376,8 @@ def ledger_of(writer: Writer, clock: Callable[[], int] | None = None) -> ForgetL
 
 
 def open_statement_plan(writer: Writer, scope_id: str, plan_id: str, read_seq: int,
-                        clock: Callable[[], int]) -> ForgetPlanV2:
+                        clock: Callable[[], int], *,
+                        request_key: ContentDigest | None = None) -> ForgetPlanV2:
     """Open a forget by statement's plan at its read point, with the epoch and tombstone
     point read now (a plan already open is joined)."""
     with writer.write_scope():
@@ -825,13 +1385,20 @@ def open_statement_plan(writer: Writer, scope_id: str, plan_id: str, read_seq: i
         stones = counter(writer, f"tombstone_seq:{scope_id}")
     now = clock()
     return ledger_of(writer, clock).open(scope_id, ForgetPlanV2(
-        plan_id=ContentBindingDigest(plan_id), route="statement", read_seq=read_seq,
+        plan_id=ContentBindingDigest(plan_id), route=_STATEMENT_ROUTE, read_seq=read_seq,
+        request_key=request_key,
         read_epoch=epoch, read_tombstone_seq=stones, state="prepared", created_at=now,
         expires_at=now + PLAN_TTL_MS))
 
 
 def _now() -> int:
     return int(time.time() * 1000)
+
+
+def ledger_behind(store: object) -> ForgetLedger | None:
+    """The ledger of the Writer behind a hook store; None for a store without one."""
+    writer = _writer_of(store)
+    return None if writer is None else ledger_of(writer)
 
 
 def _writer_of(store: object) -> Writer | None:

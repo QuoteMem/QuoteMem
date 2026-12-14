@@ -520,8 +520,9 @@ class _JudgeRecords:
     results: dict[str, JudgeResultIndexV8]
 
 
-def _judge_records(writer: Writer, scope: tuple[str, str]) -> _JudgeRecords:
-    """Read every judge child's snapshots, calls and results, and the owners' snapshots."""
+def _judge_run_records(writer: Writer, run: Row, records: _JudgeRecords) -> list[str]:
+    """Add one judge child's snapshots, calls and results to ``records``; the ids of its
+    decision sets, none for a run that is no judge child."""
     from quotemem.core.judge_records import (
         JudgeCallManifestV1,
         JudgeResultIndexV8,
@@ -529,35 +530,47 @@ def _judge_records(writer: Writer, scope: tuple[str, str]) -> _JudgeRecords:
     )
     from quotemem.core.neighbor_snapshot import NeighborSnapshotV1
 
+    if run["input_ref"] is None or not isinstance(
+        writer.read_logical(run["input_ref"], "run_input"), JudgmentRunInputV1,
+    ):
+        return []
+    decided: list[str] = []
+    for reference, body in writer.find_logical_candidates(run["object_id"], "decision_set"):
+        if isinstance(body, NeighborSnapshotV1):
+            records.snapshots[reference] = body
+        elif isinstance(body, JudgeCallManifestV1):
+            records.calls[reference] = body
+        else:
+            raise QuoteMemError("binding_mismatch", "A judge child wrote another decision set")
+        decided.append(reference)
+    for reference, body in writer.find_logical_candidates(run["object_id"], "result_index"):
+        if not isinstance(body, JudgeResultIndexV8):
+            raise QuoteMemError("binding_mismatch", "A judge child wrote another result")
+        records.results[reference] = body
+    return decided
+
+
+def _owner_snapshot_records(writer: Writer, run: Row, records: _JudgeRecords) -> list[str]:
+    """Add an Add owner's neighbour snapshots to ``records``; their ids."""
+    from quotemem.core.neighbor_snapshot import NeighborSnapshotV1
+
+    found = [(reference, body) for reference, body in writer.find_logical_candidates(
+        run["object_id"], "decision_set") if isinstance(body, NeighborSnapshotV1)]
+    records.snapshots.update(found)
+    return [reference for reference, _body in found]
+
+
+def _judge_records(writer: Writer, scope: tuple[str, str]) -> _JudgeRecords:
+    """Read every judge child's snapshots, calls and results, and the owners' snapshots."""
     scope_kind = cast(ScopeKind, scope[0])
-    snapshots: dict[str, NeighborSnapshotV1] = {}
-    calls: dict[str, JudgeCallManifestV1] = {}
-    results: dict[str, JudgeResultIndexV8] = {}
+    records = _JudgeRecords({}, {}, {})
     for run in _pages(writer, ScopedRunRows(scope_kind=scope_kind, scope_id=scope[1],
                                             run_kind="evaluate")):
-        if run["input_ref"] is None or not isinstance(
-            writer.read_logical(run["input_ref"], "run_input"), JudgmentRunInputV1,
-        ):
-            continue
-        for reference, body in writer.find_logical_candidates(run["object_id"], "decision_set"):
-            if isinstance(body, NeighborSnapshotV1):
-                snapshots[reference] = body
-            elif isinstance(body, JudgeCallManifestV1):
-                calls[reference] = body
-            else:
-                raise QuoteMemError("binding_mismatch", "A judge child wrote another decision set")
-        for reference, body in writer.find_logical_candidates(run["object_id"], "result_index"):
-            if not isinstance(body, JudgeResultIndexV8):
-                raise QuoteMemError("binding_mismatch", "A judge child wrote another result")
-            results[reference] = body
+        _judge_run_records(writer, run, records)
     for run in _pages(writer, ScopedRunRows(scope_kind=scope_kind, scope_id=scope[1],
                                             run_kind="finalize")):
-        snapshots.update(
-            (reference, body) for reference, body in writer.find_logical_candidates(
-                run["object_id"], "decision_set")
-            if isinstance(body, NeighborSnapshotV1)
-        )
-    return _JudgeRecords(snapshots, calls, results)
+        _owner_snapshot_records(writer, run, records)
+    return records
 
 
 def _close_judge_records(

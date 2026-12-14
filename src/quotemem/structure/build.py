@@ -34,7 +34,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, cast
 
-from quotemem.core.entities import USER, MemorySnapshotV2
+from quotemem.core.entities import USER, MemorySnapshotV2, given_naming
 from quotemem.core.extraction_structure import RawStructure, check_fact, locate
 from quotemem.structure.read import binding_of
 from quotemem.structure.records import (
@@ -189,7 +189,7 @@ def _build(
     anchors = set(snapshot.anchors)
     user_names = {name.casefold() for name in signals.user_names}
     naming_lists: dict[str, list[str]] = defaultdict(list)
-    for entry in snapshot.naming:
+    for entry in given_naming(snapshot.naming):  # a descriptive name confirms nothing
         naming_lists[entry.entity_id].append(entry.name)
     naming = {entity: tuple(given) for entity, given in naming_lists.items()}
     names: dict[str, set[str]] = {name: set(holders) for name, holders in signals.names.items()}

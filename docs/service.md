@@ -2,6 +2,22 @@
 
 This page covers installing the Python package, running `quotemem serve` and its HTTP routes.
 
+## Start fresh
+
+**0.6.0 starts with an empty folder. Import your conversations.**
+
+0.6.0 cannot use an earlier release's store or backup. Before you start it,
+quit connected agents and stop the old service. Keep the old data folder
+separate. If you use the default location, move the folder aside while the
+service is stopped. If you set `QUOTEMEM_DATA_DIR` or pass `--data-dir`,
+choose a new, empty directory. See [Configuration](configuration.md)
+for the default location.
+
+After setup, [import past conversations](#import-past-conversations) from
+Claude Code, Codex or Cursor. Import reads the original chat files. It
+does not carry over your old store's forget decisions. Review the sessions
+and date range before you confirm.
+
 ## Install
 
 Requirements:
@@ -188,8 +204,9 @@ curl -s http://127.0.0.1:28765/memory/search \
     times that do not follow the order in which the batches were stored);
   - the batch before it had words withheld by a forget less than half an
     hour ago;
-  - scrubbing is on and both a forgotten statement and a message read with
-    the batch hold an email address or a phone number;
+  - both a forgotten statement and a message read with the batch hold an
+    email address or a phone number (placeholders replace them toward the
+    provider, so the check could not compare them);
   - the chat model is neither `deepseek-v4.1-flash` nor that name followed
     by a date, such as `deepseek-v4.1-flash-1017`, or the provider refuses
     to turn reasoning off;
@@ -220,6 +237,15 @@ curl -s http://127.0.0.1:28765/memory/search \
 - `/memory/add` and `/memory/search` take the AMLB `/add` and `/search`
   bodies, relaxed for ordinary chat: `user_id`, `session_id`, `request_id`
   and `top_k` may be omitted.
+- For external observations such as a weather lookup, set
+  `"include_tool_output": true` on `/memory/add` and send a message with
+  `"role": "tool"`. Search labels the result as tool output and returns
+  `"trust_tier": "untrusted"`. The service keeps it out of fact extraction.
+  Send `"exclude_untrusted": true` to `/memory/search` to leave untrusted
+  sources out before ranking. By default Add drops tool messages.
+  A tool cannot restore a forgotten value. When a later result matches a
+  strict value from a forgotten fact, the store withholds that whole tool
+  message, including from export. Other messages are checked separately.
 - A message's `timestamp` is when it was said: Unix milliseconds or seconds,
   or an ISO 8601 string. Dates in the message such as "tomorrow" or "last
   month" are counted from it. `utc_offset_minutes` is the sender's UTC offset
@@ -241,18 +267,39 @@ curl -s http://127.0.0.1:28765/memory/search \
   modes keep the `speaker` of every message. `quotemem rebuild` applies the
   rule of the new store's Add mode. The MCP tool `quotemem_add` sends a
   `speaker` only on `assistant` messages, in every Add mode.
-- A successful Add also carries an `agent` object: `status` (`stored`, or
-  `partial` when a fact was rejected or left unresolved), `reasons` (the
+- A successful Add also carries an `agent` object: `status` (`stored`,
+  `partial` when a fact was rejected or left unresolved, or `deleted` when the
+  Add is a resend of one said before its user was deleted: nothing is stored
+  again and every count is 0), `reasons` (the
   reason codes of those facts, with counts), `items` (each fact's category,
   reason code, `memory_ids` (the memories it wrote, or the one already stating
   it) and `target_memory_ids` (the memories it ended or contradicted): ids of
-  memories a read still shows, never text), `added` (how many new memories a
-  read still shows) and `forgets` (what each forget request in the chat did:
+  memories a read still shows, never text; and `item_ref` for a fact not
+  stored or left unresolved, which `/memory/provenance` with the target
+  `{"kind": "item", "session_id", "request_id", "item_ref"}` names by its cited
+  words, null otherwise; once a forget withholds any of those words, or denied
+  the fact, that read answers 404 `memory_not_found` exactly as for an item that
+  does not exist, with no reference, id or time of it, and `/memory/add-results`
+  leaves the item out), `added` (how many new memories a read still shows) and
+  `forgets` (what each forget request in the chat did:
   `withheld_spans` counts the sentences restating the fact withheld besides
-  the forgotten memories' own quotes).
+  the forgotten memories' own quotes; a request whose forget could not run is
+  `not_done`, with a `message`: nothing was forgotten, and asking again
+  retries it; so is a sentence that may ask to forget something and could not
+  be read for sure: say plainly what to forget). In a folder that keeps secrets, a forget confirmation that cannot
+  first record which kept values it hides answers 503 `service_unhealthy`
+  (retryable) and forgets nothing.
 - With the default Search profile (`interactive`), Search makes no model call
   besides the query embedding and keeps to a 2.5-second deadline. Each memory
   hit carries a `Status:` line (`current`, `past` or `possibly_outdated`).
+- Interactive Search automatically rejoins adjacent cited parts from the
+  same message and speaker. Each memory hit shows up to two passages. The
+  newest complete readable group can cite up to 32 parts of 1,000 bytes
+  each. That bounds quoted source text at 32,000 UTF-8 bytes per hit,
+  320,000 at the service default of 10 hits and 640,000 at the maximum of 20.
+  The encoded response also includes statements, labels, escaping and JSON.
+  Uncited text stays out. Standalone message excerpts keep their 600-character
+  limit. Redaction still applies.
 - With the default Search profile, a Search body may add `as_of` to search the
   past:
   `{"mode": "world", "at": <epoch ms>}` or `{"mode": "knowledge", "at": <epoch ms>}`.
@@ -273,6 +320,7 @@ Routes:
 | `POST /memory/add-results` | Each fact of one Add, with its reason code and memories |
 | `POST /memory/list` | One page of a user's memories, with their status and quotes ([List the memories](cli.md#list-the-memories)) |
 | `POST /memory/graph`, `POST /memory/graph/mark` | The console's reads for the Memory universe and the Memory web: all of a user's memories with their entities; a mark that changes with each forget ([Memory graph](#memory-graph)) |
+| `POST /memory/sessions`, `POST /memory/messages` | The console's reads for the Original text: a user's conversations; one conversation's messages in their own words, with what a forget withheld left out ([Original text](#original-text)) |
 | `POST /memory/forget/prepare` | Step 1 of a forget: the body names exactly one of `statement` (the user's words) or `memory_id` with `expected_revision_id` |
 | `POST /memory/forget/confirm` | Step 2: send back the prepare's `confirmation` unchanged |
 | `GET /agent/ready` | 200 once serving (no token) |
@@ -288,10 +336,21 @@ Routes:
   a forget the service prepared a plan for counts, even if it is never
   confirmed. The header is left out when the store cannot say. The plugins add the user's
   recent messages, which the service has not received yet, only on `none`.
-- Secrets ([Secrets](configuration.md#secrets)). `GET /agent/status` and
-  `quotemem check` always report `controls.keep_secrets` (`QUOTEMEM_KEEP_SECRETS` is on)
-  and `controls.secrets_hidden` (it is off in a data directory that kept secrets). In such
-  a data directory, each provider role's record also counts `scrubbed_secrets` (values
+- Privacy data ([Privacy data](configuration.md#privacy-data)). `GET /agent/status` and
+  `quotemem check` always report `controls.privacy_data` (`keep` or `off`, from
+  `QUOTEMEM_PRIVACY_DATA`, `--privacy-data`, the data directory or the console's switch),
+  `controls.privacy_data_source`, `controls.privacy_data_pinned` (the variable or the flag
+  set it, so the console cannot change it) and `controls.privacy_data_hidden` (it is off in
+  a data directory that kept privacy data). `POST /agent/privacy`
+  `{"privacy_data": "off"}`, or `{"privacy_data": "keep", "confirm": "keep"}` (service token),
+  changes it, saved in the data directory
+  and applied to the next request; 409 `operation_conflict` while it is pinned. With it
+  off, every answer that carries stored text hides email addresses, phone numbers and the
+  secrets kept earlier. A forget statement's own email addresses and phone numbers are
+  redacted too, so with it off an email address or phone number stored while it was `keep`
+  can be forgotten only by what it is ("forget my work email"), not by writing it out. In a
+  data directory that keeps or kept privacy data, each provider
+  role's record also counts `scrubbed_secrets` (values
   replaced by placeholders) and `secret_binding_refused` (facts refused because a reply
   moved a placeholder to a fact whose quotes do not hold it).
   - With the setting on, every successful answer of `/memory/add`, `/memory/search`, the
@@ -331,6 +390,10 @@ Routes:
 - A forget prepare that names both `statement` and `memory_id`, or neither,
   answers 422 `invalid_request`. A prepare by statement that matches no
   memory returns `"status": "nothing_matched"` and `"confirmation": null`.
+- For one memory ID, add `"local_only": true` to the prepare body to
+  check stored text and vectors without a model call. Send the returned
+  confirmation unchanged. Read the [receipt](forgetting.md#forget-one-memory-by-id)
+  for possible repeats. The default check can ask a model about related facts.
 - Forget bodies also carry `schema_version: 1`, `user_id`, `client_session_id` and
   `request_id`. Send the confirmation before the prepare's `expires_at`.
 - A forget by ID can return a schema version 2 or 3 response. The HTTP client reads
@@ -348,7 +411,7 @@ Other commands, all with `--help`:
 
 - `quotemem export` writes a backup of the store's source messages and
   forgets; `quotemem rebuild --from OLD --to NEW` replays one into a new store.
-  The rebuild writes only into the new data folder.
+  Use rebuild within the same release. It writes only into the new data folder.
 - `quotemem compact` rewrites the stopped store's database files with only
   their live rows; `quotemem doctor --compact` runs it
   ([What stays in the store's files](forgetting.md)).
@@ -365,6 +428,50 @@ Other commands, all with `--help`:
   of the npm package `quotemem`. The Python command answers them with
   ``that is a plugin command: run `npx quotemem <command>` `` on stderr and
   exits 2.
+
+## Chat through a desktop host
+
+If your desktop host runs an OpenAI-compatible chat gateway, have it start
+`quotemem serve` with these settings in the service's environment:
+
+- Set `QUOTEMEM_CHAT_PROVIDER=custom`, `QUOTEMEM_CHAT_BASE_URL` to the
+  gateway's API root (for example `http://127.0.0.1:<port>/v1`), and
+  `QUOTEMEM_CHAT_MODEL` to the host's model alias. Plain HTTP is allowed
+  on loopback. The QuoteMem settings take precedence over `OPENAI_*`.
+- Put the host's scoped token in `QUOTEMEM_CHAT_API_KEY`. QuoteMem sends
+  it as a bearer token, so the host can keep its upstream credentials.
+- If the gateway replies with a different model id, set
+  `QUOTEMEM_CHAT_MODEL_PATTERN` to match that id in full. Use
+  `QUOTEMEM_CHAT_REASONING=none` to omit reasoning parameters.
+- If the service inherits a proxy, include the loopback address in
+  `NO_PROXY` (or `no_proxy`).
+
+Set the embedding endpoint separately if the chat gateway serves only chat.
+For a host that exposes local embeddings over an OpenAI-compatible API, set
+`QUOTEMEM_EMBED_PROVIDER=custom`, `QUOTEMEM_EMBED_BASE_URL`,
+`QUOTEMEM_EMBED_MODEL` and `QUOTEMEM_EMBED_API_KEY` for that endpoint. Use its
+own key so the chat key is kept with the chat gateway. The embedding model
+and dimensions are bound to the store. Run `quotemem check` with the same
+environment to probe both endpoints before starting the service.
+
+## Storage on a network share
+
+Keep the live data directory on the service host's local disk or on a
+storage LUN formatted as ext4 or XFS. Put the encrypted [cloud copy](#cloud-copy)
+on the share for backup and restore.
+
+If you put the live data directory on NFS or a parallel file system, run
+one QuoteMem service on one host for that directory. The store uses SQLite
+in WAL mode, which needs all connections to share the same host's memory.
+Limit access to that host and the service account. On NFS, authenticate
+the export (for example with Kerberos) and enable root squashing.
+
+To check a mount, use a throwaway data directory (`--data-dir`). Replay the
+same [benchmark](benchmarks.md#benchmark-service-quotemem-bench-serve)
+on local disk and on the mount. On the test store, stop the service with
+`kill -9` during Adds and check that it restarts cleanly. Test a restore to
+a new directory with `quotemem cloud restore --folder PATH --data-dir NEW
+--no-continue`.
 
 ## Which user
 
@@ -421,7 +528,25 @@ memories these are. It shows:
   sort (or cards), with the tool that saved each
   ([Which tool saved a memory](#which-tool-saved-a-memory)), their quotes,
   history and provenance, a search, and buttons to add, correct or forget
-  a memory, or erase a user. It shows the main user
+  a memory, or erase a user. The table's columns come in the order people
+  read them: status, the memory, its subjects (who or what it is about,
+  each in the colour the Memory web and Memory universe give it, with an
+  icon for its type and how it is tied to the user, and a link to the
+  Memory web), its quote, when it holds (the whole range, short), the
+  tool that saved it, its type, when it changed and was said, what its
+  quotes quote and its links. A Columns menu hides any but the first two,
+  or adds every other stored field: importance, sensitivity and why,
+  keywords, the values its statement states, versions, support groups,
+  when it was remembered and its id; the browser remembers the choice.
+  While a forget request is in progress, `/memory/list` sets `pending_forget`
+  to true, even on an empty page. The list, Memory web and Memory universe
+  then warn that extra memories may be hidden temporarily. The notice names
+  nothing and clears when the flag is false or absent.
+  The cards and a phone's rows show a memory's subjects right under it.
+  A memory's panel has a section for each field (its subjects with the
+  main one first), its quotes by support group and every quote of every
+  version.
+  It shows the main user
   ([Which user](#which-user)). Users that hold memories under other names
   are listed apart, as **Other users, not written by your apps**, with their
   counts, and the console never opens on one by itself; with none, there is
@@ -456,8 +581,10 @@ It is protected so that only you, on this computer, can use it:
 - Every request needs both the session cookie and the page key, in the
   header `x-quotemem-console`. A browser sends the cookie to any program on
   this computer's loopback address, whatever its port; the key stays in the
-  page. A change also needs a JSON body, which a form on another site cannot
-  send. Bodies are limited to 64 KiB (an Add to 256 KiB).
+  page. The cookie is named after the port (`qm_console_<port>`), so two
+  services on one computer each keep their own sign-in. A change also needs a
+  JSON body, which a form on another site cannot send. Bodies are limited to
+  64 KiB (an Add to 256 KiB).
 - Every answer carries a strict `Content-Security-Policy` (no inline script,
   no other origin), `X-Frame-Options: DENY`, `nosniff` and `no-referrer`. The
   page's files are a fixed list read when the service starts: at most
@@ -486,6 +613,7 @@ memory, quote or query) are kept in `<data-dir>/console/clients.json`
 | `GET /console/api/overview`, `clients`, `activity`, `users` | The service, the tools, the latest requests, the users |
 | `POST /console/api/memories`, `history`, `provenance`, `search` | The memory reads (`/memory/list`, `/memory/history`, `/memory/provenance`, `/memory/search`) |
 | `POST /console/api/graph`, `graph_mark` | The reads of the Memory universe and the Memory web (`/memory/graph`, `/memory/graph/mark`; [Memory graph](#memory-graph)) |
+| `POST /console/api/sessions`, `messages` | The reads of the Original text (`/memory/sessions`, `/memory/messages`; [Original text](#original-text)) |
 | `POST /console/api/add`, `forget/prepare`, `forget/confirm`, `delete-user` | Add a memory in the user's words; forget; erase a user |
 | `POST /console/api/tray` | Show or hide the tray icon |
 
@@ -525,19 +653,130 @@ table").
 - The console's Activity lists a tool's `/memory/graph` reads as "Memory
   universe" and counts them as reads; `/memory/graph/mark` reads are not
   listed.
-- Two looks draw the same views: Cosmos (the default: space, light and
-  glow) and Comic (ink outlines, flat colours and halftone dots, with the
-  scene's motion stepped at 12 frames a second). In Comic the memory card
-  is a comic panel too: your own words sit in speech balloons and the
-  assistant's in square narration boxes. The Cosmos · Comic switch sits
-  with the view's own controls at the bottom right of the Memory web and
-  the Memory universe, beside 2D / 3D and Best view (on a screen 840 px
-  wide or narrower, on its own row above them). It remembers the choice in
-  this browser and reloads the page. `#skin=comic` or `#skin=cosmos` in the
-  address picks one for that load and remembers it too; `#twos=0` keeps the
-  Comic look's motion smooth. When the system asks for reduced motion, the
-  Comic look neither steps nor shifts its print. The Comic look's files are
-  loaded only while it is on.
+- Five looks draw the same views. In the switch they come in this order:
+  Cloud Isles, Parallel City, Pixel, Cosmos and Comic; Cosmos is the default.
+  - Cloud Isles: a calm daylight diorama of low-poly floating islands over a
+    sea of clouds, under a light cream interface. Every subject is a small
+    figure on its own island, built round its kind (a bench for a person, a
+    kennel for a pet, a building for an organisation, a workbench for a
+    project), and you are the figure in amber on the largest island in the
+    middle. Every island keeps its own place at every date, in 2D and 3D,
+    clear of the others and nearer to you the more you share. The memories
+    two subjects share are the planks of one straight bridge
+    between their islands, one plank per memory and the oldest on the left
+    as you look at it; each pair's bridge keeps one kind for good (a hanging
+    rope bridge, a level timber bridge or a stone arch), and the more the two
+    share the wider and stronger it grows, with lanterns on the busiest, while
+    a busy bridge stacks the memories of one day, week, month or year with
+    a small plate giving their number. A memory about three or more subjects
+    is a tile of a small stone plaza near their islands, whose walkways show
+    while you point at it or at one of them (in a very crowded store, two
+    subjects with no clear way for a bridge share such a plaza too), and a
+    subject's own memories are coins near its island's rim. Your own words
+    are amber planks that glow and gold coins; past memories are weathered
+    grey-green; possibly outdated ones are cracked planks and chipped coins.
+    Every name plate there starts with a small icon for the subject's kind.
+    In the Memory universe the subject's time is one wooden road on a chain
+    of small islands, and every partner has one straight path beside it in
+    their own colour: a ring at its start, the first shared memory, and
+    their figure and name at its end, just after the last one. Every memory
+    is the same small plank, in the colours above. A dashed rope runs on to
+    now while a tie holds; a signpost ends one whose memories are all past.
+    Pixel has the same layout, in 2D and 3D. Point at a person, a path or a
+    name and the others go quiet. The sky and the clouds are always behind.
+    The sun casts soft shadows; where frames run slow the console steps
+    down to sharper, simpler shadows and then to none, with a soft dark
+    patch under each figure instead, and it starts there on a computer
+    that draws without a graphics card.
+  - Parallel City: the Memory web as a waterfront plaza at golden hour
+    inside a town that runs to the haze. Every subject is a person, a pet or
+    a thing standing at its place. The memories two of them share are a
+    golden arc of light between them with a holographic deck of cards at its
+    top that the wheel, a swipe or the arrow keys flip through; a person's
+    own memories are a rose deck beside the shoulder. The closer someone
+    stands to you, the more, the stronger and the more recent the memories
+    you share. Past the farthest zoom the town falls away into the Cosmos
+    look's home planet and the page changes to that look. The Memory
+    universe keeps the Cosmos look. Its scene files (the people, the clips,
+    the props, the surfaces and the sky) ship with the package.
+
+    Open **Place** beside the look switch to move from the built-in
+    **Waterfront** to **Lyon, Place Bellecour**, a real square rebuilt from
+    open data from Métropole de Lyon, 2018 to 2023. The download is
+    50 MB and uses 94 MB on disk. Check both sizes before choosing **Download**. The files
+    come from GitHub and stay in QuoteMem's local data on this computer.
+    You can close the page while the download runs. To free the space,
+    choose **Remove** and confirm. This leaves your memories intact.
+
+    Lyon opens in morning light. Under **Light**, choose Morning, Noon,
+    Sunset, Dusk or Lyon's time now. This browser remembers the place
+    and light. On narrow screens and devices without the required graphics
+    support, the waterfront stays in view.
+
+    To install without GitHub, replace `<zip>` with the path to your copy
+    of the ZIP file in `quotemem place install lyon-bellecour --file <zip>`.
+    Run `quotemem place list` to check the installation. To free the space
+    later, run `quotemem place remove lyon-bellecour`.
+  - Cosmos: space, light and glow.
+  - Comic: ink outlines, flat colours and halftone dots, with the scene's
+    motion stepped at 12 frames a second. The memory card is a comic panel
+    too: your own words sit in speech balloons and the assistant's in square
+    narration boxes.
+  - Pixel shows a bright daytime world. Each subject is a small character on
+    an island over a meadow. In the Memory web, coins show a subject's own
+    memories, with gold for your own words. Shared memories are the planks of
+    a rope bridge, ordered from left to right. A busy bridge stacks planks by
+    day, week, month or year, and clicking a stack opens its memories. In the
+    Memory universe, the subject walks a road of small islands from the past
+    to now. Partners join by a side path at the first shared memory and walk
+    alongside in their own lanes, with a plank for each shared memory. A tie
+    whose memories have all become past ends at a signpost. Every lane is a
+    straight line along time. Pixel uses
+    a fixed palette, steps its motion like Comic and frames the controls and
+    cards in cream panels. With sound on,
+    Pixel uses chip voices for its arpeggios, blips and chimes.
+
+  Parallel City, Cloud Isles and Pixel draw a person as a woman or a man
+  where your own words say so: a relation or title beside the name ("my
+  sister Lily", "Ms Chen"), or "she" or "he" in memories about that person
+  alone, in English or Chinese. Words of somebody else ("my sister's friend
+  Tom"), a name by itself or a job never count, and where you said nothing,
+  contradicted yourself or said "they", the figure is a free pick that stays
+  the same for that person. With sound on, the person greets you in a voice
+  that fits the figure; in the other looks the voice follows your words. The
+  figure is worked out from the memories the page shows each time it loads
+  and stored nowhere.
+
+  In Cloud Isles, Pixel and Parallel City, use the **Figure** arrows on a
+  person's card to change their appearance. **Automatic** clears that
+  person's choices across looks. Your choices are saved with your memories
+  and cached in this browser until you forget the person.
+
+  To choose your own figure, open **You** in the Memory web. In Parallel City
+  you stay in the middle and keep the amber scarf. In Cloud Isles and Pixel
+  you keep the amber outfit. **Automatic** on your card restores just the
+  current look's original figure, the denim jacket in Parallel City.
+
+  The console sends your choice to the same `figures` endpoint with
+  `"entity_id": "user"`. If the service returns 404 for your figure, the
+  browser keeps your latest choice for each look and retries when it syncs.
+  Until the service accepts it, your choice is available only in this browser.
+
+  The switch sits with the view's own controls at the bottom right of the
+  Memory web and the Memory universe, beside 2D / 3D and Best view (on a
+  screen 840 px wide or narrower, on its own row above them). It remembers
+  the choice in this browser and reloads the page. `#skin=isles`, `#skin=real`,
+  `#skin=comic`, `#skin=pixel` or `#skin=cosmos` in the address picks one
+  for that load and remembers it too; `#twos=0` keeps the Comic and Pixel
+  looks' motion smooth (Cloud Isles always moves smoothly). When the system
+  asks for reduced motion, no look steps, the islands' life holds still and
+  Comic does not shift its print. The files of the Cloud Isles, Parallel City,
+  Comic and Pixel looks are loaded only while they are on.
+
+  "How to read it" (the button at the left of the time bar) opens a short
+  guide to the page you are on in the look you chose: only what that page
+  shows, each line with a drawn key. It changes with the view. In Parallel
+  City the Memory universe shows the Cosmos guide and says so.
 
 ### Transit map
 
@@ -557,7 +796,7 @@ subject, and the time bar (and Play) sets the moment both panes show.
   mark your own words (one for each time you said it), a grey box marked
   Assistant a memory only the assistant said, a slashed stop one that is no
   longer true (a dashed arrow leads to the stop that replaced it), "?" one
-  to be checked and "⊣" a retraction. The legend below the panes explains
+  to be checked and "⊣" a retraction. A short guide below the panes explains
   the marks ("How to read it" on narrow screens and beside an open card).
 - **The magnifier.** A window of a few consecutive stops (three; two on a
   phone or a tablet, or when three names would not each fit whole on two
@@ -591,9 +830,9 @@ subject, and the time bar (and Play) sets the moment both panes show.
 - **On a phone** (760 px wide or narrower), one pane shows at a time:
   the Line · System map tabs switch them (← and → on the tabs too), and
   the magnifier holds two stops.
-- **Its own look.** The Transit map is drawn flat in either look, Cosmos
-  or Comic (it has no look switch; the other two views have it), and
-  follows the console's light or dark theme.
+- **Its own look.** The Transit map is drawn flat in every look, Cloud Isles,
+  Pixel, Cosmos or Comic (it has no look switch; the other two views have
+  it), and follows the console's light or dark theme.
 
 ### Which tool saved a memory
 
@@ -643,6 +882,172 @@ Forgetting covers it. A row lives only as long as its memory:
   forget that finished in the background or before a restart is covered too.
 - Erasing a user (`delete-user`) drops all of that user's rows at once.
 
+### Photos on memories
+
+Open a memory in the console and choose a photo. Confirm the suggested
+subjects or change the selection. You can tag any kind of subject, including
+places and organizations. Confirm permission for people in the picture.
+The photo appears on the memories you chose and under the subjects you
+tagged. Other memories from the same message stay separate. You can change
+the tags later or remove the picture everywhere. Tool results cannot
+carry photos.
+
+The console loads thumbnails when you open a panel. The original picture
+stays on your device. QuoteMem removes location and camera details from
+the metadata. The service stores a cleaned copy and thumbnail in
+the same encrypted file as subject portraits. A folder holds up to 2,000
+attachments, each up to 4 MiB, with up to 20 per memory. You can add photos
+with privacy data turned off. The service keeps the images out of model
+requests.
+
+- Before you confirm a forget, the console lists the photos it will delete
+  first, then those that need a look from you. Each row shows the upload
+  date, pixel dimensions and either the subject's name for a portrait or
+  the attachment ID for a memory photo. Expand "and N more" to see the
+  rest. If the console cannot check the list, Forget is disabled. If a
+  new photo would be deleted or a review changes to a deletion, the console
+  shows a fresh preview and asks you to confirm again.
+- A pending forget hides affected pictures until the result is known.
+- Forgetting any tagged subject deletes the whole photo and its encryption
+  key, even if other people are tagged or the picture has other links.
+  Completing a forget also removes photos with no readable memory left.
+  If an identity changes without a forget, the service tries to match the
+  tag again. It asks you to review pictures with unmatched tags.
+- If a picture loses a memory link but no tagged subject and still has
+  a readable memory, review it to decide whether to keep or delete it.
+  A correction moves the picture to the corrected memory. Deleting the
+  user removes all their pictures.
+
+The console uses POST requests to `attachments/index` for counts, tags and
+suggestions and `attachments/thumbs` for batches of up to 24 thumbnails.
+The actions under `attachment/` are `put`, `get`, `tag`, `untag`, `remove`
+and `keep`. Only the upload accepts a body up to 6 MiB. Each read checks
+the current forget state, including requests for a known photo id.
+When a write returns `503 photos_settling`, the console waits for the
+specified retry interval and tries up to three more times. It keeps the
+selection and uses the same `request_id` for upload retries. If the
+previous upload has been deleted, the service returns `410 photo_gone`.
+Choose Upload again to send a new request with a new ID.
+
+If an album cannot be opened, the service sets it aside in a private
+`console/photos-set-aside-*` directory and starts an empty album. The
+console and `quotemem doctor` show the path and the command to delete the
+saved copy. Later forgets cannot reach it. Keep the copy private and
+recover any photos you need before running the command. A temporary
+database lock asks the caller to retry and leaves the album in place.
+
+The console's `POST /console/api/forget/prepare` includes `photo_fates`
+beside the confirmation. Each entry has an `item_id`, pixel dimensions
+`w` and `h`, upload time `added_ms` in epoch milliseconds, `fate` and
+`removed_tags`. A forget can report `deleted` or `review`. Review includes
+uncertain outcomes. Only identity changes without a forget can remove
+tags alone (`untagged`). Unaffected photos are omitted. Send only the
+unchanged confirmation to confirm the plan.
+
+### Diary entries
+
+In Add, select Save as a diary entry, choose the date and put the title on
+the first line. Leave a blank line between paragraphs. Each paragraph goes
+as your own message in one Add, dated at local noon using the
+offset for that day. The title is part of the text a forget can remove.
+Look for Diary on the resulting memories and their dated quotes. There is
+no separate copy of the entry to open.
+
+The console sends any pictures you chose only after Add returns memory
+ids. When it creates no memories, the console discards the selection and
+tells you. If Add is still pending, you can attach the pictures from the
+memories once they appear.
+
+### Subject photos
+
+In the console's System data, the Subjects store has a Photo column: you can
+attach one photo to yourself, a person or a pet; other subjects show a dash.
+The photo is yours, not a memory: it never enters the store, a Search, a chat
+provider or the memory provider.
+
+- **Upload.** The browser decodes the picture, draws it again at most 2048
+  pixels a side and sends that copy with a thumbnail, so the location and
+  camera details of the file are not sent. The service checks the bytes
+  again (JPEG, PNG or WebP, at most 4 MiB, 256 to 4096 pixels a side) and
+  rebuilds the file from the parts that draw the picture: EXIF, XMP, ICC
+  profiles, comments, text chunks, a second picture after the first (a gain
+  or depth map, a motion photo) and any part it does not know are dropped,
+  and a file it cannot read this way is refused. Your first photo shows a
+  notice once. A photo of a person who is not you needs "I have this
+  person's permission" on every upload, and that answer is kept with the
+  photo, with its time.
+- **Storage.** `<data-dir>/console/photos.sqlite3` (mode 600) holds each photo
+  encrypted (AES-256-GCM) under its own random key. That key is stored only
+  encrypted, under a key derived from the store's `tenant.key`. Removing a photo
+  zeroes its encrypted key and links in a recoverable transaction. After the
+  private rollback journal is gone, the service clears the encrypted pictures
+  in small batches. An interrupted write rolls back when the album opens.
+  Before forgetting a memory, the service records the photo work it owes.
+  It resumes that work at startup and retries it automatically if the album
+  is busy. While that work is pending, confirmation returns `incomplete` with
+  `photos_pending` and `retryable` set to true. Sending the same confirmation
+  again after cleanup returns the receipt and the original removal count.
+  Each folder holds up to 500 portraits
+  in addition to the memory attachments.
+- **Routes.** `subject-photos` lists the photos of your live subjects with
+  their thumbnails; `subject-photo/put`, `subject-photo/remove`,
+  `subject-photo/get`, `subject-photo/keep` and `subject-photo/permit` change
+  or show one. Only `put` may send more than 64 KiB (up to 6 MiB). Log lines
+  carry the action, the revision and the size, never a picture, a name or a
+  subject id.
+
+A photo belongs to a subject only while some memory that no forget took names
+it:
+
+- Once it has answered a forget confirmation, a repair or an Add whose in-chat
+  forget removed something, and every 30 seconds, the service checks each user
+  whose forget counters or store changed since the last check, and deletes the
+  photo of every subject that is no longer in a memory: after a forget, or
+  after an Add that replaced the last memory about it.
+- Every route that shows or uploads a photo reads your subjects first and
+  deletes, in the same call, any photo it would not show. These routes serve
+  nothing until that check has caught up with the latest forget. While a
+  forget is accepted but not yet applied, a photo whose subject it holds back
+  is hidden, not deleted: it is deleted once the forget is applied, and shown
+  again if the forget fails.
+- If you forget a memory about a subject that other memories still name,
+  the console asks once whether to remove that subject's portrait too.
+- Erasing a user (`delete-user`) deletes all of that user's photos and reports
+  `photos_removed` and `models_removed`.
+
+`quotemem export` writes the photos to `<journal>.photos` beside the journal,
+encrypted under the journal's key and bound to that journal: a photos file
+left from another export does not open with it, and an export refuses to
+start when `<journal>.photos` already exists. Only photos checked against the
+store's latest forget and latest change are written; the export reports
+`photos_left_out` for the others (start the service once, then export again).
+A portrait is named there by its subject's type and by digests of the messages
+its memories quote, not by an id or a name, and without its permission.
+`quotemem rebuild` brings the file along and attaches a photo only to a
+subject of the new store, whose ids are new, that shares at least two of
+those messages and most of them with it, when no other photo or subject
+matches as well. A person's photo also needs every one of those messages to
+be about that person in the new store. Any other photo is dropped
+and counted as `photos_unmatched`, so a subject told about in a single message
+gets no photo back. One case remains: when a person is missing from the new
+store and every message about them also told of one other person, that
+person can receive the photo. The new folder asks again for the notice and
+for each person's permission, so such a photo waits for your confirmation.
+
+Memory attachments travel in the same encrypted file beside the journal.
+Rebuild matches each selected memory by the exact passages it quotes from
+the original messages. When several memories quote the same passages,
+a matching statement distinguishes the selected fact. A single message
+can identify a tag if the type and message match uniquely. Rebuild drops
+ambiguous matches and pictures with a tag it cannot match. It reports `attachments_attached` and
+`attachments_unmatched`. Confirm permission again for a picture tagged
+with a person. Both export and cloud copies leave out hidden attachments.
+
+The cloud copy carries the photos file with only the photos checked against
+the copied store's forgets and changes. Removing or replacing a photo, or a
+photo deleted after a forget, counts as a deletion: the next copy replaces the
+copy in the folder, as after a forget, and older copies are purged.
+
 ### Memory graph
 
 `POST /memory/graph` and `POST /memory/graph/mark` are the console's reads
@@ -655,7 +1060,10 @@ shape serves the console: it is schema 1 and may change.
   before that time, in Unix milliseconds). It reads the user's
   memories at one moment, with the same status and forget rules as
   `/memory/list`, and answers `now_ms`, `forget_mark`, `truncated`, the
-  `counts` of each status, `forgotten`, `memories` and `entities`.
+  `counts` of each status, `forgotten`, `memories` and `entities`. Its text
+  is masked as the list's is: kept secrets while they are hidden, and a
+  forgotten value whose sweep has not finished, show as
+  `[redacted credential]`.
 - Each memory carries its `statement`, `status`, `kind`, its delivered
   `quotes` (who said each, when, its text and which message it quotes), when
   it was told (`told_at_ms`, the earliest said time of those quotes, else
@@ -666,7 +1074,10 @@ shape serves the console: it is schema 1 and may change.
 - Each entity carries its `entity_type` (`user`, `person`, `pet`, `project`,
   `place`, `organization`, `group`, `activity`, `object`, `event`, or
   `other`) and the `names` the returned memories give it, so a name leaves
-  with the memory that gave it.
+  with the memory that gave it. Each name has a `kind`: `name`, `alias`,
+  `former` or `descriptive`. A descriptive name labels a subject no naming
+  fact names, with the phrase its memories use ("the boys"); "the user's X" is
+  sent as "my X". So every subject an Add makes has a name to show.
 - It keeps the newest memories, by when they were told, up to `limit` and
   within 8 MiB of encoded memories; `truncated` says whether any were left
   out. A user the store has never seen gets a graph with only the user.
@@ -683,13 +1094,85 @@ shape serves the console: it is schema 1 and may change.
   `quotemem rebuild` counts only the forgets it ran itself, so the number
   there is usually lower.
 - `/memory/graph/mark` takes `{"schema_version": 1, "user_id"}` and answers
-  `{"schema_version": 1, "mark"}`: a short digest that every committed forget
-  or erasure of the user changes (null when the store has no scope for the
-  user). The graph carries the same value in `forget_mark`, so a page that
-  holds a graph can tell when to load it again.
+  `{"schema_version": 1, "mark"}`: a short digest that every forget of the user
+  changes when it is accepted (before it runs), released, expired or
+  committed, and so does every erasure, turning the switch that hides kept
+  secrets and restarting the service (null when the store has no scope for
+  the user). The graph carries the same value in `forget_mark`, so a page
+  that holds a graph, or an assistant transcript made under it, can tell when
+  to drop it.
 - A body either route does not accept answers 422 `invalid_request`. The
   service keeps the last graph it built for up to a minute while the store
   is unchanged; every forget and user deletion drops it.
+- A graph is delivered only when the forget mark and the forgets waiting to
+  run are what they were when it was built; a forget that changes them
+  meanwhile makes it build again. After a few builds it answers 429
+  `delivery_busy`, and the console asks again a moment later.
+
+### Original text
+
+`POST /memory/sessions` and `POST /memory/messages` are the console's reads
+for the Original text section: the user's conversations and their messages
+in the words they were sent. Like the memory graph they need the service
+token and are schema 1, shaped for the console.
+
+- `/memory/sessions` takes `{"schema_version": 1, "user_id"}`, with optional
+  `limit` (1 to 200, default 50), `cursor` and `query` (1 to 200 characters:
+  only the conversations whose shown text holds it, ignoring case and width;
+  a withheld or masked word never matches). Each conversation carries an
+  opaque `conversation` handle that opens and pages it (the session id a tool
+  sent is a label that may hold forgotten words, and is never returned or
+  matched), a `preview` (the first words of its first shown user message, as
+  pieces like a message's), the time of its first and last shown message, how
+  many messages it holds, the memories quoting it (`memory_ids`, the same memories
+  `/memory/list` shows) and the `tools` that saved those memories (a known
+  agent by its id; any other label a tool chose, which may hold forgotten
+  words, as `other`). Newest first; a conversation that shows no message is not listed. While a forget of
+  the user is accepted and not yet erased, every message is withheld and the
+  answer says so (`pending_forget` true), so the console does not present the
+  history as empty.
+  The service keeps the last conversation list it rendered for up to a minute
+  while the store and what a Search hides are unchanged (never while a forget is
+  pending or a message shows that only the quick check has read, and never past
+  the time a message it shows expires), so the next page and each query render
+  nothing again; every forget and user deletion drops it.
+- `/memory/messages` takes `{"schema_version": 1, "user_id"}` and exactly one
+  of `conversation` (a listed conversation's handle; the session id a tool sent
+  opens nothing), `memory_id` (opens the conversation of the memory's first
+  shown quote) or `evidence_id` (the `id` of a Search hit that is a message),
+  with optional `limit` (1 to 500, default 100), `cursor` (later messages) or `before`
+  (earlier messages); a cursor names a message by a keyed token, never by its
+  time or id. The answer carries the conversation's handle.
+  Each message has its `position`, `role`, `speaker`, times, a `state` and
+  its text as `pieces`: runs of text, each naming the memories that quote
+  it, and withheld runs that carry no text.
+  `focus` names the message a memory or a message opened.
+- A message is rendered with the store's masking, as a quote is: words a
+  forget withheld are a withheld run, never their bytes. What a Search hides is
+  hidden here too, by the same rules, and then the whole part is withheld: one
+  that still holds a marked sentence, a forget request or a forgotten name; one
+  an accepted forget is still erasing; and, for a user who forgot something, a
+  new message until it has been checked, since it may say the forgotten fact
+  again (it shows once the check lets it through). When a later message restates
+  a forgotten fact and adds something else, the whole message is hidden; a Search
+  hides all of it too. So is a part a Search cannot check, such as one a forget
+  took words from whose rest could not be embedded; a later forget embeds it, and
+  the rest shows again. A message still being processed has `state` `processing`
+  and no text (while a forget holds any part of it, `withheld`, without its role
+  or times); one erased with its user, or with nothing left to show, is
+  `withheld`.
+- Both routes build every field of an answer at one moment of the store, so a
+  forget that commits while an answer is built fails the read instead of
+  showing what it removes. Each answer carries the view mark it was read under
+  (`view_mark`, the digest `/memory/graph/mark` answers); it is delivered only
+  while that mark, the switch that hides kept secrets and the values it or a
+  forget hides are unchanged and no message it shows has expired, and is read
+  again otherwise. With that switch off, kept secrets, email addresses and
+  phone numbers are hidden here as in every other answer, and the filter never
+  matches them. The console keeps
+  only answers of one mark and reads everything again when one differs. A body
+  either route does not accept, or a conversation, memory or message the user
+  does not have, answers 422 `invalid_request`.
 
 ## Import past conversations
 
@@ -747,9 +1230,10 @@ installed, or on Python 3.14; otherwise the preview counts them as not read.
   ended, so a turn then still in progress is not missed. The import follows the plugins'
   `QUOTEMEM_CAPTURE_ASSISTANT` and `QUOTEMEM_MAX_MESSAGE_CHARS`. A change of the secrets setting
   after a preview needs a new preview.
-- **Forgotten facts stay forgotten.** Imported messages keep their original dates, so they count
-  as said before any later forget: a forgotten fact or value in old conversations is not learned
-  again.
+- **After a forget.** Imported messages keep their original dates. QuoteMem
+  usually blocks repeats of forgotten facts in the same store. A fact can
+  still come back in other words, especially in another language. Exclude
+  sessions you do not want to import and check Search after import.
 - **When a tool is connected.** `quotemem install <tool> --write` asks once how much of that
   tool's past history to import: the last month (the default), the last 3 months, a date range,
   everything, or none. Any choice shows the same preview and asks again; declining it imports

@@ -55,18 +55,24 @@ JSON object per line, keys sorted. Lines in order:
    it through every forget (``quotemem.agent.rebuild``).
 3. ``forget`` records, in the order the store carried them out: ``user_id``,
    ``at_ms``, ``statement_count`` and ``sealed``, the statements of the memories
-   one forget operation retired, as a JSON list sealed with AES-256-GCM under the
-   header's key (associated data: format, version, key id, user, time and count).
-   A rebuild opens them and forgets them again at their place in time among the
-   Adds (before the first Add ingested after ``at_ms``), so a restatement the user
-   made after a forget meets that forget as it did in the store; each statement,
-   whether the replay still finds it or not, is tombstoned over the withheld markers
-   (``AgentStore.forget_withheld``). After every Add a safety pass forgets each one
-   again over the Evidence of the Adds ingested at or before it alone
-   (``AgentStore.forget_earlier``): a current memory the replay drew again from what
-   was said before a forget is forgotten again, without a vote when its words or the
-   forget shadow match it, else when the judge finds it states the fact, unless the
-   store held it (``held``). They are the only forgotten content
+   one forget operation retired, sealed with AES-256-GCM under the header's key
+   (associated data: format, version, key id, user, time and count) as a JSON list
+   of objects (`JournalStatementV1`): each ``statement`` and what its tombstone kept
+   besides its words, ``vector`` and its ``space`` (the tombstone's vector) and
+   ``values`` and their ``values_space`` (its value vectors, ``store.forget_values``),
+   each vector the base64 of its little-endian 64-bit floats; a statement written
+   without them (a journal made by hand) has none. A rebuild opens them and forgets
+   them again at their place in time among the Adds (before the first Add ingested
+   after ``at_ms``), so a restatement the user made after a forget meets that forget
+   as it did in the store: each statement is tombstoned over the withheld markers
+   (``AgentStore.forget_withheld``) and forgotten again over the Evidence of the Adds
+   before it (``AgentStore.forget_earlier``), and after every Add a safety pass does
+   both once more: a current memory the replay drew again from what was said before a
+   forget is forgotten again, without a vote when its words or the forget shadow
+   match it, else when the judge finds it states the fact, unless the store held it
+   (``held``). The statement and its values are never sent to a provider again: a
+   rebuild in the same embedding space reads them by these vectors, one in another
+   by words alone (``quotemem.agent.rebuild``). They are the only forgotten content
    the journal holds, and never appear in clear; the file is still written with
    mode 0600, since the Adds are the user's own words.
 4. ``end``: the record counts and ``sha256``, the SHA-256 of every byte before
@@ -78,9 +84,12 @@ type, so a journal is never half understood.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import os
+import struct
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,6 +98,7 @@ from typing import Annotated, Any, Final, Literal, cast
 from pydantic import ConfigDict, Field, ValidationError
 
 from quotemem.agent.journal_key import JournalEncryptionV1, JournalKey, JournalSealedV1
+from quotemem.core.entities import SourceRole
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import open_private_file
 from quotemem.core.readability import WITHHELD_MARKER as WITHHELD_MARKER
@@ -128,14 +138,14 @@ class JournalHeaderV1(_Record):
     store: JournalStoreV1
     encryption: JournalEncryptionV1
     kept_secrets: Annotated[bool | None, Field(exclude_if=lambda value: value is None)] = None
-    """True when the exported folder kept secrets (``QUOTEMEM_KEEP_SECRETS``): its Evidence
+    """True when the exported folder kept secrets (``QUOTEMEM_PRIVACY_DATA``): its Evidence
     may hold them as written. Absent otherwise."""
 
 
 class JournalMessageV1(_Record):
     """One stored message, with withheld bytes replaced."""
 
-    role: Literal["user", "assistant", "system"]
+    role: SourceRole
     content: Annotated[str, Field(min_length=1)]
     timestamp: int | None = None
     utc_offset_minutes: int | None = None
@@ -210,13 +220,52 @@ class JournalForgetV1(_Record):
     sealed: JournalSealedV1
 
 
+class JournalStatementV1(_Record):
+    """One forgotten statement as a sealed forget holds it: its words and, when its tombstone
+    kept them, the tombstone's vector and value vectors, each the base64 of its
+    little-endian 64-bit floats."""
+
+    statement: Annotated[str, Field(min_length=1)]
+    vector: str | None = None
+    space: Annotated[str, Field(min_length=1)] | None = None
+    values: list[str] = Field(default_factory=list[str], exclude_if=lambda value: not value)
+    values_space: Annotated[str, Field(min_length=1)] | None = None
+
+
+@dataclass(frozen=True)
+class ForgottenVectors:
+    """What the store a statement was forgotten in kept of it besides its words: its
+    tombstone's vector and that vector's embedding space, and the vectors of its values
+    (``store.forget_values``) with theirs. A rebuild into the same space finds and checks
+    the statement by them, so it never embeds the statement or its values
+    (``quotemem.agent.rebuild``)."""
+
+    vector: tuple[float, ...]
+    space: str
+    values: tuple[tuple[float, ...], ...] = ()
+    values_space: str = ""
+
+
 @dataclass(frozen=True)
 class Forget:
-    """One forget operation in clear; it exists only in memory and is sealed on write."""
+    """One forget operation in clear; it exists only in memory and is sealed on write.
+
+    ``vectors`` holds, per statement, what its tombstone kept besides its words
+    (`ForgottenVectors`), or None; empty when nothing is known of any (`carried`).
+    """
 
     user_id: str
     at_ms: int
     statements: tuple[str, ...]
+    vectors: tuple[ForgottenVectors | None, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.vectors and len(self.vectors) != len(self.statements):
+            raise QuoteMemError("schema_invalid", "A forget's vectors differ from its statements")
+
+    def carried(self) -> tuple[ForgottenVectors | None, ...]:
+        """Each statement's `ForgottenVectors`, None for one its forget kept none of."""
+        return self.vectors or (None,) * len(self.statements)
 
 
 class JournalCountsV1(_Record):
@@ -266,12 +315,71 @@ def journal_version(entries: Iterable[ReplayEntry]) -> Literal[2, 3]:
         for entry in entries) else PLAIN_VERSION
 
 
+def _packed(vector: Iterable[float]) -> str:
+    values = tuple(vector)
+    return base64.b64encode(struct.pack(f"<{len(values)}d", *values)).decode("ascii")
+
+
+def _unpacked(encoded: str) -> tuple[float, ...]:
+    """The floats of a sealed vector.
+
+    Raises:
+        QuoteMemError: ``parity_mismatch`` when it is no nonzero run of 64-bit floats.
+    """
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raw = b""
+    if not raw or len(raw) % 8:
+        raise QuoteMemError("parity_mismatch", "A sealed forget holds a malformed vector")
+    values = struct.unpack(f"<{len(raw) // 8}d", raw)
+    if not any(values):
+        raise QuoteMemError("parity_mismatch", "A sealed forget holds a malformed vector")
+    return values
+
+
+def _sealed_statement(statement: str, vectors: ForgottenVectors | None) -> dict[str, Any]:
+    if vectors is None:
+        return JournalStatementV1(statement=statement).model_dump(mode="json", exclude_none=True)
+    kept = bool(vectors.values) and bool(vectors.values_space)
+    return JournalStatementV1(
+        statement=statement, vector=_packed(vectors.vector), space=vectors.space,
+        values=[_packed(value) for value in vectors.values] if kept else [],
+        values_space=vectors.values_space if kept else None,
+    ).model_dump(mode="json", exclude_none=True)
+
+
+def _opened_statement(value: object) -> tuple[str, ForgottenVectors | None]:
+    """One sealed statement and its vectors.
+
+    Raises:
+        QuoteMemError: ``parity_mismatch`` when it is malformed.
+    """
+    try:
+        item = JournalStatementV1.model_validate(value)
+    except ValidationError:
+        raise QuoteMemError("parity_mismatch",
+                            "A sealed forget does not hold its statements") from None
+    if (item.vector is None) != (item.space is None) or bool(item.values) != (
+            item.values_space is not None) or (item.values and item.vector is None):
+        raise QuoteMemError("parity_mismatch", "A sealed forget does not hold its statements")
+    if item.vector is None or item.space is None:
+        return item.statement, None
+    return item.statement, ForgottenVectors(
+        _unpacked(item.vector), item.space, tuple(_unpacked(value) for value in item.values),
+        item.values_space or "")
+
+
 def seal_forget(key: JournalKey, forget: Forget,
                 version: int = JOURNAL_VERSION) -> JournalForgetV1:
-    """``forget`` with its statements sealed under ``key`` for a journal of ``version``."""
+    """``forget`` with its statements and their vectors sealed under ``key`` for a journal
+    of ``version``."""
     if not forget.statements or not all(forget.statements):
         raise QuoteMemError("schema_invalid", "A forget needs at least one nonempty statement")
-    plaintext = json.dumps(list(forget.statements), ensure_ascii=False).encode("utf-8")
+    plaintext = json.dumps([
+        _sealed_statement(statement, vectors)
+        for statement, vectors in zip(forget.statements, forget.carried(), strict=True)
+    ], ensure_ascii=False).encode("utf-8")
     return JournalForgetV1(
         user_id=forget.user_id, at_ms=forget.at_ms, statement_count=len(forget.statements),
         sealed=key.seal(plaintext, _associated(
@@ -282,7 +390,8 @@ def seal_forget(key: JournalKey, forget: Forget,
 def open_forget(
     key: JournalKey, record: JournalForgetV1, version: int = JOURNAL_VERSION,
 ) -> Forget:
-    """The statements of a sealed forget written in a journal of ``version``.
+    """The statements of a sealed forget written in a journal of ``version``, with their
+    vectors.
 
     Raises:
         QuoteMemError: ``parity_mismatch`` when the record fails authentication or its
@@ -294,14 +403,17 @@ def open_forget(
         value: object = json.loads(plaintext)
     except ValueError:
         value = None
-    if not isinstance(value, list):
+    if not isinstance(value, list) or len(cast(list[object], value)) != record.statement_count:
         raise QuoteMemError("parity_mismatch", "A sealed forget does not hold its statements")
-    statements = tuple(cast(list[object], value))
-    if len(statements) != record.statement_count or not all(
-        isinstance(statement, str) and statement for statement in statements
-    ):
-        raise QuoteMemError("parity_mismatch", "A sealed forget does not hold its statements")
-    return Forget(record.user_id, record.at_ms, cast(tuple[str, ...], statements))
+    items = cast(list[object], value)
+    # Statement-only exports seal a list of strings under the same journal
+    # version and associated data. Never accept a mixture of both encodings.
+    if all(isinstance(item, str) and item for item in items):
+        return Forget(record.user_id, record.at_ms, tuple(cast(list[str], items)))
+    opened = [_opened_statement(item) for item in items]
+    vectors = tuple(vector for _, vector in opened)
+    return Forget(record.user_id, record.at_ms, tuple(statement for statement, _ in opened),
+                  vectors if any(vector is not None for vector in vectors) else ())
 
 
 def count(entries: Iterable[JournalEntry]) -> JournalCountsV1:

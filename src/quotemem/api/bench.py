@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from quotemem.core.add_outcome import AddOutcomeV1
 from quotemem.core.query import AsOfV1
@@ -79,6 +79,7 @@ class SearchRequest:
         time_order: Explicit fact occurrence/effective-time order. Reorder only
             dated top-k results; undated results keep their relevance positions.
             This does not filter by time.
+        exclude_untrusted: Remove untrusted sources before ranking the matches.
         as_of: Explicit world or knowledge instant. When omitted, bench Search
             reads ``plain``: current memories plus past states that have a
             witnessed end. The product profile reads ``current`` memories only.
@@ -91,6 +92,7 @@ class SearchRequest:
     options: tuple[str, ...] | None = field(default=None, repr=False)
     time_order: TimeOrderV1 | None = field(default=None, repr=False)
     as_of: AsOfV1 | None = field(default=None, repr=False)
+    exclude_untrusted: bool = False
 
 
 @dataclass(frozen=True)
@@ -102,6 +104,7 @@ class SearchHit:
         content: Nonempty content frozen by the application's current read guard.
         scope_id: Internal exact scope tag for the independent transport exit check.
         score: Optional finite relevance score.
+        trust_tier: External tool output carries the untrusted tier.
         created_at: Optional RFC 3339 timestamp selected by the application.
     """
 
@@ -110,6 +113,7 @@ class SearchHit:
     scope_id: str = field(repr=False)
     score: float | None = None
     created_at: str | None = None
+    trust_tier: Literal["untrusted"] | None = None
 
 
 @dataclass(frozen=True)

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple, cast, get_args
 
 import httpx
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from quotemem.adapters.http.auth import HTTPCredentials
 from quotemem.adapters.http.errors import PublicErrorV1
@@ -90,6 +90,7 @@ AGENT_PATHS: dict[str, str] = {
     "/memory/forget/statement/prepare": "/memory/forget/prepare",
     "/memory/forget/statement": "/memory/forget/confirm",
     "/memory/forget": "/memory/forget/confirm",
+    "/memory/forget/statement/read": "/memory/forget/read",
 }
 """The product route of each bench route that ``quotemem serve`` renames."""
 _MAX_REQUEST_BYTES = 8 * 1024 * 1024
@@ -118,6 +119,66 @@ _OPERATIONS: dict[Operation, tuple[str, type[StrictModel], type[StrictModel]]] =
     "history": ("/memory/history", MemoryHistoryRequestV3, MemoryHistoryResponseV3),
     "provenance": ("/memory/why", MemoryWhyRequestV2, MemoryWhyResponseV2),
     "add-items": ("/memory/add-items", MemoryAddItemsRequestV1, MemoryAddItemsResponseV1),
+}
+
+
+class _PhotoFate(StrictModel):
+    """Metadata shown before the user agrees to forget. Never image content."""
+
+    item_id: str
+    fate: Literal["deleted", "review", "untagged"]
+    removed_tags: list[str]
+    w: int
+    h: int
+    added_ms: int
+
+
+class _Preview(StrictModel):
+    photo_fates: list[_PhotoFate] = Field(default_factory=list[_PhotoFate])
+    photo_notice: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class _Report(StrictModel):
+    photos_removed: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    photo_notice: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class _ByIdPreview(_Preview, MemoryForgetPreparedV2):
+    pass
+
+
+# Resolve the forward reference to the receipt in the declaring module before
+# inheriting it here. A client process can be the first reader of this schema.
+MemoryForgetStatementPreparedV1.model_rebuild()
+
+
+class _ByStatementPreview(_Preview, MemoryForgetStatementPreparedV1):
+    pass
+
+
+class _ByIdReport(_Report, MemoryForgetResponseV2):
+    pass
+
+
+class _ByIdReportV3(_Report, MemoryForgetResponseV3):
+    pass
+
+
+class _ByStatementReport(_Report, MemoryForgetStatementResponseV1):
+    pass
+
+
+class _PhotosPending(StrictModel):
+    status: Literal["incomplete"]
+    photos_pending: Literal[True]
+    retryable: Literal[True]
+
+
+_AGENT_FORGET: dict[type[StrictModel], type[StrictModel]] = {
+    MemoryForgetPreparedV2: _ByIdPreview,
+    MemoryForgetStatementPreparedV1: _ByStatementPreview,
+    MemoryForgetResponseV2: _ByIdReport,
+    MemoryForgetStatementResponseV1: _ByStatementReport,
 }
 
 
@@ -164,6 +225,8 @@ def _request(
     content = canonical_json(selected.model_dump(mode="json", exclude_none=True)).encode("utf-8")
     if server == "agent":
         path = AGENT_PATHS.get(path, path)
+        if response_model is not None:
+            response_model = _AGENT_FORGET.get(response_model, response_model)
     return EncodedRequest(path, selected, content), response_model
 
 
@@ -189,11 +252,11 @@ def _response(
                 unselected and result.completed is not None
             ):
                 raise ValueError("Completion response reports an unselected request")
-        elif operation == "forget" and parsed.get("schema_version") == 3:
-            # A forget by id a hook stopped answers the next version, ``incomplete`` with what
-            # remains (``service/request_key.py``); a verified one may answer it too.
-            result = MemoryForgetResponseV3.model_validate_json(canonical_json(parsed))
         else:
+            if issubclass(model, _Report) and parsed.get("photos_pending") is True:
+                return _PhotosPending.model_validate(parsed)
+            if issubclass(model, MemoryForgetResponseV2) and parsed.get("schema_version") == 3:
+                model = _ByIdReportV3 if model is _ByIdReport else MemoryForgetResponseV3
             result = model.model_validate_json(canonical_json(parsed))
         if operation == "add" and not (
             isinstance(result, AddResponseV1) and isinstance(selected, AddRequestV1)
@@ -216,12 +279,17 @@ def _response(
             result.request_digest != integrity_digest(selected)
         ):
             raise ValueError("Forget receipt differs from the confirmed operation")
-        if isinstance(result, MemoryForgetStatementPreparedV1) and (
-            result.confirmation is not None and result.confirmation.model_dump(
-                include={"user_id", "client_session_id", "request_id"},
-            ) != selected.model_dump(include={"user_id", "client_session_id", "request_id"})
-        ):
-            raise ValueError("Forget preparation changed the selected operation")
+        if isinstance(result, MemoryForgetStatementPreparedV1):
+            if (not isinstance(selected, MemoryForgetStatementPrepareRequestV1)
+                    or result.request_key != selected.request_key):
+                raise ValueError("Forget preparation changed the selected request key")
+            identities = {"user_id", "client_session_id"}
+            if selected.request_key is None:
+                identities.add("request_id")
+            if (result.confirmation is not None
+                    and result.confirmation.model_dump(include=identities)
+                    != selected.model_dump(include=identities)):
+                raise ValueError("Forget preparation changed the selected operation")
         _check_memory_read(selected, result)
         return result
     except (QuoteMemError, ValueError):

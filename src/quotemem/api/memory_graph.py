@@ -31,7 +31,11 @@ same pin (``RecallSnapshot.get_entity``): an active entity of the request's scop
 stored free text mapped to `ENTITY_TYPES` (anything else, including the sensitive
 ``entity``, is ``other``; the stored text is never sent). Names come only from the naming
 annotations of returned active memories whose presented statement contains the name, so a
-name leaves exactly when its naming memory leaves the graph.
+name leaves exactly when its naming memory leaves the graph. A name's ``kind`` is ``name``,
+``alias``, ``former`` or ``descriptive``: the phrase the statements of an entity declared
+without a name use for it ("the user's neighbor", ``core/entities.StoredNameKind``), in the
+statements' language (English), so every subject an ``agent`` Add makes has a label; one of
+the form "the user's X" is sent as "my X" (`shown_name`).
 
 The newest `MAX_GRAPH_MEMORIES` memories (by ``told_at_ms``, then id) told before
 ``before_ms`` are kept, within `MAX_GRAPH_BYTES` of encoded memories; ``truncated`` says
@@ -45,15 +49,16 @@ it is the same whatever ``limit`` and ``before_ms``, and it counts this exact us
 only. A forget of sentences alone, an erasure and an ended memory add nothing; a forget
 counts once it has completed. A deletion of the user starts the count at 0 again.
 
-``/memory/graph/mark`` answers a short digest of the user's forget mark
-(``AgentStore.forget_mark``), which every committed forget or erasure changes; the graph
-carries the same mark, read before it is built, so a page holding a graph sees a forget
-that landed meanwhile.
+``/memory/graph/mark`` answers a short digest of the user's view mark
+(`view_mark`), which every committed forget or erasure changes, and every forget accepted,
+released or expired (the scope's hold epoch); the graph carries the same mark, read before it
+is built, so a page holding a graph sees a forget that landed meanwhile, or ended.
 
 `GraphCache` keeps the last graph built, so a page that reloads, or a second tab, does not
 build it again while nothing changed. Its key is read inside the pinned read, before the
-build: the scope, the Writer's commit sequence, the scope's hold generation, the request
-and the forget mark. A graph is kept only when the commit sequence and hold generation are
+build: the scope, commit sequence, hold generation, pinned root, Search hiding identity,
+request, forget mark and privacy epoch. A graph needs a comparable identity to be kept.
+It is kept only when the commit sequence and hold generation are
 the same after the build, and for at most `GRAPH_CACHE_TTL_MS`, since time-based statuses
 move with the clock. A read with any other key drops the kept graph, and every forget,
 forget confirmation and user deletion clears it, so a forgotten memory's text does not stay
@@ -68,25 +73,35 @@ import threading
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Annotated, Final, Literal, cast
 
 from pydantic import ConfigDict, Field, ValidationError, field_validator
 
-from quotemem.api.bench_search import agent_context, quote_speakers, scope_withdrawn
+from quotemem.api.bench_search import (
+    Hiding,
+    ShadowKey,
+    note_listed,
+    quote_speakers,
+    scope_hiding,
+)
 from quotemem.api.memory_list import STATUSES, StatusCountsV1
+from quotemem.core import privacy_epoch
 from quotemem.core.controls import ForgottenBaseV1
 from quotemem.core.delivery import delivery_projections
+from quotemem.core.entities import DESCRIPTIVE
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import scope_id
 from quotemem.core.query import ReturnedMemoryV1, ScopeV1
 from quotemem.core.readability import Readability, WorldIndex
-from quotemem.core.recall import ListedMemory, agent_listing
-from quotemem.core.recall_agent import SHADOW_PURPOSE, Status
+from quotemem.core.recall import ListedMemory
+from quotemem.core.recall_agent import Status
 from quotemem.core.recall_snapshot import RecallSnapshot
 from quotemem.core.technical_types import ExternalId
 from quotemem.core.time_zone import window_instant
+from quotemem.forget.recall_hide import hidden_in
 from quotemem.providers.auth import AuthProvider, AuthRequest
-from quotemem.store.erasure_gate import hold_generation, withheld_in
+from quotemem.store.erasure_gate import hold_epoch, hold_generation
 from quotemem.store.metadata import StrictModel
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.writer import Writer
@@ -99,7 +114,6 @@ PROJECTION_CHUNK: Final = 500
 MAX_ENTITY_NAMES: Final = 32
 SAID_WINDOW_MS: Final = 631_152_000_000
 """Twenty years (of 365.25 days): how long before its row a said time may lie."""
-MAX_SHADOW_DIGESTS: Final = 200_000
 USER: Final = "user"
 
 type EntityType = Literal["user", "person", "pet", "project", "place", "organization", "group",
@@ -111,14 +125,19 @@ ENTITY_TYPES: Final[frozenset[str]] = frozenset(
 _TYPE_SPELLINGS: Final[Mapping[str, str]] = {"organisation": "organization"}
 type ToldBasis = Literal["said", "said_clamped", "recorded"]
 type StatusBasis = Literal["ended", "replaced", "unknown"]
-type NameKind = Literal["name", "alias", "former"]
-_NAME_ORDER: Final[Mapping[str, int]] = {"name": 0, "alias": 1, "former": 2}
+type NameKind = Literal["name", "alias", "former", "descriptive"]
+_NAME_ORDER: Final[Mapping[str, int]] = {"name": 0, "alias": 1, "former": 2, "descriptive": 3}
+_USERS: Final = "the user's "
+_MY: Final = "my "
+"""A descriptive name of the user's own ("the user's X") is sent as "my X" (`shown_name`)."""
 _PAGE_ATTEMPTS = 3
 """How often a graph is built again because a forget was accepted while it was built."""
 GRAPH_CACHE_TTL_MS: Final = 60_000
 """How long a kept graph may answer again (`GraphCache`)."""
-type GraphKey = tuple[str, int, int, int, int | None, str | None]
-"""Scope id, commit sequence, hold generation, limit, ``before_ms`` and forget mark."""
+type GraphKey = tuple[str, int, int, str, tuple[object, ...] | None, int, int | None,
+                      str | None, int]
+"""Scope id, commit sequence, hold generation, root, hiding identity, limit, ``before_ms``,
+forget mark and privacy epoch."""
 _MEMORIES_SLOT = '"memories":[]'
 
 
@@ -218,6 +237,7 @@ class GraphEntityV1(StrictModel):
     entity_id: str
     entity_type: EntityType
     names: list[GraphNameV1]
+    possible_matches: Annotated[list[str], Field(exclude_if=lambda value: not value)] = []
 
 
 class MemoryGraphV1(StrictModel):
@@ -268,11 +288,43 @@ def parse_graph_mark_request(body: bytes) -> MemoryGraphMarkRequestV1:
     return _parsed(MemoryGraphMarkRequestV1, body, "Memory graph mark")
 
 
-def mark_digest(mark: tuple[int, int, int] | None) -> str | None:
-    """The opaque digest of a forget mark (``AgentStore.forget_mark``); None stays None."""
+type ViewMark = tuple[int, int, int, str]
+"""A scope's erase epoch, tombstone sequence, consent epoch and hold epoch (`view_mark`)."""
+
+
+def view_mark(writer: Writer, scope_id: str, *, now: int) -> ViewMark | None:
+    """What a view of a scope's memories and original text was read under: its erase epoch,
+    tombstone sequence and consent epoch (every committed forget or erasure advances one)
+    and its hold epoch (`quotemem.store.erasure_gate.hold_epoch`: a forget accepted, released
+    with or without its erasure, or expired changes it, and it names the gate instance, so it
+    never recurs after a restart). A view read under another mark may show what a forget took
+    or withholds, or withhold what a released forget shows again. None for a scope the store
+    does not hold."""
+    if writer.get_control(f"scope:{scope_id}") is None:
+        return None
+    erase, tombstones, consent = (
+        writer.get_counter(f"{name}:{scope_id}")
+        for name in ("erase_epoch", "tombstone_seq", "consent_epoch"))
+    # Unsettled requests change without a commit or an erasure-gate transition.
+    # Keep their coverage opaque and expire it on the same clock as Search.
+    epoch = hold_epoch(writer, scope_id)
+    pending = hidden_in(writer, scope_id, now=now)
+    if pending:
+        epoch += ":" + hashlib.sha256(json.dumps(sorted(pending)).encode()).hexdigest()
+    return erase, tombstones, consent, epoch
+
+
+def mark_digest(mark: tuple[int | str, ...] | None, *, hidden: bool) -> str | None:
+    """The opaque digest of a view mark (`view_mark`); None stays None.
+
+    A read that hides kept secrets (``hidden``) has a digest of its own, so a graph, page
+    or assistant transcript a browser kept while they showed is dropped when the switch
+    hides them, as after a forget.
+    """
     if mark is None:
         return None
-    text = "graph-mark:" + ":".join(str(value) for value in mark)
+    text = "graph-mark:" + ":".join(str(value) for value in mark) + (
+        ":hidden" if hidden else "")
     return hashlib.sha256(text.encode("ascii")).hexdigest()[:16]
 
 
@@ -349,17 +401,28 @@ class Naming:
     active: bool
 
 
+def shown_name(name: str, kind: str) -> str:
+    """A name as the graph sends it: a ``descriptive`` name of the form "the user's X" as
+    "my X" ("the user's neighbor": "my neighbor"), since the console shows the user their own
+    memories; any other name as stored. Only that exact possessive form is rewritten."""
+    folded = name.casefold().replace("\u2019", "'")
+    if kind == DESCRIPTIVE and folded.startswith(_USERS) and len(name) > len(_USERS):
+        return _MY + name[len(_USERS):]
+    return name
+
+
 def entity_names(namings: Sequence[Naming]) -> dict[str, list[GraphNameV1]]:
     """The forget-safe names of each entity: from active memories whose presented statement
     contains the name, deduplicated per (entity, name, kind), name before alias before
-    former, then by when told, at most `MAX_ENTITY_NAMES` each."""
+    former before descriptive, then by when told, at most `MAX_ENTITY_NAMES` each. A
+    descriptive name that passed is sent as `shown_name` gives it."""
     kept: dict[str, dict[tuple[str, str], tuple[int, int]]] = {}
     for naming in namings:
         if (not naming.active or naming.kind not in _NAME_ORDER
                 or _folded(naming.name) not in _folded(naming.statement)):
             continue
         found = kept.setdefault(naming.entity_id, {})
-        key = (naming.name, naming.kind)
+        key = (shown_name(naming.name, naming.kind), naming.kind)
         order = (_NAME_ORDER[naming.kind], naming.told_at_ms)
         if key not in found or order < found[key]:
             found[key] = order
@@ -585,7 +648,12 @@ def _entities(root: RecallSnapshot, kept: Sequence[_Told], scope: ScopeV1,
     names = entity_names(namings)
     first.pop(USER, None)
     ordered = sorted(first, key=lambda entity: (first[entity], entity))
+    possible = root.possible_matches(
+        scope.scope_id, (anchor for entry in kept
+                         if entry.memory.document.row.retired_at is None
+                         for anchor in entry.memory.document.snapshot.anchors))
     return [GraphEntityV1(entity_id=entity, entity_type=_entity_type(root, entity, scope),
+                          possible_matches=possible.get(entity, []),
                           names=names.get(entity, [])) for entity in (USER, *ordered)]
 
 
@@ -619,6 +687,7 @@ class GraphCache:
         self._clock, self._ttl_ms = clock, ttl_ms
         self._lock = threading.Lock()
         self._kept: _Kept | None = None
+        privacy_epoch.owned(self.clear)
 
     def get(self, key: GraphKey) -> bytes | None:
         """The graph kept under ``key`` while it is fresh; any other key drops it."""
@@ -626,7 +695,8 @@ class GraphCache:
             kept = self._kept
             if kept is None:
                 return None
-            if kept.key != key or self._clock() - kept.at_ms >= self._ttl_ms:
+            if (kept.key != key or key[-1] != privacy_epoch.current()
+                    or self._clock() - kept.at_ms >= self._ttl_ms):
                 self._kept = None
                 return None
             return kept.body
@@ -634,7 +704,8 @@ class GraphCache:
     def put(self, key: GraphKey, body: bytes) -> None:
         """Keep ``body`` under ``key`` in place of any kept graph."""
         with self._lock:
-            self._kept = _Kept(key, body, self._clock())
+            if key[-1] == privacy_epoch.current():
+                self._kept = _Kept(key, body, self._clock())
 
     def clear(self) -> None:
         """Drop the kept graph (a forget, its confirmation or a user deletion)."""
@@ -669,15 +740,10 @@ class MemoryGraph:
                                 "The graph requires the Writer's registered publisher")
         self._writer, self._publisher, self._auth, self._clock = writer, publisher, auth, clock
         self._cache = cache
-        self._shadow_keys: dict[str, str] = {}
 
-    def _shadow_key(self, term: str) -> str:
-        key = self._shadow_keys.get(term)
-        if key is None:
-            if len(self._shadow_keys) >= MAX_SHADOW_DIGESTS:
-                self._shadow_keys = {}
-            key = self._shadow_keys[term] = self._writer.bind_content(SHADOW_PURPOSE, term)
-        return key
+    @cached_property
+    def _shadow_key(self) -> ShadowKey:
+        return ShadowKey(self._writer.bind_content)
 
     def encoded(self, request: MemoryGraphRequestV1, mark: str | None) -> bytes:
         """The graph as the JSON bytes ``/memory/graph`` answers, encoded under the pin.
@@ -702,6 +768,7 @@ class MemoryGraph:
         grant = self._auth.resolve(AuthRequest(requested_scope=scope, now_ms=self._clock()))
         context = self._publisher.begin_search(grant, query_time=self._clock())
         now = context.query_time
+        note_listed(self._publisher, scope.scope_id)
         body: list[bytes] = []
         with self._publisher.pin_search(context) as guard:
 
@@ -713,15 +780,19 @@ class MemoryGraph:
                 cache = self._cache
                 for _ in range(_PAGE_ATTEMPTS):
                     holds = hold_generation(self._writer, scope.scope_id)
+                    hiding = scope_hiding(self._writer, root, scope, now=now,
+                                          digest=self._shadow_key)
+                    hides = hiding.identity
+                    if hides is None and cache is not None:
+                        cache.clear()
                     key: GraphKey = (scope.scope_id, self._writer.get_counter("commit_seq"),
-                                     holds, request.limit, request.before_ms, mark)
-                    kept = None if cache is None else cache.get(key)
-                    if kept is not None:
-                        body.append(kept)
-                        return
-                    built = self._build(root, request, now, mark)
+                                     holds, root.root_identity, hides, request.limit,
+                                     request.before_ms, mark, privacy_epoch.current())
+                    kept = None if cache is None or hides is None else cache.get(key)
+                    built = kept if kept is not None else self._build(
+                        root, request, now, mark, hiding)
                     if hold_generation(self._writer, scope.scope_id) == holds:
-                        if cache is not None and (
+                        if kept is None and cache is not None and hides is not None and (
                                 self._writer.get_counter("commit_seq") == key[1]):
                             cache.put(key, built)
                         body.append(built)
@@ -734,21 +805,12 @@ class MemoryGraph:
         return body[0]
 
     def _build(self, root: RecallSnapshot, request: MemoryGraphRequestV1, now: int,
-               mark: str | None) -> bytes:
+               mark: str | None, hiding: Hiding) -> bytes:
         """The scope's graph at ``root``, without withheld memories."""
         scope = request.scope
-        held = withheld_in(self._writer, scope.scope_id)
         cache = self._publisher.recall_corpora(root)
         replacers: dict[str, tuple[str, ...]] = {}
-        listed = agent_listing(
-            root, scope_kind=scope.scope_kind, scope_id=scope.scope_id, now=now,
-            context=agent_context(self._writer, scope, self._shadow_key,
-                                  self._writer.bind_content),
-            cache=cache, withdrawn=scope_withdrawn(self._writer, scope), replacers=replacers,
-        )
-        if held:
-            listed = tuple(memory for memory in listed if not held.touches(
-                memory.document.memory_id, memory.document.snapshot.quote_spans))
+        listed = hiding.listing(root, scope, now=now, cache=cache, replacers=replacers)
         return graph_document(
             root, listed, replacers, request, now=now, mark=mark,
             forgotten=forgotten_memories(self._writer, scope),

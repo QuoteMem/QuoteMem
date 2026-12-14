@@ -28,7 +28,7 @@ from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
-from quotemem.core.entities import MemorySnapshotV2, NameKind
+from quotemem.core.entities import MemorySnapshotV2, StoredNameKind
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.query import ScopeV1
 from quotemem.core.readability import Readability
@@ -41,8 +41,8 @@ from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows, IndexedReader
 from quotemem.store.pending_recall import PendingRecallReferenceKey
 
 _NAME: Final[TypeAdapter[EntityNameRowV1]] = TypeAdapter(EntityNameRowV1)
-_NAME_KIND_ORDER: Final[Mapping[NameKind, int]] = MappingProxyType(
-    {"name": 0, "alias": 1, "former": 2},
+_NAME_KIND_ORDER: Final[Mapping[StoredNameKind, int]] = MappingProxyType(
+    {"name": 0, "alias": 1, "former": 2, "descriptive": 3},
 )
 
 

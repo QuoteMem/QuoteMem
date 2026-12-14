@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Never
 
+from quotemem.core import privacy_epoch
 from quotemem.core.artifacts import ArtifactEnvelopeV1, ArtifactRowV1, ManifestV1, PartV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ArtifactId, artifact_id, canonical_json
@@ -24,6 +27,66 @@ from quotemem.store.registry import extract_text_leaves
 
 _PART_BYTES = 180000
 _BODY_CHARS = 262144
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactScanned:
+    """What one clean Artifact's inspection added to a scan, by its content-addressed id.
+
+    Attributes:
+        part: A physical part (it adds itself to the parts).
+        manifest: A manifest; ``parts`` are those it covers.
+        parts: The parts its manifest covers (empty for a part or a direct body).
+        certified: The orphan parts its cleanup block certifies.
+    """
+
+    part: bool
+    manifest: bool = False
+    parts: tuple[ArtifactId, ...] = ()
+    certified: tuple[ArtifactId, ...] = ()
+
+
+ARTIFACT_SCANS = 1_000_000
+"""Clean Artifacts one process remembers (`ArtifactScans`); past it the older half goes."""
+
+
+type Detector = Callable[[bytes], bool]
+
+
+class ArtifactScans:
+    """Artifacts a residual scan inspected and found clean, by detector and identity.
+
+    An Artifact's identity binds its whole envelope and body (``artifact_id``), so under the
+    same detector (``recognizes``) the same identity is the same verdict: a later scan with
+    that detector re-checks the row's identity and replays what its inspection added
+    (`PrivacyResidualScanner.inspect_artifact`) instead of loading and inspecting its
+    logical body again. A user deletion erases in batches, each ending with a scan of the
+    whole store; only the rows a batch wrote are new to the next scan. A scan with another
+    detector (what it looks for differs) inspects every Artifact afresh, and an Artifact
+    whose inspection reported a finding is never kept.
+    """
+
+    def __init__(self, limit: int = ARTIFACT_SCANS) -> None:
+        self._limit = limit
+        self._lock = threading.Lock()
+        self._known: OrderedDict[tuple[Detector, ArtifactId], ArtifactScanned] = OrderedDict()
+        privacy_epoch.owned(self.clear)
+
+    def clear(self) -> None:
+        """Drop the clean Artifact verdicts kept by this cache."""
+        with self._lock:
+            self._known.clear()
+
+    def get(self, detector: Detector, identity: ArtifactId) -> ArtifactScanned | None:
+        with self._lock:
+            return self._known.get((detector, identity))
+
+    def put(self, detector: Detector, identity: ArtifactId, scanned: ArtifactScanned) -> None:
+        with self._lock:
+            self._known[detector, identity] = scanned
+            if len(self._known) > self._limit:
+                for _ in range(len(self._known) // 2):
+                    self._known.popitem(last=False)
 
 
 @dataclass(frozen=True)
@@ -47,6 +110,8 @@ class PrivacyResidualScanner:
             called once per inspected value that holds one, with that value's
             content-free kind (credential findings). Without it a credential
             fails the scan. Structural faults fail the scan either way.
+        known: Clean Artifacts earlier scans inspected (`ArtifactScans`): each is
+            replayed, not loaded again, and the clean ones this scan inspects are added.
 
     Notes:
         The caller owns table iteration and the final same-epoch/generation
@@ -61,6 +126,7 @@ class PrivacyResidualScanner:
         recognizes: Callable[[bytes], bool],
         max_tracked_artifacts: int = 1_000_000,
         report: Callable[[str], None] | None = None,
+        known: ArtifactScans | None = None,
     ) -> None:
         if type(max_tracked_artifacts) is not int or max_tracked_artifacts < 1:
             raise QuoteMemError("invalid_request",
@@ -75,6 +141,14 @@ class PrivacyResidualScanner:
         self._certified: set[ArtifactId] = set()
         self._manifests = 0
         self._failed = False
+        self._known = known
+        self._reports = 0
+        self._required: set[ArtifactId] = set()
+
+    @property
+    def reports(self) -> int:
+        """How many findings this scan reported so far."""
+        return self._reports
 
     def _reject(self, message: str) -> Never:
         self._failed = True
@@ -109,6 +183,7 @@ class PrivacyResidualScanner:
         for leaf in extract_text_leaves(value):
             if self._recognizes(leaf.value.encode("utf-8")):
                 if self._report is not None:
+                    self._reports += 1
                     self._report(kind or type(value).__name__)
                     return
                 self._reject(
@@ -154,8 +229,15 @@ class PrivacyResidualScanner:
         self._track(row.object_id)
         if row.object_id in self._seen:
             return
+        known = None if self._known is None else self._known.get(self._recognizes, row.object_id)
+        if known is not None:
+            self._replay(row.object_id, known)
+            return
+        reports, certified = self._reports, set(self._certified)
+        manifest: ManifestV1 | None = None
         self.inspect_value(row.model_dump(mode="json", exclude={"body"}), kind="artifact")
-        if row.artifact_kind == "part":
+        physical_part = row.artifact_kind == "part"
+        if physical_part:
             part = PartV1.model_validate_json(row.body)
             if row.artifact_refs:
                 self._reject("Physical part owns unexpected references")
@@ -199,6 +281,30 @@ class PrivacyResidualScanner:
                 self._covered.update(manifest.parts)
                 self._manifests += 1
         self._seen.add(row.object_id)
+        if self._known is not None and self._reports == reports:
+            self._known.put(self._recognizes, row.object_id, ArtifactScanned(
+                physical_part, manifest is not None,
+                () if manifest is None else tuple(manifest.parts),
+                tuple(sorted(self._certified - certified)),
+            ))
+
+    def _replay(self, identity: ArtifactId, known: ArtifactScanned) -> None:
+        """Add what a clean Artifact's inspection added (`ArtifactScans`). Its manifest's
+        parts, which loading its body would have read, must be among this scan's rows
+        (`finish`)."""
+        if known.part:
+            self._parts.add(identity)
+        else:
+            for reference in known.parts:
+                self._track(reference)
+            if known.manifest:
+                self._covered.update(known.parts)
+                self._required.update(known.parts)
+                self._manifests += 1
+            for reference in known.certified:
+                self._track(reference)
+                self._certified.add(reference)
+        self._seen.add(identity)
 
     def certify_cleanup_block(
         self,
@@ -259,6 +365,8 @@ class PrivacyResidualScanner:
         """
         if self._failed:
             raise QuoteMemError("closure_incomplete", "A prior residual scan check failed")
+        if not self._required <= self._parts:
+            self._reject("Residual scan found a manifest without its parts")
         orphans = self._parts - self._covered
         if not orphans <= self._certified:
             self._reject("Residual scan found ambiguous orphan fragments")

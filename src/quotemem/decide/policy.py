@@ -41,6 +41,7 @@ class Rule:
 RULES: Final[Mapping[DecisionKind, Rule]] = {
     "forget_ask": Rule(first=2, escalate=2, unanimous=False),
     "forget_parse": Rule(first=2, escalate=2, unanimous=False),
+    "forget_screen": Rule(first=1, escalate=0, unanimous=True),
     "relearn_tells": Rule(first=2, escalate=2, unanimous=True),
 }
 
@@ -51,6 +52,8 @@ SAFE_SIDE: Final[Mapping[DecisionKind, str]] = {
     # A sentence the votes do not settle is asked back; its facts are kept out of recall
     # until the user answers.
     "forget_parse": "ask",
+    # A message the screen does not read is parsed sentence by sentence: none is passed over.
+    "forget_screen": "parse",
     # A statement received after a forget that the votes do not clear of restating a
     # forgotten fact stays withheld.
     "relearn_tells": "withhold",

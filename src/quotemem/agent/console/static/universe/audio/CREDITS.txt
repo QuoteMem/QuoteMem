@@ -1,0 +1,503 @@
+Sounds of the QuoteMem memory universe
+
+AI-generated voices and music: the greetings are AI-generated voices and the two music
+loops are AI-generated music. No real person's voice was recorded, cloned or imitated: each
+voice was designed from a written description. The pets' calls and the ambiences are field
+recordings released under CC0 on Freesound (freesound.org), trimmed, mixed and level-matched.
+
+Each greeting and pet call below also ships as AAC (the same name ending in .m4a), the same
+sound for browsers that cannot play Ogg Opus; it carries the credit and the licence of the .ogg
+file of that name.
+
+Every file here is released under CC0 1.0 Universal
+(https://creativecommons.org/publicdomain/zero/1.0/). The recordings' authors are named below
+as a courtesy; CC0 does not require it.
+
+Greeting voices: Qwen3-TTS (Qwen3-TTS-12Hz-1.7B-VoiceDesign designed each voice from a
+description; Qwen3-TTS-12Hz-1.7B-Base spoke each line in that designed voice), Apache-2.0,
+https://github.com/QwenLM/Qwen3-TTS
+Music: ACE-Step 1.5 (text to music, turbo model, instrumental), MIT,
+https://github.com/ace-step/ACE-Step-1.5
+
+greet-girl8-zh-1.ogg
+Text: 你好呀！
+Voice: Mimi / 小米, a designed voice (girl8)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-girl8-zh-2.ogg
+Text: 嗨，好久不见！
+Voice: Mimi / 小米, a designed voice (girl8)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-girl8-zh-3.ogg
+Text: 哎，你来啦～
+Voice: Mimi / 小米, a designed voice (girl8)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-girl8-zh-4.ogg
+Text: 最近怎么样？
+Voice: Mimi / 小米, a designed voice (girl8)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-girl8-en-1.ogg
+Text: Hey there!
+Voice: Mimi / 小米, a designed voice (girl8)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-girl8-en-2.ogg
+Text: What's up?
+Voice: Mimi / 小米, a designed voice (girl8)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-girl8-en-3.ogg
+Text: Oh hey, good to see you!
+Voice: Mimi / 小米, a designed voice (girl8)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-girl8-en-4.ogg
+Text: Long time no see!
+Voice: Mimi / 小米, a designed voice (girl8)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-boy10-zh-1.ogg
+Text: 你好呀！
+Voice: Leo / 乐乐, a designed voice (boy10)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-boy10-zh-2.ogg
+Text: 嗨，好久不见！
+Voice: Leo / 乐乐, a designed voice (boy10)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-boy10-zh-3.ogg
+Text: 哎，你来啦～
+Voice: Leo / 乐乐, a designed voice (boy10)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-boy10-zh-4.ogg
+Text: 最近怎么样？
+Voice: Leo / 乐乐, a designed voice (boy10)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-boy10-en-1.ogg
+Text: Hey there!
+Voice: Leo / 乐乐, a designed voice (boy10)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-boy10-en-2.ogg
+Text: What's up?
+Voice: Leo / 乐乐, a designed voice (boy10)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-boy10-en-3.ogg
+Text: Oh hey, good to see you!
+Voice: Leo / 乐乐, a designed voice (boy10)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-boy10-en-4.ogg
+Text: Long time no see!
+Voice: Leo / 乐乐, a designed voice (boy10)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman25-zh-1.ogg
+Text: 你好呀！
+Voice: Lin / 小林, a designed voice (woman25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman25-zh-2.ogg
+Text: 嗨，好久不见！
+Voice: Lin / 小林, a designed voice (woman25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman25-zh-3.ogg
+Text: 哎，你来啦～
+Voice: Lin / 小林, a designed voice (woman25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman25-zh-4.ogg
+Text: 最近怎么样？
+Voice: Lin / 小林, a designed voice (woman25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman25-en-1.ogg
+Text: Hey there!
+Voice: Lin / 小林, a designed voice (woman25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman25-en-2.ogg
+Text: What's up?
+Voice: Lin / 小林, a designed voice (woman25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman25-en-3.ogg
+Text: Oh hey, good to see you!
+Voice: Lin / 小林, a designed voice (woman25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman25-en-4.ogg
+Text: Long time no see!
+Voice: Lin / 小林, a designed voice (woman25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man25-zh-1.ogg
+Text: 你好呀！
+Voice: Kai / 阿凯, a designed voice (man25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man25-zh-2.ogg
+Text: 嗨，好久不见！
+Voice: Kai / 阿凯, a designed voice (man25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man25-zh-3.ogg
+Text: 哎，你来啦～
+Voice: Kai / 阿凯, a designed voice (man25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man25-zh-4.ogg
+Text: 最近怎么样？
+Voice: Kai / 阿凯, a designed voice (man25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man25-en-1.ogg
+Text: Hey there!
+Voice: Kai / 阿凯, a designed voice (man25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man25-en-2.ogg
+Text: What's up?
+Voice: Kai / 阿凯, a designed voice (man25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man25-en-3.ogg
+Text: Oh hey, good to see you!
+Voice: Kai / 阿凯, a designed voice (man25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man25-en-4.ogg
+Text: Long time no see!
+Voice: Kai / 阿凯, a designed voice (man25)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman45-zh-1.ogg
+Text: 你好呀！
+Voice: Mei / 梅姐, a designed voice (woman45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman45-zh-2.ogg
+Text: 嗨，好久不见！
+Voice: Mei / 梅姐, a designed voice (woman45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman45-zh-3.ogg
+Text: 哎，你来啦～
+Voice: Mei / 梅姐, a designed voice (woman45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman45-zh-4.ogg
+Text: 最近怎么样？
+Voice: Mei / 梅姐, a designed voice (woman45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman45-en-1.ogg
+Text: Hey there!
+Voice: Mei / 梅姐, a designed voice (woman45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman45-en-2.ogg
+Text: What's up?
+Voice: Mei / 梅姐, a designed voice (woman45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman45-en-3.ogg
+Text: Oh hey, good to see you!
+Voice: Mei / 梅姐, a designed voice (woman45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman45-en-4.ogg
+Text: Long time no see!
+Voice: Mei / 梅姐, a designed voice (woman45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man45-zh-1.ogg
+Text: 你好呀！
+Voice: Hao / 老周, a designed voice (man45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man45-zh-2.ogg
+Text: 嗨，好久不见！
+Voice: Hao / 老周, a designed voice (man45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man45-zh-3.ogg
+Text: 哎，你来啦～
+Voice: Hao / 老周, a designed voice (man45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man45-zh-4.ogg
+Text: 最近怎么样？
+Voice: Hao / 老周, a designed voice (man45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man45-en-1.ogg
+Text: Hey there!
+Voice: Hao / 老周, a designed voice (man45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man45-en-2.ogg
+Text: What's up?
+Voice: Hao / 老周, a designed voice (man45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man45-en-3.ogg
+Text: Oh hey, good to see you!
+Voice: Hao / 老周, a designed voice (man45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man45-en-4.ogg
+Text: Long time no see!
+Voice: Hao / 老周, a designed voice (man45)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman70-zh-1.ogg
+Text: 你好呀！
+Voice: Grandma Rose / 王奶奶, a designed voice (woman70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman70-zh-2.ogg
+Text: 嗨，好久不见！
+Voice: Grandma Rose / 王奶奶, a designed voice (woman70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman70-zh-3.ogg
+Text: 哎，你来啦～
+Voice: Grandma Rose / 王奶奶, a designed voice (woman70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman70-zh-4.ogg
+Text: 最近怎么样？
+Voice: Grandma Rose / 王奶奶, a designed voice (woman70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman70-en-1.ogg
+Text: Hey there!
+Voice: Grandma Rose / 王奶奶, a designed voice (woman70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman70-en-2.ogg
+Text: What's up?
+Voice: Grandma Rose / 王奶奶, a designed voice (woman70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman70-en-3.ogg
+Text: Oh hey, good to see you!
+Voice: Grandma Rose / 王奶奶, a designed voice (woman70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-woman70-en-4.ogg
+Text: Long time no see!
+Voice: Grandma Rose / 王奶奶, a designed voice (woman70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man70-zh-1.ogg
+Text: 你好呀！
+Voice: Grandpa Joe / 李爷爷, a designed voice (man70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man70-zh-2.ogg
+Text: 嗨，好久不见！
+Voice: Grandpa Joe / 李爷爷, a designed voice (man70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man70-zh-3.ogg
+Text: 哎，你来啦～
+Voice: Grandpa Joe / 李爷爷, a designed voice (man70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man70-zh-4.ogg
+Text: 最近怎么样？
+Voice: Grandpa Joe / 李爷爷, a designed voice (man70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man70-en-1.ogg
+Text: Hey there!
+Voice: Grandpa Joe / 李爷爷, a designed voice (man70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man70-en-2.ogg
+Text: What's up?
+Voice: Grandpa Joe / 李爷爷, a designed voice (man70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man70-en-3.ogg
+Text: Oh hey, good to see you!
+Voice: Grandpa Joe / 李爷爷, a designed voice (man70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+greet-man70-en-4.ogg
+Text: Long time no see!
+Voice: Grandpa Joe / 李爷爷, a designed voice (man70)
+Source: AI-generated voice (Qwen3-TTS VoiceDesign and Base, Apache-2.0)
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+
+pet-dog-1.ogg
+Title: four small dogs barking, heavy, close-up, very close, village, Poland - Stereo.wav
+Author: be_a_hero_not_a_patriot
+Source: https://freesound.org/people/be_a_hero_not_a_patriot/sounds/332787/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: one call cut from the recording, faded, level-matched, Ogg Opus
+
+pet-dog-2.ogg
+Title: Small Dog Barking
+Author: Jofae
+Source: https://freesound.org/people/Jofae/sounds/361544/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: one call cut from the recording, faded, level-matched, Ogg Opus
+
+pet-dog-3.ogg
+Title: Barking Aldi Dog
+Author: qubodup
+Source: https://freesound.org/people/qubodup/sounds/211607/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: one call cut from the recording, faded, level-matched, Ogg Opus
+
+pet-cat-1.ogg
+Title: Kitten_Meows
+Author: Countrygirls13
+Source: https://freesound.org/people/Countrygirls13/sounds/725043/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: one call cut from the recording, faded, level-matched, Ogg Opus
+
+pet-cat-2.ogg
+Title: kittens meowing
+Author: videog
+Source: https://freesound.org/people/videog/sounds/149191/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: one call cut from the recording, faded, level-matched, Ogg Opus
+
+pet-cat-3.ogg
+Title: Cat meowing raspy
+Author: HenKonen
+Source: https://freesound.org/people/HenKonen/sounds/757185/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: one call cut from the recording, faded, level-matched, Ogg Opus
+
+pet-bird-1.ogg
+Title: Parakeets.wav
+Author: DiArchangeli
+Source: https://freesound.org/people/DiArchangeli/sounds/147685/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: one call cut from the recording, faded, level-matched, Ogg Opus
+
+pet-bird-2.ogg
+Title: Birds Chirping 01 - Down small park lane
+Author: swiftoid
+Source: https://freesound.org/people/swiftoid/sounds/182503/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: one call cut from the recording, faded, level-matched, Ogg Opus
+
+pet-bird-3.ogg
+Title: Little Bird Tweeting
+Author: IENBA
+Source: https://freesound.org/people/IENBA/sounds/851731/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: one call cut from the recording, faded, level-matched, Ogg Opus
+
+amb-isles.ogg
+Title: Meadow prairie atmosphere with insect, subtle gust of wind, grass, cicada, distant bird in Agua Fría falls in Amazon rainforest
+Author: felix.blume
+Source: https://freesound.org/people/felix.blume/sounds/672330/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: a 64 s stretch, filtered, mixed with the other layer, looped, Ogg Opus
+Title: SCENE021.WAV
+Author: rempen
+Source: https://freesound.org/people/rempen/sounds/475682/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: a 64 s stretch, filtered, mixed with the other layer, looped, Ogg Opus
+
+amb-real.ogg
+Title: Ambiente gente plaza ciudad // Crowd people square city.WAV
+Author: Juan.Solo
+Source: https://freesound.org/people/Juan.Solo/sounds/461060/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: a 64 s stretch, filtered, mixed with the other layer, looped, Ogg Opus
+Title: the sea.WAV
+Author: HOGGanimation
+Source: https://freesound.org/people/HOGGanimation/sounds/612692/
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: a 64 s stretch, filtered, mixed with the other layer, looped, Ogg Opus
+
+music-isles.ogg
+Title: a calm harp and pad loop (Cloud Isles)
+Source: AI-generated music (ACE-Step 1.5, MIT), an instrumental generated from a text description
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: a loop of 84 s cut from the generated piece, its seam crossfaded, level-matched, Ogg Opus
+
+music-real.ogg
+Title: a soft piano loop (the realistic look)
+Source: AI-generated music (ACE-Step 1.5, MIT), an instrumental generated from a text description
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: a loop of 96 s cut from the generated piece, its seam crossfaded, level-matched, Ogg Opus

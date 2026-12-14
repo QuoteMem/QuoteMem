@@ -1518,10 +1518,22 @@ export function planSystem(index, opts, env) {
   // room to name a station
   const narrow = !opts.phone && W < 420;
   const order = armOrder(index, sid);
+  // Reserve the arms' original hues first. Only a repeated faded hue needs a replacement.
+  const taken = new Set(order.map((s) => s.colour.line));
+  const fadedColours = new Set();
   const arms = [];
   let newestRetract = null;
   order.forEach((s, slot) => {
     if (!s) { return; }
+    const faded = !userSubject && slot >= 2;
+    let colour = s.colour;
+    if (faded) {
+      if (fadedColours.has(colour.line)) {
+        colour = [...TAIL_COLOURS, ...RANK_COLOURS].find((c) => !taken.has(c.line));
+        taken.add(colour.line);
+      }
+      fadedColours.add(colour.line);
+    }
     const src = armSource(index, sid, s);
     const n = upper(src.told, T);
     if (n === 0) { return; }
@@ -1570,9 +1582,9 @@ export function planSystem(index, opts, env) {
       return { x1: half(end[0] + px), y1: half(end[1] + py), x2: half(end[0] - px), y2: half(end[1] - py) };
     })() : null;
     arms.push({
-      id: s.id, slot, n, colour: s.colour, width: armWidth(n), points: pts, end, dir,
-      faded: !userSubject && slot >= 2, selected: !userSubject && slot === 0,
-      seal: { ...seal, w: sw, h: 16, text, ramp: s.colour.ramp }, stop, retractWord: null,
+      id: s.id, slot, n, colour, width: armWidth(n), points: pts, end, dir,
+      faded, selected: !userSubject && slot === 0,
+      seal: { ...seal, w: sw, h: 16, text, ramp: colour.ramp }, stop, retractWord: null,
     });
   });
   if (newestRetract) {

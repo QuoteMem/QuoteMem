@@ -21,7 +21,7 @@
 //   SessionEnd        queue what is left
 //
 // The hook never blocks the user and never fails a turn: it always exits 0,
-// prints nothing or one valid JSON object, never sets systemMessage, and logs
+// prints nothing or one valid JSON object, and uses systemMessage for chat notices. It logs
 // to <state>/quotemem.log only (counts, codes and request ids; never text or
 // the token).
 import fs from 'node:fs';
@@ -127,8 +127,16 @@ function pruneMarkers(settings) {
 }
 
 /** The text Codex adds to the model context for a UserPromptSubmit hook. */
-export function promptOutput(context) {
-  return JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: context } });
+export function promptOutput(context, systemMessage = null) {
+  return JSON.stringify({
+    ...(systemMessage ? { systemMessage } : {}),
+    ...(context ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: context } } : {}),
+  });
+}
+
+async function captureStatus(memory, session) {
+  const systemMessage = await memory.captureNotice(session, { direct: true });
+  return systemMessage ? JSON.stringify({ systemMessage }) : '';
 }
 
 /**
@@ -149,7 +157,7 @@ export async function handle(event, input, { env = process.env } = {}) {
   // A prompt waits for a queued forget only as long as its guard leaves room
   // for the recall. idleWait: a chat's last turns are saved once it has been
   // idle for QUOTEMEM_IDLE_FLUSH_MS, by a background flusher that waits.
-  const memory = new HookMemory({ settings, log, host: HOST, label: 'Codex plugin', env, forgetWaitMs: forgetWaitWithin(GUARD_MS.UserPromptSubmit, settings), idleWait: true, listFolder: true });
+  const memory = new HookMemory({ settings, log, host: HOST, label: 'Codex plugin', env, forgetWaitMs: forgetWaitWithin(GUARD_MS.UserPromptSubmit, settings), idleWait: true, listFolder: true, keepsTranscript: true });
   idleArm = () => memory.armIdle();
 
   if (event === 'flush') {
@@ -166,24 +174,28 @@ export async function handle(event, input, { env = process.env } = {}) {
       pruneMarkers(settings);
       await memory.sweep();
       await memory.sessionStarted({ session });
-      return '';
+      return captureStatus(memory, session);
     }
     case 'UserPromptSubmit': {
       // A subagent's prompt was written by the parent agent, not the user.
       if (str(input.agent_id) && !settings.includeSubagents) return '';
       markHooks(settings, session);
       const prompt = typeof input.prompt === 'string' ? input.prompt : '';
-      const result = await memory.prompt({ session, turn: str(input.turn_id), text: prompt });
-      return result.context ? promptOutput(result.context) : '';
+      const result = await memory.prompt({ session, turn: str(input.turn_id), text: prompt, notice: false });
+      const note = await memory.captureNotice(session, { direct: true });
+      const relay = note ? null : await memory.captureNotice(session);
+      const context = [relay, result.context].filter(Boolean).join('\n\n');
+      const systemMessage = [note, result.notice].filter(Boolean).join('\n\n');
+      return context || systemMessage ? promptOutput(context, systemMessage) : '';
     }
     case 'Stop': {
       const text = typeof input.last_assistant_message === 'string' ? input.last_assistant_message : null;
       await memory.reply({ session, turn: str(input.turn_id), text, completed: text !== null });
-      return '';
+      return captureStatus(memory, session);
     }
     case 'Interrupt': {
       await memory.reply({ session, turn: str(input.turn_id), completed: false });
-      return '';
+      return captureStatus(memory, session);
     }
     case 'SessionEnd': {
       await memory.end({ session });
@@ -206,8 +218,11 @@ async function notify(settings, memory, payload) {
   const reply = typeof payload['last-assistant-message'] === 'string' ? payload['last-assistant-message'] : null;
   const turn = str(payload['turn-id']);
   settings.recall = 'off';
-  if (inputs.length > 0) await memory.prompt({ session, turn, text: inputs.join('\n\n') });
+  const result = inputs.length > 0 ? await memory.prompt({ session, turn, text: inputs.join('\n\n'), notice: false }) : null;
   await memory.reply({ session, turn, text: reply, completed: reply !== null });
+  const note = await memory.captureNotice(session, { direct: true });
+  const notices = [note, result?.notice].filter(Boolean).join('\n');
+  if (notices) process.stderr.write(`${notices}\n`);
   return '';
 }
 

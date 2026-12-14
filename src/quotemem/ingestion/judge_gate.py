@@ -179,9 +179,14 @@ def gated(member: ReviewMemberV1, gate: JudgeGateV1) -> bool:
     every group, decides whether the user's later words support what the member says: a
     member stating the age of a forgotten "The user's tabby cat Pixel is four years old."
     from "My cat is called Pixel.", whose vector lies near it, is the judge's to refuse.
+    A member nomination offered a stored one its name spells a letter or two off
+    (``near_name``: "Maxx" for Max) goes too, so the judge, not the local verdict that
+    confirms the nominee, decides whether it is that one.
     The relearned tombstones follow from the member's quotes and the pin, so the gate stays
     fixed across replay."""
-    return bool(member.nomination.relearned) or bool(gate_reasons(
+    return bool(member.nomination.relearned) or any(
+        candidate.source == "near_name" for found in member.nomination.slots
+        for candidate in found.candidates) or bool(gate_reasons(
         member.input.member, member.input.catalog, target_cosines(member), gate))
 
 

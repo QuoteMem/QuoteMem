@@ -10,9 +10,10 @@ from typing import cast
 import httpx
 
 _CREDENTIAL_NAME = re.compile(r"auth|token|key|secret|cookie|password", re.IGNORECASE)
+# An ASCII word boundary: a credential stands beside text of any script without a space.
 _CREDENTIAL_TEXT = re.compile(
-    r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|\bsk-[A-Za-z0-9_-]{8,}\b|"
-    r"\b(?:api[_ -]?key|access[_ -]?token|password|secret|authorization)"
+    r"(?a:\b)(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|(?a:\b)sk-[A-Za-z0-9_-]{8,}(?a:\b)|"
+    r"(?a:\b)(?:api[_ -]?key|access[_ -]?token|password|secret|authorization)"
     r"\s*[:=]\s*[\"']?[^\s\"',;]+", re.IGNORECASE,
 )
 _MAX_BYTES = 2048

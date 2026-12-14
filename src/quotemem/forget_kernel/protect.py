@@ -3,9 +3,9 @@
 A forget's prepare records, by ids only, the memories its take must not lose silently
 (`ProtectSetV1`):
 
-- every readable naming memory of the user's primary name (a name row of kind ``name``),
-  grouped by the name it supports; an alias, a code name, a nickname or a former name (kinds
-  ``alias`` and ``former``) is no protected name, and a forget takes it like any other fact;
+- with a bound reading, every user name row outside the reading's exact authorization,
+  including primary names, aliases, code names and former names;
+- while the reading is unbound, the user's primary naming memories grouped by name;
 - every memory the prepare's judge kept, with the judge's reason code;
 - every memory the prepare marked as only partly about the request (``part``);
 - the plan's own takes and the entities they are about (its referents).
@@ -13,14 +13,13 @@ A forget's prepare records, by ids only, the memories its take must not lose sil
 The forget is then checked twice:
 
 - when its confirmation starts (``on_arm``), before anything is admitted or armed: a plan
-  whose takes would remove every naming memory of the user's primary name, when the
-  request does not forget the user's own name, is refused. Nothing changes, and the answer is a
-  terminal ``incomplete`` of kind ``protected``: never a code a client retries or prepares
-  again on. A forget by a memory's id names its memory itself and is not refused;
+  whose takes would remove protected naming support is refused. Nothing changes, and the
+  answer is a terminal ``incomplete`` of kind ``protected``. A forget by memory id names
+  its memory directly and skips this refusal;
 - in every transaction of its apply (``on_apply_txn``), on what it actually takes: a
-  ``part`` memory taken whole remains ``bundled``; a judge-kept memory or a memory about
-  none of the plan's referents remains ``protected``. A memory a unanimous pick vote named
-  with a quote span is not off the referents.
+  ``part`` memory taken whole remains ``bundled``. Lost unasked name rows, judge-kept
+  memories, and memories off the plan's referents remain ``protected``. A memory a unanimous
+  pick vote named with a quote span is not off the referents.
 
 Remains change no take: what the forget takes stays taken, and its answer is ``incomplete``
 instead of ``verified``: the remains of a committed apply transaction reach every verdict.
@@ -32,15 +31,26 @@ from __future__ import annotations
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Final
 
 from pydantic import Field
 
+from quotemem.core.controls import (
+    MAX_FORGET_KEPT_HITS,
+    ForgetKeptPlanV1,
+    ForgetNameProtectionV1,
+    ForgetNameSupportV1,
+)
+from quotemem.core.entities import USER, MemoryLifecycle
+from quotemem.core.errors import QuoteMemError
 from quotemem.service import forget_hooks
 from quotemem.service.forget_hooks import (
+    STATEMENT_ROUTE,
     ArmEvent,
     ForgetHooks,
     HookStore,
@@ -48,9 +58,12 @@ from quotemem.service.forget_hooks import (
     RemainRef,
     facts_of,
 )
+from quotemem.store.forget_ledger import kept_key
+from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows
 from quotemem.store.metadata import StrictModel
 
 KEPT_PLANS: Final = 4096
+_ACTIVE_MEMORY_STATE: Final[MemoryLifecycle] = "active"
 """Plans whose protected sets this process keeps, newest first."""
 
 _log = logging.getLogger(__name__)
@@ -111,9 +124,10 @@ class ProtectSetV1(StrictModel):
         plan_ref: The plan it belongs to.
         read_seq: The prepare's read point.
         user_entity_id: The user's own entity, if the scope has one.
-        forgets_own_name: Whether the request forgets a name of the user's own.
-        user_names: The user's primary names at the read point, each with its rows and naming
-            memories.
+        forgets_own_name: Whether an unbound request forgets a name of the user's own.
+        user_names: The user's primary names grouped by name for an unbound request.
+        unasked_name_rows: The protected user name rows and their naming memories for a
+            bound request.
         kept: The memories the prepare's judge kept.
         bundled: The memories the prepare marked as only partly about the request.
         taken: The memories the plan takes whole.
@@ -126,6 +140,7 @@ class ProtectSetV1(StrictModel):
     user_entity_id: _Id | None = None
     forgets_own_name: bool = False
     user_names: list[ProtectedNameV1] = []
+    unasked_name_rows: list[NameSupportV1] = []
     kept: list[KeptMemoryV1] = []
     bundled: list[_Id] = []
     taken: list[_Id] = []
@@ -168,8 +183,7 @@ def _unanimous(votes: Iterable[forget_hooks.PickVote]) -> set[str]:
 
 
 PROTECTED_NAME_KIND: Final = "name"
-"""The kind of name row the refusal guards: the user's primary name, not an alias or a
-former name."""
+"""The primary name kind guarded while the request reading is unbound."""
 
 
 def _name_kinds(facts: forget_hooks.PrepareFacts) -> dict[str, str]:
@@ -183,14 +197,22 @@ def _name_kinds(facts: forget_hooks.PrepareFacts) -> dict[str, str]:
 
 
 def build(facts: forget_hooks.PrepareFacts) -> ProtectSetV1:
-    """Record the protected set of a prepare, ids only, in a stable order: of the user's names
-    only the primary name's rows (`PROTECTED_NAME_KIND`)."""
-    kinds = _name_kinds(facts)
+    """Record the protected set of a prepare, ids only, in a stable order."""
     names: dict[str, set[tuple[str, str | None]]] = {}
-    for name in facts.user_names:
-        if kinds.get(name.name_row_id, PROTECTED_NAME_KIND) != PROTECTED_NAME_KIND:
-            continue
-        names.setdefault(name.name_key, set()).add((name.name_row_id, name.naming_memory_id))
+    unasked_name_rows: list[NameSupportV1] = []
+    if facts.requested_user_name_rows is None:
+        kinds = _name_kinds(facts)
+        for name in facts.user_names:
+            if kinds.get(name.name_row_id, PROTECTED_NAME_KIND) == PROTECTED_NAME_KIND:
+                names.setdefault(name.name_key, set()).add(
+                    (name.name_row_id, name.naming_memory_id))
+    else:
+        requested = set(facts.requested_user_name_rows)
+        unasked_name_rows = [
+            NameSupportV1(row_id=name.name_row_id, memory_id=name.naming_memory_id)
+            for name in sorted(facts.user_names, key=lambda name: name.name_row_id)
+            if name.name_row_id not in requested
+        ]
     taken = {take.memory_id for take in facts.take if take.whole}
     referents = {*facts.referent_entity_ids,
                  *(take.anchor_entity_id for take in facts.take
@@ -203,6 +225,7 @@ def build(facts: forget_hooks.PrepareFacts) -> ProtectSetV1:
             NameSupportV1(row_id=row, memory_id=memory)
             for row, memory in sorted(rows, key=lambda pair: pair[0])])
             for key, rows in sorted(names.items())],
+        unasked_name_rows=unasked_name_rows,
         kept=[KeptMemoryV1(memory_id=memory_id, reason=reason)
               for memory_id, reason in sorted(kept.items())],
         bundled=sorted(set(facts.part_marked)),
@@ -221,14 +244,28 @@ def lost_names(protect: ProtectSetV1, taken: Collection[str]) -> list[ProtectedN
                    for support in name.supports)]
 
 
+def _lost_name_rows(
+    protect: ProtectSetV1, taken: Collection[str], removed: Collection[str] = (),
+) -> list[ProtectRemain]:
+    return [
+        ProtectRemain(ProtectSurface.ENTITY_NAME, support.row_id, ProtectKind.PROTECTED)
+        for support in protect.unasked_name_rows
+        if support.row_id in removed
+        or (support.memory_id is not None and support.memory_id in taken)
+    ]
+
+
 def refusal(protect: ProtectSetV1) -> Refusal | None:
-    """The refusal of a plan whose own takes remove one of the user's names, before it runs."""
-    lost = lost_names(protect, set(protect.taken))
-    if not lost:
-        return None
-    return Refusal(ProtectKind.PROTECTED.value, [
+    """The refusal of a plan whose own takes remove protected naming support."""
+    taken = set(protect.taken)
+    remains = _lost_name_rows(protect, taken)
+    remains.extend(
         ProtectRemain(ProtectSurface.ENTITY_NAME, name.supports[0].row_id,
-                      ProtectKind.PROTECTED, len(name.supports)).ref() for name in lost])
+                      ProtectKind.PROTECTED, len(name.supports))
+        for name in lost_names(protect, taken))
+    if not remains:
+        return None
+    return Refusal(ProtectKind.PROTECTED.value, [remain.ref() for remain in remains])
 
 
 def off_referents(protect: ProtectSetV1, taken: Collection[str],
@@ -248,6 +285,7 @@ def off_referents(protect: ProtectSetV1, taken: Collection[str],
 def check_txn(
     protect: ProtectSetV1, taken: Collection[str], *,
     anchors: Mapping[str, Anchors] | None = None,
+    removed_name_rows: Collection[str] = (),
     bundled_mode: RuleMode = RuleMode.ENFORCE, anchor_mode: RuleMode = RuleMode.ENFORCE,
 ) -> list[ProtectRemain]:
     """What an apply loses of the protected set.
@@ -256,6 +294,7 @@ def check_txn(
         protect: The plan's protected set.
         taken: Every memory the apply took or takes now, in this and earlier transactions.
         anchors: The heads of the taken memories beyond the plan's own takes.
+        removed_name_rows: The name row IDs deleted by this transaction.
         bundled_mode: Whether a part memory taken whole counts.
         anchor_mode: Whether takes about none of the referents count.
 
@@ -275,7 +314,8 @@ def check_txn(
         for memory_id in off_referents(protect, taken, anchors or {}):
             remains.setdefault(memory_id, ProtectRemain(
                 ProtectSurface.MEMORY_HEAD, memory_id, ProtectKind.PROTECTED))
-    return [remains[key] for key in sorted(remains)]
+    return _lost_name_rows(protect, taken, removed_name_rows) + [
+        remains[key] for key in sorted(remains)]
 
 
 def read_anchors(store: HookStore, memory_ids: Sequence[str]) -> dict[str, Anchors]:
@@ -294,6 +334,122 @@ def read_anchors(store: HookStore, memory_ids: Sequence[str]) -> dict[str, Ancho
                                    tuple(str(entity) for entity in
                                          snapshot.get("about_entity_ids") or ()))
     return found
+
+
+# Kept-plan evidence -------------------------------------------------------------------
+
+
+def _current_name_supports(
+    store: HookStore, scope_kind: str, scope_id: str,
+) -> dict[str, ForgetNameSupportV1]:
+    query = EntityNameRows.model_validate(
+        {"scope_kind": scope_kind, "scope_id": scope_id, "entity_id": USER})
+    reader = store.indexed_reader()
+    supports: dict[str, ForgetNameSupportV1] = {}
+    after: str | None = None
+    while True:
+        page = reader.page(query, after=after, limit=MAX_PAGE_SIZE)
+        memory_ids = list(dict.fromkeys(str(row["naming_memory_id"]) for row in page))
+        current = {
+            item["object_id"]: item["current_revision_id"]
+            for item in store.get_rows("item", memory_ids)
+            if item is not None and item["lifecycle_state"] == _ACTIVE_MEMORY_STATE
+        }
+        for row in page:
+            if current.get(row["naming_memory_id"]) == row["naming_revision_id"]:
+                support = ForgetNameSupportV1(
+                    row_id=row["object_id"], memory_id=row["naming_memory_id"],
+                    revision_id=row["naming_revision_id"])
+                supports[support.row_id] = support
+        if len(page) < MAX_PAGE_SIZE:
+            return supports
+        after = str(page[-1]["object_id"])
+
+
+def kept_name_protection(
+    facts: forget_hooks.PrepareFacts, *, residue: Collection[str] = (),
+) -> ForgetNameProtectionV1 | None:
+    """Capture the bound plan's name support for its existing kept Control.
+
+    Args:
+        facts: The immutable prepare facts with exact own-name row authorization.
+        residue: Additional naming memories the plan explicitly expects to take whole.
+
+    Returns:
+        The opaque snapshot, or None for an unbound reading.
+
+    Raises:
+        QuoteMemError: If the bound facts lack a store or exceed the kept-plan limit.
+    """
+    if facts.requested_user_name_rows is None:
+        return None
+    if facts.store is None:
+        raise QuoteMemError("binding_mismatch", "Bound name protection needs the plan's store")
+    current = _current_name_supports(facts.store, facts.scope_kind, facts.scope_id)
+    # An authorization covers only a row the bound reading saw at the prepare.
+    bound = {name.name_row_id for name in facts.user_names
+             if (support := current.get(name.name_row_id)) is not None
+             and support.memory_id == name.naming_memory_id}
+    taken = {*residue, *(take.memory_id for take in facts.take if take.whole)}
+    if max(len(current), len(taken)) > MAX_FORGET_KEPT_HITS:
+        raise QuoteMemError("budget_exceeded", "The forget plan names too much own-name evidence")
+    return ForgetNameProtectionV1(
+        read_seq=facts.read_seq,
+        supports=[current[row_id] for row_id in sorted(current)],
+        allowed_row_ids=sorted(bound.intersection(facts.requested_user_name_rows)),
+        taken_memory_ids=sorted(taken),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ArmedNames:
+    scope_id: str
+    plan: ProtectSetV1
+
+
+_ARMED_NAMES: ContextVar[_ArmedNames | None] = ContextVar("armed_forget_names", default=None)
+
+
+def _read_kept_names(event: ArmEvent) -> _ArmedNames | None:
+    store = event.store
+    if store is None or event.route != STATEMENT_ROUTE:
+        return None
+    control = store.read_control(kept_key(event.scope_id, event.plan_ref))
+    if control is None:
+        return None
+    kept = ForgetKeptPlanV1.model_validate(control["value"])
+    evidence = kept.name_protection
+    if kept.plan != event.plan_ref or kept.expires_at <= event.clock_ms or evidence is None:
+        return None
+    if evidence.read_seq > event.arm_seq:
+        raise QuoteMemError("binding_mismatch", "Own-name protection has a later read point")
+    current = _current_name_supports(store, event.scope_kind, event.scope_id)
+    prepared = {support.row_id: support for support in evidence.supports}
+    allowed = {row_id for row_id in evidence.allowed_row_ids
+               if current.get(row_id) == prepared[row_id]}
+    return _ArmedNames(event.scope_id, ProtectSetV1(
+        plan_ref=event.plan_ref, read_seq=evidence.read_seq, user_entity_id=USER,
+        taken=evidence.taken_memory_ids,
+        unasked_name_rows=[NameSupportV1(row_id=row_id, memory_id=current[row_id].memory_id)
+                           for row_id in sorted(current.keys() - allowed)],
+    ))
+
+
+@contextmanager
+def kept_name_guard(event: ArmEvent) -> Iterator[None]:
+    """Revalidate the same kept plan at arm and carry its name guard through apply.
+
+    Args:
+        event: The plan's arm point under the scope's existing erasure turn.
+
+    Yields:
+        Control to the arm hooks and the transactions they guard.
+    """
+    token = _ARMED_NAMES.set(_read_kept_names(event))
+    try:
+        yield
+    finally:
+        _ARMED_NAMES.reset(token)
 
 
 # Wiring ------------------------------------------------------------------------------
@@ -342,14 +498,16 @@ class Protector:
         self._keep(self._sets, facts.plan_ref, build(facts))
 
     def on_arm(self, event: ArmEvent) -> None:
-        """Refuse, before anything is admitted, a plan that removes the user's primary name.
+        """Refuse, before anything is admitted, a plan that removes protected naming support.
 
         Raises:
             Refusal: kind ``protected``, terminal.
         """
         if event.route == "by_id":
             return None
-        protect = self.protect_set(event.plan_ref)
+        guard = _ARMED_NAMES.get()
+        protect = (guard.plan if guard is not None and guard.scope_id == event.scope_id
+                   and guard.plan.plan_ref == event.plan_ref else self.protect_set(event.plan_ref))
         found = None if protect is None else refusal(protect)
         if found is not None:
             raise found
@@ -358,9 +516,15 @@ class Protector:
     def on_apply_txn(self, effects: forget_hooks.ApplyEffects) -> Sequence[RemainRef]:
         """What the forget's apply transactions so far lose of the plan's protected set."""
         facts = effects.facts
-        if facts is None:
-            return ()
-        protect = self.protect_set(facts.plan_ref)
+        protect = None if facts is None else self.protect_set(facts.plan_ref)
+        guard = _ARMED_NAMES.get()
+        if guard is not None and guard.scope_id == effects.scope_id and (
+            facts is None or facts.plan_ref == guard.plan.plan_ref
+        ):
+            if protect is None:
+                return tuple(remain.ref() for remain in _lost_name_rows(
+                    guard.plan, set(effects.taken_memory_ids), set(effects.name_rows_removed)))
+            protect = protect.model_copy(update={"unasked_name_rows": guard.plan.unasked_name_rows})
         if protect is None:
             return ()
         with self._lock:
@@ -374,8 +538,15 @@ class Protector:
                 off := len(off_referents(protect, taken, anchors))):
             _log.info("Protected set, shadow: %d taken memories about none of the referents", off)
         return tuple(remain.ref() for remain in check_txn(
-            protect, taken, anchors=anchors, bundled_mode=self._bundled_mode,
-            anchor_mode=self._anchor_mode))
+            protect, taken, anchors=anchors, removed_name_rows=set(effects.name_rows_removed),
+            bundled_mode=self._bundled_mode, anchor_mode=self._anchor_mode))
+
+    def on_loss(self, ids: frozenset[str]) -> Sequence[RemainRef]:
+        """Report facts lost with a target, including shadows outside the apply transaction."""
+        if self._bundled_mode is RuleMode.SHADOW:
+            return ()
+        return [ProtectRemain(ProtectSurface.MEMORY_HEAD, mid, ProtectKind.BUNDLED).ref()
+                for mid in sorted(ids)]
 
     def install(self, hooks: ForgetHooks) -> None:
         """Register at the prepare, at the arm (before the ledger and the armed port, which
@@ -384,6 +555,7 @@ class Protector:
         hooks.on_prepare.append(self.on_prepare)
         hooks.on_arm.append(self.on_arm)
         hooks.on_apply_txn.append(self.on_apply_txn)
+        hooks.on_loss.append(self.on_loss)
 
 
 BUNDLED_MODE: Final = RuleMode.ENFORCE

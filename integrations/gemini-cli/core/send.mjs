@@ -25,7 +25,7 @@ const POLL_HINT_MAX_MS = 60_000;
 
 /**
  * POST one /memory/add job and say what to do next.
- * @returns {Promise<{kind: 'stored', outcome: string, forgets: object[], asked: number}
+ * @returns {Promise<{kind: 'stored', outcome: string, forgets: object[], asked: number} | {kind: 'deleted'}
  *   | {kind: 'pending', delay: number|null}
  *   | {kind: 'deferred', delay: number}
  *   | {kind: 'error', why: string}
@@ -37,6 +37,8 @@ const POLL_HINT_MAX_MS = 60_000;
  *   The kept values the in-chat forget removed (`forgotten_value_digests`,
  *   `forgotten_value_windows`) are masked in this owner's own files first
  *   (maskForgotten).
+ *   `deleted`: its turns were said before the user was deleted; nothing is stored, and the
+ *   answer is final (a resend answers the same).
  *   `pending`: the service saved the batch and completes it by itself; send
  *   the job again unchanged after `delay` (the service's Retry-After), else
  *   pollDelayMs later, to read the result.
@@ -63,16 +65,21 @@ export async function sendAdd(settings, job, signal) {
     return { kind: 'pending', delay: hint === null ? null : Math.min(POLL_HINT_MAX_MS, Math.max(100, hint)) };
   }
   if (status >= 200 && status < 300) {
+    // The batch's turns were said before its user was deleted: nothing was stored, and a
+    // resend would answer the same.
+    if (data?.agent?.status === 'deleted') return { kind: 'deleted' };
     const outcome = data?.outcome && typeof data.outcome === 'object'
       ? Object.entries(data.outcome).map(([k, v]) => `${k}=${Number(v) || 0}`).join(' ')
       : '';
     // `asked`: the requests to forget the service read in the batch, any outcome.
     const asked = Array.isArray(data?.agent?.forgets) ? data.agent.forgets.length : 0;
     maskForgotten(settings, data?.forgotten_value_digests, data?.forgotten_value_windows);
+    if (data?.agent?.refused_units) return { kind: 'held', why: 'extraction_refused' };
     return { kind: 'stored', outcome, forgets: chatForgetsOf(data), asked };
   }
   // The agent service's daily spend cap: the batch is kept until the reset.
   if (status === 429 && code === 'spend_cap_reached') return { kind: 'deferred', delay: deferMs(response) };
+  if (status === 409 && code === 'repair_required') return { kind: 'held', why: code };
   if (retryable(response)) return { kind: 'retry', why: code, delay: retryAfterMs(response) };
   // A one-user service does not keep a per-sender tool's users apart: the
   // batches are kept, never merged into its one user, until it keeps several.
@@ -115,11 +122,11 @@ export function backoffMs(settings, job) {
   return Math.min(MAX_BACKOFF_MS, Math.round(base * jitter));
 }
 
-/** Whether a value looks like a queued job (a /memory/add batch, or a forget for the disk queue). */
+/** Whether a value looks like a queued job (a /memory/add batch, a forget, or a read of a message's forget requests). */
 export function validJob(job) {
   return job && typeof job === 'object' && typeof job.request_id === 'string' && job.body
     && typeof job.body === 'object' && Number.isFinite(job.created)
-    && (job.kind === 'forget' ? typeof job.body.statement === 'string' : Array.isArray(job.body.messages));
+    && (job.kind === 'forget' ? typeof job.body[job.read === true ? 'text' : 'statement'] === 'string' : Array.isArray(job.body.messages));
 }
 
 const count = (value) => (Number.isInteger(value) && value > 0 ? value : 0);
@@ -155,14 +162,14 @@ function lostOf(affected, keyed) {
  * are never kept: an outcome the plugin's own forget by statement also
  * handled (`earlier`) gets their `key` (requestKey), so the two outcomes of
  * one request are counted once (DiskQueue.takeChatForgets).
- * @returns {{status: 'forgotten'|'nothing_matched'|'pending', forgotten: number, withheld: number, bundled: number,
+ * @returns {{status: 'forgotten'|'nothing_matched'|'pending'|'which_one'|'incomplete', forgotten: number, withheld: number, bundled: number,
  *   dependents?: number, unreadable?: number, reworded?: number, affectedKeys?: [string|null, string][],
  *   earlier: boolean, key?: string}[]}
  */
 export function chatForgetsOf(data) {
   const list = Array.isArray(data?.agent?.forgets) ? data.agent.forgets : [];
   return list
-    .filter((item) => item && typeof item === 'object' && ['forgotten', 'nothing_matched', 'pending'].includes(item.status))
+    .filter((item) => item && typeof item === 'object' && ['forgotten', 'nothing_matched', 'pending', 'which_one', 'incomplete'].includes(item.status))
     .map((item) => {
       const earlier = handledEarlier(item.earlier);
       const key = earlier ? requestKey(item.request) : null;
@@ -170,6 +177,8 @@ export function chatForgetsOf(data) {
         status: item.status,
         forgotten: count(item.forgotten),
         withheld: count(item.withheld_spans),
+        ...(item.photo_notice ? { photo_notice: item.photo_notice } : {}),
+        ...(count(item.photos_removed) ? { photos: item.photos_removed } : {}),
         bundled: count(item.bundled),
         ...lostOf(item.affected, earlier),
         earlier,

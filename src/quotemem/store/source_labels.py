@@ -772,6 +772,7 @@ class SourceLabelsPreparation:
 def _evidence_record(raw: Mapping[str, Any]) -> EvidenceRecord:
     """Read a current Evidence row in the shape the locator renders."""
     participant = raw.get("source_participant")
+    descriptor = cast(Mapping[str, int | None], raw.get("source_descriptor") or {})
     return EvidenceRecord(
         object_id=raw["object_id"], scope_kind=raw["scope_kind"], scope_id=raw["scope_id"],
         session_id=raw["session_id"], request_id=raw["request_id"], ordinal=raw["ordinal"],
@@ -792,9 +793,8 @@ def _evidence_record(raw: Mapping[str, Any]) -> EvidenceRecord:
         entity_bindings=tuple(
             EntityBindingV1.model_validate(value) for value in raw.get("entity_bindings") or ()
         ),
-        utc_offset_minutes=cast(
-            Mapping[str, int | None], raw.get("source_descriptor") or {},
-        ).get("utc_offset_minutes"),
+        utc_offset_minutes=descriptor.get("utc_offset_minutes"),
+        clock_ahead_ms=descriptor.get("clock_ahead_ms") or 0,
     )
 
 

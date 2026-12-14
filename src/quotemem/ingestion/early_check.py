@@ -138,7 +138,8 @@ class EarlyCheckSettings:
     """What the served agent gives the early check.
 
     Attributes:
-        scrub: Whether PII scrubbing is on (``QUOTEMEM_SCRUB_PII``).
+        scrub: Whether email addresses and phone numbers are scrubbed toward the providers
+            (always, in a served agent).
         pii: Whether a text holds an email address or a phone number (``agent.pii``).
         inference: The check's own inference provider, over its route view.
         thinking_refused: Whether a route view learned that the provider refuses the

@@ -43,6 +43,8 @@ Network retries under the frozen retry policy and output-schema regenerations
 share this cap and the call's logical budget. The explicit outage resume
 adds one send, at most once per counted owner resume.
 """
+NAME_VOTE_COORDINATE: Final = "name"
+"""The extra key coordinate that identifies a name-check vote's allowance."""
 
 
 class JudgeTimeShortfall(QuoteMemError):

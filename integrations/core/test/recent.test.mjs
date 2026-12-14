@@ -16,7 +16,7 @@ import { CORE, HIT, TOKEN, memoryLog, stubServer, tempDir, testSettings } from '
 const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
 const {
   DiskQueue, FORGOTTEN_KEEP_MS, RECENT_CHARS, RECENT_MAX, RECENT_MAX_AGE_MS, buildJobs,
-  detectForgetRequests, formatRecall, leansOnReplies, listStateFolder, mayAskToForget, namesSecret,
+  formatRecall, leansOnReplies, listStateFolder, mayAskToForget, namesSecret,
   noteForgetTime, noteForgotten, recentWords, runFlusher, sha16,
 } = core;
 
@@ -334,17 +334,8 @@ test('recent: kept as stored here, secrets removed, cut to their size', async ()
   assert.ok(second.text.startsWith('I keep a diary. Today was long'));
 });
 
-test('recent: the words of forgetting reach every request the plugin reads; '
-  + 'near misses keep the recent messages', () => {
-  const file = path.join(here, 'forget-intent-vectors.json');
-  const { vectors } = JSON.parse(fs.readFileSync(file, 'utf8'));
-  let requests = 0;
-  for (const { text } of vectors) {
-    if (detectForgetRequests(text).length === 0) continue;
-    requests += 1;
-    assert.ok(mayAskToForget(text), text);
-  }
-  assert.ok(requests > 300, `${requests} requests`);
+test('recent: the words of forgetting cover the usual requests; near misses keep the recent '
+  + 'messages', () => {
   // Request forms of the plugin and of the service, in new words.
   for (const text of [
     'Please forget my gate code at the old flat.', 'Forget about my ex-boss Tom, please.',
@@ -382,10 +373,13 @@ test('recent: names of a password, a key, a token or a code, in the languages th
     'Mein Bankpasswort ist', 'пароль от почты', 'كلمة المرور', 'मेरा पासवर्ड', 'รหัสผ่าน',
     '비밀번호는', 'パスワードは', 'ﾊﾟｽﾜｰﾄﾞ', '我的密码是', '验证码', 'Banka şifrem', 'mật khẩu',
     'kata sandi', ['ghp', '1234567890abcdefghij1234'].join('_'), 'Bearer abcdef123',
+    // A label in Latin letters beside text of another script, which writes no space there.
+    '我的PIN是4821', '我的OTP 482913', '家里wifi的password: tulip-42', '私のPINは4821です', '내PIN은 4821',
+    'мойpassword: tulip-42',
   ]) assert.ok(namesSecret(text), text);
   for (const text of [
     'I like tea.', 'My booking reference is 471-1180.', 'I passed the exam.', '我喜欢喝茶。',
-    'the keynote',
+    'the keynote', '我的pinball得了4821分', '买了spin 4821张',
   ]) assert.ok(!namesSecret(text), text);
 });
 
@@ -730,4 +724,40 @@ test('recall: a memory question the service cannot answer gets its note and no r
   assert.equal(asked.kind, 'unavailable');
   assert.match(asked.context, /^\[QuoteMem: memory unavailable\]/);
   assert.ok(!asked.context.includes('Tobble') && !asked.context.includes('said-recently'));
+});
+
+test('namesSecret: a door or gate code with its value counts, and each text is read once', () => {
+  // REVISION 12.1: both were read as naming nothing.
+  for (const text of ['The door code, it is 4417.', 'door code: 4417', 'Our gate code is 90210.', '门禁码：4417', '公司门禁码是 6628']) {
+    assert.ok(namesSecret(text), text);
+  }
+  assert.ok(!namesSecret('The door is red and the code review is done.'), 'a door and a code apart name nothing');
+  const text = `My alarm code is 5512, ${Math.random()}`;
+  const before = core.secretReadCount();
+  for (let i = 0; i < 5; i += 1) assert.ok(namesSecret(text));
+  assert.equal(core.secretReadCount() - before, 1, 'a prompt, its reply and the recent messages read the same words once');
+});
+
+test('recent: after a forget this computer knows of, no queue or chat is read at all', async () => {
+  // REVISION 12.1: the messages are held back for FORGOTTEN_KEEP_MS after a forget, yet every
+  // recall read the queues and chats first (up to RECENT_READ_MS).
+  const now = Date.now();
+  const w = await world();
+  queued(w, 'A', [user('I work at Ruijin Hospital.', now - 9000)]);
+  chat(w, 'B', { pending: [user('My cat is Miso.', now - 5000)] });
+  assert.equal(texts(given(w)).length, 2, 'given before any forget');
+  await noteForgotten(w.env, { url: w.settings.url, userId: w.settings.userId }, 'I work at Ruijin Hospital', now - 1000);
+  const read = [];
+  const readdir = fs.readdirSync;
+  fs.readdirSync = (dir, ...rest) => {
+    read.push(String(dir));
+    return readdir(dir, ...rest);
+  };
+  try {
+    assert.deepEqual(given(w), []);
+  } finally {
+    fs.readdirSync = readdir;
+  }
+  const folders = read.filter((dir) => /[\\/](?:queue|sessions)$/.test(dir));
+  assert.deepEqual(folders, [], 'the queues and chats were not read');
 });

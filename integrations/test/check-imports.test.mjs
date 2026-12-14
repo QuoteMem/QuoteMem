@@ -163,3 +163,21 @@ test('the quotemem package ships every module its shipped scripts load', () => {
   assert.deepEqual(loads('integrations/codex/install.mjs').filter((spec) => spec !== './core/proc.mjs'), ['./hook.mjs', './server.mjs']);
   assert.deepEqual(unshippedModules(root, files), []);
 });
+
+test('CommonJS bundle entries include their literal __dirname paths', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quotemem-bundle-paths-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'index.cjs'), [
+      "exports.script = path.join(__dirname, 'scripts', 'server.mjs');",
+      "exports.patch = path.join(__dirname, 'cordis.patch.yml');",
+      "exports.skills = path.join(__dirname, 'skills');",
+      "exports.dynamic = path.join(__dirname, name);",
+    ].join('\n'));
+    assert.deepEqual(unshippedModules(dir, ['index.cjs', 'skills/example/SKILL.md']), [
+      'index.cjs loads ./scripts/server.mjs, which npm pack leaves out',
+      'index.cjs loads ./cordis.patch.yml, which npm pack leaves out',
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

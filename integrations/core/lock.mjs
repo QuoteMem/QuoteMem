@@ -165,6 +165,16 @@ export function writeFileAtomic(file, text) {
 const stateKeys = new Map();
 // A state.key of the wrong length this old is a write that was cut short.
 const STATE_KEY_STALE_MS = 5000;
+const STATE_KEY_WAIT_MS = STATE_KEY_STALE_MS + 1000;
+
+function readStateKey(file) {
+  try {
+    return whileBusy(() => fs.readFileSync(file));
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
 
 /**
  * A random 32-byte key of a state folder (`state.key`, 0600), made once by
@@ -179,82 +189,49 @@ export function stateKey(stateDir) {
   const known = stateKeys.get(stateDir);
   if (known) return known;
   const file = path.join(stateDir, 'state.key');
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    let key = null;
+  const deadline = performance.now() + STATE_KEY_WAIT_MS;
+  do {
     try {
-      key = fs.readFileSync(file);
+      let key = readStateKey(file);
+      if (key === null) {
+        fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+        key = randomBytes(32);
+        createWhole(file, key);
+      } else if (key.length !== 32) {
+        if (Date.now() - fs.statSync(file).mtimeMs > STATE_KEY_STALE_MS) key = replaceStateKey(file);
+      }
+      if (key?.length === 32) {
+        stateKeys.set(stateDir, key);
+        return key;
+      }
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+      if (error?.code !== 'EEXIST' && error?.code !== 'ENOENT' && !WINDOWS_BUSY.has(error?.code)) throw error;
     }
-    if (key && key.length === 32) {
-      stateKeys.set(stateDir, key);
-      return key;
-    }
-    let stale = false;
-    try {
-      stale = key !== null && Date.now() - fs.statSync(file).mtimeMs > STATE_KEY_STALE_MS;
-    } catch {
-      stale = false;
-    }
-    if (stale) {
-      // A key cut short is replaced by one process at a time (the guard
-      // file, made exclusively), which reads it again under the guard: a
-      // whole key another process put there meanwhile is kept, so every
-      // process ends up with the same key.
-      const fresh = replaceStateKey(file);
-      if (fresh) {
-        stateKeys.set(stateDir, fresh);
-        return fresh;
-      }
-    } else if (key === null) {
-      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-      const fresh = randomBytes(32);
-      try {
-        createWhole(file, fresh);
-        stateKeys.set(stateDir, fresh);
-        return fresh;
-      } catch (made) {
-        if (made.code !== 'EEXIST') throw made;
-      }
-    }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-  }
+    sleepMs(10);
+  } while (performance.now() < deadline);
   throw Object.assign(new Error('the state folder key could not be read'), { code: 'ESTATEKEY' });
 }
 
 /**
- * Replace a key file of the wrong length, holding `<file>.repair` (made
- * exclusively; one left by a process that died is removed after
- * STATE_KEY_STALE_MS). The new key, or null when another process holds the
- * guard or the file is whole again (the caller reads it again).
+ * Replace a key file of the wrong length while owning its repair lock.
+ * A live owner keeps this lock until it releases it.
  */
 function replaceStateKey(file) {
-  const guard = `${file}.repair`;
-  let fd;
+  const guard = tryLock(`${file}.repair`);
+  if (!guard) return null;
   try {
-    fd = openExclusive(guard, 0o600);
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    try {
-      if (Date.now() - fs.statSync(guard).mtimeMs > STATE_KEY_STALE_MS) fs.unlinkSync(guard);
-    } catch {
-      // gone meanwhile
-    }
-    return null;
-  }
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  try {
-    let again = null;
-    try { again = fs.readFileSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (again === null || again.length === 32) return null;
+    const again = readStateKey(file);
+    if (again === null || again.length === 32) return again;
     const fresh = randomBytes(32);
-    fs.writeFileSync(tmp, fresh, { flag: 'wx', mode: 0o600 });
-    renameOver(tmp, file);
+    try {
+      writeFileAtomic(file, fresh);
+    } catch (error) {
+      if (!WINDOWS_BUSY.has(error?.code)) throw error;
+      return null;
+    }
     return fresh;
   } finally {
-    try { fs.unlinkSync(tmp); } catch { /* renamed, or never made */ }
-    fs.closeSync(fd);
-    try { fs.unlinkSync(guard); } catch { /* removed as stale */ }
+    releaseLock(guard);
   }
 }
 
@@ -286,15 +263,28 @@ function lockState(file, staleMs, ignoreHost = false) {
   }
   const data = readJson(file);
   const age = Date.now() - stat.mtimeMs;
-  if (!data || !Number.isInteger(data.pid)) return { exists: true, data, stale: age > PARTIAL_STALE_MS };
+  if (!data || !Number.isInteger(data.pid)) {
+    const retryAfterMs = Math.max(1, Math.min(PARTIAL_STALE_MS + 1, Math.ceil(PARTIAL_STALE_MS + 1 - age)));
+    return { exists: true, data, stat, stale: age > PARTIAL_STALE_MS, retryAfterMs };
+  }
   const stale = ownerGone(data, data.pid, stat.mtimeMs, { ignoreHost, quietMs: quietFor(staleMs) }) || (staleMs > 0 && age > staleMs);
-  return { exists: true, data, stale };
+  return { exists: true, data, stat, stale };
 }
 
-/** Whether a live owner holds the lock. */
-export function lockHeld(file, { staleMs = 0 } = {}) {
+function sameSnapshot(one, two) {
+  return one && two && one.dev === two.dev && one.ino === two.ino
+    && one.mtimeMs === two.mtimeMs && one.size === two.size;
+}
+
+/** Report whether the lock is held and when a partial record may be retried. */
+export function lockStatus(file, { staleMs = 0 } = {}) {
   const state = lockState(file, staleMs);
-  return state.exists && !state.stale;
+  return { held: state.exists && !state.stale, retryAfterMs: state.retryAfterMs ?? null };
+}
+
+/** Whether a live owner or a fresh partial record holds the lock. */
+export function lockHeld(file, options) {
+  return lockStatus(file, options).held;
 }
 
 // Breaks a stale lock. One process at a time does it, holding `<file>.break`
@@ -316,15 +306,16 @@ function breakStale(file, seen, staleMs, ignoreHost) {
   }
   try {
     const state = lockState(file, staleMs, ignoreHost);
-    if (!state.exists || !state.stale || state.data?.nonce !== seen?.nonce) return;
+    if (!state.exists || !state.stale || state.data?.nonce !== seen.data?.nonce
+        || !sameSnapshot(state.stat, seen.stat)) return;
     const aside = `${file}.stale-${randomBytes(4).toString('hex')}`;
     try {
       fs.renameSync(file, aside);
     } catch {
       return; // released meanwhile
     }
-    const taken = readJson(aside);
-    if (taken?.nonce !== seen?.nonce) {
+    const taken = lockState(aside, staleMs, ignoreHost);
+    if (taken.data?.nonce !== seen.data?.nonce || !sameSnapshot(taken.stat, seen.stat)) {
       // A lock seen stale by its age, whose owner released it and a new owner
       // took it between the check and the rename: put it back.
       try { fs.linkSync(aside, file); } catch { /* a third owner exists */ }
@@ -401,11 +392,12 @@ export function tryLock(file, { staleMs = 0, ignoreHost = false } = {}) {
     try {
       createWhole(file, JSON.stringify(ownerRecord({ nonce, at: Date.now() })));
     } catch (error) {
+      if (WINDOWS_BUSY.has(error?.code)) return null;
       if (error?.code !== 'EEXIST') throw error;
       const state = lockState(file, staleMs, ignoreHost);
       if (!state.exists) continue;
       if (!state.stale) return null;
-      breakStale(file, state.data, staleMs, ignoreHost);
+      breakStale(file, state, staleMs, ignoreHost);
       continue;
     }
     return { file, nonce };
@@ -444,6 +436,7 @@ export function handLock(handle, pid) {
     const record = { ...data, pid };
     delete record.since;
     delete record.ticks;
+    delete record.started;
     writeFileAtomic(handle.file, JSON.stringify({ ...record, ...processIdentity(pid) }));
     return true;
   } catch {

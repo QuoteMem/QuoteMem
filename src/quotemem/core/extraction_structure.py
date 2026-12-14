@@ -44,6 +44,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, cast
 
+from quotemem.core import privacy_epoch
+
 _LOG = logging.getLogger(__name__)
 
 SHADOW_ENV: Final = "QUOTEMEM_XSTRUCT_SHADOW"
@@ -218,6 +220,14 @@ def split_reply(raw: object) -> tuple[object, tuple[RawStructure, ...] | None]:
 _STASH_LIMIT: Final = 256
 _STASH: OrderedDict[str, tuple[RawStructure, ...]] = OrderedDict()
 _STASH_LOCK = threading.Lock()
+
+
+def _clear_stash() -> None:
+    with _STASH_LOCK:
+        _STASH.clear()
+
+
+privacy_epoch.owned(_clear_stash)
 
 
 def _digest(text: str) -> str:

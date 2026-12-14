@@ -191,7 +191,7 @@ const OWN_NOTCH = `
     // ones; a lifted one always
     vec3 ax3 = (modelViewMatrix * vec4(1.0, 0.0, 0.0, 0.0)).xyz;
     float alongPx = ppu * length(ax3.xy) / max(length(ax3), 1e-6) / max(uCDpr, 1.0);
-    float cut = 0.55 * (1.0 - smoothstep(2.0, 5.0, alongPx)) * (1.0 - keep) * (1.0 - lift);
+    float cut = 0.40 * (1.0 - smoothstep(2.0, 5.0, alongPx)) * (1.0 - keep) * (1.0 - lift);
     float band = 0.08 * clamp(cut / 0.15, 0.0, 1.0);
     float w = cut < 1e-4 ? 1.0 : smoothstep(cut - band, cut + band, s);
     if (w < 0.02) { return 0.0; }
@@ -288,7 +288,8 @@ export const RIB_FRAG = `
   }
 `;
 
-/* Strands (the Universe's memory lanes and stubs): flat inked strokes, a gradient between ends. */
+/* Strands (the Universe's memory lanes and stubs): flat inked strokes, a gradient between ends;
+   a tie still held with no new memory since (fadeB 0.3): short ink dashes on to now. */
 export const STRAND_FRAG = `
   uniform float uTime; uniform vec3 uAmber; uniform float uCalm;
   varying vec2 vUV; varying vec3 vColor; varying float vAlpha; varying float vHaze;
@@ -296,6 +297,13 @@ export const STRAND_FRAG = `
   ${COMIC_GLSL}
   ${BIRTH_COMIC}
   void main() {
+    if (abs(vMisc.w - 0.3) < 0.01) { // a tie still held, no new memory since: short ink dashes to now (still)
+      float lpx = 1.0 / max(fwidth(vUV.x), 1e-5);
+      if (fract(vUV.x * lpx / 11.0) > 0.5) { discard; } // a dash of about 5 px every 11 px
+      vec4 d = cStroke(vUV.y, cPop(vColor), 0.3);
+      gl_FragColor = vec4(d.rgb, d.w * clamp(vAlpha * 1.9, 0.0, 1.0));
+      return;
+    }
     float flare;
     float drawn = birthMask(vUV.x, uTime - vMisc.y, vMisc.x, uTime, flare);
     float startFade = mix(1.0, step(0.04, vUV.x), vMisc.z);
@@ -324,8 +332,8 @@ export const FILAMENT_FRAG = `
   void main() {
     float flare;
     float drawn = birthMask(vUV.x, uTime - vBirth, vSeed, uTime, flare);
-    float startFade = mix(1.0, smoothstep(0.02, 0.07, vUV.x), vEnds.x);
-    float endFade = mix(1.0, smoothstep(0.98, 0.93, vUV.x), vEnds.y);
+    float startFade = mix(1.0, smoothstep(0.02, 0.07, vUV.x), vEnds.x * END_FADE);
+    float endFade = mix(1.0, smoothstep(0.98, 0.93, vUV.x), vEnds.y * END_FADE);
     float stub = vReach > 0.999 ? 1.0 : 1.0 - smoothstep(vReach * 0.55, vReach, vUV.x);
     float hov = step(0.5, vHi) * (1.0 - step(1.5, vHi));
     // shared-memory light is cream (data): kept, printed a touch toward paper yellow; a hued
@@ -386,6 +394,7 @@ export const STAR_VERT = `
     float big = step(0.992, pick);
     vColor = aColor; vMag = aMag.x * max(keep, spark); vKind = spark + big;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    gl_Position.z = gl_Position.w * 0.99999; // at the back of everything, so no star shows on a body
     float dotPx = min(uSize * (0.9 + 1.2 * aMag.x), 3.0);
     float sparkPx = mix(9.0 + 9.0 * fract(aMag.y * 1.93), 22.0 + 12.0 * fract(aMag.y * 5.7), big);
     gl_PointSize = mix(dotPx, sparkPx, spark) * uDpr;

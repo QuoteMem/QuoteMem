@@ -82,8 +82,9 @@ MAX_EPOCH: Final = 9_999_999_999
 """The highest epoch a blob key can name (ten digits)."""
 
 COPIED_FILES: Final = ("workspace/memory.db", "workspace/hb-system.db",
-                       "secret-values.sqlite", "console/sources.sqlite3")
-"""The databases a copy holds, copied page by page; the last two only when present."""
+                       "secret-values.sqlite", "console/sources.sqlite3",
+                       "console/photos.sqlite3")
+"""The databases a copy holds, copied page by page; the last three only when present."""
 REQUIRED_FILES: Final = frozenset({"workspace/memory.db", "workspace/hb-system.db"})
 IDENTITY_FILES: Final = ("workspace/workspace.json", "workspace/tenant.key", "agent.json",
                          "journal.key", "kept-secrets.json", "workspace/compacted.json")

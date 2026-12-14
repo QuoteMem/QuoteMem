@@ -34,11 +34,11 @@ from quotemem.core.entities import (
     MemoryKind,
     MemoryLifecycle,
     MemorySnapshotV2,
-    NameKind,
     RevisionOp,
     RevisionReason,
     RouteState,
     SourceRole,
+    StoredNameKind,
     SupersedeRelation,
     WithheldSpanV1,
 )
@@ -120,7 +120,9 @@ class EvidenceRecord:
     part inside its unsplit message, and withheld ranges and entity bindings
     use the same coordinates. An erased part keeps its placeholders: empty
     text, zero offsets and a zero vector. ``utc_offset_minutes`` is the
-    message's stated sender offset, if any (`quotemem.core.time_zone`).
+    message's stated sender offset, if any (`quotemem.core.time_zone`). ``clock_ahead_ms``
+    is how far its Add's sender clock ran ahead of the receipt
+    (`SourceDescriptorV1.clock_ahead_ms`), 0 when it did not.
     """
 
     object_id: str
@@ -151,6 +153,8 @@ class EvidenceRecord:
     withheld_spans: tuple[WithheldSpanV1, ...]
     entity_bindings: tuple[EntityBindingV1, ...]
     utc_offset_minutes: int | None = None
+    clock_ahead_ms: int = 0
+    forget_turn_binding: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,7 +321,7 @@ class EntityNameRecord:
     entity_id: str
     name: str
     name_norm: str
-    name_kind: NameKind
+    name_kind: StoredNameKind
     naming_memory_id: str
     naming_revision_id: str
     annotation_index: int
@@ -340,6 +344,9 @@ class EntityRecord:
         names (tuple[EntityNameRecord, ...]): Its ``p_name`` rows in catalog order:
             ``name`` < ``alias`` < ``former``, then newest ``commit_seq``, then
             ``name_norm``, then ``naming_revision_id`` and ``annotation_index``.
+        labels (tuple[EntityNameRecord, ...]): Its ``descriptive`` rows, which label an
+            entity with no proper name and are read only by the extraction catalog
+            (``ingestion/catalog``); never by a binding, a name check or a forget.
     """
 
     entity_id: str
@@ -348,6 +355,7 @@ class EntityRecord:
     mint_key: str | None
     commit_seq: int
     names: tuple[EntityNameRecord, ...]
+    labels: tuple[EntityNameRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

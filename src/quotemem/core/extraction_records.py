@@ -37,12 +37,21 @@ DeclarationRule = Literal[
     "name_shared",
     "reason_unknown",
     "candidates_dropped",
+    "descriptor_unusable",
+    "not_a_subject",
+    "name_unheld",
+    "declaration_joined",
 ]
 """``name_unlocated`` keeps the declaration without its name: no source
 writes that name, so it may be a transliteration or an invention, never the entity's
 name. ``reason_unknown`` reads the reason as ``insufficient_context`` and
 ``candidates_dropped`` drops unissued or masked candidates and keeps the first 8.
-Every other rule masks the declaration."""
+``descriptor_unusable`` masks a nameless new entity of an ``agent`` release whose descriptor
+is no label (``ingestion/extraction_admission.unlabelled``), ``not_a_subject`` one of a type
+that is no subject's (``not_a_subject``), ``name_unheld`` one no statement calls by a name or
+label it could keep, so it is never minted nameless. ``declaration_joined`` keeps a
+declaration as the one it joins in its reply
+(``ingestion/extraction_admission._one_subject``). Every other rule masks the declaration."""
 
 GroupRule = Literal[
     "source_unknown", "quote_blank", "quote_bound", "quote_not_found",
@@ -160,6 +169,28 @@ class MergeV1(StrictModel):
         return self
 
 
+class ReadRequestSentenceV1(StrictModel):
+    """A reading of one frozen, rendered source range."""
+
+    start: Annotated[int, Field(ge=0)]
+    end: Annotated[int, Field(gt=0)]
+    refuses: bool
+    hidden: bool
+
+    @model_validator(mode="after")
+    def range_holds(self) -> Self:
+        if self.start >= self.end or (self.refuses and self.hidden):
+            raise ValueError("A read sentence needs a nonempty range and one disposition")
+        return self
+
+
+class ReadRequestSourceV1(StrictModel):
+    """The unit's reading of one source, including a settled empty reading."""
+
+    source_id: Annotated[str, OpaqueIdSpec("local"), Field(min_length=1)]
+    sentences: list[ReadRequestSentenceV1]
+
+
 class ExtractionAdmissionV2(StrictModel):
     """How program admission read one extract-v12 reply.
 
@@ -174,6 +205,9 @@ class ExtractionAdmissionV2(StrictModel):
     anchors: list[AnchorNoteV1]
     fields: list[FieldNoteV1]
     merges: list[MergeV1]
+    request_readings: list[ReadRequestSourceV1] = Field(
+        default_factory=list[ReadRequestSourceV1], exclude_if=lambda value: not value,
+    )
 
     @model_validator(mode="after")
     def ordered(self) -> Self:

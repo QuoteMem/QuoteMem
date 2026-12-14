@@ -84,6 +84,7 @@ from quotemem.core.statement import (
     name_norm,
     token_seq,
 )
+from quotemem.ingestion.boundary import placeholder_at, recognized_credential_value_spans
 from quotemem.ingestion.sources import (
     GENERIC_USER_FORMS,
     LabelState,
@@ -331,10 +332,26 @@ def scan_labels(
         name = match["name"]
         if head > start and name_norm(name) in ROLE_FORMS.get(role or "", frozenset()):
             continue
+        if _labels_a_value(text, end):
+            continue
         framed = head > start
         if _names_a_speaker(name, speaker, framed=framed):
             found.append(LabelMatch(start if framed else match.start("name"), end, name, framed))
     return tuple(found)
+
+
+def _labels_a_value(text: str, end: int) -> bool:
+    """Whether the colon ending at ``end`` labels a credential's value, not a turn: what
+    follows it on its line is a value the service's credential detector reads after a
+    label ("旧密码：1745 作废了"), or the placeholder that hid one ("旧密码：[redacted
+    credential] 作废了"). No speaker's name is read there."""
+    line = text[end:].split("\n", 1)[0]
+    value = len(line) - len(line.lstrip())
+    if placeholder_at(line, value):
+        return True
+    data = (text[:end] + line).encode("utf-8")
+    at = len((text[:end] + line[:value]).encode("utf-8"))
+    return any(start == at for _, start, _end in recognized_credential_value_spans(data))
 
 
 def label_state(name: str, speaker: str | None, *, framed: bool = False) -> LabelState:

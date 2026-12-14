@@ -57,11 +57,12 @@ from pydantic import ValidationError
 from quotemem.core.add_read_view import AddReadView, EntityRecord
 from quotemem.core.entities import USER, CandidateStatus, PositionKey, QuoteSpanV1, ReasonCode
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.neighbor_snapshot import RevisesRouteV1
 from quotemem.core.outcome_table import OUTCOME_TABLE
 from quotemem.core.query import ScopeV1
 from quotemem.core.readability import MaskedText, Readability
 from quotemem.core.statement import MAX_REENTRY
-from quotemem.ingestion.nomination import ContentBinder, MemberV1, NominationV1, RevisesRouteV1
+from quotemem.ingestion.nomination import ContentBinder, MemberV1, NominationV1
 from quotemem.ingestion.sources import Attribution, LabelView, attribute, message_key, source_runs
 from quotemem.store.domain import CandidateRowV2
 from quotemem.store.indexed import MAX_PAGE_SIZE, CandidateRows, IndexedReader
@@ -90,8 +91,8 @@ IDENTITY_SETTLE_AFTER: Final = 2
 ``user-role-v1`` self-identity rule (the ``agent`` Add mode).
 
 Its first two re-entries are rebuilt as before, so an identity that a later turn supplies
-still resolves it; at its third selection it expires (``expired``,
-``evidence_invalidated``: the closed disposition table has no identity-specific terminal code).
+still resolves it. At its third selection the wait ends as ``identity_wait_exhausted``
+if a group is still usable, or ``evidence_invalidated`` if none is.
 An open slot without candidates never resolves at a later owner (``unreviewed``), so
 without this rule a long-lived memory keeps such a position pending, and re-entering it,
 for ever. The benchmark modes keep it pending."""

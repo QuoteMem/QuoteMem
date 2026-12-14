@@ -52,8 +52,9 @@ from quotemem.core.add_read_view import (
     MessageKey,
     Sigma,
     VersionRecord,
+    span_sigma,
 )
-from quotemem.core.entities import USER, PositionKey
+from quotemem.core.entities import DESCRIPTIVE, USER, PositionKey, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import render_wire_date
 from quotemem.core.identity import canonical_json
@@ -97,6 +98,7 @@ from quotemem.ingestion.nomination import (
     slot_key,
 )
 from quotemem.ingestion.sources import Attribution
+from quotemem.store.forget_admission import masked_forgotten
 
 MEMBER_INPUT_PURPOSE: Final = "judge-v8-member-input"
 MAX_REQUEST_INPUT_BYTES: Final = 131_072
@@ -115,11 +117,13 @@ type _Declared = tuple[str | None, str | None, str | None, str | None]
 """A new entity as shown: type, proposed name, descriptor and mention."""
 
 
-def judge_time(time: FactTimeV1) -> JudgeTimeV8:
+def judge_time(time: FactTimeV1, utc_offset_minutes: int | None = None) -> JudgeTimeV8:
     """Render a fact's time as the judge sees it, its dates at their granularity.
 
     Args:
         time (FactTimeV1): The expression and anchored bounds.
+        utc_offset_minutes (int | None): The member's clock (`member_clock`): an HOUR
+            bound shows on it; a day, month or year is already a date.
 
     Returns:
         JudgeTimeV8: The expression text, ``valid_from`` and ``valid_to`` as wire
@@ -127,9 +131,25 @@ def judge_time(time: FactTimeV1) -> JudgeTimeV8:
     """
     granularity = time.granularity
     return JudgeTimeV8(
-        text=time.text, valid_from=render_wire_date(time.valid_from, granularity),
-        valid_to=render_wire_date(time.valid_to, granularity), granularity=granularity,
+        text=time.text,
+        valid_from=render_wire_date(time.valid_from, granularity, utc_offset_minutes),
+        valid_to=render_wire_date(time.valid_to, granularity, utc_offset_minutes),
+        granularity=granularity,
     )
+
+
+def member_clock(member_quotes: Iterable[QuoteSpanV1], view: AddReadView) -> int | None:
+    """The clock a member's input shows its times on: the UTC offset of the message of its
+    latest quote (by σ), as its sender stated it; None (UTC) when that message states none.
+    Every ``said_at`` and HOUR bound of one member is shown on this one clock."""
+    latest: tuple[Sigma, int | None] | None = None
+    for span in member_quotes:
+        part = view.evidence(span.evidence_id)
+        if part is not None:
+            sigma = span_sigma(part, span.byte_start)
+            if latest is None or sigma > latest[0]:
+                latest = (sigma, part.utc_offset_minutes)
+    return None if latest is None else latest[1]
 
 
 def member_input_digest(
@@ -346,6 +366,7 @@ class _Builder:
         self.catalog: dict[str, CatalogEntryV8] = {}
         self.identities: dict[str, HandleKey] = {}
         member = nomination.member
+        self.clock = member_clock(member.quotes, view)
         self.heads = {target.object_id: target for target in nomination.targets
                       if target.kind == "head"}
         slots = [*member.slots, *(slot for target in nomination.targets
@@ -408,7 +429,8 @@ class _Builder:
         return JudgeEntityEntryV8(
             type="entity", binding=binding, entity_type=record.entity_type or None,
             names=[JudgeEntityNameV8(name=row.name, kind=row.name_kind)
-                   for row in sorted(record.names, key=name_order)],
+                   for row in sorted(record.names, key=name_order)
+                   if row.name_kind != DESCRIPTIVE],  # no proper name (StoredNameKind)
             facts=[fact.head.snapshot.statement for fact in facts],
         )
 
@@ -437,8 +459,8 @@ class _Builder:
             sibling = target.sibling
             return self.put(target.handle_key, JudgeSiblingEntryV8(
                 type="sibling", status="in_this_add", statement=sibling.statement,
-                kind=sibling.kind, time=judge_time(sibling.time),
-                said_at=render_said_at(sibling.sigma[0]),
+                kind=sibling.kind, time=judge_time(sibling.time, self.clock),
+                said_at=render_said_at(sibling.sigma[0], self.clock),
                 about=self.about(slot_key(slot) for slot in sibling.slots),
             ))
         version = target.version
@@ -451,8 +473,8 @@ class _Builder:
         snapshot = version.snapshot
         return self.put(target.handle_key, JudgeMemoryEntryV8(
             type="memory", status="current", statement=snapshot.statement, kind=snapshot.kind,
-            time=judge_time(FactTimeV1.from_snapshot(snapshot)), said_at=render_said_at(
-                version.sigma[0]),
+            time=judge_time(FactTimeV1.from_snapshot(snapshot), self.clock),
+            said_at=render_said_at(version.sigma[0], self.clock),
             about=self.about(make_handle_key("entity", anchor)
                              for anchor in self.ordered_anchors(version.anchors)),
             naming=bool(snapshot.naming),
@@ -465,8 +487,8 @@ class _Builder:
         snapshot = version.snapshot
         return self.put(key, JudgeHistoryEntryV8(
             type="history", status="earlier_version", of=of, statement=snapshot.statement,
-            kind=snapshot.kind, time=judge_time(FactTimeV1.from_snapshot(snapshot)),
-            said_at=render_said_at(version.sigma[0]), ended_by=ended_by,
+            kind=snapshot.kind, time=judge_time(FactTimeV1.from_snapshot(snapshot), self.clock),
+            said_at=render_said_at(version.sigma[0], self.clock), ended_by=ended_by,
         ))
 
     def forgotten(self, item: NominatedTombstoneV1) -> str:
@@ -474,7 +496,7 @@ class _Builder:
         return self.put(make_handle_key("forgotten", record.object_id), JudgeForgottenEntryV8(
             type="forgotten", status="forgotten", statement=record.statement, kind=record.kind,
             time=judge_time(FactTimeV1(None, record.valid_from, record.valid_to,
-                                       record.time_granularity)),
+                                       record.time_granularity), self.clock),
             about=self.about(make_handle_key("entity", anchor)
                              for anchor in self.ordered_anchors(
                                  (record.entity_id, *record.about_entity_ids))),
@@ -497,7 +519,7 @@ class _Builder:
         speaker = None if _message_of(part) in self.unattributed else part.speaker_entity or None
         return self.put(source.handle_key, JudgeMessageEntryV8(
             type="message", role=part.role or "unknown", speaker=speaker,
-            said_at=render_said_at(message.sigma[0]), text=shown, excerpt=excerpt,
+            said_at=render_said_at(message.sigma[0], self.clock), text=shown, excerpt=excerpt,
             order=message.sigma,
         ))
 
@@ -556,14 +578,19 @@ class _Builder:
             for item in nomination.history
         ]
         tombstones = [self.forgotten(item) for item in nomination.tombstones]
-        anchors = [self.anchor(item.slot, [self.entity(candidate.handle_key)
+        told = frozenset(nomination.relearned)
+        told_after = [handle for handle, item in zip(tombstones, nomination.tombstones,
+                                                     strict=True)
+                      if item.record.object_id in told]
+        anchors =[self.anchor(item.slot, [self.entity(candidate.handle_key)
                                            for candidate in item.candidates],
                                item.catalog_complete) for item in nomination.slots]
         quotes = self.quotes()
         handles = [quote.handle for quote in quotes]
         judged = JudgeMemberV8(
-            statement=member.statement, kind=member.kind, time=judge_time(member.time),
-            said_at=render_said_at(member.sigma[0]),
+            statement=member.statement, kind=member.kind,
+            time=judge_time(member.time, self.clock),
+            said_at=render_said_at(member.sigma[0], self.clock),
             naming=[JudgeNamingV8(slot=item.slot, name=item.name, name_kind=item.name_kind)
                     for item in member.naming],
             anchors=anchors, quotes=quotes,
@@ -574,7 +601,7 @@ class _Builder:
             corrects_text=None if member.cue is None else member.cue.text,
             revises=self.revises(), entity_partition_complete=flags.entity_partition_complete,
             external_only_allowed=flags.external_only_allowed,
-            targets=targets, history=history, tombstones=tombstones,
+            targets=targets, history=history, tombstones=tombstones, told_after=told_after,
         )
         catalog = dict(sorted(self.catalog.items()))
         digest = member_input_digest(judged, catalog, bind)
@@ -614,6 +641,31 @@ def physical_request(members: Sequence[MemberInputV1]) -> JudgeBatchRequestV8:
     return JudgeBatchRequestV8(catalog=dict(sorted(catalog.items())), items=[
         JudgeBatchItemRequestV8(member_id=item.digest, member=item.member) for item in members
     ])
+
+
+def sent_request(request: JudgeBatchRequestV8) -> JudgeBatchRequestV8:
+    """The request as the provider receives it: each nominated tombstone's statement with its
+    value hidden (`masked_forgotten`), so nothing forgotten leaves the process after its
+    forget answered. The judge decides whether a member states the tombstone's fact; whether
+    the member carries the forgotten value is decided on the request itself
+    (`judge_batch`'s acceptance, ``carries``)."""
+    shown = [request_texts(request)]
+    others = [entry.statement for entry in request.catalog.values()
+              if isinstance(entry, JudgeForgottenEntryV8)]
+    catalog = {handle: entry.model_copy(update={
+        "statement": masked_forgotten(entry.statement, shown, others)})
+               if isinstance(entry, JudgeForgottenEntryV8) else entry
+               for handle, entry in request.catalog.items()}
+    return request.model_copy(update={"catalog": catalog}) if catalog != request.catalog \
+        else request
+
+
+def request_texts(request: JudgeBatchRequestV8) -> str:
+    """Everything a judge request shows but its nominated tombstones' statements: what a
+    tombstone may show of itself beside it (`masked_forgotten`, `carries_forgotten`)."""
+    return canonical_json(request.model_copy(update={"catalog": {
+        handle: entry for handle, entry in request.catalog.items()
+        if not isinstance(entry, JudgeForgottenEntryV8)}}))
 
 
 def request_input_bytes(request: JudgeBatchRequestV8) -> int:

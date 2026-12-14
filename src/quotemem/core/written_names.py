@@ -20,9 +20,9 @@ from __future__ import annotations
 import functools
 import hashlib
 import re
-import unicodedata
 from collections.abc import Iterable, Mapping
 from typing import Final
+from unicodedata import combining, normalize
 
 from quotemem.core.entities import EntityChoiceV1, UnresolvedChoiceV1
 from quotemem.core.identity import canonical_json
@@ -116,7 +116,13 @@ _PAIRS: Final = {("c", "k"), ("k", "c")}
 
 def fold(word: str) -> str:
     """The word NFKC-folded and casefolded, as names compare."""
-    return unicodedata.normalize("NFKC", word).casefold()
+    return normalize("NFKC", word).casefold()
+
+
+def unaccented(word: str) -> str:
+    """Fold canonical accents for retrieval only. Keep the written form for decisions."""
+    decomposed = normalize("NFD", fold(word))
+    return normalize("NFC", "".join(c for c in decomposed if not combining(c)))
 
 
 def _osa(first: str, second: str, cap: int) -> int:

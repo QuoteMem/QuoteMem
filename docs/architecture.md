@@ -45,8 +45,8 @@ store, and each route reads and writes only the part of the user it names.
 
 1. An Add saves the chat's messages in parts of at most 1,000 bytes, each
    with its byte offsets, time and a vector. Recognised credentials are
-   redacted first, unless `QUOTEMEM_KEEP_SECRETS` is on, and tool output is
-   not saved ([Saving](#saving)).
+   redacted first, and so are email addresses and phone numbers, unless
+   `QUOTEMEM_PRIVACY_DATA` is `keep`, and tool output is not saved ([Saving](#saving)).
 2. A model reads the new messages, writes short statements and copies the
    words each one rests on. The program, not the model, finds those words in
    the message and records their byte range ([Extraction](#extraction)).
@@ -126,6 +126,7 @@ flowchart TB
   console/
     clients.json           the tools that used the service: ids, versions, counts, times
     sources.sqlite3        each memory's source: ids, tools, versions, times and actions; no words
+    photos.sqlite3         portraits and memory photos, each encrypted under its own key
   workspace/
     memory.db              QuoteMem's tables (SQLite)
     hb-system.db           HeavenBase's registry (SQLite)
@@ -264,9 +265,12 @@ flowchart LR
   `default`.
 - A missing `request_id` is made from a hash of the user, the session and the
   messages, so a resent capture gets the same id.
-- `tool` and `function` messages are dropped.
-- Recognised credentials are replaced with `[redacted credential]`, unless
-  `QUOTEMEM_KEEP_SECRETS` is on ([Secrets](configuration.md#secrets)).
+- `function` messages are dropped. A `tool` message is dropped unless the Add
+  sets `include_tool_output` to true. The service indexes it as untrusted
+  evidence and leaves it out of extraction, even as context for later turns.
+- Recognised credentials are replaced with `[redacted credential]`, and email addresses
+  and phone numbers with `[redacted email]` and `[redacted phone]`, unless
+  `QUOTEMEM_PRIVACY_DATA` is `keep` ([Privacy data](configuration.md#privacy-data)).
 - Timestamps in seconds or ISO 8601 become milliseconds. A missing timestamp
   stays missing, and such a message is never dated after a forget. The nonzero
   offset of an ISO 8601 timestamp becomes the message's `utc_offset_minutes`,
@@ -567,8 +571,9 @@ Versions are never changed once written.
 
 The `agent` object of the answer adds:
 
-- `status`: `stored`, or `partial` when a fact was rejected or left
-  unresolved;
+- `status`: `stored`, `partial` when a fact was rejected or left
+  unresolved, or `deleted` for a resend of an Add whose user was deleted after
+  it: nothing is stored again, every count is 0 and `items` is empty;
 - `reasons`: the codes of those facts, with counts;
 - `items`: each fact's category and code, in order;
 - `added`: how many new memories a read still shows;
@@ -680,8 +685,9 @@ when it was told (the earliest said time of its delivered quotes), when its
 status began, its anchors and links, and the entities it is anchored to with
 their types and the names its memories give them, and how many of the user's
 memories forgets removed (the number only). It keeps the newest 5,000 memories
-within 8 MiB. `POST /memory/graph/mark` gives a short digest that every
-committed forget of the user changes, so an open view knows to reload.
+within 8 MiB, masked as the list is. `POST /memory/graph/mark` gives a short
+digest that every committed forget of the user, and the switch that hides kept
+secrets, changes, so an open view knows to reload.
 The last graph built answers again for up to a minute while the store is
 unchanged; every forget and user deletion drops it.
 
@@ -822,11 +828,14 @@ review records and embedding records), keeping their content-free accounting
 in a `control` row ([Forgetting](forgetting.md)).
 
 Each forgotten target's outcome in the confirm answer carries a receipt. Its
-`counts` include `tombstones_written` and `evidence_spans_withheld`: every
-sentence that memory's forget withheld, its own quotes included. The
-answer's own `withheld_spans` (in the `agent` mode) counts something
-narrower: only the sentences the plan listed besides the targets' quotes,
-so it is 0 when the confirm withheld nothing but those quotes. A receipt's
+`counts` include `tombstones_written` and `evidence_spans_withheld`: the
+spans of that memory's forget in the messages it changed, its own quotes
+included. These are per target: two targets quoting one sentence both count
+it. The answer's own `withheld_spans` (in the `agent` mode) counts each
+sentence once: the targets' quotes and the plan's sentences that no forget
+had withheld before and that the confirmation withheld, and those saved
+after the prepare that restate the fact; spans of one message that overlap
+are one sentence. A receipt's
 `readable_residual_count` is 0: a receipt is written only when that target's
 own scan found nothing readable. Its `internal_retention` says what is kept:
 `purpose` `block_relearning`, `readable` `false`, `content`
@@ -902,10 +911,9 @@ in their original order with their original ids and times, and each forget at
 its place in time. Every memory, vector, verdict and index is made again by
 the current code, so rebuild calls the configured chat and embedding models.
 
-Rebuild never changes the old store. It is how a store takes other fixed
-settings (the Add mode, the review, the vector dimension or the embedding
-model), or is made again by a newer release. Then start the service on the
-new folder: `quotemem serve --data-dir <new data dir>`, or put
+Rebuild leaves the original store unchanged. Use it within the same release
+to change the Add mode, review, vector dimension or embedding model. Start
+the service with `quotemem serve --data-dir <new data dir>`, or put
 `QUOTEMEM_DATA_DIR=<new data dir>` in `~/.quotemem/service.env`, the settings
 file of the service the plugins start ([Configuration](configuration.md)).
 
@@ -917,7 +925,9 @@ file of the service the plugins start ([Configuration](configuration.md)).
 3. erases every saved message, review record, model reply and vector that
    cites them;
 4. removes the tombstones whose sources are all erased;
-5. ends with a checkpoint that empties the write-ahead log.
+5. removes what the user's forgets kept to hide or withhold their words, so the
+   user starts fresh: what they tell again is stored and shown like anything new;
+6. ends with a checkpoint that empties the write-ahead log.
 
 The store zeroes deleted space (SQLite `secure_delete`), and every forget
 ends with a checkpoint that empties the write-ahead log

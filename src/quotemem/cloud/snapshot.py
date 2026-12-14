@@ -33,9 +33,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
 
+from quotemem.agent.photos import prune_copy, shred_seq
 from quotemem.cloud.formats import COPIED_FILES, IDENTITY_FILES, REQUIRED_IDENTITY, CloudError
 from quotemem.cloud.sqlite_pages import ScrubResult, scrub_database
 from quotemem.core.platform_files import ensure_private_directory, open_private_file
+from quotemem.forget.recall_hide import hidden_in
 from quotemem.store.erasure_gate import known_gate
 from quotemem.store.records_scrub import compacted_at, queued_scopes, scrub_seq
 
@@ -43,7 +45,8 @@ QUIET_FORCE_SECONDS: Final = 1800
 """How long a copy waits for Adds in flight before it proceeds without a quiet point."""
 STAGING_MARGIN: Final = 16 * 1_048_576
 MAIN_DATABASES: Final = ("workspace/memory.db", "workspace/hb-system.db")
-SIDE_DATABASES: Final = ("secret-values.sqlite", "console/sources.sqlite3")
+SIDE_DATABASES: Final = ("secret-values.sqlite", "console/sources.sqlite3",
+                          "console/photos.sqlite3")
 FINGERPRINT_FILES: Final = (*MAIN_DATABASES, "workspace/memory.db-wal",
                             "workspace/hb-system.db-wal", *SIDE_DATABASES, *IDENTITY_FILES)
 _PAGE: Final = 128
@@ -149,7 +152,7 @@ def fingerprint(data_dir: Path, commit_seq: int) -> str:
     return hashlib.sha256(json.dumps(stats).encode("utf-8")).hexdigest()[:32]
 
 
-def quiet_reason(writer: Any, deleting: Callable[[], bool]) -> str | None:
+def quiet_reason(writer: Any, deleting: Callable[[], bool], *, now: int) -> str | None:
     """The first condition that keeps the store from being quiet; the caller holds the
     Writer's mutex."""
     gate = known_gate(writer)
@@ -157,7 +160,8 @@ def quiet_reason(writer: Any, deleting: Callable[[], bool]) -> str | None:
         return "forget_open"
     reader = writer.indexed_reader()
     for row in _scope_rows(writer):
-        if reader.scope_fences(cast(str, row["key"]).split(":", 1)[1]):
+        scope = cast(str, row["key"]).split(":", 1)[1]
+        if reader.scope_fences(scope) or hidden_in(writer, scope, now=now):
             return "forget_open"
     if queued_scopes(writer):
         return "scrub_pending"
@@ -209,8 +213,9 @@ def _backup(source: sqlite3.Connection, staged: Path) -> ScrubResult:
     try:
         # Staging is discarded after an interrupted run and rebuilt before the next upload.
         target.execute("PRAGMA synchronous = OFF")
-        # One step: SQLite restarts a multi-step backup when the source changes.
-        source.backup(target, pages=-1)
+        # A side database has no pinned transaction. Yield its read lock
+        # between steps so a forget can commit even while copying a large album.
+        source.backup(target, pages=128)
     finally:
         target.close()
     return scrub_database(staged)
@@ -218,6 +223,12 @@ def _backup(source: sqlite3.Connection, staged: Path) -> ScrubResult:
 
 def _uri(path: Path) -> str:
     return f"{path.as_uri()}?mode=ro"
+
+
+def staging_bytes(data_dir: Path) -> int:
+    """Include side databases and the margin before staging any file."""
+    return STAGING_MARGIN + sum(path.stat().st_size for name in (*MAIN_DATABASES, *SIDE_DATABASES)
+                                if (path := data_dir / name).is_file())
 
 
 def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
@@ -241,7 +252,7 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
     repair_files: list[str] = []
     try:
         with writer.mutex:
-            reason = quiet_reason(writer, capture.deleting)
+            reason = quiet_reason(writer, capture.deleting, now=now)
             forced = reason == "add_open" and add_wait_since_ms is not None \
                 and now - add_wait_since_ms >= QUIET_FORCE_SECONDS * 1000
             if reason is not None and not forced:
@@ -258,8 +269,7 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
                 held.append((name, connection))
                 connection.execute("BEGIN")
                 connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()
-        needed = sum((data_dir / name).stat().st_size for name in MAIN_DATABASES) \
-            + STAGING_MARGIN
+        needed = staging_bytes(data_dir)
         ensure_private_directory(staging)
         if shutil.disk_usage(staging).free < needed:
             raise CloudError("storage_full", needed_bytes=needed,
@@ -286,6 +296,12 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
                 repair_files.append(name)
         finally:
             connection.close()
+        if name == SIDE_DATABASES[-1]:
+            # The copy's own count of shreds joins the store's (``agent.photos.shred_seq``),
+            # then only photos settled at the marks and the change count read with the store
+            # stay in it.
+            scrubbed += shred_seq(staged)
+            prune_copy(staged, marks, commit_seq, source=path)
         files.append(StagedFile(name, staged, staged.stat().st_size, _digest(staged)))
     identity: dict[str, bytes] = {}
     for name in IDENTITY_FILES:

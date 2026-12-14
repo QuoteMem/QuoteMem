@@ -29,14 +29,16 @@
 
 import * as THREE from "./three.js";
 import { OrbitControls } from "./three.js";
-import { createSun } from "./sun.js";
+import { createHome, SUN_GLSL } from "./home.js"; // the user: a home planet in the Cosmos look
 import { EffectComposer } from "./three.js";
 import { RenderPass } from "./three.js";
 import { UnrealBloomPass } from "./three.js";
 import { OutputPass } from "./three.js";
 import { ShaderPass } from "./three.js";
 import { FullScreenQuad } from "./three.js";
-import { COMIC, stageTime } from "./skin.js";
+import { COMIC, PIXEL, stageTime } from "./skin.js";
+import { hueSpecs, hueCss, oklchLinear, USER_HUE } from "./hues.js";
+import { ISLES } from "./skin.js";
 
 /* The comic skin's drawing (comic.js) is fetched only when that skin is on: the cosmos skin
    loads nothing of it, and every use below sits behind COMIC. */
@@ -45,6 +47,18 @@ const {
   createComicPlanet, createComicSun, createComicSky, STAR_VERT, STAR_FRAG, starColors, RIB_FRAG, ribVert, STRAND_FRAG,
   GLINT_FRAG, AXIS_FRAG, WAKE_FRAG, wakeVert, currentHazeFrag, currentDustVert, CURRENT_DUST_FRAG,
 } = COMIC ? await import("./comic.js") : {};
+
+/* The pixel skin's drawing (pixel.js) likewise, only when that skin is on; every use sits behind PIXEL. */
+const {
+  installPixelPass, ensurePixelStyles, pixelFrame, pixelArt, pixelHead, createPixelPlanet, createPixelSky, createPixelStars,
+  PIXEL_TYPE, PIXEL_ARC_FRAG, PIXEL_FILAMENT_FRAG, PIXEL_STRAND_FRAG, pixelRibbon, PIXEL_HAZE_FRAG, pixelRibVert, PIXEL_U,
+} = PIXEL ? await import("./pixel.js") : {};
+
+/* The Cloud Isles skin's subject colours (isles-skin.js), only when that skin is on. */
+const { ISLES_TYPE } = ISLES ? await import("./isles-skin.js") : {};
+/* The Cloud Isles skin's Memory universe (isles-universe.js: the road walked together), likewise only
+   when that skin is on; every use sits behind ISLES. */
+const { setupRoadRenderer, renderRoad, roadSoftwareGL } = ISLES ? await import("./isles-universe.js") : {};
 
 export { THREE };
 
@@ -63,11 +77,12 @@ export const PALETTE = Object.freeze({
   amberSoft: "#f0c879",
   past: "#7f8d94",        // past memories fade toward this
   hazy: "#a7b8bf",        // possibly outdated memories blur toward this
-  type: Object.freeze({
+  type: PIXEL ? PIXEL_TYPE : Object.freeze({ // the pixel skin has its own colours (pixel.js PIXEL_TYPE), same mapping
     user: "#f7ecd0", person: "#7fb6c4", pet: "#9cc9a3", place: "#8fa2dc",
     organization: "#cf9bb0", project: "#6fc8c4", group: "#ab9fd6", activity: "#d3bd92",
     object: "#9fb0bb", event: "#dc9f8b", other: "#9fb0bb",
   }),
+  ...(ISLES ? { type: ISLES_TYPE } : {}), // the Cloud Isles skin paints its own colours (isles-skin.js), same mapping
   // The colours of planets picked in sequence (up to four) and of all their
   // memories. Saturated, luminous on teal-black, and far in hue from amber (the user's words,
   // the selection), from time's pale blue-violet and from the identity hues (pastel); every
@@ -138,6 +153,12 @@ export function quotesAt(m, t) {
   }
   return { n: Math.max(1, n), last: Math.min(last, t) };
 }
+
+// Said in the user's own words: four or more of their own quotes, the threshold at which a memory's
+// light (memoryLight) is more than 0.4 amber. Every view that marks the user's words (planks,
+// coins, rows) uses this one rule.
+export function ownFromQuotes(n) { return 0.05 + 0.5 * Math.pow(Math.min(1, Math.max(0, (n - 1) / 4)), 0.7) >= 0.4; }
+export function ownAt(m, t) { return ownFromQuotes(quotesAt(m, t).n); }
 
 export function strength(m, t) {
   const status = statusAt(m, t);
@@ -258,7 +279,8 @@ export function arcOrbit(memoryId, entityId, planetR, look, lanes = 7) {
 
 /* GLSL ----------------------------------------------------------------------- */
 
-export const NOISE_GLSL = `
+function noiseGLSL(octaves, scale) {
+  return `
   float qmHash3(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
   float qmNoise(vec3 x) {
     vec3 i = floor(x); vec3 f = fract(x); f = f * f * (3.0 - 2.0 * f);
@@ -269,10 +291,13 @@ export const NOISE_GLSL = `
   }
   float qmFbm(vec3 p) {
     float a = 0.5; float s = 0.0;
-    for (int i = 0; i < 4; i++) { s += a * qmNoise(p); p = p * 2.03 + vec3(1.7, 9.2, 3.1); a *= 0.5; }
+    for (int i = 0; i < ${octaves}; i++) { s += a * qmNoise(p); p = p * ${scale} + vec3(1.7, 9.2, 3.1); a *= 0.5; }
     return s;
   }
 `;
+}
+
+export const NOISE_GLSL = noiseGLSL(4, 2.03);
 
 /* Textures (drawn once on a canvas, cached; the shape lives in the alpha channel) ---- */
 
@@ -372,6 +397,19 @@ const LensShader = {
     }`,
 };
 
+// Reject bad HDR samples in the existing bright pass, before the blur spreads them.
+export function createBloom(strength = 0.85) {
+  const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), strength, 0.4, 0.7);
+  const filter = bloom.materialHighPassFilter;
+  const sample = "vec4 texel = texture2D( tDiffuse, vUv );";
+  if (!filter.fragmentShader.includes(sample)) { throw new Error("Missing bloom input sample"); }
+  // Some drivers miss NaNs with isnan. In magnitude bits, infinity and every NaN
+  // sort above all finite floats.
+  filter.fragmentShader = filter.fragmentShader.replace(sample, `${sample}
+    if (any(greaterThanEqual(floatBitsToUint(abs(texel)), uvec4(0x7f800000u)))) texel = vec4(0.0);`);
+  return bloom;
+}
+
 /* Stage --------------------------------------------------------------------------
    createStage(container, {quality, reducedMotion, fov, minDistance, maxDistance, bloomStrength}) → stage
    stage.scene · camera · controls · renderer · canvas · uniforms.uTime (frozen under reduced motion)
@@ -421,7 +459,7 @@ export function createStage(container, opts = {}) {
 
   const composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
-  const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), opts.bloomStrength ?? 0.85, 0.4, 0.7);
+  const bloom = createBloom(opts.bloomStrength);
   composer.addPass(bloom);
   // Memory strands render AFTER bloom (the overlay scene, depth-tested against the
   // bodies), so where many overlap they add brightness but never a glowing cloud or halo.
@@ -436,6 +474,12 @@ export function createStage(container, opts = {}) {
   // the comic skin: no bloom, no lens; one combined print pass (comic.js)
   const comic = COMIC ? installComicPass(renderer, scene, composer, ShaderPass, { grain: opts.grain !== false }) : null;
   if (COMIC) { ensureComicStyles(); }
+  // the pixel skin: no bloom, no lens; the scene drawn small, then palette, dither and outline (pixel.js)
+  const pixel = PIXEL ? installPixelPass(renderer, scene, overlay, { fullFigures: Boolean(opts.pixelFull) }) : null; // pixelFull: the Memory universe (pixel.js installPixelPass)
+  if (PIXEL) { ensurePixelStyles(); }
+  // the Cloud Isles skin: its Memory universe (opts.isles) is a full-resolution diorama: no bloom, no lens, soft shadows
+  const DIORAMA = ISLES && Boolean(opts.isles);
+  if (DIORAMA) { setupRoadRenderer(renderer); }
 
   const uniforms = { uTime: { value: 0 } };
   const frameFns = new Set();
@@ -453,6 +497,7 @@ export function createStage(container, opts = {}) {
   let tier = QUALITY.high;
   let auto = !opts.quality || opts.quality === "auto";
   if (!auto && QUALITY[opts.quality]) { tier = QUALITY[opts.quality]; }
+  if (DIORAMA && auto && roadSoftwareGL(renderer)) { tier = QUALITY.low; } // the Cloud Isles skin: a software renderer starts low (no real-time shadows)
   const sampler = { n: 0, sum: 0, warm: 0, lo: Infinity, hi: 0, slow: 0, fast: 0, downs: 0 };
   const meter = createFrameMeter(container, Boolean(opts.debug), renderer, () => tier.name);
   let idle = false;
@@ -460,8 +505,8 @@ export function createStage(container, opts = {}) {
 
   function applyQuality() {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, tier.dpr));
-    lens.enabled = COMIC ? false : tier.lens;
-    bloom.enabled = COMIC ? false : tier.bloom;
+    lens.enabled = COMIC || PIXEL || opts.real ? false : tier.lens; // the real skin's Memory web (real.js): no lens grain or vignette
+    bloom.enabled = COMIC || PIXEL ? false : tier.bloom;
     resize();
     qualityFns.forEach((fn) => fn(tier));
   }
@@ -478,9 +523,16 @@ export function createStage(container, opts = {}) {
     const rect = container.getBoundingClientRect();
     width = Math.max(1, Math.round(rect.width));
     height = Math.max(1, Math.round(rect.height));
-    renderer.setSize(width, height, false);
+    if (PIXEL) { // one art pixel is a whole block of CSS px: the canvas is a whole number of them
+      const art = pixelArt(width);
+      renderer.setPixelRatio(1 / art);
+      width = Math.max(art, Math.floor(width / art) * art);
+      height = Math.max(art, Math.floor(height / art) * art);
+    }
+    renderer.setSize(width, height, PIXEL);
     composer.setPixelRatio(renderer.getPixelRatio());
     composer.setSize(width, height);
+    if (PIXEL) { pixel.setSize(); }
     lens.uniforms.uResolution.value.set(width * renderer.getPixelRatio(), height * renderer.getPixelRatio());
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
@@ -491,7 +543,7 @@ export function createStage(container, opts = {}) {
 
   function pxPerUnit(pos) {
     const dist = camera.position.distanceTo(pos);
-    return height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * Math.max(dist, 1e-3));
+    return camera.zoom * height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * Math.max(dist, 1e-3));
   }
 
   const tmp = new THREE.Vector3();
@@ -590,7 +642,7 @@ export function createStage(container, opts = {}) {
     renderer.info.reset();
     elapsed += dt;
     if (!reduced) {
-      uniforms.uTime.value = COMIC ? stageTime(elapsed, reduced) : elapsed;
+      uniforms.uTime.value = COMIC || PIXEL ? stageTime(elapsed, reduced) : elapsed;
       lens.uniforms.uTime.value = elapsed;
     }
     if (COMIC) { comicFrame(renderer, width, height, elapsed, reduced); comicPassFrame(comic, renderer, width, height, reduced); }
@@ -602,20 +654,24 @@ export function createStage(container, opts = {}) {
       if (flight.t >= 1) { flight = null; }
     }
     controls.autoRotate = idle && !reduced && !flight && now - lastInput > 8000;
+    if (PIXEL) { pixel.bind(); } // this stage's size in the shared pixel uniforms before any frame function reads them
     frameFns.forEach((fn) => fn(dt, elapsed));
     controls.update(dt);
     const jsEnd = performance.now();
-    composer.render(dt);
+    if (DIORAMA) { renderRoad(renderer, scene, camera); } else // the Cloud Isles Memory universe: no post pass
+    if (PIXEL) { pixelFrame(camera); pixel.render(camera); } else { composer.render(dt); }
     sampleFrame(raw || dt);
     meter.frame(raw, jsEnd - cpuStart, performance.now() - jsEnd);
     if (!rendered) { rendered = true; firstFrameFns.forEach((fn) => fn()); }
   }
 
   function renderOnce() {
+    if (PIXEL) { pixel.bind(); }
     if (COMIC) { comicFrame(renderer, width, height, elapsed, reduced); comicPassFrame(comic, renderer, width, height, reduced); }
     controls.update();
     frameFns.forEach((fn) => fn(0, elapsed));
-    composer.render(0);
+    if (DIORAMA) { renderRoad(renderer, scene, camera, true); } else // the Cloud Isles Memory universe: no post pass
+    if (PIXEL) { pixelFrame(camera); pixel.render(camera); } else { composer.render(0); }
   }
 
   function start() {
@@ -678,6 +734,7 @@ export function createStage(container, opts = {}) {
 
   return {
     scene, overlay, camera, controls, renderer, composer, bloom, lens, canvas, uniforms,
+    isles: DIORAMA, // the Cloud Isles Memory universe (its bodies are walkers on the road, isles-universe.js)
     get flying() { return Boolean(flight); },
     onFrame(fn) { frameFns.add(fn); return () => frameFns.delete(fn); },
     onFirstFrame(fn) { if (rendered) { fn(); } else { firstFrameFns.add(fn); } },
@@ -716,6 +773,7 @@ export function createStage(container, opts = {}) {
 /* Starfield: three parallax shells with a gentle twinkle ------------------------
    createStarfield(stage, {seed}) → stars; stars.object; it follows the camera by itself. */
 export function createStarfield(stage, { seed = 11, layers, twinkle = true } = {}) { // twinkle false: still pinpoints (the 3D lanes)
+  if (PIXEL) { return createPixelStars(stage); } // the pixel sky carries its own stars
   const group = new THREE.Group();
   group.name = "starfield";
   const spec = layers || [
@@ -759,6 +817,7 @@ export function createStarfield(stage, { seed = 11, layers, twinkle = true } = {
           float tw = 1.0 - uTwinkle * (0.28 - 0.28 * sin(uTime * (0.6 + aMag.x * 1.7) + aMag.y));
           vColor = aColor; vMag = aMag.x * tw;
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          gl_Position.z = gl_Position.w * 0.99999; // at the back of everything, so no star shows on a body
           // stars are pinpoints, never discs: at most about 3 CSS px
           gl_PointSize = min(uSize * (0.6 + 1.1 * aMag.x), 3.0) * uDpr;
         }`,
@@ -770,7 +829,7 @@ export function createStarfield(stage, { seed = 11, layers, twinkle = true } = {
           float a = (exp(-r2 * 34.0) * 0.6 + exp(-r2 * 150.0)) * uAlpha * vMag;
           gl_FragColor = vec4(vColor * a * 2.8, a);
         }`,
-      transparent: true, depthWrite: false, depthTest: false, blending: COMIC ? THREE.NormalBlending : THREE.AdditiveBlending,
+      transparent: true, depthWrite: false, blending: COMIC ? THREE.NormalBlending : THREE.AdditiveBlending,
     });
     const points = new THREE.Points(geo, mat);
     points.frustumCulled = false;
@@ -852,13 +911,16 @@ export function createBackdrop(stage, { seed = 3.7 } = {}) {
    createPlanet(stage, {color, radius, star, seed}) → planet
    planet.object (Group at the planet's position) · radius · setRadius(r) · setColor(c)
    planet.setEmphasis(0..1) (amber rim: hover, selection) · setDim(0..1) (out of focus) · dispose()
-   A star (the user) is self-luminous: granulated, limb-darkened, HDR so it blooms. */
+   The user (star: true) is the home planet (home.js), lit like every body by one distant sun out of
+   view; the comic look keeps its sun. */
 const SPHERE = new THREE.SphereGeometry(1, 64, 40);
 const QUAD = new THREE.PlaneGeometry(2, 2);
 
-export function createPlanet(stage, { color = PALETTE.type.other, radius = 1, star = false, seed = "", lit = false } = {}) { // lit: the lit worlds (the Universe's partners)
-  // the user's star is a living sun (sun.js), the same in both views; the star branches below stay unused
-  if (star) { return COMIC ? createComicSun(stage, { radius, seed: hash01(seed || "planet") * 40, amber: PALETTE.amber }) : createSun(stage, { radius, seed: hash01(seed || "planet") * 40, glow: glowTexture(), amber: PALETTE.amber }); }
+export function createPlanet(stage, { color = PALETTE.type.other, radius = 1, star = false, seed = "", lit = false, figure } = {}) { // lit: the lit worlds (the Universe's partners); figure(free): the figure a look that has people draws (figures.js)
+  if (PIXEL) { return createPixelPlanet(stage, { color, radius, id: seed, star, figure }); } // a character on its floating island (pixel.js; the same inverted cone as the Memory web)
+  // the user: a home planet (home.js) in the Cosmos look, the same in both views; the comic look keeps its
+  // sun; the star branches below stay unused
+  if (star) { return COMIC ? createComicSun(stage, { radius, seed: hash01(seed || "planet") * 40, amber: PALETTE.amber }) : createHome(stage, { radius }); }
   if (COMIC) { return createComicPlanet(stage, { color, radius, seed: hash01(seed || "planet") * 40, amber: PALETTE.amber, useRim: lit }); }
   const group = new THREE.Group();
   const base = new THREE.Color(color);
@@ -894,7 +956,7 @@ export function createPlanet(stage, { color = PALETTE.type.other, radius = 1, st
       void main() {
         vec3 n = normalize(vN);
         float facing = clamp(dot(n, normalize(vView)), 0.0, 1.0);
-        vec3 L = normalize(vec3(-0.55, 0.5, 0.65));
+        vec3 L = normalize(${SUN_GLSL}); // one distant sun for every body (home.js)
         float diff = clamp(dot(normalize(vWorldN), L) * 0.6 + 0.4, 0.0, 1.0);
         vec3 p = vObj * 1.8 + vec3(uSeed, uSeed * 0.37, uTime * 0.015);
         float warp = qmFbm(p * 1.4);
@@ -941,7 +1003,7 @@ export function createPlanet(stage, { color = PALETTE.type.other, radius = 1, st
         vec4 mv = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
         mv.xy += position.xy * s;
         vP = position.xy * mix(mix(1.4, 1.75, uLit), 2.2, uStar);
-        vLight = normalize((viewMatrix * vec4(normalize(vec3(-0.55, 0.5, 0.65)), 0.0)).xyz);
+        vLight = normalize((viewMatrix * vec4(normalize(${SUN_GLSL}), 0.0)).xyz);
         gl_Position = projectionMatrix * mv;
       }`,
     fragmentShader: `
@@ -1036,7 +1098,7 @@ const RIBBON_GLSL_COSMOS = `
   }
 `;
 
-const RIBBON_GLSL = COMIC ? comicRibbon(RIBBON_GLSL_COSMOS) : RIBBON_GLSL_COSMOS;
+const RIBBON_GLSL = COMIC ? comicRibbon(RIBBON_GLSL_COSMOS) : PIXEL ? pixelRibbon(RIBBON_GLSL_COSMOS) : RIBBON_GLSL_COSMOS;
 
 function ribbonUniforms(stage, { maxPx = 1e6, nearFade = 0 } = {}) {
   return {
@@ -1060,7 +1122,8 @@ const BIRTH_GLSL = `
     float front = grow * 1.12;
     float drawn = 1.0 - smoothstep(front - 0.08, front, u);
     float fresh = 1.0 - smoothstep(0.0, 1.6, age);
-    float spark = exp(-pow((u - front) * 16.0, 2.0)) * (1.0 - grow) * 3.0;
+    float offset = (u - front) * 16.0;
+    float spark = exp(-offset * offset) * (1.0 - grow) * 3.0;
     float glint = fresh * (0.55 + 0.45 * sin(time * 31.0 + u * 70.0 + seed * 40.0));
     flare = (spark + glint * 0.9) * drawn;
     return drawn;
@@ -1072,7 +1135,7 @@ function trackPxScale(stage, uniforms) {
     const { height } = stage.size();
     const dpr = stage.renderer.getPixelRatio();
     uniforms.uPxScale.value = (height * dpr) / (2 * Math.tan(THREE.MathUtils.degToRad(stage.camera.fov) / 2));
-    uniforms.uMinPx.value = MIN_PX * dpr;
+    uniforms.uMinPx.value = PIXEL ? (uniforms.uPixMin ? uniforms.uPixMin.value : 1) : MIN_PX * dpr; // the pixel skin: whole art pixels
     if (uniforms.uMaxCss) { uniforms.uMaxPx.value = uniforms.uMaxCss.value * dpr; }
   });
 }
@@ -1146,15 +1209,17 @@ export function createArcField(stage, capacity = 512, { crisp = 0, white = 0.06 
   const iColor = attr("iColor", 3);
   const iBirth = attr("iBirth", 1);   // stage time the memory appeared (materialize shimmer); -1e6: always there
   iBirth.array.fill(-1e6);
-  const iOwn = COMIC ? attr("iOwn", 1) : null; // comic only: look.own (1 + strength for the subject's own memories, 2 more when dimmed by a focus), else 0
+  const iOwn = COMIC || PIXEL ? attr("iOwn", 1) : null; // comic and pixel only: look.own (1 + strength for the subject's own memories, 2 more when dimmed by a focus), else 0
   geo.instanceCount = 0;
 
   const uniforms = ribbonUniforms(stage, { maxPx: 18, nearFade: 1.4 });
   uniforms.uCrisp = { value: crisp };
   uniforms.uWhite = { value: white };
+  if (PIXEL) { uniforms.uPxBuf = PIXEL_U.uPxBuf; uniforms.uPixMin = { value: 5 }; } // the pixel skin: one coin at each memory's point (pixel.js)
   const material = new THREE.ShaderMaterial({
     uniforms,
-    vertexShader: (COMIC ? ribVert : (v) => v)(`
+    ...(PIXEL ? { defines: { PX_ONE_COIN: 1 } } : {}), // the pixel skin: one coin per memory, at its point
+    vertexShader: (COMIC ? ribVert : PIXEL ? pixelRibVert : (v) => v)(`
       attribute vec2 aUV;
       attribute vec3 iCenter; attribute vec3 iAxisX; attribute vec3 iAxisY; attribute vec3 iColor;
       attribute vec4 iOrbit; attribute vec4 iLook; attribute float iBirth;
@@ -1176,7 +1241,7 @@ export function createArcField(stage, capacity = 512, { crisp = 0, white = 0.06 
         vAlpha = iLook.x * energy;
         vLen = iOrbit.x * iOrbit.z;
       }`),
-    fragmentShader: COMIC ? RIB_FRAG : `
+    fragmentShader: PIXEL ? PIXEL_ARC_FRAG : COMIC ? RIB_FRAG : `
       uniform float uTime; uniform vec3 uAmber;
       varying vec2 vUV; varying vec3 vColor; varying float vAlpha; varying float vHaze;
       varying float vHi; varying float vSeed; varying float vLen; varying float vBirth;
@@ -1187,7 +1252,8 @@ export function createArcField(stage, capacity = 512, { crisp = 0, white = 0.06 
         float v = vUV.y;
         float core = exp(-v * v * mix(34.0, 4.0, vHaze));
         float glow = exp(-v * v * 3.2) * 0.38;
-        float ends = pow(sin(3.14159265 * vUV.x), mix(0.9, 1.8, vHaze));
+        // At a rasterized tip the sine can dip below zero. A fractional power would poison bloom.
+        float ends = pow(max(0.0, sin(3.14159265 * vUV.x)), mix(0.9, 1.8, vHaze));
         float n = qmNoise(vec3(vUV.x * vLen * 2.2 + vSeed * 17.0, v * 1.3, uTime * 0.22 + vSeed));
         float aurora = mix(0.55 + 0.75 * n, 1.0, vHaze * 0.7);
         aurora = mix(aurora, 0.92 + 0.12 * n, uCrisp);
@@ -1200,7 +1266,7 @@ export function createArcField(stage, capacity = 512, { crisp = 0, white = 0.06 
         c += vec3(core * core * uWhite); // a hint of white only (0.06), so an arc keeps its planet's hue
         gl_FragColor = vec4(c * a, a);
       }`,
-    transparent: true, depthWrite: false, blending: COMIC ? THREE.NormalBlending : THREE.AdditiveBlending,
+    transparent: true, depthWrite: PIXEL, blending: COMIC || PIXEL ? THREE.NormalBlending : THREE.AdditiveBlending,
   });
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
@@ -1631,7 +1697,7 @@ export function createTrace(stage, { points, color = PALETTE.inkLight, width = 0
         float pulse = pow(fract(vLen * 0.35 - uTime * 0.6), 12.0);
         float streak = pow(fract(vLen * 0.09 - uTime * 0.21 + 0.37), 30.0) * 1.2;
         float head = exp(-behind * 140.0) * 2.4;
-        float base = 0.04 + 0.55 * pow(vTail, 2.4);
+        float base = 0.04 + 0.55 * pow(max(0.0, vTail), 2.4);
         float a = ((base + (pulse + streak) * (0.15 + 0.85 * vTail)) * (core + halo) + head * core) * vEnergy;
         vec3 c = mix(uColor, vec3(1.0, 0.97, 0.92), clamp(0.25 + 0.5 * pulse + head * 0.3, 0.0, 1.0)) + uAmber * uEmphasis * 0.6;
         gl_FragColor = vec4(c * a, a);
@@ -1866,8 +1932,8 @@ export function createLabelLayer(container) {
     avoidN = 0;
     const base = layer.getBoundingClientRect();
     const root = layer.closest("main") || document;
-    root.querySelectorAll("[data-label-avoid]").forEach((node) => {
-      if (node.offsetParent === null) { return; } // hidden (another view's panel)
+    [...root.querySelectorAll("[data-label-avoid]"), ...phonePanels(root)].forEach((node) => {
+      if (!node.offsetWidth) { return; } // hidden (another view's panel)
       if (getComputedStyle(node).opacity === "0") { return; } // faded out (the gesture hint once dismissed)
       const r = node.getBoundingClientRect();
       if (!r.width || !r.height) { return; }
@@ -1881,12 +1947,19 @@ export function createLabelLayer(container) {
   // `hue` (a CSS colour) puts a small swatch of the entity's identity hue before
   // the name; `mark` ({color, text}) a picked planet's numbered badge; `anchor: "right"` puts a
   // memory snippet to the right of its point; `handlers` ({enter, leave, click}) make the label
-  // answer the pointer itself (snippets). `anchor: "above"` puts the label's
+  // answer the pointer itself (snippets). `anchor: "column"` aligns right of the point
+  // without flipping. `anchor: "above"` puts the label's
   // bottom at its point; `alt` (a world point) is a second place to try (the other side of the
   // body) before a label is cut to its name or a dot, and the sides of the default point are
-  // tried after that, so a label that matters (a shown bundle's end) keeps its name.
-  function set(id, { text, sub = "", position, priority = 0, kind = "planet", dot = DOT_KINDS.has(kind), hue = "", mark = null, anchor = "below", altAnchor = null, handlers = null, alt = null, live = false, strong = false }) {
+  // tried after that, so a label that matters (a shown bundle's end) keeps its name. `along` (a live
+  // world point): where its own place is taken, the label slides from there toward this point, to the first
+  // clear place, before it tries the others. `fits(x, y, w, h, where)`: whether a clear place may take it
+  // (where: "own", "side", "along", "alt" or "lane"). The "lane" anchor keeps a fixed offset
+  // beside a moving figure. For that anchor, `along` marks the road end the name must clear.
+  // `quiet` fades it (its size and place are kept).
+  function set(id, { text, sub = "", position, priority = 0, kind = "planet", dot = DOT_KINDS.has(kind), hue = "", mark = null, anchor = "below", altAnchor = null, handlers = null, alt = null, live = false, strong = false, along = null, fits = null, quiet = false, body = null }) {
     let item = items.get(id);
+    const made = !item;
     if (!item) {
       const el = document.createElement("div");
       const main = document.createElement("span");
@@ -1916,7 +1989,10 @@ export function createLabelLayer(container) {
       items.set(id, item);
       dirty = true;
     }
-    if (item.kind !== kind) { item.el.className = "label label-" + kind; item.kind = kind; item.strong = undefined; item.w = 0; item.shown = null; item.mode = ""; item.handlers = undefined; } // className reset drops the state classes: re-apply
+    if (item.kind !== kind) { item.el.className = "label label-" + kind; item.kind = kind; item.strong = undefined; item.quiet = false; item.w = 0; item.shown = null; item.mode = ""; item.handlers = undefined; } // className reset drops the state classes: re-apply
+    if (made) { item.el.classList.add("is-hidden"); item.mode = "hidden"; } // it shows only once it has a place, so it never fades out from the layer's corner
+    if (PIXEL && (kind === "planet" || kind === "focus") && !item.el.classList.contains("px-name")) { item.el.classList.add("px-name"); } // the pixel skin: a name plate
+    if (ISLES && (kind === "unow" || String(kind).startsWith("upartner")) && !item.el.classList.contains("isl-name")) { item.el.classList.add("isl-name"); } // the Cloud Isles skin: a name plate
     if (item.strong !== strong) { item.strong = strong; item.el.classList.toggle("is-strong", strong); item.w = 0; } // the selected body's name, bolder
     if (item.text !== text) { item.textNode.nodeValue = text; item.text = text; item.w = 0; }
     if (item.hue !== hue) { item.hue = hue; item.swatch.hidden = !hue; item.swatch.style.backgroundColor = hue; item.w = 0; }
@@ -1928,6 +2004,8 @@ export function createLabelLayer(container) {
       item.badge.style.backgroundColor = mark ? mark.color : "";
       item.w = 0;
     }
+    if (item.anchor !== anchor) { item.laneOffset = 0; }
+    if (item.anchor !== anchor || priority > item.priority) { item.retryAt = 0; }
     item.anchor = anchor;
     item.altAnchor = altAnchor; // where the label goes at `alt` (default: the side opposite `anchor`)
     if (item.handlers !== handlers) { item.handlers = handlers; item.el.classList.toggle("is-action", Boolean(handlers)); }
@@ -1938,7 +2016,11 @@ export function createLabelLayer(container) {
     if (alt) { item.alt.copy(alt); }
     // live (3D lanes): the label follows these vectors as the caller moves them each frame
     item.livePos = live ? position : null;
+    item.body = body;
     item.liveAlt = live && alt ? alt : null;
+    item.along = along;
+    item.fits = fits;
+    if (Boolean(item.quiet) !== quiet) { item.quiet = quiet; item.el.classList.toggle("is-quiet", quiet); }
     if (item.priority !== priority) { item.priority = priority; dirty = true; }
   }
 
@@ -1950,13 +2032,18 @@ export function createLabelLayer(container) {
   function measureBodies(stage) {
     bodyN = 0;
     if (!bodies) { return; }
+    const width = PIXEL ? stage.size().width : 0;
     for (const b of bodies) {
       if (!b || !b.object || !b.object.visible) { continue; }
       stage.project(b.object.position, screen);
       if (!screen.visible) { continue; }
-      const r = Math.max(6, b.radius * stage.pxPerUnit(b.object.position) * 1.1);
-      if (!bodyBox[bodyN]) { bodyBox[bodyN] = { x: 0, y: 0, r: 0 }; }
+      const ppu = b.radius * stage.pxPerUnit(b.object.position);
+      const r = ISLES && b.top ? Math.max(6, 0.3 * b.top * stage.pxPerUnit(b.object.position)) : Math.max(6, ppu * 1.1); // (the Cloud Isles skin: the island under its figure)
+      if (!bodyBox[bodyN]) { bodyBox[bodyN] = { x: 0, y: 0, r: 0, head: 0 }; }
       bodyBox[bodyN].x = screen.x; bodyBox[bodyN].y = screen.y; bodyBox[bodyN].r = r;
+      // the pixel skin: the body's character stands above it, head px tall (a name keeps off it too)
+      // (the Cloud Isles skin: its low-poly figure, narrower)
+      bodyBox[bodyN].head = PIXEL ? pixelHead(b.object.position, ppu, width, b.small) : ISLES && b.top ? b.top * stage.pxPerUnit(b.object.position) : 0;
       bodyN += 1;
     }
   }
@@ -1969,9 +2056,14 @@ export function createLabelLayer(container) {
       const cx = Math.max(x, Math.min(o.x, x + w));
       const cy = Math.max(y, Math.min(o.y, y + h));
       if ((cx - o.x) * (cx - o.x) + (cy - o.y) * (cy - o.y) < o.r * o.r) { return false; }
+      if (o.head) { // the character: as wide as the hats and arms reach, from its feet to its head
+        const fw = ISLES ? Math.max(4, o.head * 0.26) : Math.max(10, o.head * 0.4);
+        if (x < o.x + fw && x + w > o.x - fw && y < o.y && y + h > o.y - o.head) { return false; }
+      }
     }
     return true;
   }
+  const fits = (item, x, y, w, h, where) => !item.fits || item.fits(x, y, w, h, where);
   function free(x, y, w, h, placed, item) {
     if (x < 4 || x + w > layerW - 4 || y < 2 || y + h > layerH - 2) { return false; }
     if (item && BODY_SHY.test(item.kind) && !clearOfBodies(x, y, w, h)) { return false; } // snippets, and month labels (3D lanes)
@@ -1983,9 +2075,10 @@ export function createLabelLayer(container) {
       const o = shared.huds[b];
       if (o.on && x < o.x + o.w + 4 && x + w + 4 > o.x && y < o.y + o.h + 2 && y + h + 2 > o.y) { return false; }
     }
+    const air = item && item.anchor === "column" && layerW <= PHONE_ROWS ? 1 : 3; // (a narrow phone's column of names: a list, its lines close)
     for (let b = 0; b < placed; b += 1) {
       const o = boxes[b];
-      if (x < o.x + o.w + 6 && x + w + 6 > o.x && y < o.y + o.h + 3 && y + h + 3 > o.y) { return false; }
+      if (x < o.x + o.w + 6 && x + w + 6 > o.x && y < o.y + o.h + air && y + h + air > o.y) { return false; }
     }
     return true;
   }
@@ -2002,6 +2095,8 @@ export function createLabelLayer(container) {
   let layerW = 1;
   let layerH = 1;
   const OPPOSITE = { above: "below", below: "above", left: "right", right: "left" };
+  const laneOffsets = Array.from({ length: 15 }, (_, k) => 10 + 6 * k); // 10 to 94 CSS px from the feet
+  const laneSides = laneOffsets.concat(laneOffsets.map((dx) => -dx));
   const TRIES = [[0, 0, ""], [0, 0, ""], [0, 0, ""]];
   const spot = { x: 0, y: 0 };
   // Labels whose text changed are measured together: each shown whole, every size read, then each
@@ -2010,11 +2105,12 @@ export function createLabelLayer(container) {
   const toMeasure = [];
   function measureChanged() {
     toMeasure.length = 0;
-    for (const item of order) { if (!item.w) { toMeasure.push(item); } }
+    for (const item of order) { if (!item.w || item.unsized) { toMeasure.push(item); } } // (the Cloud Isles plates: measured again once shown)
     if (!toMeasure.length) { return; }
     for (const item of toMeasure) { item.was = item.mode; if (item.was !== "full") { mark(item, "full"); } }
     for (const item of toMeasure) {
       item.w = item.el.offsetWidth || 80; item.h = item.el.offsetHeight || 18;
+      item.unsized = ISLES && !item.el.offsetWidth; // a hidden view's plate has no size yet: the default holds until it shows
       item.wMain = Math.max(item.main.offsetWidth || 40, 8) ; item.hMain = item.main.offsetHeight || 16;
     }
     for (const item of toMeasure) { if (item.was !== "full") { mark(item, item.was || "hidden"); } }
@@ -2038,12 +2134,42 @@ export function createLabelLayer(container) {
       let y = 0;
       let w = 0;
       let h = 0;
-      if (onScreen) {
-        if (!item.w) {
+      if (item.anchor === "lane") {
+        // A crowded road: stay level with the figure's feet, keeping the same
+        // screen offset as it moves. Require extra clearance to enter a gap so
+        // a rounding pixel cannot keep switching the plate off and on.
+        const held = item.laneOffset;
+        item.laneOffset = 0;
+        if (onScreen && performance.now() >= item.retryAt) {
+          // Sloping phone rows put the name at the end of the road, including
+          // a held figure's rope. Keep the horizontal offset from the figure.
+          if (item.along) { stage.project(item.along, altScreen); }
+          y = Math.round((item.along ? altScreen.y : screen.y) - item.h / 2);
+          const offsets = item.along ? laneOffsets : laneSides;
+          // Once placed, never jump to another gap. After losing this one,
+          // let the view move clear before trying again. Priority changes
+          // (pointing at or picking a figure) cancel the wait in set().
+          const pad = held ? 0 : 1;
+          for (let i = 0; i < (held ? 1 : offsets.length); i++) {
+            const offset = held || offsets[i];
+            x = Math.round(screen.x + offset - (offset < 0 ? item.w : 0));
+            if (item.along && (altScreen.depth <= 0 || x < Math.round(altScreen.x + 10))) { continue; }
+            if (free(x - pad, y - pad, item.w + 2 * pad, item.h + 2 * pad, placed, item)
+                && fits(item, x - pad, y - pad, item.w + 2 * pad, item.h + 2 * pad, "lane")) {
+              item.laneOffset = offset;
+              mode = "full"; w = item.w; h = item.h;
+              break;
+            }
+          }
+          if (held && !item.laneOffset) { item.retryAt = performance.now() + 150; }
+        }
+      } else if (onScreen) {
+        if (!item.w || item.unsized) {
           // Measure with the sub line shown, then the name alone.
           const was = item.mode;
           if (was !== "full") { mark(item, "full"); }
           item.w = item.el.offsetWidth || 80; item.h = item.el.offsetHeight || 18;
+          item.unsized = ISLES && !item.el.offsetWidth; // a hidden view's plate has no size yet: the default holds until it shows
           item.wMain = Math.max(item.main.offsetWidth || 40, 8) ; item.hMain = item.main.offsetHeight || 16;
           if (was !== "full") { mark(item, was || "hidden"); }
         }
@@ -2051,7 +2177,7 @@ export function createLabelLayer(container) {
         const kindAnchor = item.anchor;
         // where a box of w × h goes for an anchor at (sx, sy): right / left of the point, above or below it
         const at = (sx, sy, anchor, w, h, o) => {
-          if (anchor === "right") { o.x = Math.round(sx + 10); o.y = Math.round(sy - h / 2); }
+          if (anchor === "right" || anchor === "column") { o.x = Math.round(sx + 10); o.y = Math.round(sy - h / 2); }
           else if (anchor === "left") { o.x = Math.round(sx - 10 - w); o.y = Math.round(sy - h / 2); }
           else { o.x = Math.round(sx - w / 2); o.y = Math.round(anchor === "above" ? sy - h : sy); }
           return o;
@@ -2059,14 +2185,33 @@ export function createLabelLayer(container) {
         // A label is shown whole or not at all: never cut by the edge of the view.
         at(screen.x, screen.y, kindAnchor, item.w, item.h, spot);
         x = spot.x; y = spot.y;
+        // Keep the Pixel subject's whole plate beside its figure. Slide past a sleeve
+        // along the road first, then up or down by at most one plate before trying the other side.
+        if (PIXEL && item.kind === "unow") {
+          const edge = width - item.w - 4;
+          x = Math.max(4, Math.min(x, edge));
+          for (let d = 0; d <= item.h; d += 4) {
+            const side = x + (right ? d : -d);
+            if (free(side, y, item.w, item.h, placed, item)) { x = side; break; }
+            if (free(x, y + d, item.w, item.h, placed, item)) { y += d; break; }
+            if (free(x, y - d, item.w, item.h, placed, item)) { y -= d; break; }
+          }
+        }
         if (right && x + item.w > width - 4) { x = Math.round(screen.x - 10 - item.w); } // no room on the right: flip left
-        if (free(x, y, item.w, item.h, placed, item)) { mode = "full"; w = item.w; h = item.h; }
+        if (free(x, y, item.w, item.h, placed, item) && fits(item, x, y, item.w, item.h, "own")) { mode = "full"; w = item.w; h = item.h; }
         else if (right) { // a snippet whose right side is taken (a body, a label) tries its left side
           const xl = Math.round(screen.x - 10 - item.w);
-          if (xl !== x && free(xl, y, item.w, item.h, placed, item)) { mode = "full"; x = xl; w = item.w; h = item.h; }
+          if (xl !== x && free(xl, y, item.w, item.h, placed, item) && fits(item, xl, y, item.w, item.h, "side")) { mode = "full"; x = xl; w = item.w; h = item.h; }
         } else if (item.sub) {
           at(screen.x, screen.y, kindAnchor, item.wMain, item.hMain, spot);
           if (free(spot.x, spot.y, item.wMain, item.hMain, placed, item)) { mode = "main"; x = spot.x; y = spot.y; w = item.wMain; h = item.hMain; }
+        }
+        if (mode === "hidden" && item.along) {
+          stage.project(item.along, altScreen);
+          for (let s = 1; s <= 12 && altScreen.depth > 0; s += 1) {
+            at(screen.x + ((altScreen.x - screen.x) * s) / 12, screen.y + ((altScreen.y - screen.y) * s) / 12, kindAnchor, item.wMain, item.hMain, spot);
+            if (free(spot.x, spot.y, item.wMain, item.hMain, placed, item) && fits(item, spot.x, spot.y, item.wMain, item.hMain, "along")) { mode = "main"; x = spot.x; y = spot.y; w = item.wMain; h = item.hMain; break; }
+          }
         }
         if (mode === "hidden" && item.hasAlt) {
           const sx = screen.x;
@@ -2080,12 +2225,23 @@ export function createLabelLayer(container) {
           tries[2][0] = sx; tries[2][1] = sy; tries[2][2] = side ? "below" : "left";
           for (const [tx, ty, an] of tries) {
             at(tx, ty, an, item.wMain, item.hMain, spot);
-            if (altScreen.visible && free(spot.x, spot.y, item.wMain, item.hMain, placed, item)) { mode = "main"; x = spot.x; y = spot.y; w = item.wMain; h = item.hMain; break; }
+            if (altScreen.visible && free(spot.x, spot.y, item.wMain, item.hMain, placed, item) && fits(item, spot.x, spot.y, item.wMain, item.hMain, "alt")) { mode = "main"; x = spot.x; y = spot.y; w = item.wMain; h = item.hMain; break; }
           }
         }
         if (mode === "hidden" && item.dot && x > -10 && x < width + 10) { mode = "dot"; }
       }
       if (mode === "full" || mode === "main") {
+        // A name follows its body immediately. If it has to change sides, fade it
+        // in at the clear spot without travelling across the intervening figures.
+        if (item.body) {
+          stage.project(item.body, altScreen);
+          const dx = x + w / 2 - altScreen.x;
+          const dy = y - altScreen.y;
+          if (item.bw && Math.hypot(dx - item.dx, dy - item.dy) > 11) {
+            item.el.animate([{ opacity: 0 }, {}], 160);
+          }
+          item.dx = dx; item.dy = dy;
+        }
         if (!boxes[placed]) { boxes[placed] = { x: 0, y: 0, w: 0, h: 0 }; }
         const box = boxes[placed];
         box.x = x; box.y = y; box.w = w; box.h = h;
@@ -2103,6 +2259,20 @@ export function createLabelLayer(container) {
     element: layer,
     set,
     setBodies(list) { bodies = list; },
+    // inspection (#debug=1): names shown over a character (the pixel skin), as the last update placed them
+    figureHits() {
+      let n = 0;
+      for (const item of items.values()) {
+        if ((item.mode !== "full" && item.mode !== "main") || !BODY_SHY.test(item.kind)) { continue; }
+        const { bx: x, by: y, bw: w, bh: h } = item;
+        for (let b = 0; b < bodyN; b += 1) {
+          const o = bodyBox[b];
+          const fw = Math.max(10, o.head * 0.4);
+          if (o.head && x < o.x + fw && x + w > o.x - fw && y < o.y && y + h > o.y - o.head) { n += 1; }
+        }
+      }
+      return n;
+    },
     remove(id) { const item = items.get(id); if (item) { item.el.remove(); items.delete(id); dirty = true; } },
     has(id) { return items.has(id); },
     // the box a label took in the last update (null when hidden or a dot)
@@ -2113,6 +2283,26 @@ export function createLabelLayer(container) {
     update,
     dispose() { layer.remove(); items.clear(); LABEL_BOXES.delete(container); },
   };
+}
+
+/* The free part of a view on a narrow phone, where the look switch stands in its own row above 2D / 3D and the
+   time card (app.css, max-width: 520px) and the round assistant button over its right end: px of the view.
+   phoneFrame(width, height) → {top, bottom, button: {x, y, end}} or null (a wider or a very low view). The controls join a
+   view only once it is shown, after its first fit, so this says where they will stand instead of measuring them:
+   their foot 10 px, the buttons 34, a gap of 6, the space for the card 68 and the look 34; then the button, 52 px wide,
+   10 px from the side and 12 px above them. (One dragged elsewhere is the viewer's own choice; the names still keep
+   off it, phonePanels.) */
+export const PHONE_ROWS = 520;
+export function phoneFrame(width, height) {
+  if (width > PHONE_ROWS || height < 340) { return null; }
+  const look = height - 152;
+  return { top: 56, bottom: look - 4, button: { x: width - 66, y: look - 68, end: look - 12 } };
+}
+/* What the names keep off there besides the panels marked data-label-avoid: the look switch, wider than the
+   controls that hold it, and the assistant's button, outside the view. */
+export function phonePanels(root) {
+  if (window.innerWidth > PHONE_ROWS) { return []; }
+  return [root.querySelector(".u-look"), document.querySelector(".u-fab:not([hidden])")].filter((node) => node && node.offsetWidth);
 }
 
 /* HUD: sci-fi hover and selection feedback ----------------------------------------------
@@ -2148,6 +2338,8 @@ export function createHud(container, { variant = "hover" } = {}) {
   ["tl", "tr", "bl", "br"].forEach((c) => {
     const corner = document.createElement("span");
     corner.className = "hud-corner hud-" + c;
+    if (ISLES) { corner.classList.add("isl-hud"); }
+    if (PIXEL) { corner.classList.add("px-hud"); }
     reticle.appendChild(corner);
   });
   const dot = document.createElement("span");
@@ -2157,6 +2349,16 @@ export function createHud(container, { variant = "hover" } = {}) {
   leader.className = "hud-leader";
   const label = document.createElement("div");
   label.className = "hud-label";
+  let pxArrow = null;
+  if (PIXEL) { // the pixel skin: the label is a speech bubble with a stepped tail, a small arrow over the body
+    label.classList.add("px-bubble");
+    const tail = document.createElement("span");
+    tail.className = "px-bubble-tail";
+    label.appendChild(tail);
+    pxArrow = document.createElement("span");
+    pxArrow.className = "px-arrow";
+    reticle.appendChild(pxArrow);
+  }
   const meta = document.createElement("span");
   meta.className = "hud-meta";
   const title = document.createElement("span");
@@ -2205,7 +2407,7 @@ export function createHud(container, { variant = "hover" } = {}) {
     track(vector) { target.tracked = vector; },
     hide() { target.on = false; target.tracked = null; setVisible(false); },
     get visible() { return target.on; },
-    update(stage) {
+    update(stage, space) {
       if (!target.on) { return; }
       stage.project(target.tracked || target.position, screen);
       if (!screen.visible) { setVisible(false); return; }
@@ -2213,13 +2415,19 @@ export function createHud(container, { variant = "hover" } = {}) {
       const { width, height } = stage.size();
       // Keep the label off panels marked data-hud-avoid (the card): re-measured every 20 frames.
       if (++inset.age > 20) { measureInset(); }
-      const right = width - inset.r;
+      const left = space && space.left ? space.left + 8 : 0;
+      const right = space && space.right < width ? space.right - 8 : width - inset.r;
       const bottom = height - inset.b;
       const r = Math.round(target.radius ? Math.max(12, target.radius * stage.pxPerUnit(target.tracked || target.position) * 1.22) : 9);
       const rx = Math.round(screen.x - r);
       const ry = Math.round(screen.y - r);
       if (rx !== last.rx || ry !== last.ry) { reticle.style.transform = `translate(${rx}px, ${ry}px)`; last.rx = rx; last.ry = ry; }
       if (r !== last.rs) { reticle.style.width = reticle.style.height = `${2 * r}px`; last.rs = r; }
+      if (pxArrow) { // the pixel skin: the arrow just above the character's head (none for a point)
+        const at = target.tracked || target.position;
+        const top = target.radius ? Math.round(r - pixelHead(at, target.radius * stage.pxPerUnit(at), width) - 12) : 0;
+        if (top !== last.arrow) { pxArrow.style.top = `${top}px`; last.arrow = top; }
+      }
       if (!last.lw) { last.lw = label.offsetWidth || 160; last.lh = label.offsetHeight || 40; }
       const lw = last.lw;
       const lh = last.lh;
@@ -2240,7 +2448,7 @@ export function createHud(container, { variant = "hover" } = {}) {
         const rawX = cd > 0 ? clx + 4 : clx - lw - 4;
         const rawY = cu < 0 ? cly - lh + 6 : cly - 6;
         let score = 0;
-        if (rawX < 4 || rawX + lw > right - 4) { score += 1e6; }
+        if (rawX < left + 4 || rawX + lw > right - 4) { score += 1e6; }
         if (rawY < 4 || rawY + lh > bottom - 4) { score += 1e6; }
         if (lb) {
           for (let b = 0; b < lb.n; b++) {
@@ -2272,6 +2480,7 @@ export function createHud(container, { variant = "hover" } = {}) {
         if (score < bestScore) { bestScore = score; dir = cd; up = cu; last.next = c; }
       }
       last.choice = last.next;
+      if (PIXEL && last.choice !== last.tailAt) { last.tailAt = last.choice; label.dataset.tail = (up < 0 ? "b" : "t") + (dir > 0 ? "l" : "r"); } // the pixel bubble's tail points back at its speaker
       const ax = Math.round(screen.x + dir * r * 0.72);
       const ay = Math.round(screen.y + up * r * 0.72);
       const lx = ax + dir * 46;
@@ -2283,7 +2492,7 @@ export function createHud(container, { variant = "hover" } = {}) {
         leader.style.transform = `translate(${ax}px, ${ay}px) rotate(${ang}rad)`;
         last.ax = ax; last.ay = ay; last.ang = ang;
       }
-      const bx = Math.round(Math.max(4, Math.min(right - lw - 4, dir > 0 ? lx + 4 : lx - lw - 4)));
+      const bx = Math.round(Math.max(left + 4, Math.min(right - lw - 4, dir > 0 ? lx + 4 : lx - lw - 4)));
       const by = Math.round(Math.max(4, Math.min(bottom - lh - 4, up < 0 ? ly - lh + 6 : ly - 6)));
       if (bx !== last.bx || by !== last.by) { label.style.transform = `translate(${bx}px, ${by}px)`; last.bx = bx; last.by = by; }
       sharedBox.on = !(width < 761 && document.body.classList.contains("has-card")); // phones hide it under the card sheet
@@ -2296,7 +2505,7 @@ export function createHud(container, { variant = "hover" } = {}) {
 /* Picking planets: the nearest planet whose disc (plus a margin) contains the pointer. */
 const PICK_SCREEN = {};
 const PICK_POS = new THREE.Vector3();
-export function pickPlanet(stage, planets, x, y, marginPx = 6) {
+export function pickPlanet(stage, planets, x, y, marginPx = 6, figures = false) {
   let best = -1;
   let bestD = Infinity;
   const screen = PICK_SCREEN;
@@ -2306,11 +2515,53 @@ export function pickPlanet(stage, planets, x, y, marginPx = 6) {
     p.object.getWorldPosition(pos);
     stage.project(pos, screen);
     if (!screen.visible) { return; }
+    if (ISLES && p.pickAt) { const d = p.pickAt(screen, x, y, marginPx); if (d < bestD) { bestD = d; best = i; } return; } // the Cloud Isles skin's walkers: their own shape on screen
     const r = Math.max(8, p.radius * stage.pxPerUnit(pos)) + marginPx;
-    const d = Math.hypot(screen.x - x, screen.y - y);
+    let d = Math.hypot(screen.x - x, screen.y - y);
+    if (PIXEL && figures) { // the pixel skin, upright on screen (the 2D universe): the character standing on the body is part of it (feet to head)
+      const head = pixelHead(pos, p.radius * stage.pxPerUnit(pos), stage.size().width, p.small);
+      if (head > 0) { d = Math.hypot(screen.x - x, Math.max(screen.y - head, Math.min(screen.y, y)) - y); }
+    }
     if (d < r && d < bestD) { bestD = d; best = i; }
   });
   return best;
+}
+
+/* The pixel skin: where a body's character and its island stand on screen were the body at pos
+   (world) with radius r: fig, the character's picture from its feet to its head (pixelHead; the
+   mini picture on a small body), isle, round the island's voxels (its geometry's bounds, turned
+   and sized as drawn); boxes {x, y, w, h} in CSS px, w 0 where nothing is drawn. False when pos is
+   off screen; isle null: the character alone. */
+const BOX_SCR = {};
+const BOX_C = new THREE.Vector3();
+const BOX_W = new THREE.Vector3();
+export function pixelBoxes(stage, planet, pos, r, fig, isle) {
+  fig.w = 0;
+  if (isle) { isle.w = 0; }
+  stage.project(pos, BOX_SCR);
+  if (!BOX_SCR.visible) { return false; }
+  const sx = BOX_SCR.x;
+  const sy = BOX_SCR.y;
+  const rpx = r * stage.pxPerUnit(pos);
+  const head = pixelHead(pos, rpx, stage.size().width, planet.small);
+  if (head > 0) {
+    const tall = head - 0.3 * rpx; // the picture above its feet: 9 art px (mini) or 15 per size step
+    const w = tall < 12 * pixelArt() ? 8 * pixelArt() : Math.round(tall * 0.8);
+    fig.x = sx - w / 2; fig.y = sy - head; fig.w = w; fig.h = tall;
+  }
+  const geo = isle && planet.body && planet.body.geometry;
+  if (!geo) { return true; }
+  if (!geo.boundingBox) { geo.computeBoundingBox(); }
+  const b = geo.boundingBox;
+  let x0 = Infinity; let y0 = Infinity; let x1 = -Infinity; let y1 = -Infinity;
+  for (let c = 0; c < 8; c++) {
+    BOX_C.set(c & 1 ? b.max.x : b.min.x, c & 2 ? b.max.y : b.min.y, c & 4 ? b.max.z : b.min.z).multiplyScalar(r * (planet.isle || 1));
+    BOX_W.copy(BOX_C).applyQuaternion(planet.body.quaternion).applyQuaternion(planet.object.quaternion).add(pos);
+    stage.project(BOX_W, BOX_SCR);
+    x0 = Math.min(x0, BOX_SCR.x); x1 = Math.max(x1, BOX_SCR.x); y0 = Math.min(y0, BOX_SCR.y); y1 = Math.max(y1, BOX_SCR.y);
+  }
+  isle.x = x0; isle.y = y0; isle.w = x1 - x0; isle.h = y1 - y0;
+  return true;
 }
 
 /* Frame meter: measured smoothness ---------------------------------------------------
@@ -2431,7 +2682,7 @@ export function createTimeCurrent(stage, { from, to, sigma = 5.5, flatten = 0.74
     vertexShader: `
       varying vec3 vWorld;
       void main() { vec4 w = modelMatrix * vec4(position, 1.0); vWorld = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
-    fragmentShader: COMIC ? currentHazeFrag(NOISE_GLSL) : `
+    fragmentShader: COMIC ? currentHazeFrag(NOISE_GLSL) : PIXEL ? PIXEL_HAZE_FRAG : `
       uniform float uTime; uniform vec3 uO; uniform float uLen; uniform float uSigma; uniform float uFlat;
       uniform float uNowX; uniform float uOpacity; uniform float uGain;
       uniform vec3 uCool; uniform vec3 uDeep; uniform vec3 uPale;
@@ -2749,14 +3000,9 @@ export function createAxisArcs(stage, capacity = 96) {
    direction toward the camera, its screen-up) onto another: a view turns the sky with it so a view
    it frames differently still sees what the reference camera sees. */
 const SCREEN_VS = `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
-const FBM6_GLSL = `
-  float qmFbm6(vec3 p) {
-    float a = 0.5; float s = 0.0;
-    for (int i = 0; i < 6; i++) { s += a * qmNoise(p); p = p * 2.02 + vec3(1.7, 9.2, 3.1); a *= 0.5; }
-    return s;
-  }
-`;
 
+// Keep the sky's noise loops small at compile time. A literal bound makes some drivers
+// unroll every octave of every sample before the first picture.
 function bakeTexture(renderer, target, fragmentShader, uniforms = {}) {
   const material = new THREE.ShaderMaterial({ uniforms, vertexShader: SCREEN_VS, fragmentShader, depthTest: false, depthWrite: false });
   const quad = new FullScreenQuad(material);
@@ -2769,8 +3015,9 @@ function bakeTexture(renderer, target, fragmentShader, uniforms = {}) {
   return target.texture;
 }
 
-export function createDeepSky(stage, { seed = 8.1, resolution = 2048 } = {}) {
+export function createDeepSky(stage, { seed = 8.1, resolution = 2048, meadow = false } = {}) { // meadow: the pixel skin's daytime sky (the Memory web)
   if (COMIC) { return createComicSky(stage, { seed }); }
+  if (PIXEL) { return createPixelSky(stage, { meadow }); }
   const { renderer } = stage;
   const group = new THREE.Group();
   group.name = "deep-sky";
@@ -2786,7 +3033,8 @@ export function createDeepSky(stage, { seed = 8.1, resolution = 2048 } = {}) {
     uniform float uSeed; uniform vec3 uBand; uniform vec3 uDeep; uniform vec3 uViolet; uniform vec3 uTeal;
     uniform vec3 uWarm; uniform vec3 uPaper;
     varying vec2 vUv;
-    ${NOISE_GLSL}
+    uniform int uOctaves;
+    ${noiseGLSL("uOctaves", 2.03)}
     void main() {
       float lon = (vUv.x - 0.5) * 6.2831853;
       float lat = (vUv.y - 0.5) * 3.1415927;
@@ -2808,7 +3056,7 @@ export function createDeepSky(stage, { seed = 8.1, resolution = 2048 } = {}) {
       col += uPaper * band * 0.025 * pow(fine, 2.5) * (1.0 - lanes);
       gl_FragColor = vec4(col * 1.2, 1.0);
     }`, {
-    uSeed: { value: seed }, uBand: { value: band },
+    uOctaves: { value: 4 }, uSeed: { value: seed }, uBand: { value: band },
     uDeep: { value: new THREE.Color("#28306a") }, uViolet: { value: new THREE.Color("#4e3f86") },
     uTeal: { value: new THREE.Color(PALETTE.ink) }, uWarm: { value: new THREE.Color("#a8794c") },
     uPaper: { value: new THREE.Color(PALETTE.paper) },
@@ -2850,19 +3098,19 @@ export function createDeepSky(stage, { seed = 8.1, resolution = 2048 } = {}) {
   const cloudRT = new THREE.WebGLRenderTarget(512, 512, { type: THREE.HalfFloatType, depthBuffer: false, generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
   bakeTexture(renderer, cloudRT, `
     uniform float uSeed; varying vec2 vUv;
-    ${NOISE_GLSL}
-    ${FBM6_GLSL}
+    uniform int uOctaves;
+    ${noiseGLSL("uOctaves", 2.02)}
     void main() {
       vec2 p = vUv * 2.0 - 1.0;
       float r = length(p);
       vec3 q = vec3(p * 1.9, uSeed);
-      vec3 w = vec3(qmFbm6(q + 1.0), qmFbm6(q + 4.0), 0.0);
-      float n = qmFbm6(q * 1.3 + w * 1.4);
+      vec3 w = vec3(qmFbm(q + 1.0), qmFbm(q + 4.0), 0.0);
+      float n = qmFbm(q * 1.3 + w * 1.4);
       float shape = smoothstep(1.0, 0.15, r + 0.3 * (n - 0.5));
       float density = smoothstep(0.38, 0.85, n) * shape;
-      float wisps = pow(qmFbm6(q * 3.1 + w * 2.0 + 7.0), 3.0) * shape;
+      float wisps = pow(qmFbm(q * 3.1 + w * 2.0 + 7.0), 3.0) * shape;
       gl_FragColor = vec4(density, wisps, shape, 1.0);
-    }`, { uSeed: { value: seed * 3.1 } });
+    }`, { uOctaves: { value: 6 }, uSeed: { value: seed * 3.1 } });
   const CLOUDS = 7;
   const cGeo = new THREE.InstancedBufferGeometry();
   cGeo.setIndex([0, 1, 2, 0, 2, 3]);
@@ -3100,87 +3348,22 @@ export function bodyRadius(mass) {
 }
 
 /* entityHues(data) → {colors: THREE.Color[] by entity index, css: Map(id → "#rrggbb"), index: Map(id → k)}
-   Every entity has a stable identity hue. It shows as the planet's rim light, the swatch on its
-   label, the tint of its arcs, its end of every strand and its chip on the card. The user is
-   warm cream, and no one else gets cream.
-   Pastels at one lightness and saturation look alike and name no one, so there are
-   HUE_FAMILIES well-separated families in OKLCH
-   (L ≈ 0.70-0.80, C ≈ 0.13), and amber is left out (it marks the user's words and the
-   selection). Entities are coloured greedily, heaviest ties first, so that entities that
-   share memories get different families. When a family is used again, it comes back at
-   another lightness. Deterministic, and cached per data object. */
-const HUE_FAMILIES = [12, 44, 118, 152, 188, 226, 262, 300, 338]; // OKLCH hue angles; amber (≈ 75°) left free
-const HUE_SHADES = [[0.76, 0.135], [0.69, 0.13], [0.82, 0.11]];  // [L, C] for a family's 1st, 2nd, 3rd use
-function oklchColor(L, C, hDeg, out) {
-  // OKLCH → linear sRGB (Björn Ottosson's OKLab), with chroma reduced until it is in gamut
-  const h = (hDeg * Math.PI) / 180;
-  for (let c = C; c >= 0; c -= 0.005) {
-    const a = c * Math.cos(h);
-    const b = c * Math.sin(h);
-    const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
-    const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
-    const s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3;
-    const r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
-    const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
-    const bb = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
-    if (r >= 0 && r <= 1 && g >= 0 && g <= 1 && bb >= 0 && bb <= 1) { return out.setRGB(r, g, bb, THREE.LinearSRGBColorSpace); }
-  }
-  return out.setRGB(L ** 3, L ** 3, L ** 3, THREE.LinearSRGBColorSpace);
-}
-// Only the HUE_SHARED busiest entities are coloured against their neighbours (a candidate-sized
-// matrix, never n × n); the rest, which no view draws at once with all of them, take the least used
-// family. Every demo-sized store is coloured in full.
-const HUE_SHARED = 96;
+   Every entity's stable identity hue (hues.js, shared with the console's Memories table): the
+   planet's rim light, the swatch on its label, the tint of its arcs, its end of every strand and
+   its chip on the card. Cached per data object. */
 const hueCache = new WeakMap();
 export function entityHues(data) {
   let out = hueCache.get(data);
   if (out) { return out; }
-  const n = data.entities.length;
+  const specs = hueSpecs(data);
   const index = new Map(data.entities.map((e, k) => [e.id, k]));
-  const degree = new Float64Array(n);
-  const anchorsOf = (m) => [m.entity_id, ...m.about_entity_ids].filter((id) => id !== "user" && index.has(id)).map((id) => index.get(id));
-  for (const m of data.memories) { for (const k of anchorsOf(m)) { degree[k] += 1; } }
-  const order = data.entities.map((e, k) => k).filter((k) => data.entities[k].id !== "user")
-    .sort((p, q) => degree[q] - degree[p] || (data.entities[p].id < data.entities[q].id ? -1 : 1));
-  // the graph of shared memories between the candidates (the user is cream: left out)
-  const c = Math.min(order.length, HUE_SHARED);
-  const slot = new Int32Array(n).fill(-1);
-  order.slice(0, c).sort((p, q) => p - q).forEach((k, s) => { slot[k] = s; });
-  const cands = [];
-  for (let k = 0; k < n; k++) { if (slot[k] >= 0) { cands.push(k); } }
-  const w = new Float64Array(c * c);
-  for (const m of data.memories) {
-    const a = anchorsOf(m).filter((k) => slot[k] >= 0).map((k) => slot[k]);
-    for (let x = 0; x < a.length; x++) {
-      for (let y = x + 1; y < a.length; y++) { w[a[x] * c + a[y]] += 1; w[a[y] * c + a[x]] += 1; }
-    }
-  }
-  const family = new Int32Array(n).fill(-1);
-  const used = new Int32Array(HUE_FAMILIES.length);
-  const shade = new Int32Array(n);
-  for (const k of order) {
-    let best = 0;
-    let bestCost = Infinity;
-    const s = slot[k];
-    for (let f = 0; f < HUE_FAMILIES.length; f++) {
-      let cost = used[f] * 2.5; // spread the families evenly
-      if (s >= 0) { for (const j of cands) { if (family[j] === f) { cost += w[s * c + slot[j]] * 4; } } }
-      if (cost < bestCost) { bestCost = cost; best = f; }
-    }
-    family[k] = best;
-    shade[k] = used[best] % HUE_SHADES.length;
-    used[best] += 1;
-  }
   const colors = [];
-  const css = new Map();
-  data.entities.forEach((e, k) => {
+  const css = hueCss(data, specs);
+  data.entities.forEach((e) => {
+    const spec = specs.get(e.id);
     const c = new THREE.Color();
-    if (e.id === "user") { c.set("#efe3c8"); } else {
-      const [L, C] = HUE_SHADES[shade[k]];
-      oklchColor(L, C, HUE_FAMILIES[family[k]], c);
-    }
+    if (spec) { c.setRGB(...oklchLinear(...spec), THREE.LinearSRGBColorSpace); } else { c.set(USER_HUE); }
     colors.push(c);
-    css.set(e.id, `#${c.getHexString()}`);
   });
   out = { colors, css, index };
   hueCache.set(data, out);
@@ -3226,6 +3409,7 @@ export function strandLookPlus(st, out = {}) {
    its ends. Never stardust: memory is the only crisp light.
    field.set(i, {p0, p1, p2, colA, colB, width, brightness, haze, highlight, seed, birth, fadeA, fadeB, pick})
        fadeA/fadeB 0..1: soften the start/end (1 at a junction or a planet's surface); pick: priority
+       (fadeB 0.3 marks a dashed trail instead: a tie still held with no new memory since, universe.js)
    field.setCount(n) · commit() · pick(x, y, tolPx) → index or -1 (field.pickedPoint): any strand drawn,
        a higher pick priority first, then the closest ·
    field.pointOn(i, t, out) · object · dispose() */
@@ -3275,13 +3459,21 @@ export function createStrandField(stage, capacity = 1024, { calm = false } = {})
         vAlpha = iLook.y * energy;
         vLen = length(iP2 - iP0);
       }`,
-    fragmentShader: COMIC ? STRAND_FRAG : `
+    fragmentShader: PIXEL ? PIXEL_STRAND_FRAG : COMIC ? STRAND_FRAG : `
       uniform float uTime; uniform vec3 uAmber; uniform float uCalm;
       varying vec2 vUV; varying vec3 vColor; varying float vAlpha; varying float vHaze;
       varying float vHi; varying vec4 vMisc; varying float vLen;
       ${BIRTH_GLSL}
       void main() {
         float v = vUV.y;
+        if (abs(vMisc.w - 0.3) < 0.01) { // a tie still held, no new memory since: a faint dotted trail of light to now (still)
+          float lpx = 1.0 / max(fwidth(vUV.x), 1e-5);
+          float d = abs(fract(vUV.x * lpx / 9.0) - 0.5) * 9.0; // px from the nearest dot, one every 9 px
+          float dotA = (1.0 - smoothstep(1.0, 2.0, d)) * exp(-v * v * 3.0);
+          float ta = vAlpha * dotA * mix(1.0, 0.8, vUV.x); // a little fainter toward now
+          gl_FragColor = vec4(vColor * ta, ta);
+          return;
+        }
         float core = exp(-v * v * mix(16.0, 4.5, vHaze));
         float edge = exp(-v * v * 2.2) * 0.16;
         float seed = vMisc.x;
@@ -3297,7 +3489,7 @@ export function createStrandField(stage, capacity = 1024, { calm = false } = {})
         c += vec3(core * core * 0.04); // a hint of white in the core only: the hues must stay hues
         gl_FragColor = vec4(c * a, a);
       }`,
-    transparent: true, depthWrite: false, blending: COMIC ? THREE.NormalBlending : THREE.AdditiveBlending,
+    transparent: true, depthWrite: false, blending: COMIC || PIXEL ? THREE.NormalBlending : THREE.AdditiveBlending,
   });
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;

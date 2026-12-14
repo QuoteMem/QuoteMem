@@ -25,10 +25,10 @@ from quotemem.core.entities import (
     LinkType,
     MemoryKind,
     MemoryLifecycle,
-    NameKind,
     ReasonCode,
     RevisionOp,
     RevisionReason,
+    StoredNameKind,
     SupersedeRelation,
 )
 from quotemem.core.errors import QuoteMemError
@@ -139,7 +139,7 @@ ENUMS: dict[str, tuple[str, ...]] = {
     "candidate_status": get_args(CandidateStatus),
     "reason_code": get_args(ReasonCode),
     "entity_state": get_args(EntityState),
-    "name_kind": get_args(NameKind),
+    "name_kind": get_args(StoredNameKind),
     "run_kind": (
         "session_ingestion",
         "finalize",

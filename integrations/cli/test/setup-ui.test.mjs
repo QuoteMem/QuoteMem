@@ -32,7 +32,7 @@ delete process.env.CODEBUDDY_CONFIG_DIR;
 for (const name of Object.keys(process.env)) if (/^(QUOTEMEM_(CHAT|EMBED)_|DASHSCOPE_API_KEY$|QUOTEMEM_REVIEW$)/.test(name)) delete process.env[name];
 
 const { WORKBUDDY_RULE, workbuddyRuleFile } = await import('../install.mjs');
-const { NO_WINDOW, checkOutcome, cmdSetupUi, formValues, pageState, setupUiExit, startSetupServer } = await import('../setup-ui.mjs');
+const { NO_WINDOW, checkOutcome, cmdSetupUi, formValues, pageState, saveSetup, startSetupServer } = await import('../setup-ui.mjs');
 const desktop = await import('../desktop.mjs');
 
 // Not secret-shaped (no sk- prefix): the public-tree leak check would flag it.
@@ -202,7 +202,7 @@ test('the page: guarded by Host, the one-time code and Origin; save writes the s
   await assert.rejects(fetch(`http://127.0.0.1:${page.port}/`), 'nothing listens any more');
 });
 
-test('the page stops on Close and after the idle time; nothing saved means exit 1 from the CLI', async () => {
+test('the page stops on Close and after the idle time; closing without saving succeeds', async () => {
   const closing = await startSetupServer({ release: 'test', autostart: { launcher: null } });
   closing.session = (await call(closing, '/api/state')).json().session;
   assert.equal((await call(closing, '/api/close', { body: {} })).status, 200);
@@ -229,10 +229,44 @@ test('the page stops on Close and after the idle time; nothing saved means exit 
   assert.equal(linked.status, 200);
   link.session = linked.json().session;
   assert.equal((await call(link, '/api/close', { body: {} })).status, 200);
-  assert.equal(await exited, 1);
+  const code = await exited;
+  assert.equal(code, 0);
+  const help = await quotemem(['setup', '--ui', '--help'], env);
+  assert.equal(help.code, 0);
+  assert.ok(help.out.includes(`exits ${code} even if you close it without saving`), help.out);
 });
 
 // ------------------------------------------------------------- autostart
+
+test('saving Settings keeps an enabled sign-in item and points it to this copy', async () => {
+  const script = fs.readFileSync(path.join(INTEGRATIONS, 'cli', 'setup-ui', 'setup.js'), 'utf8');
+  const checked = (configured, autostart) => {
+    const box = {};
+    const browser = {
+      location: { hash: '' }, history: { replaceState() {} }, navigator: { language: 'en' }, URLSearchParams,
+      document: { addEventListener() {}, getElementById: () => box },
+    };
+    vm.runInNewContext(`${script}\nstate = ${JSON.stringify({ configured, autostart })}; loadAutostart();`, browser);
+    return box.checked;
+  };
+  const env = { HOME: path.join(root, 'repoint sign-in') };
+  const old = macApp('old sign-in').launcher;
+  const launcher = macApp('new sign-in').launcher;
+  const options = { env, platform: 'darwin', launcher };
+  assert.equal(desktop.setAutostart(true, { ...options, launcher: old }).ok, true);
+  const other = desktop.autostartState(options);
+  assert.equal(other.current, false);
+  assert.equal(checked(true, other), true);
+  const outcome = await saveSetup({ form: { preset: 'fast', key: KEY }, autostart: checked(true, other) }, {
+    env, autostart: options, release: 'test', start: async () => 0,
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(desktop.autostartState(options).target, launcher);
+  assert.equal(checked(true, desktop.autostartState(options)), true);
+  assert.equal(checked(true, { supported: true, on: false }), false);
+  assert.equal(checked(false, { supported: true, on: false }), true);
+  assert.equal(checked(false, { supported: false, on: false }), false);
+});
 
 test('autostart on macOS: a LaunchAgent that runs the launcher with --autostart; off removes only ours', () => {
   const home = path.join(root, '\u82f9\u679c home');
@@ -387,6 +421,23 @@ test('setup --ui with no window and no terminal exits NO_WINDOW at once and writ
 
 const MACOS = path.join(INTEGRATIONS, '..', 'packaging', 'macos');
 
+test('the macOS launcher accepts a closed setup page from Settings and first launch', { skip: process.platform === 'win32' }, async () => {
+  const mac = macApp('launcher setup');
+  fs.copyFileSync(path.join(MACOS, 'QuoteMem.sh'), mac.launcher);
+  const cli = path.join(mac.app, 'Contents', 'Resources', 'app', 'integrations', 'cli', 'quotemem.mjs');
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
+  fs.writeFileSync(cli, '');
+  fs.writeFileSync(mac.node, '#!/bin/sh\ncase "$2" in start) exit 3;; setup) [ "$3" = --ui ];; *) exit 2;; esac\n');
+  for (const args of [['--setup'], []]) {
+    const child = spawn('sh', [mac.launcher, ...args], { env: { ...process.env, HOME: mac.folder }, stdio: 'ignore' });
+    assert.equal(await new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.on('exit', resolve);
+    }), 0);
+  }
+  assert.match(fs.readFileSync(path.join(mac.folder, '.quotemem', 'launch.log'), 'utf8'), /quotemem start\n.*exit 3\n.*quotemem setup --ui\n.*exit 0/);
+});
+
 /** QuoteMem.app (with its own Node) and QuoteMem Settings.app in a temp folder (the real Info.plist templates). */
 function macApp(name) {
   const folder = path.join(root, name);
@@ -488,9 +539,6 @@ test('POST /api/uninstall on a Mac: guarded, confirmed, worked out on the server
   done.session = (await call(done, '/api/state')).json().session;
   assert.equal((await call(done, '/api/uninstall', { body: { confirm: true } })).json().code, 0);
   assert.deepEqual(await done.done, { saved: false, uninstalled: true });
-  assert.equal(setupUiExit(await done.done), 0, 'the launchers show no failure');
-  assert.equal(setupUiExit({ saved: true, uninstalled: false }), 0);
-  assert.equal(setupUiExit({ saved: false, uninstalled: false }), 1);
 });
 
 test('POST /api/uninstall on Windows starts Uninstall QuoteMem.exe and stops the page; one that does not start keeps it', async () => {

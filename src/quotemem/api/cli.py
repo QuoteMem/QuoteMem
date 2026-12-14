@@ -186,6 +186,13 @@ def _traffic_shutdown_detail(result: RuntimeDrainResult) -> dict[str, object]:
     }
 
 
+def stop_signals() -> tuple[signal.Signals, ...]:
+    """Signals that request the service's graceful shutdown on this platform."""
+    signals = (signal.SIGINT, signal.SIGTERM)
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    return signals if sigbreak is None else (*signals, sigbreak)
+
+
 async def serve_bench(
     runtime: BenchRuntime, *, host: str, port: int,
     wrap_app: Callable[[ASGIApp], ASGIApp] | None = None,
@@ -217,7 +224,7 @@ async def serve_bench(
     """
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
-    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+    previous = {signum: signal.getsignal(signum) for signum in stop_signals()}
     installed: list[signal.Signals] = []
     waiters: list[asyncio.Task[bool]] = []
     failed = False

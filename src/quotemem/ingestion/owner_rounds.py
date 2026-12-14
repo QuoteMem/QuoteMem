@@ -75,8 +75,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol, cast
 
+from quotemem.core import privacy_epoch
 from quotemem.core.add_outcome import ReentryCensusV1, ReviewedPositionsV1, Round2CensusV1
-from quotemem.core.add_read_view import AddReadView, MessageKey, MessageRecord
+from quotemem.core.add_read_view import AddReadView, MessageKey, MessageRecord, TombstoneRecord
 from quotemem.core.commit_plan import DuplicatePositionV1
 from quotemem.core.controls import ControlRowV1
 from quotemem.core.embedding import embedding_state_token
@@ -95,10 +96,14 @@ from quotemem.core.query import ScopeV1
 from quotemem.core.readability import Readability
 from quotemem.core.resolution import IssueV1, PickV1, Round2Cause, Round2EntryV1
 from quotemem.core.review_rounds import MAX_ROUND, RoundNo, next_round
-from quotemem.ingestion.descriptor_repair import prepare_repairs
+from quotemem.ingestion.descriptor_repair import prepare_repairs, renaming_members
 from quotemem.ingestion.extraction_stage import ExtractionOutcome, Phase
 from quotemem.ingestion.judge import JudgedMemberV1, JudgeStage, ReviewMemberV1
-from quotemem.ingestion.judge_batch import AGENT_OUTPUT_TOKENS, BATCHED_OUTPUT_TOKENS
+from quotemem.ingestion.judge_batch import (
+    AGENT_OUTPUT_TOKENS,
+    BATCHED_OUTPUT_TOKENS,
+    ForgottenReads,
+)
 from quotemem.ingestion.judge_gate import TargetedJudgeStage, gated
 from quotemem.ingestion.judge_input import (
     BATCHED_PACKING,
@@ -144,6 +149,9 @@ from quotemem.providers.contracts import EmbeddingProvider, StructuredInferenceP
 from quotemem.store.component_commit import ComponentFenceEventV1, RoundCommitV1, commit_round
 from quotemem.store.domain import CandidateRowV2
 from quotemem.store.finalize_privacy import PrivacyResumeV1, committed_positions, privacy_resume
+from quotemem.store.forget_admission import DENSE_FLOOR, value_near
+from quotemem.store.forget_run import workspace_embedding
+from quotemem.store.forget_values import stored_values
 from quotemem.store.judge_records import EarlierReviewV1, WriterJudgeRecords
 from quotemem.store.memory_commit import (
     DispositionV1,
@@ -385,6 +393,35 @@ def recorded_gate(
         return found[key]
 
     return selects
+
+
+def _forgotten_reads(view: AddReadView, writer: Writer, embedder: EmbeddingProvider,
+                     members: Sequence[ReviewMemberV1]) -> ForgottenReads:
+    """What the judge's acceptance reads of a nominated tombstone beside a member
+    (``judge_batch.ForgottenReads``): closeness, the cosine its nomination scored between the
+    member's statement vector and the tombstone's stored one, at the relearn floor
+    (``DENSE_FLOOR``); nearness, what the member says instead of the value against the values
+    the tombstone keeps (``forget_admission.value_near``, ``store.forget_values``), the member's
+    words embedded in the workspace's space. The view's tombstones are read at the first ask."""
+    scored: dict[tuple[str, str], float] = {}
+    for member in members:
+        for nominated in member.nomination.tombstones:
+            key = (member.nomination.member.statement, nominated.record.statement)
+            scored[key] = max(scored.get(key, -1.0), nominated.cosine)
+
+    @privacy_epoch.memo(maxsize=1)
+    def stones() -> dict[str, TombstoneRecord]:
+        return {stone.statement: stone for stone in view.tombstones()}
+
+    def near(statement: str) -> Callable[[str], bool] | None:
+        stone = stones().get(statement)
+        return None if stone is None else value_near(
+            lambda texts: workspace_embedding(writer, embedder, texts),
+            lambda: stored_values(writer, stone.scope_id, stone.object_id))
+
+    return ForgottenReads(
+        close=lambda member, statement: scored.get((member, statement), -1.0) >= DENSE_FLOOR,
+        near=near)
 
 
 def _weights(policy: ExtractionPolicyConfigV2) -> dict[str, float]:
@@ -810,6 +847,7 @@ class OwnerRounds:
                 result.prepared, result.judged.values(), view, bind=writer.bind_content,
                 weights=_weights(owner.policy), candidates=result.candidates,
                 context=result.context, kind_bound=agent_release(owner.policy),
+                request_ranges=outcome.request_ranges,
             )
         owner.read_view(at_pin)
         if stopped:
@@ -907,7 +945,9 @@ class OwnerRounds:
                 bind=writer.bind_content, packing=judge_packing(owner.policy),
                 owner_run_id=owner.run_id,
                 output_bound=AGENT_OUTPUT_TOKENS if agent_release(owner.policy)
-                else BATCHED_OUTPUT_TOKENS, written=agent_release(owner.policy))
+                else BATCHED_OUTPUT_TOKENS, written=True,
+                forgotten=_forgotten_reads(view, writer, owner.embedder,
+                                           list(prepared.review)))
             if gate is not None and lean is not None and lean_records is not None:
                 stage = TargetedJudgeStage(stage, JudgeStage(
                     lean_records, LeanLocalJudge(), binding=lean, bind=writer.bind_content,
@@ -1053,6 +1093,7 @@ class OwnerRounds:
                 prepared, judged.judged.values(), owner.view, bind=writer.bind_content,
                 weights=_weights(owner.policy), candidates=judged.candidates,
                 context=judged.context, kind_bound=agent_release(owner.policy),
+                request_ranges=outcome.request_ranges,
             )
             judged.inputs = inputs
         followers = judged.followers
@@ -1067,6 +1108,7 @@ class OwnerRounds:
                                  authorize=owner.check),
             provider=owner.embedder, store=writer, reader=writer,
             renames=agent_release(owner.policy),
+            renaming=renaming_members(prepared.members),
         )
         owner.mark_stage("commit")
         judged.committed = commit_round(

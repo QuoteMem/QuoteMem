@@ -9,19 +9,28 @@
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="app.css">
   <link rel="stylesheet" href="cloud.css">
+  <link rel="stylesheet" href="photos.css">
   <script src="i18n.js" defer></script>
   <script src="i18n-cloud.js" defer></script>
   <script src="i18n-import.js" defer></script>
+  <script src="i18n-photos.js" defer></script>
   <script src="util.js" defer></script>
   <script src="api.js" defer></script>
+  <script src="views-photos.js" defer></script>
+  <script src="universe/media.js" defer></script>
+  <script src="universe/diary.js" defer></script>
   <script src="views-overview.js" defer></script>
   <script src="views-agents.js" defer></script>
   <script src="views-memories.js" defer></script>
+  <script src="views-system.js" defer></script>
+  <script src="views-source.js" defer></script>
   <script src="views-activity.js" defer></script>
   <script src="views-settings.js" defer></script>
   <script src="views-cloud.js" defer></script>
   <script src="views-import.js" defer></script>
-  <script src="app.js" defer></script>
+  <script src="views-assist.js" defer></script>
+  <script src="universe/preload.js" defer></script>
+  <script src="app.js" defer blocking="render"></script>
 </head>
 <body>
   <svg id="icon-sprite" class="sprite" aria-hidden="true" focusable="false"></svg>
@@ -50,6 +59,11 @@
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-memories"></use></svg>
           <span class="nav-label" data-i18n="nav.memories">Memories</span>
         </a>
+        <a class="nav-item" href="#source" data-section="source">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-quote"></use></svg>
+          <span class="nav-label nav-label-long" data-i18n="nav.source">Original text</span>
+          <span class="nav-label nav-label-short" data-i18n="nav.source_short">Text</span>
+        </a>
         <a class="nav-item" href="#activity" data-section="activity">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-activity"></use></svg>
           <span class="nav-label" data-i18n="nav.activity">Activity</span>
@@ -74,6 +88,7 @@
           <h1 id="page-title">QuoteMem</h1>
           <p id="page-sub" class="page-sub"></p>
         </div>
+        <nav class="seg mem-views" id="mem-views" data-i18n-aria="memories.views" aria-label="Views"></nav>
         <div class="topbar-tools">
           <label class="user-pick" id="user-pick">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-user"></use></svg>
@@ -90,6 +105,7 @@
         <section class="view" id="view-overview" data-section="overview" hidden></section>
         <section class="view" id="view-agents" data-section="agents" hidden></section>
         <section class="view" id="view-memories" data-section="memories" hidden></section>
+        <section class="view" id="view-source" data-section="source" hidden></section>
         <section class="view" id="view-activity" data-section="activity" hidden></section>
         <section class="view" id="view-cloud" data-section="cloud" hidden></section>
         <section class="view" id="view-settings" data-section="settings" hidden></section>

@@ -8,7 +8,8 @@ QuoteMem 给 WorkBuddy、Claude Desktop、Cursor 等应用加上长期记忆。�
 1. 把 QuoteMem 和 QuoteMem Settings 拖到“应用程序”(Applications) 文件夹。
 2. 在“应用程序”里双击 QuoteMem。
    第一次打开时，macOS 会提示“无法验证开发者”或“Apple 无法检查其是否包含恶意软件”：
-   点“完成”，然后打开“系统设置” > “隐私与安全性”，在页面下方找到“已阻止 QuoteMem”，
+   提示可能会提供“移到废纸篓”。点“完成”或“取消”，然后打开“系统设置” > “隐私与安全性”，
+   在页面下方找到“已阻止 QuoteMem”，
    点“仍要打开”，输入登录密码，再点“打开”。之后不会再问。
 3. 设置页面会在浏览器中打开：填入模型密钥，勾选要连接的应用，选择是否登录时自动启动，
    然后点“保存”。
@@ -18,7 +19,7 @@ QuoteMem 给 WorkBuddy、Claude Desktop、Cursor 等应用加上长期记忆。�
 使用
 - 记忆服务在菜单栏显示一个图标。再次双击 QuoteMem 会打开记忆控制台。
 - 更换密钥或模型、连接新装的应用、开关登录时启动：打开 QuoteMem Settings。
-  第一次打开时 macOS 同样会提示，按上面第 2 步点“仍要打开”。
+  第一次打开时 macOS 同样会提示，按上面第 2 步为 QuoteMem Settings 单独点“仍要打开”。
 - 运行记录在 ~/.quotemem/launch.log。
 
 卸载
@@ -43,9 +44,9 @@ Install
 1. Drag QuoteMem and QuoteMem Settings to the Applications folder.
 2. Open QuoteMem from Applications.
    The first time, macOS says it cannot verify the developer (or that Apple could not check
-   it for malicious software): click Done, open System Settings > Privacy & Security, find
-   "QuoteMem was blocked" near the bottom, click Open Anyway, enter your login password and
-   click Open. macOS does not ask again.
+   it for malicious software). The dialog may offer Move to Trash. Click Done or Cancel, then
+   open System Settings > Privacy & Security and find "QuoteMem was blocked" near the bottom.
+   Click Open Anyway, enter your login password and click Open. macOS does not ask again.
 3. The setup page opens in your browser: enter your model key, tick the apps to connect,
    choose whether QuoteMem starts when you sign in, and click Save.
 4. WorkBuddy: open WorkBuddy's MCP settings, click Trust next to quotemem, and restart
@@ -55,8 +56,8 @@ Use
 - The memory service shows an icon in the menu bar. Opening QuoteMem again opens the memory
   console.
 - To change the key or the models, connect an app installed later, or turn the start at
-  sign-in on or off: open QuoteMem Settings. The first time, macOS asks about it too; allow it
-  with Open Anyway as in step 2.
+  sign-in on or off: open QuoteMem Settings. The first time, macOS asks about it too. Follow
+  step 2 again to click Open Anyway separately for QuoteMem Settings.
 - Each run is logged in ~/.quotemem/launch.log.
 
 Uninstall

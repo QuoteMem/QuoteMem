@@ -9,8 +9,8 @@ store itself, read-only (`read_offline`): under the store's process lock, so it 
 while a service or another command holds the store, and through `ExistingStore`, which
 opens only a cleanly closed store and never writes. Both give the same list: the
 statuses, quotes and order of `quotemem.api.memory_list`, with nothing forgotten (offline,
-quotes carry no speaker name, only the role), and kept secrets hidden where the folder's
-setting hides them (`as_served`).
+quotes carry no speaker name, only the role), and privacy data hidden where the folder's
+setting hides it (`as_served`).
 
 Output: one block per memory (status, statement, dates, at most three quotes as
 "who, date: text"), then the counts, every control, format and line-separator character
@@ -55,6 +55,7 @@ from quotemem.api.memory_list import (
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import open_private_file
 from quotemem.core.query import ScopeV1
+from quotemem.core.time_zone import wall_clock
 
 QUOTES_SHOWN: Final = 3
 STATUS_LABELS: Final[Mapping[str, str]] = {
@@ -84,6 +85,7 @@ def collect(
     """
     memories: list[Any] = []
     cursor: str | None = None
+    pending = False
     counts = StatusCountsV1()
     while True:
         wanted = MAX_LIST_LIMIT if limit is None else min(MAX_LIST_LIMIT, limit - len(memories))
@@ -91,9 +93,11 @@ def collect(
             "user_id": user_id, "status": status, "limit": wanted, "cursor": cursor,
         }))
         memories.extend(answered.memories)
+        pending |= answered.pending_forget
         counts, cursor = answered.counts, answered.next_cursor
         if cursor is None or (limit is not None and len(memories) >= limit):
-            return MemoryListV1(memories=memories, next_cursor=cursor, counts=counts)
+            return MemoryListV1(memories=memories, next_cursor=cursor, counts=counts,
+                                pending_forget=pending)
 
 
 def fetch_online(
@@ -185,9 +189,8 @@ def _offline_page(
     store: Any, bind: Callable[[str, object], str], request: MemoryListRequestV1,
     roots: dict[str, Any],
 ) -> MemoryListV1:
-    from quotemem.api.bench_search import agent_context, scope_withdrawn
-    from quotemem.core.recall import agent_listing
-    from quotemem.core.recall_agent import SHADOW_PURPOSE
+    from quotemem.api.bench_search import ShadowKey, scope_hiding
+    from quotemem.core.recall_corpora import SnapshotRecallCache
 
     scope = request.scope
     if store.get_control(f"scope:{scope.scope_id}") is None:
@@ -200,12 +203,10 @@ def _offline_page(
     root = roots.get(scope.scope_id)
     if root is None:
         root = roots[scope.scope_id] = offline_root(store, scope, bind)
-    listed = agent_listing(
-        root, scope_kind=scope.scope_kind, scope_id=scope.scope_id, now=now,
-        context=agent_context(store, scope, lambda term: bind(SHADOW_PURPOSE, term), bind),
-        withdrawn=scope_withdrawn(store, scope),
-    )
-    return listing_page(root, listed, request, now=now, speakers=lambda _page: {})
+    hiding = scope_hiding(store, root, scope, now=now, digest=ShadowKey(bind), bind=bind)
+    listed = hiding.listing(root, scope, now=now, cache=SnapshotRecallCache(root))
+    return listing_page(root, listed, request, now=now, speakers=lambda _page: {},
+                        pending_forget=bool(hiding.unsettled))
 
 
 def offline_root(store: Any, scope: ScopeV1, bind: Callable[[str, object], str]) -> Any:
@@ -266,10 +267,12 @@ def offline_root(store: Any, scope: ScopeV1, bind: Callable[[str, object], str])
 
 # Rendering ---------------------------------------------------------------------------
 
-def _date(ms: int | None) -> str:
+def _date(ms: int | None, utc_offset_minutes: int | None = None) -> str:
+    """The day of ``ms``: the sender's own day when an offset is given, else the UTC one."""
     if ms is None:
         return "date unknown"
-    return datetime.fromtimestamp(ms / 1000, tz=UTC).strftime("%Y-%m-%d")
+    return datetime.fromtimestamp(wall_clock(ms, utc_offset_minutes) / 1000, tz=UTC).strftime(
+        "%Y-%m-%d")
 
 
 def _who(quote: Mapping[str, Any]) -> str:
@@ -331,32 +334,47 @@ def with_sources(document: MemoryListV1, data_dir: Path, user_id: str) -> Memory
 
 def as_served(document: MemoryListV1, data_dir: Path, user_id: str,
               environment: Mapping[str, str]) -> MemoryListV1:
-    """A stopped store's listing as its service shows it (`quotemem.agent.secret_reads`): in a
-    folder that kept secrets whose setting is off (``QUOTEMEM_KEEP_SECRETS`` in
-    ``environment``, else the saved setting, as a start of the service decides it), each
-    value the folder registered for the user, and each the detector finds, written as
-    ``[redacted credential]``; with the setting on, each value a forget marked in the last
-    days (``secret_registry.marked_values``).
+    """A stopped store's listing as its service shows it: the answers' one projection
+    (``privacy_projection``, stored text) under a snapshot read from the folder without
+    writing. The privacy-data setting is the one a start of the service would resolve
+    (``QUOTEMEM_PRIVACY_DATA`` in ``environment``, else the saved one): with it off, every
+    email address and phone number is hidden and, in a folder that kept privacy data, every
+    value the folder registered (forgotten ones too, ``secret_registry.recorded_matchers``)
+    and every value the detector finds; whatever the setting, the values whose forget is not
+    settled (``secret_registry.marked_values``).
 
     Raises:
         QuoteMemError: The setting file's refusals (`resolve_setting`) and the registry key's
             (`recorded_matchers`).
     """
-    from quotemem.agent.secret_reads import hidden, mask_leaves
+    from quotemem.agent.privacy_projection import (
+        EGRESS,
+        PII_ONLY,
+        PrivacySnapshot,
+        project_document,
+    )
     from quotemem.agent.secret_registry import marked_values, recorded_matchers
     from quotemem.agent.secrets import SecretMatcher, resolve_setting
 
     folder = data_dir.expanduser()
-    if not resolve_setting(None, environment, folder, write=False).hidden:
-        exact = marked_values(folder, folder / "workspace")(user_id)
-        if exact is None:
-            return document
-        masked, changed = mask_leaves(document.model_dump(mode="json"), hidden(
-            SecretMatcher(exact=exact, detect=False)))
-        return MemoryListV1.model_validate(masked) if changed else document
-    matcher = recorded_matchers(folder, folder / "workspace")(user_id)
-    masked, changed = mask_leaves(document.model_dump(mode="json"), hidden(matcher))
-    return MemoryListV1.model_validate(masked) if changed else document
+    setting = resolve_setting(None, environment, folder, write=False)
+    if setting.kept_store:
+        workspace = folder / "workspace"
+        stored = recorded_matchers(folder, workspace) if setting.hidden else None
+        marked = marked_values(folder, workspace)
+
+        def withheld(user: str | None) -> SecretMatcher | None:
+            exact = None if user is None else marked(user)
+            return None if exact is None else SecretMatcher(exact=exact, detect=False)
+
+        snapshot = PrivacySnapshot(
+            keep=setting.keep, hidden=setting.hidden, withheld=withheld, pii=not setting.keep,
+            stored=lambda user: None if stored is None or user is None else stored(user))
+    else:
+        snapshot = PII_ONLY
+    raw = document.model_dump(mode="json")
+    shown = project_document(raw, EGRESS["/memory/list"], snapshot, user_id)
+    return document if shown == raw else MemoryListV1.model_validate(shown)
 
 
 def render_text(document: MemoryListV1) -> str:
@@ -372,13 +390,15 @@ def render_text(document: MemoryListV1) -> str:
             lines.append(f"  {printable(saved)}")
         for quote in memory.quotes[:QUOTES_SHOWN]:
             dumped = quote.model_dump()
-            lines.append(f"  - {printable(_who(dumped))}, {_date(quote.said_at_ms)}: "
-                         f"{printable(quote.text)}")
+            said = _date(quote.said_at_ms, quote.utc_offset_minutes)
+            lines.append(f"  - {printable(_who(dumped))}, {said}: {printable(quote.text)}")
         blocks.append("\n".join(lines))
     counts = document.counts
     total = counts.current + counts.past + counts.possibly_outdated
     tail = (f"{total} memories: {counts.current} current, {counts.past} past, "
             f"{counts.possibly_outdated} possibly outdated")
+    if document.pending_forget:
+        tail += "\nSome memories are hidden while a forget request is pending."
     if document.next_cursor is not None:
         tail += f" (showing {len(document.memories)}; raise --limit for more)"
     return "\n\n".join([*blocks, tail]) + "\n"
@@ -424,7 +444,8 @@ def render_html(document: MemoryListV1, *, user_id: str, generated_at_ms: int) -
     for memory in document.memories:
         quotes = "".join(
             f'<li><span class="who">{esc(_who(quote.model_dump()))}, '
-            f"{esc(_date(quote.said_at_ms))}:</span> <q>{esc(quote.text)}</q></li>"
+            f"{esc(_date(quote.said_at_ms, quote.utc_offset_minutes))}:</span> "
+            f"<q>{esc(quote.text)}</q></li>"
             for quote in memory.quotes)
         replaced = "" if memory.superseded_by is None else (
             f"; replaced by {esc(memory.superseded_by)}")
@@ -441,6 +462,8 @@ def render_html(document: MemoryListV1, *, user_id: str, generated_at_ms: int) -
     summary = (f"{counts.current} current, {counts.past} past, "
                f"{counts.possibly_outdated} possibly outdated; snapshot of "
                f"{_date(generated_at_ms)}")
+    if document.pending_forget:
+        summary += ". Some memories are hidden while a forget request is pending."
     if document.next_cursor is not None:
         summary += f"; {len(document.memories)} shown"
     return (

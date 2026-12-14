@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal
 
-from quotemem.core.statement import COMBINING_MARKS, folded
+from quotemem.core.statement import COMBINING_MARKS, SPACED_WORD, folded
 from quotemem.ingestion.word_patterns import alternation
 
 CredentialCategory = Literal["password", "verification_code"]
@@ -228,9 +228,9 @@ _CODE: Final = r"""["'\u201c\u300c]?(?P<bare>\d{4,10})(?!\d)"""
 def _label(language: Language, words: Iterable[str]) -> str:
     label = alternation(words, r"\s+")
     if language.script == "spaced":
-        return rf"(?<!\w){label}(?!\w)"
+        return rf"(?<!{SPACED_WORD}){label}(?!{SPACED_WORD})"
     if language.script == "compound":
-        return rf"{label}(?!\w)"
+        return rf"{label}(?!{SPACED_WORD})"
     return label
 
 

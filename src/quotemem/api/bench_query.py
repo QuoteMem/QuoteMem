@@ -392,7 +392,7 @@ def prepare_bench_query(
             active_routes=[route for route in active_routes if route not in VECTOR_ROUTES],
             policy_release_ref=selected.release_ref, policy_snapshot=snapshot,
             embedding_space=embedding_space, embedding_epoch=embedding_epoch,
-            query_vector=None, top_k=request.top_k,
+            query_vector=None, top_k=request.top_k, exclude_untrusted=request.exclude_untrusted,
         )
     except (ValidationError, ValueError, TypeError):
         raise QuoteMemError("invalid_request",

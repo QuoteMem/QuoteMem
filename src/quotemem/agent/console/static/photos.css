@@ -1,0 +1,164 @@
+/* QuoteMem console: the subject photo column and its row panel (views-photos.js). */
+.photo-none { color: var(--qm-muted); }
+.photo-cell { display: flex; align-items: center; gap: 8px; min-height: 40px; flex-wrap: wrap; }
+.photo-thumb {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 40px; height: 40px; padding: 0; border-radius: 8px; overflow: hidden;
+  border: 1px solid var(--qm-line); background: var(--qm-sunk); color: var(--qm-muted);
+  flex: none; cursor: pointer;
+}
+.photo-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.photo-thumb .icon { width: 18px; height: 18px; }
+.photo-empty { cursor: default; border-style: dashed; }
+.photo-panel { display: grid; gap: 10px; }
+.photo-panel-title { margin: 0; font-size: 0.95rem; }
+.photo-large {
+  width: 100%; max-width: 320px; aspect-ratio: 1; border-radius: 12px; overflow: hidden;
+  border: 1px solid var(--qm-line); background: var(--qm-sunk);
+  display: flex; align-items: center; justify-content: center; color: var(--qm-muted);
+}
+.photo-large img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.photo-large .icon { width: 48px; height: 48px; }
+.photo-line { margin: 0; color: var(--qm-text); }
+.photo-hint { margin: 0; display: flex; gap: 6px; align-items: flex-start; color: var(--qm-muted); font-size: 0.85rem; }
+.photo-hint .icon { width: 14px; height: 14px; flex: none; margin-top: 2px; }
+.photo-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.photo-facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; font-size: 0.85rem; }
+.photo-facts dt { color: var(--qm-muted); }
+.photo-facts dd { margin: 0; }
+.photo-ask {
+  border: 1px solid var(--qm-warn); background: var(--qm-warn-soft); border-radius: 10px;
+  padding: 10px 12px; display: grid; gap: 8px;
+}
+.photo-ask p { margin: 0; }
+.photo-confirm, .photo-ask-dialog { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; }
+.photo-confirm-image { width: 96px; height: 96px; object-fit: cover; border-radius: 10px; border: 1px solid var(--qm-line); flex: none; }
+.photo-check { display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; cursor: pointer; }
+.photo-check input { margin-top: 3px; }
+.photo-file { display: none; }
+
+/* Memory photos (universe/media.js) -------------------------------------------------------- */
+
+/* The count in the list, Search and System data: a quiet mark, never louder than the words */
+.media-badge { display: inline-flex; align-items: center; gap: 4px; margin-right: 8px; vertical-align: -2px; white-space: nowrap; font-size: 12px; font-weight: 500; color: var(--qm-muted); font-variant-numeric: tabular-nums; }
+.media-badge:empty { display: none; }
+.media-badge .icon { width: 15px; height: 15px; }
+.hit-top > .media-badge, .memory-top > .media-badge, td > .media-badge { margin-right: 0; }
+.hit-top > .media-badge { min-height: 24px; }
+
+/* Told apart without its pixels: the size, then the whole id, which wraps on a narrow screen */
+.media-facts { display: grid; gap: 2px; min-width: 0; }
+.media-size, .media-held { font-size: 13px; color: var(--qm-text); font-variant-numeric: tabular-nums; }
+.media-id { font-family: var(--font-mono); font-size: 12px; line-height: 1.45; color: var(--qm-muted); overflow-wrap: anywhere; min-width: 0; }
+
+/* The drawer's and the subject inspector's photos: every slot has its size before its picture comes */
+.media-panel { gap: 12px; }
+.media-panel:empty { display: none; }
+.media-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; }
+.drawer-section .media-head h3 { margin: 0; }
+.media-head h3 { margin: 0; font-size: 13px; font-weight: 650; color: var(--qm-muted); display: flex; align-items: center; gap: 8px; }
+.media-head h3 .icon { width: 16px; height: 16px; }
+/* in the subject inspector it stands beside the portrait's section and takes its heading */
+.dialog-body .media-head h3 { font-size: 0.95rem; color: var(--qm-text); }
+.dialog-body .media-head h3 .icon { display: none; }
+.media-head .btn { margin-right: -12px; color: var(--qm-ink); }
+.media-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.media-row { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; gap: 12px; align-items: center; min-height: 64px; }
+.media-row .photo-thumb { width: 64px; height: 64px; }
+.media-row .link-btn { font-size: 13px; }
+button.photo-thumb:hover { border-color: var(--qm-ink); }
+
+/* One photo, seen whole: never taller than the window leaves beside its name */
+.media-figure { margin: 0; display: grid; gap: 12px; }
+.media-full { display: block; max-width: 100%; max-height: min(64vh, 720px); margin: 0 auto; border-radius: 8px; }
+
+/* Who is in it: the picture and, beside it, the tags and the permission they need */
+.media-choice { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 20px; align-items: start; }
+.media-preview { width: 100%; aspect-ratio: 1; object-fit: contain; border-radius: 10px; border: 1px solid var(--qm-line); background: var(--qm-sunk); }
+.media-who { display: grid; gap: 4px; min-width: 0; }
+.media-tags { margin: 0; padding: 0; border: 0; min-width: 0; max-height: 34vh; overflow: auto; }
+.media-tags legend { padding: 0; margin-bottom: 4px; font-size: 13px; font-weight: 600; }
+.media-who .photo-check, .media-tags .photo-check { margin: 0; padding: 6px 0; overflow-wrap: anywhere; }
+.media-who .media-permission { margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--qm-line); }
+.media-permission[hidden] { display: none; }
+.photo-check input { accent-color: var(--qm-ink); width: 16px; height: 16px; margin: 3px 0 0; flex: none; }
+.media-tag { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; border-top: 1px solid var(--qm-line); overflow-wrap: anywhere; color: var(--qm-muted); }
+.media-tag .btn { flex: none; }
+.media-tag.is-tagged { color: var(--qm-text); font-weight: 550; }
+
+.media-wait, .media-feedback { margin: 0; color: var(--qm-ink); }
+.media-feedback[hidden] { display: none; }
+.media-copies { padding: 12px 16px; border-radius: var(--r); background: var(--qm-warn-soft); font-size: 14px; overflow-wrap: anywhere; }
+.media-copies p { margin: 0; }
+.media-copy { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
+.media-copy + * { margin-top: 12px; border-top: 1px solid var(--qm-line); padding-top: 12px; }
+.media-copy strong { display: flex; align-items: center; gap: 8px; }
+.media-copy strong .icon { color: var(--qm-warn); flex: none; }
+.media-copy code { font: 13px/1.5 var(--font-mono); user-select: all; white-space: pre-wrap; direction: ltr; }
+
+/* Above a forget's plan: the photos it deletes, then those that wait for a look */
+.btn-danger.media-confirm { color: var(--qm-on-ink); }
+.media-warning:empty { display: none; }
+.media-warning { display: grid; gap: 12px; margin: 0; }
+.media-fate { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 12px; padding: 12px 16px; border-radius: var(--r); background: var(--qm-sunk); border: 1px solid var(--qm-line); }
+.media-fate > .icon { width: 20px; height: 20px; color: var(--qm-ink); }
+.media-fate strong { font-size: 14px; font-weight: 650; }
+.media-fate.is-deleted { background: var(--qm-danger-soft); border-color: transparent; }
+.media-fate.is-deleted > .icon { color: var(--qm-danger); }
+.media-fate.is-review { background: var(--qm-warn-soft); border-color: transparent; }
+.media-fate.is-review > .icon { color: var(--qm-warn); }
+.media-names { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+/* A portrait has a name. Other photos have their id after the date and dimensions. */
+.media-name { display: flex; align-items: center; flex-wrap: wrap; gap: 0 12px; min-height: 24px; min-width: 0; }
+.media-name .media-size + .media-id { margin-left: auto; }
+.media-rest summary { display: inline-block; margin-top: 6px; padding: 2px 0; font-size: 13px; font-weight: 600; color: var(--qm-text); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; list-style: none; }
+.media-rest summary::-webkit-details-marker { display: none; }
+.media-rest[open] summary { color: var(--qm-muted); text-decoration: none; }
+.media-fate .media-id { color: var(--qm-text); opacity: 0.8; }
+/* the Overview's line about photos waiting for a decision */
+p.media-warning:not(:empty) { display: block; margin: 0 0 16px; padding: 12px 16px; border-radius: var(--r); background: var(--qm-warn-soft); font-size: 14px; }
+
+/* The diary (universe/diary.js) ------------------------------------------------------------ */
+
+/* One entry, written: the day at the head, the words, the photos, on one sheet */
+.diary-entry { display: grid; gap: 12px; }
+.diary-entry .check { cursor: pointer; justify-self: start; }
+.diary-entry .check input { accent-color: var(--qm-ink); width: 16px; height: 16px; margin: 0; }
+.diary-day { font-family: var(--font-quote); font-weight: 600; color: var(--qm-text); }
+.diary-page.is-diary { border: 1px solid var(--qm-line); border-radius: var(--r); background: var(--qm-sunk); padding: 20px 24px 16px; }
+.diary-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; margin-bottom: 8px; }
+.diary-head[hidden], .diary-photos[hidden] { display: none; }
+.diary-head .diary-day { font-size: 20px; line-height: 1.3; min-height: 26px; }
+.diary-date .input { width: auto; height: 32px; padding: 0 8px; font-size: 13px; background: transparent; color: var(--qm-muted); }
+.is-diary > .textarea {
+  display: block; min-height: 220px; max-height: 36vh; padding: 0; border: 0; border-radius: 0; background: transparent; resize: none;
+  font-family: var(--font-quote); font-size: 17px; line-height: 1.75; field-sizing: content;
+}
+.is-diary > .textarea:focus { box-shadow: none; }
+.diary-page.is-diary:has(> .textarea:focus) { border-color: var(--qm-ink); box-shadow: 0 0 0 3px var(--qm-ink-soft); }
+.diary-photos { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--qm-line); }
+.diary-files { font-size: 13px; color: var(--qm-muted); max-width: 100%; border-radius: 8px; }
+.diary-files::file-selector-button {
+  height: 32px; margin-right: 12px; padding: 0 12px; border: 1px solid var(--qm-line); border-radius: 8px;
+  background: var(--qm-card); color: var(--qm-text); font: 600 13px/1 var(--font); cursor: pointer;
+}
+.diary-files::file-selector-button:hover { border-color: var(--qm-line-strong); }
+
+/* One entry, read back on its memory: the day, then the words as they were written */
+.diary-line { display: flex; align-items: baseline; justify-content: space-between; gap: 2px 12px; flex-wrap: wrap; margin-bottom: 6px; }
+.diary-line .diary-day { font-size: 15px; }
+.diary-mark { font-size: 12px; color: var(--qm-muted); }
+.diary-title { display: inline-block; margin-bottom: 4px; font-weight: 600; font-size: 17px; line-height: 1.5; }
+.quote-diary .quote-text { font-size: 16px; line-height: 1.75; }
+.quote-diary + .quote-diary { margin-top: 20px; }
+
+@media (max-width: 519px) {
+  .media-row { grid-template-columns: 64px minmax(0, 1fr); align-items: start; gap: 4px 12px; }
+  .media-row .photo-thumb { grid-row: span 2; }
+  .media-row > .link-btn { justify-self: start; }
+  .media-choice { grid-template-columns: 96px minmax(0, 1fr); gap: 16px; }
+  .media-name .media-size + .media-id { margin-left: 0; flex-basis: 100%; }
+  .diary-page.is-diary { padding: 16px; }
+  .diary-head .diary-day { font-size: 18px; }
+  .is-diary > .textarea { min-height: 180px; max-height: 36vh; font-size: 16px; }
+}

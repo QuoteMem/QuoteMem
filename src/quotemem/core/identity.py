@@ -23,6 +23,14 @@ from pydantic_core import CoreSchema, core_schema
 
 from quotemem.core.errors import QuoteMemError
 
+
+def forget_turn_binding(
+    bind: Callable[[str, object], str], scope_id: str, session_id: str, turn_key: str, text: str,
+) -> str:
+    """Bind a claimed turn to the exact received source in one workspace and scope."""
+    return bind("forget-add-turn", [scope_id, session_id, turn_key, text])
+
+
 ULID = Annotated[str, StringConstraints(pattern=r"^[0-7][0-9A-HJKMNP-TV-Z]{25}$")]
 ControlId = Annotated[str, StringConstraints(pattern=r"^ctl_[A-Za-z0-9_-]{43}$")]
 ScopeId = Annotated[str, StringConstraints(pattern=r"^sc_[A-Za-z0-9_-]{40}$")]

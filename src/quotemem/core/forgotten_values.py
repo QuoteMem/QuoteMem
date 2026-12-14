@@ -1,6 +1,6 @@
 """The forgotten values a store that kept secrets checks in every commit of user text.
 
-In a store that keeps or kept secrets (``QUOTEMEM_KEEP_SECRETS``), a forget of a kept value
+In a store that keeps or kept secrets (``QUOTEMEM_PRIVACY_DATA``), a forget of a kept value
 marks it (``agent.secret_registry``) and its sweep removes what was said before the mark
 (``agent.value_sweeps``). What the store writes after the mark is checked here, inside the
 Writer's critical section of the commit that writes it, against the marks as they stand

@@ -342,6 +342,8 @@ test('Cursor 3.20.17 and later: per-turn recall and the forget note in additiona
   assert.equal(forget.continue, true);
   assert.ok(forget.additional_context.startsWith(FORGET_HEADER), forget.additional_context);
   assert.match(forget.additional_context, /1 stored memory was forgotten/);
+  assert.ok(forget.additional_context.endsWith("Start a new chat so that this tool's own history doesn't bring it back."));
+  assert.doesNotMatch(forget.additional_context, /Rex/);
   assert.doesNotMatch(forget.additional_context, /quotemem_|01JX/);
   assert.equal(server.of('/memory/forget/prepare')[0].body.statement, 'my dog is called Rex');
   assert.equal(server.of('/memory/forget/confirm').length, 1);
@@ -437,7 +439,9 @@ test('Cursor: what the prompt hook adds stays under 9,500 characters', async () 
   assert.ok(first.additional_context.startsWith(FORGET_HEADER));
   assert.ok(first.additional_context.length <= 9500, `${first.additional_context.length} characters`);
   const recall = output(await run('beforeSubmitPrompt', { generation_id: 'g2', prompt: 'What facts do you remember about me?', attachments: [] }));
-  assert.match(recall.additional_context, /^\[QuoteMem: retrieved long-term memory\]/);
+  assert.match(recall.additional_context, /New Chat in Cursor/);
+  assert.doesNotMatch(recall.additional_context, /Rex/);
+  assert.match(recall.additional_context, /\[QuoteMem: retrieved long-term memory\]/);
   assert.ok(recall.additional_context.length <= 9500, `${recall.additional_context.length} characters`);
   assert.ok(recall.additional_context.endsWith('</quotemem-recall>'), 'the recall block is whole');
   assert.ok(20 * long(0).content.length > 2 * 9500, 'without the caps the hits would fill far more');
@@ -470,7 +474,7 @@ function cliTranscript(home, chat = CHAT) {
 const cliFields = (chat = CHAT) => ({ conversation_id: chat, generation_id: chat, session_id: chat, model: 'unknown', is_background_agent: false });
 const cliEnd = (file, chat = CHAT) => ({ ...cliFields(chat), reason: 'completed', duration_ms: 26632, final_status: 'completed', transcript_path: file });
 
-test('Cursor CLI: only sessionStart and sessionEnd run; each run\'s new turns are saved from the transcript, once, with their forgets', async () => {
+test('Cursor CLI: only sessionStart and sessionEnd run; each run\'s new turns are saved from the transcript, once, a forget request with them', async () => {
   const server = await memoryServer();
   const home = newHome();
   const run = cursorHooks(server, home, { version: CLI_VERSION });
@@ -510,18 +514,15 @@ test('Cursor CLI: only sessionStart and sessionEnd run; each run\'s new turns ar
   await waitFor(() => server.of('/memory/add').length === 4, 8000, 'the resend');
   assert.deepEqual(server.of('/memory/add').slice(2).map((r) => r.body.request_id), ids);
 
-  // Run 3: a forget request in the chat is carried out, before its own turn is stored.
+  // Run 3: a forget request in the chat is the service's to read when its turn is stored (its
+  // in-chat forget): the plugin reads none and sends the turn, once.
   appendRun(file, transcriptTurn('Thursday, Nov 20, 2025, 11:06 AM (UTC+8)', 'Please forget that my locker code word is HERON.', 'Done, I will not keep that.'));
   output(await run('sessionEnd', cliEnd(file)));
-  await waitFor(() => server.of('/memory/forget/confirm').length === 1 && server.of('/memory/add').length === 5, 8000, 'the forget and its turn');
-  const prepare = server.of('/memory/forget/prepare')[0];
-  assert.equal(prepare.body.statement, 'my locker code word is HERON');
-  assert.match(prepare.body.request_id, new RegExp(`^cursor:${CHAT}:forget:[0-9a-f]{16}$`));
-  assert.ok(prepare.at <= server.of('/memory/add')[4].at, 'the forget runs before its own turn is stored');
-  // The same transcript again: the forget is not run twice.
+  await waitFor(() => server.of('/memory/add').length === 5, 8000, 'the request\'s turn');
+  assert.deepEqual(server.of('/memory/add')[4].body.messages.map((m) => m.content), ['Please forget that my locker code word is HERON.', 'Done, I will not keep that.']);
   output(await run('sessionEnd', cliEnd(file)));
   await sleep(700);
-  assert.equal(server.of('/memory/forget/prepare').length, 1);
+  assert.equal(server.of('/memory/forget/prepare').length, 0);
   assert.equal(server.of('/memory/add').length, 5);
 
   // Another chat's transcript file is never read for a chat, even one with nothing saved yet.
@@ -1077,25 +1078,6 @@ test('Cursor CLI: a turn whose time proves it was said before a forget gets the 
   await waitFor(() => server.of('/memory/forget/prepare').length === 2, 8000, 'the forget applied again');
 });
 
-test('Cursor CLI: a request the service does not read, after a fact in its own turn, runs again after that turn is stored', async () => {
-  const server = await memoryServer();
-  const home = newHome();
-  const run = cursorHooks(server, home, { version: CLI_VERSION });
-  const file = cliTranscript(home);
-  appendRun(file, transcriptTurn('Thursday, Nov 20, 2025, 11:04 AM (UTC+8)', '1. My locker code is HERON. 2) Please forget my locker code.', 'Done.'));
-  output(await run('sessionEnd', cliEnd(file)));
-  await waitFor(() => server.of('/memory/forget/prepare').length === 2 && server.of('/memory/add').length === 1, 8000, 'the forget, the turn, the forget again');
-  const [first, again] = server.of('/memory/forget/prepare');
-  assert.deepEqual([first.body.statement, again.body.statement], ['my locker code', 'my locker code']);
-  assert.ok(first.at <= server.of('/memory/add')[0].at, 'the forget runs before its own turn is stored');
-  assert.ok(again.at >= server.of('/memory/add')[0].at, 'and again after it');
-  // The same transcript again: nothing runs twice.
-  output(await run('sessionEnd', cliEnd(file)));
-  await sleep(700);
-  assert.equal(server.of('/memory/forget/prepare').length, 2);
-  assert.equal(server.of('/memory/add').length, 1);
-  assertNoLeaks(home, ['HERON']);
-});
 
 // Cursor's interactive hooks for one turn, for the reply tests below.
 function cursorTurns(server, home) {
@@ -1398,6 +1380,7 @@ test('Cursor: a forget that finished in the background is told in the chat that 
   const told = output(await prompt('c-1', 'g2', 'Thanks. Now write a haiku.'));
   assert.ok(told.additional_context.startsWith(FORGET_HEADER), told.additional_context);
   assert.match(told.additional_context, /finished now\. Done: 1 stored memory was forgotten/);
+  assert.match(told.additional_context, /New Chat in Cursor/);
   assert.doesNotMatch(told.additional_context, /Rex|dog/);
   await answer('c-1', 'g2', 'Rain on the roof.');
   assert.deepEqual(output(await prompt('c-1', 'g3', 'Another haiku.')), { continue: true }, 'reported once');
@@ -2009,7 +1992,7 @@ test('OpenClaw plugin: a maxInjectChars from 500 to 2499 is accepted and raised 
   }
 });
 
-test('OpenClaw plugin: a recallMinScore outside 0 to 1 is accepted and used as given', async () => {
+test('OpenClaw plugin: a recallMinScore outside 0 to below 1 loads, is reported and is not used', async () => {
   const schema = config('openclaw/openclaw.plugin.json').configSchema.properties.recallMinScore;
   assert.equal(schema.type, 'number');
   assert.equal(schema.minimum, undefined, 'a config that was valid before stays valid');
@@ -2019,7 +2002,9 @@ test('OpenClaw plugin: a recallMinScore outside 0 to 1 is accepted and used as g
     const api = fakeApi({ recallMinScore: given });
     const registered = mod.registerQuoteMem(api, { env: env({ url: 'http://127.0.0.1:9' }, newHome()) });
     assert.ok(registered, `memory stays on with recallMinScore ${given}`);
-    assert.equal(registered.settings.recallMinScore, given, `recallMinScore ${given}`);
+    const used = given >= 0 && given < 1;
+    assert.equal(registered.settings.recallMinScore, used ? given : null, `recallMinScore ${given}`);
+    assert.equal(registered.settings.warnings.some((w) => /QUOTEMEM_RECALL_MIN_SCORE must be a relevance from 0 to below 1/.test(w)), !used, `warned for ${given}`);
   }
 });
 
@@ -2068,7 +2053,7 @@ test('OpenClaw plugin: prependContext recall, capture from agent_end, forget, pr
   const childEnv = env(server, home);
   delete childEnv.QUOTEMEM_CAPTURE_EVERY;
   assert.ok(mod.registerQuoteMem(api, { env: childEnv }));
-  assert.deepEqual(Object.keys(api.handlers).sort(), ['agent_end', 'before_prompt_build', 'gateway_stop', 'session_end']);
+  assert.deepEqual(Object.keys(api.handlers).sort(), ['agent_end', 'before_model_request', 'before_prompt_build', 'gateway_stop', 'session_end']);
   // Room for a forget's wait and a recall search, both bounded well below it.
   assert.ok(api.handlers.before_prompt_build.options.timeoutMs >= 6000);
   const ctx = (runId, extra = {}) => ({ sessionKey: 'agent:main:main', sessionId: 'sid-1', runId, trigger: 'user', inputProvenance: { kind: 'external_user' }, ...extra });
@@ -2231,6 +2216,7 @@ test('env file and token sources: the environment wins, only QUOTEMEM_* names ar
   const home = newHome();
   fs.mkdirSync(path.join(home, '.quotemem'));
   fs.writeFileSync(path.join(home, '.quotemem', 'env'), 'QUOTEMEM_URL=http://file\nQUOTEMEM_TOKEN=from-file\n', { mode: 0o644 });
+  if (!WINDOWS) fs.chmodSync(path.join(home, '.quotemem', 'env'), 0o644);
   const { env: merged, notes } = hostEnv({ HOME: home, USERPROFILE: home, QUOTEMEM_URL: 'http://env' });
   assert.equal(merged.QUOTEMEM_URL, 'http://env');
   assert.equal(merged.QUOTEMEM_TOKEN, 'from-file');
@@ -2288,7 +2274,7 @@ test('shipped install files are well formed and point at real files and events',
   assert.ok(fs.existsSync(path.join(INTEGRATIONS, 'gemini-cli', gemini.contextFileName)));
   assert.ok(gemini.settings.some((s) => s.envVar === 'QUOTEMEM_TOKEN' && s.sensitive === true));
   const geminiHooks = config('gemini-cli/hooks/hooks.json').hooks;
-  assert.deepEqual(Object.keys(geminiHooks).sort(), ['AfterAgent', 'BeforeAgent', 'SessionEnd']);
+  assert.deepEqual(Object.keys(geminiHooks).sort(), ['AfterAgent', 'BeforeAgent', 'BeforeModel', 'SessionEnd', 'SessionStart']);
   for (const [event, groups] of Object.entries(geminiHooks)) {
     const hook = groups[0].hooks[0];
     assert.ok(hook.command.endsWith(` gemini ${event}`));
@@ -2341,6 +2327,28 @@ test('model instructions: a forget request without a note is carried out through
 test('bundled copies match their sources', () => {
   execFileSync(process.execPath, [path.join(HOOKS, 'bundle.mjs'), '--check'], { stdio: 'pipe' });
   execFileSync(process.execPath, [path.join(INTEGRATIONS, 'core', 'sync.mjs'), '--check'], { stdio: 'pipe' });
+});
+
+
+test('Gemini text and OpenClaw tool arguments are changed only on the outgoing request', async () => {
+  const server = await memoryServer({ '/agent/history': ({ texts }) => ({
+    body: { ranges: texts.map(() => [[1, 7]]) },
+  }) });
+  const childEnv = env(server, newHome());
+  const { runHook } = await import(pathToFileURL(path.join(HOOKS, 'quotemem-hook.mjs')).href);
+  const messages = [{ role: 'model', content: '🙂Nimbus' }, { role: 'user', content: 'continue' }];
+  const answer = await runHook({ host: 'gemini', event: 'BeforeModel', input: { session_id: 's', llm_request: { messages } }, env: childEnv });
+  assert.equal(JSON.parse(answer).hookSpecificOutput.llm_request.messages[0].content, '🙂██████');
+  assert.equal(messages[0].content, '🙂Nimbus');
+  const mod = await import(pathToFileURL(path.join(INTEGRATIONS, 'openclaw', 'index.mjs')).href);
+  const api = fakeApi({});
+  mod.registerQuoteMem(api, { env: childEnv });
+  const input = [{ role: 'assistant', content: [{ type: 'tool_use', id: 'id1', input: { value: '🙂Nimbus' } }] }];
+  const event = { payload: { messages: input, model: 'original' } };
+  const result = await api.handlers.before_model_request.handler(event, { trigger: 'user', sessionId: 's' });
+  assert.equal(result.payload.messages[0].content[0].input.value, '🙂██████');
+  assert.equal(result.payload.model, 'original');
+  assert.equal(input[0].content[0].input.value, '🙂Nimbus');
 });
 
 await sleep(0);

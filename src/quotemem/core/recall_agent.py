@@ -58,7 +58,6 @@ increase down the list (`non_increasing`).
 from __future__ import annotations
 
 import bisect
-import functools
 import math
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -69,6 +68,7 @@ from typing import Final, Literal
 
 import numpy as np
 
+from quotemem.core import privacy_epoch
 from quotemem.core.recall_corpora import sparse_terms
 from quotemem.core.statement import own_token, token_seq
 from quotemem.core.vector_score import UnitVector, cosine
@@ -337,7 +337,7 @@ def word_stem(term: str) -> str:
     return term
 
 
-@functools.lru_cache(maxsize=1 << 12)
+@privacy_epoch.memo(maxsize=1 << 12)
 def word_forms(stem: str) -> tuple[str, ...]:
     """The terms whose `word_stem` is ``stem`` (``stem`` itself and its ``s`` form)."""
     return (stem, stem + "s") if len(stem) >= 3 and stem.isascii() and stem.isalpha() else (
@@ -474,7 +474,7 @@ def states_fact(sentence: str) -> bool:
     return False
 
 
-@functools.lru_cache(maxsize=1 << 16)
+@privacy_epoch.memo(maxsize=1 << 16)
 def fact_free(text: str) -> bool:
     """Whether a user part only asks or instructs, so it states no fact of the user.
 
@@ -525,7 +525,7 @@ def asks_own(query: str) -> bool:
     return _OWN_QUESTION.search(query) is not None
 
 
-@functools.lru_cache(maxsize=1 << 16)
+@privacy_epoch.memo(maxsize=1 << 16)
 def change_cue(text: str) -> bool:
     """Whether a text carries a correction cue (`CHANGE_CUES`), memoized."""
     return any(cue in text for cue in _HAN_CUES) or _LATIN_CUES.search(text) is not None
@@ -591,6 +591,25 @@ def _han_bigrams(text: str) -> list[str]:
     return [term for term in terms if len(term) == 2 and all(own_token(c) for c in term)]
 
 
+RUN_KEY: Final = ""
+"""The term that marks a shadow topic as one Han run a name gave (`shadow_terms`): its
+other terms are the run's bigrams, and they hide a hit only all together
+(`forget_shadowed`). No text holds it, as no term is empty."""
+
+
+def _han_runs(text: str) -> list[frozenset[str]]:
+    """The bigrams of each run of three or more adjacent Han, Kana or Hangul characters of a
+    text, one set a run: `_han_bigrams`' pairs in text order, chained while each next pair
+    starts with the last one's end."""
+    chains: list[list[str]] = []
+    for pair in _han_bigrams(text):
+        if chains and chains[-1][-1][-1] == pair[0]:
+            chains[-1].append(pair)
+        else:
+            chains.append([pair])
+    return [frozenset(chain) for chain in chains if len(set(chain)) > 1]
+
+
 # Titles before a name name no one: as a shadow name, "Prof" would hide every memory of any
 # professor (`_names`).
 _NAME_TITLES: Final = frozenset({
@@ -646,6 +665,41 @@ def _names(text: str, *, anywhere: bool) -> set[str]:
     return found
 
 
+def name_units(text: str) -> list[frozenset[str]]:
+    """Each name a text shows, as the set of its name terms: a run of capitalized Latin
+    words (`_CAPITALIZED`) parted by blanks alone ("Yinxing Road"), each of four letters or
+    more, and a run of Han characters, by its bigrams ("银杏路"). A name of one short word
+    or one Han character gives no unit."""
+    units: list[frozenset[str]] = []
+    run: list[str] = []
+    end = -1
+    for match in _CAPITALIZED.finditer(text):
+        if run and text[end:match.start()].strip(" \t"):
+            units.append(frozenset(run))
+            run = []
+        run.extend(term for term in token_seq(match.group()) if len(term) >= 4)
+        end = match.end()
+    if run:
+        units.append(frozenset(run))
+    han: list[str] = []
+    for character in (*text, " "):
+        if own_token(character):
+            han.append(character)
+            continue
+        if len(han) > 1:
+            units.append(frozenset(_han_bigrams("".join(han))))
+        han = []
+    return [unit for unit in units if unit]
+
+
+def forgotten_name_shown(text: str, shadow: ForgetShadow) -> bool:
+    """Whether a text shows a name made only of the shadow's name terms ("Wutong Road",
+    "Wutong"), not one a forgotten term is only a word of ("Yinxing Road" beside a forgotten
+    "Wutong Road")."""
+    return bool(shadow.names) and any(
+        all(shadow.digest(term) in shadow.names for term in unit) for unit in name_units(text))
+
+
 @dataclass(frozen=True, slots=True)
 class ForgetShadowTerms:
     """The plain shadow terms of forgotten texts, before they are digested.
@@ -672,7 +726,10 @@ def shadow_terms(text: str, keywords: Sequence[str] = ()) -> ForgetShadowTerms:
     or three letters a text gives someone (`_names`), that do not open a sentence (any of them
     in a mostly Han text),
     less `CALENDAR` and `ORG_SUFFIX`; in a mostly Latin text, a Han run is a name (an
-    employer, a person) and gives its bigrams, less `ORG_SUFFIX`. A mostly Han text gives a
+    employer, a person) and gives its bigrams, less `ORG_SUFFIX`, and a run of three or more
+    characters also gives the topic of all its bigrams marked `RUN_KEY`: the name is the
+    whole run, so a hit sharing only part of it ("合唱团" of "白杨合唱团" beside a forgotten
+    "红叶合唱团") is not about it (`forget_shadowed`). A mostly Han text gives a
     topic keyword per Han bigram, less `ORG_SUFFIX` and `HAN_STOP`. Each keyword with a name
     word gives its names; any other keyword is one topic keyword (its terms less `STOP`),
     unless it says only `GENERIC` words.
@@ -694,6 +751,7 @@ def shadow_terms(text: str, keywords: Sequence[str] = ()) -> ForgetShadowTerms:
         topics.extend(frozenset(sparse_terms(term)) for term in bigrams if term not in HAN_STOP)
     else:
         names.update(bigrams)
+        topics.extend(run | {RUN_KEY} for run in _han_runs(text))
     for keyword in keywords:
         named = _names(keyword, anywhere=True)
         if named:
@@ -776,6 +834,13 @@ class ForgetShadow:
                             merged(self.name_times, other.name_times),
                             merged(self.topic_times, other.topic_times), seen)
 
+    def names_only(self) -> ForgetShadow:
+        """This shadow's names and the Han runs that gate them (`RUN_KEY`), without its
+        topic keywords, vectors and their times."""
+        mark = self.digest(RUN_KEY)
+        return replace(self, topics=tuple(topic for topic in self.topics if mark in topic),
+                       vectors=(), topic_times={}, topic_seen={})
+
     def without_names(self, kept: Iterable[str]) -> ForgetShadow:
         """This shadow less the name keys in ``kept``."""
         return replace(self, names=self.names - frozenset(kept))
@@ -788,9 +853,10 @@ def forget_shadowed(
 ) -> bool:
     """Whether a candidate hit is about a forgotten fact, so the interactive Search drops it.
 
-    A candidate is shadowed when (a) one of its terms is a shadow name, (b) it holds every
-    term of two or more topic keywords, or (c) it is a memory whose vector lies within
-    `SHADOW_COSINE` of a forgotten statement's. A name or topic keyword a complete forget
+    A candidate is shadowed when (a) one of its terms is a shadow name (a name a Han run gave
+    only with every bigram of the run: `RUN_KEY`), (b) it holds every term of two or more
+    topic keywords, or (c) it is a memory whose vector lies within `SHADOW_COSINE` of a
+    forgotten statement's. A name or topic keyword a complete forget
     stamped that ``lifted`` lifts (the user stated it again, in the candidate's own words,
     after that forget: ``core/relearn.py``) does not count: what the user
     says now is not what the forget left. A candidate whose words lift nothing is still
@@ -840,11 +906,21 @@ def forget_shadowed(
         seen = shadow.topic_seen.get(topic)
         return stored is not None and seen is not None and stored < seen
 
+    # A name a Han run gave counts only with every other bigram of a run it lies in: the
+    # whole run is the name (`RUN_KEY`, `shadow_terms`).
+    mark = shadow.digest(RUN_KEY)
+    runs = [topic - {mark} for topic in shadow.topics if mark in topic]
+
+    def whole(name: str) -> bool:
+        within = [run for run in runs if name in run]
+        return not within or any(run <= keys for run in within)
+
     if any([holds(frozenset({name}), shadow.name_times.get(name))
-            for name in keys & shadow.names if kept is None or not kept(name)]):
+            for name in keys & shadow.names
+            if (kept is None or not kept(name)) and whole(name)]):
         return True
     if sum(1 for topic in shadow.topics
-           if topic <= keys and not left(topic)
+           if mark not in topic and topic <= keys and not left(topic)
            and holds(topic, shadow.topic_times.get(topic))) >= 2:
         return True
     return is_memory and vector is not None and not lifts and any(
@@ -909,7 +985,7 @@ def _least_shared(jaccard: float, size: int) -> int:
     return max(1, math.ceil(jaccard * size - 1e-9))
 
 
-@functools.lru_cache(maxsize=1 << 16)
+@privacy_epoch.memo(maxsize=1 << 16)
 def _statement_terms(text: str) -> frozenset[str]:
     """`content_terms` of a statement, memoized: every Search reads the scope's statements."""
     return content_terms(text)
@@ -982,8 +1058,12 @@ def standing(
     return StandingReader(memories, parts, cosines).read(asked)
 
 
-def _places_of(places: Mapping[str, int], keys: Iterable[str]) -> list[int]:
-    """The places of the ``keys`` that ``places`` holds, ascending."""
+def _places_of(places: Mapping[str, int], keys: Collection[str]) -> list[int]:
+    """The places of the ``keys`` that ``places`` holds, ascending, walking the smaller of
+    the two: a memory's reach can hold a few hundred keys where only a handful are cued
+    members, and walking the reach for every memory of a 5k listing took seconds."""
+    if len(places) < len(keys):
+        return sorted(place for key, place in places.items() if key in keys)
     return sorted(place for key in keys if (place := places.get(key)) is not None)
 
 
@@ -1006,7 +1086,8 @@ class _AnchorIndex:
         places: Each member's place by its key.
     """
 
-    __slots__ = ("_order", "_ranks", "_sizes", "_specific", "_supports", "cued", "places")
+    __slots__ = ("_order", "_ranks", "_sizes", "_specific", "_supports", "cued",
+                 "cued_places", "places")
 
     def __init__(self, members: Sequence[AgentHit]) -> None:
         terms = [_statement_terms(member.text) for member in members]
@@ -1023,6 +1104,8 @@ class _AnchorIndex:
         self._sizes = np.array([len(terms[place]) for place in order], dtype=np.int64)
         self._specific = frozenset(term for term in ranks if term not in GENERIC)
         self.cued = [place for place, member in enumerate(members) if member.cue]
+        self.cued_places = {members[place].key: place for place in self.cued}
+        """The cued members' places by key."""
         self.places = {member.key: place for place, member in enumerate(members)}
 
     def restating(self, words: frozenset[str], support: int,
@@ -1205,8 +1288,7 @@ class StandingReader:
             compared, restating = index.restating(words, memory.support, every)
             found.extend(anchored[place].key for place in restating)
             # With ``reach``, a cued member outside it is below `CORRECTION_COSINE`.
-            places = index.cued if reach is None else [
-                place for place in _places_of(index.places, reach) if anchored[place].cue]
+            places = index.cued if reach is None else _places_of(index.cued_places, reach)
             near.extend(anchored[place] for place in places if place not in compared
                         and anchored[place].key != memory.key
                         and anchored[place].support > memory.support)
@@ -1376,7 +1458,7 @@ def _normalized(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
-@functools.lru_cache(maxsize=1 << 16)
+@privacy_epoch.memo(maxsize=1 << 16)
 def _echo_terms(text: str) -> frozenset[str]:
     """The `sparse_terms` of a part's text, memoized: `collapse` compares each part with
     every kept one."""
@@ -1575,6 +1657,38 @@ def _no_requests(_text: str) -> tuple[str, ...]:
     return ()
 
 
+type ParsedRange = tuple[int, int, int, tuple[tuple[int, int], ...]]
+"""A request the parse settled in a user message: UTF-8 byte offsets in the message of the
+request (start, end), the end of its sentence (what the user told with it runs from the
+request's end to there) and its asked quotes."""
+
+
+def parsed_ranges(
+    text: str, byte_start: int, parsed: Sequence[ParsedRange],
+    held: Sequence[tuple[int, int]] = (),
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[str]]:
+    """What one part of a message the request parse settled shows of its requests
+    (``AgentContext.parsed``): the requests' and what was told with them's byte ranges in the
+    message, clipped to the part (``byte_start`` is the part's in the message), and the
+    asked quotes the part holds whole. The range of a request the stored part withholds whole
+    (``held``, its withheld ranges) is left out: no reader is shown it, so the rest of the part
+    stays readable. What it asked hides a restatement all the same."""
+    data = text.encode("utf-8")
+    low, high = byte_start, byte_start + len(data)
+    requests: list[tuple[int, int]] = []
+    told: list[tuple[int, int]] = []
+    asked: list[str] = []
+    for start, end, stop, quotes in parsed:
+        if max(start, low) < min(end, high) and not any(
+                first <= max(start, low) and min(end, high) <= last for first, last in held):
+            requests.append((max(start, low), min(end, high)))
+        if max(end, low) < min(stop, high):
+            told.append((max(end, low), min(stop, high)))
+        asked += [data[first - low:last - low].decode("utf-8", "replace")
+                  for first, last in quotes if low <= first and last <= high]
+    return requests, told, asked
+
+
 @dataclass(frozen=True, slots=True)
 class AgentContext:
     """What the interactive ranking reads besides the snapshot: the scope's forgets.
@@ -1598,6 +1712,10 @@ class AgentContext:
         add_key: The keyed digest of an Add's ``request_id`` in ``unmatched``.
         reach: Where the request of a request sentence ends in it, in characters
             (`request_ranges`); the whole sentence by default.
+        parsed: By an Add's keyed digest (``add_key``) and a user message's ordinal, the
+            requests the request parse settled in it (``forget_add:{s}``), as `ParsedRange`
+            UTF-8 byte offsets in the message: a part of such a message reads them, never
+            the request rules (`parsed_ranges`).
     """
 
     marks: tuple[tuple[str, int, int], ...] = ()
@@ -1612,6 +1730,10 @@ class AgentContext:
     unmatched: frozenset[str] = frozenset()
     add_key: Callable[[str], str] = _identity
     reach: Callable[[str], int | None] = len
+    parsed: Mapping[str, Mapping[int, tuple[ParsedRange, ...]]] = field(
+        default_factory=lambda: MappingProxyType({}))
+    retaught: frozenset[str] = frozenset()
+    """Reply parts released by a later accepted user statement."""
 
 
 _FORGET_HINT: Final = re.compile(r"forget|remember|memor|record|notes|history|忘|记|清除",

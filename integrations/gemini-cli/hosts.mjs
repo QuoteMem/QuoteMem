@@ -82,6 +82,10 @@ function gemini(input, eventArg) {
   const session = id(input?.session_id);
   if (!session) return ignore('no session');
   switch (event) {
+    case 'SessionStart':
+      return { action: 'start', event, session };
+    case 'BeforeModel':
+      return { action: 'model', event, session };
     case 'BeforeAgent':
       return { action: 'prompt', event, session, turn: null, text: text(input.prompt) ?? '' };
     case 'AfterAgent':
@@ -255,13 +259,15 @@ export function normalize(host, input, eventArg = '') {
  * @param {{action: string, event?: string}} action
  * @param {string|null} context - recall block or forget note to add to the model context.
  */
-export function render(host, action, context = null) {
+export function render(host, action, context = null, systemMessage = null) {
   const event = action?.event ?? '';
   switch (host) {
-    case 'gemini':
+    case 'gemini': {
       // suppressOutput keeps the injected memory out of Gemini's own logs and telemetry.
-      if (context && event === 'BeforeAgent') return JSON.stringify({ suppressOutput: true, hookSpecificOutput: { hookEventName: 'BeforeAgent', additionalContext: context } });
-      return '{}';
+      const note = systemMessage ? { systemMessage } : {};
+      if (context && event === 'BeforeAgent') return JSON.stringify({ ...note, suppressOutput: true, hookSpecificOutput: { hookEventName: 'BeforeAgent', additionalContext: context } });
+      return JSON.stringify(note);
+    }
     case 'devin':
       if (context && event === 'UserPromptSubmit') return JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: context } });
       return '';

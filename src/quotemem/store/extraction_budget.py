@@ -7,7 +7,7 @@ call has no child and keys it by unit and logical call (``OwnerUnitAccounting``)
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -16,8 +16,10 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_context import ExtractContextV2
 from quotemem.core.identity import integrity_digest
 from quotemem.core.inference import InferenceBindingV1, StoredInferenceOutput
+from quotemem.core.name_check import MAX_UNIT_CALLS, NAME_CHECK_ATTEMPTS, NAME_CHECK_TIMEOUT_MS
 from quotemem.core.provider_budget import (
     EXTRACTION_REQUEST_CAP,
+    NAME_VOTE_COORDINATE,
     CallAllowanceEnded,
     ExtractionOwnerBudgetV1,
     ProviderCallBudgetV2,
@@ -30,6 +32,7 @@ from quotemem.providers.adapters import ProviderError
 from quotemem.providers.attempts import provider_attempts
 
 if TYPE_CHECKING:
+    from quotemem.ingestion.extract import ExtractionAllowance
     from quotemem.store.indexed import IndexedReader
     from quotemem.store.writer import RowWrite, Writer
 
@@ -241,7 +244,9 @@ def extraction_allowance(
                 parent.check()
 
 
-def unit_call_key(scope_id: str, owner_run_id: str, unit_no: int, call: int) -> str:
+def unit_call_key(
+    scope_id: str, owner_run_id: str, unit_no: int, call: int, *, name_vote: int | None = None,
+) -> str:
     """The Control key of one logical extraction call's allowance.
 
     Args:
@@ -249,16 +254,22 @@ def unit_call_key(scope_id: str, owner_run_id: str, unit_no: int, call: int) -> 
         owner_run_id: The Add owner.
         unit_no: The unit within the owner.
         call: 0 for the unit's call, 1 for its one fresh call.
+        name_vote: A name vote's index, when reserving its separate sends.
 
     Returns:
-        ``extraction_budget:{scope}:{owner_run_id}:{unit_no}:{call}``.
+        The extraction call's key, with the name vote coordinate and index appended for a vote.
 
     Raises:
-        ValueError: For a negative unit or a call other than 0 and 1.
+        ValueError: For an invalid unit, call or vote.
     """
     if unit_no < 0 or call not in (0, 1):
         raise ValueError("An extraction call is a non-negative unit and call 0 or 1")
-    return f"extraction_budget:{scope_id}:{owner_run_id}:{unit_no}:{call}"
+    key = f"extraction_budget:{scope_id}:{owner_run_id}:{unit_no}:{call}"
+    if name_vote is None:
+        return key
+    if not 0 <= name_vote < MAX_UNIT_CALLS:
+        raise ValueError("A name vote must be within the unit's checks")
+    return f"{key}:{NAME_VOTE_COORDINATE}:{name_vote}"
 
 
 def _send_cap(binding: InferenceBindingV1) -> int:
@@ -324,7 +335,7 @@ def unit_calls_started(writer: Writer, owner_run_id: str, unit_no: int) -> int:
 
 def ensure_unit_call(
     writer: Writer, owner_run_id: str, unit_no: int, call: int, binding: InferenceBindingV1, *,
-    clock: Callable[[], int],
+    clock: Callable[[], int], name_vote: int | None = None,
 ) -> ExtractionOwnerBudgetV1:
     """Create a logical call's allowance once per owner attempt, capped by the owner.
 
@@ -347,6 +358,7 @@ def ensure_unit_call(
         call: 0 or 1.
         binding: The call's frozen extraction binding.
         clock: Trusted millisecond action clock.
+        name_vote: The separate vote allowance, if this is a name check.
 
     Returns:
         The call's allowance for the owner's current attempt.
@@ -367,7 +379,11 @@ def ensure_unit_call(
         if owner["status"] != "running" or owner["input_ref"] is None:
             raise QuoteMemError("binding_mismatch", "A unit call allowance needs the running owner")
         ticket = writer.issue_ticket(owner_run_id)
-        key = unit_call_key(owner["scope_id"], owner_run_id, unit_no, call)
+        key = unit_call_key(owner["scope_id"], owner_run_id, unit_no, call, name_vote=name_vote)
+        if name_vote is not None and _read_unit_call(writer, owner, unit_call_key(
+            owner["scope_id"], owner_run_id, unit_no, call,
+        ), binding) is None:
+            raise QuoteMemError("binding_mismatch", "A name vote needs its extraction call")
         if call == 1 and _read_unit_call(writer, owner, unit_call_key(
             owner["scope_id"], owner_run_id, unit_no, 0,
         ), binding) is None:
@@ -384,9 +400,10 @@ def ensure_unit_call(
                 raise QuoteMemError("binding_mismatch",
                                     "A call allowance belongs to a later attempt")
         now = clock()
-        deadline = min(now + binding.call_budget.logical_wall_ms, owner_deadline(
-            writer, owner_run_id,
-        ))
+        window_ms = binding.call_budget.logical_wall_ms if name_vote is None else (
+            NAME_CHECK_ATTEMPTS * NAME_CHECK_TIMEOUT_MS
+        )
+        deadline = min(now + window_ms, owner_deadline(writer, owner_run_id))
         if (parent_budget := current_budget()) is not None:
             parent_budget.check()
             deadline = min(deadline, now + int(parent_budget.remaining() * 1000))
@@ -411,7 +428,7 @@ def ensure_unit_call(
 
 def reserve_unit_send(
     writer: Writer, owner_run_id: str, unit_no: int, call: int, binding: InferenceBindingV1, *,
-    clock: Callable[[], int],
+    clock: Callable[[], int], name_vote: int | None = None,
 ) -> ExtractionOwnerBudgetV1:
     """Reserve one physical send of a logical call before HTTP; a crash never refunds it.
 
@@ -422,6 +439,7 @@ def reserve_unit_send(
         call: 0 or 1.
         binding: The call's frozen extraction binding.
         clock: Trusted millisecond action clock.
+        name_vote: The separate vote allowance, if this is a name check.
 
     Returns:
         The allowance with this send reserved.
@@ -435,7 +453,7 @@ def reserve_unit_send(
 
     with writer.write_scope():
         owner = _owner(writer, owner_run_id)
-        key = unit_call_key(owner["scope_id"], owner_run_id, unit_no, call)
+        key = unit_call_key(owner["scope_id"], owner_run_id, unit_no, call, name_vote=name_vote)
         actual = _read_unit_call(writer, owner, key, binding)
         if actual is None or actual[1].source_attempt != owner["attempt"]:
             raise QuoteMemError("binding_mismatch",
@@ -444,7 +462,10 @@ def reserve_unit_send(
         now = clock()
         if now < value.started_at:
             raise QuoteMemError("binding_mismatch", "Extraction clock preceded its allowance")
-        if value.attempts_reserved >= _send_cap(binding) + value.outage_resumes:
+        cap = (
+            _send_cap(binding) + value.outage_resumes if name_vote is None else NAME_CHECK_ATTEMPTS
+        )
+        if value.attempts_reserved >= cap:
             raise SendsSpent
         if now >= value.deadline_at:
             raise QuoteMemError("delivery_busy",
@@ -714,16 +735,19 @@ class OwnerUnitAccounting:
 
     def allowance(
         self, unit_no: int, call: Literal[0, 1],
-    ) -> Callable[[InferenceBindingV1], AbstractContextManager[None]]:
+    ) -> ExtractionAllowance:
         """Return the allowance one logical call of the unit enters (``extract``)."""
 
         @contextmanager
-        def enter(binding: InferenceBindingV1) -> Iterator[None]:
+        def enter(binding: InferenceBindingV1, *, name_vote: int | None = None) -> Iterator[None]:
             value = ensure_unit_call(
                 self.writer, self.owner_run_id, unit_no, call, binding, clock=self.clock,
+                name_vote=name_vote,
             )
             now = self.clock()
-            if value.attempts_reserved >= _send_cap(binding) + value.outage_resumes:
+            cap = (_send_cap(binding) + value.outage_resumes
+                   if name_vote is None else NAME_CHECK_ATTEMPTS)
+            if value.attempts_reserved >= cap:
                 # Sends reserved before an explicit resume or a crash stay spent.
                 raise SendsSpent
             if now >= value.deadline_at:
@@ -736,15 +760,24 @@ class OwnerUnitAccounting:
             limited = RequestBudget(seconds)
 
             def reserve() -> None:
+                if name_vote is None:
+                    reserve_unit_send(
+                        self.writer, self.owner_run_id, unit_no, call, binding, clock=self.clock,
+                    )
+                    return
                 reserve_unit_send(
                     self.writer, self.owner_run_id, unit_no, call, binding, clock=self.clock,
+                    name_vote=name_vote,
                 )
 
             with (nullcontext() if parent is None else parent.on_cancel(limited.cancel)):
                 with request_budget(limited), provider_attempts(reserve):
                     try:
                         yield
+                        limited.check()
                     except ProviderError as error:
+                        if name_vote is not None:
+                            raise
                         current = ensure_unit_call(
                             self.writer, self.owner_run_id, unit_no, call, binding,
                             clock=self.clock,
@@ -767,7 +800,6 @@ class OwnerUnitAccounting:
                         ):
                             raise CallAllowanceEnded from error
                         raise
-                    limited.check()
                     if parent is not None:
                         parent.check()
 

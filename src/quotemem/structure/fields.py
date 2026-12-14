@@ -17,6 +17,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Final, cast
 
+from quotemem.core import privacy_epoch
 from quotemem.core.entities import MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.extraction_structure import RawStructure, ReplyStructure
 from quotemem.structure.build import FactSlots, ScopeSignals, build
@@ -84,6 +85,9 @@ def forget_all() -> None:
     """Drop every kept reply (a store closing, or a test)."""
     with _REPLIES.lock:
         _REPLIES.kept.clear()
+
+
+privacy_epoch.owned(forget_all)
 
 
 def structure_for(

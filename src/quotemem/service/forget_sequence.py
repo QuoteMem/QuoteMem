@@ -21,22 +21,28 @@ from typing import TYPE_CHECKING, Any, Final
 
 from quotemem.api.bench import SearchRequest, SearchResult
 from quotemem.api.memory_forget import ForgetStatementOutcomeV1, ForgetStatementTargetV1
+from quotemem.core.controls import ControlRowV1, ScopeRegistrationV1
 from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_match import own_name_request
 from quotemem.core.forget_state import ForgetRewordV1
 from quotemem.core.identity import ContentBindingDigest, IntegrityDigest, integrity_digest
 from quotemem.core.query import ScopeV1
+from quotemem.core.statement import name_norm
+from quotemem.forget_kernel.protect import kept_name_guard
 from quotemem.providers.auth import PrincipalGrant
 from quotemem.service.forget_hooks import (
     CONTROL_FAMILIES,
     HOOKS,
+    NAME_READ_KIND,
+    USER_READ_SUBJECT,
     ApplyRequest,
     ArmEvent,
     HookStore,
     Kept,
     OwnNameReading,
     PrepareFacts,
+    ReadRequest,
     Refusal,
     RemainRef,
     Route,
@@ -49,7 +55,7 @@ from quotemem.service.forget_hooks import (
     run_of,
 )
 from quotemem.store.forget_run import ForgetOwner
-from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows, IndexedReader
+from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows, EvidenceRows, IndexedReader
 from quotemem.store.metadata import StrictModel
 from quotemem.store.writer import RowWrite, Writer
 
@@ -63,11 +69,14 @@ class StoreExtras:
 
     early_texts: Callable[[str], Iterable[tuple[str, str]]] | None = None
     search_probe: Callable[[str, Sequence[str]], Iterable[tuple[str, str]]] | None = None
+    search_embedded: Callable[[str, Sequence[str]], Iterable[tuple[str, str]]] | None = None
     judge_send: Callable[[Any], Any | None] | None = None
 
 
 _EXTRAS: weakref.WeakKeyDictionary[Writer, StoreExtras] = weakref.WeakKeyDictionary()
 _EXTRAS_LOCK = threading.Lock()
+_USER: Final = "user"
+_ACTIVE: Final = "active"
 
 
 def configure_store(writer: Writer, extras: StoreExtras) -> None:
@@ -84,8 +93,15 @@ def _extras(writer: Writer) -> StoreExtras:
 class WriterStore:
     """The Writer as a hook sees it (`forget_hooks.HookStore`)."""
 
-    def __init__(self, writer: Writer, clock: Callable[[], int]) -> None:
-        self._writer, self._clock = writer, clock
+    def __init__(self, writer: Writer, clock: Callable[[], int],
+                 scope: ScopeV1 | None = None) -> None:
+        self._writer, self._clock, self._scope = writer, clock, scope
+
+    @property
+    def scope(self) -> ScopeV1 | None:
+        """The scope a forget by statement reads (its request's held words, `forget/parse`);
+        None for a store no one request is read for."""
+        return self._scope
 
     @property
     def writer(self) -> Writer:
@@ -123,6 +139,14 @@ class WriterStore:
         return _extras(self._writer).search_probe
 
     @property
+    def search_embedded(
+        self,
+    ) -> Callable[[str, Sequence[str]], Iterable[tuple[str, str]]] | None:
+        """The runtime's interactive Search with its query embedding
+        (`forget_hooks.HookStore.search_embedded`)."""
+        return _extras(self._writer).search_embedded
+
+    @property
     def judge_send(self) -> Callable[[Any], Any | None] | None:
         """The runtime's judge sender (`forget_hooks.HookStore.judge_send`)."""
         return _extras(self._writer).judge_send
@@ -152,11 +176,45 @@ def commit_seq(writer: Writer) -> int:
         return writer.get_counter("commit_seq")
 
 
+def told_before(store: HookStore, scope: ScopeV1, session_id: str,
+                request_id: str) -> str | None:
+    """The user's last message of the session stored before the Add ``request_id``, as that
+    Add's admission showed it to its request parse: "" when there is none, None when it can no
+    longer be read whole."""
+    reader = store.indexed_reader()
+    query = EvidenceRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                         session_id=session_id)
+    messages: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    own: int | None = None
+    after: str | None = None
+    while True:
+        page = reader.page(query, after=after, limit=MAX_PAGE_SIZE)
+        for row in page:
+            at = int(row["ingested_commit_seq"])
+            if row["request_id"] == request_id:
+                own = at if own is None else min(own, at)
+            elif row["role"] == _USER:
+                messages.setdefault((at, int(row["ordinal"])), []).append(row)
+        if len(page) < MAX_PAGE_SIZE:
+            break
+        after = str(page[-1]["object_id"])
+    earlier = [at for at in messages if own is None or at[0] < own]
+    if not earlier:
+        return ""
+    parts = sorted(messages[max(earlier)], key=lambda row: int(row["part_no"]))
+    if any(row["state"] != _ACTIVE or row["withheld_spans"] or row["speaker_entity"] is not None
+           or row["source_participant"] is not None for row in parts):
+        return None
+    return "".join(str(row["text"]) for row in parts)
+
+
 def prepare_facts(
     writer: Writer, scope: ScopeV1, *, route: Route, plan_ref: str, read_seq: int,
     take: Sequence[tuple[str, str | None]], clock: Callable[[], int],
     withheld: Sequence[QuoteSpanV1] = (), kept: Iterable[str] = (),
     part_marked: Iterable[str] = (), requests: Sequence[str] = (),
+    value_requests: Sequence[str] = (),
+    request_key: str | None = None, reading: ReadRequest | None = None,
 ) -> PrepareFacts:
     """A prepare's facts, by id: ``take`` holds (memory id, the revision the plan read), each
     taken whole; the referents and names come from the taken memories' current heads. Whether
@@ -164,12 +222,15 @@ def prepare_facts(
     never what it takes: a forget by id has none."""
     takes: list[Take] = []
     referents: dict[str, None] = {}
+    statements: list[str] = []
     with writer.write_scope():
         for memory_id, revision_id in take:
             item = writer.get_row("item", memory_id)
             head = None if item is None else writer.get_row("revision",
                                                             item["current_revision_id"])
             snapshot = None if head is None else MemorySnapshotV2.model_validate(head["snapshot"])
+            if snapshot is not None:
+                statements.append(snapshot.statement)
             anchor = None if snapshot is None else snapshot.entity_id or None
             about = () if snapshot is None else tuple(snapshot.about_entity_ids)
             takes.append(Take(memory_id, revision_id, True, anchor_entity_id=anchor,
@@ -181,9 +242,16 @@ def prepare_facts(
         user_rows = _names(writer, scope, USER)
     taken = {memory_id for memory_id, _ in take}
     store = WriterStore(writer, clock)
+    asked_names: set[str] = set()
+    if (
+        reading is not None
+        and reading.kind == NAME_READ_KIND
+        and reading.about == USER_READ_SUBJECT
+    ):
+        asked_names = {name_norm(quote.text) for quote in reading.asked}
     return PrepareFacts(
         scope_kind=scope.scope_kind, scope_id=scope.scope_id, route=route, plan_ref=plan_ref,
-        request_key=None, read_seq=read_seq, referent_entity_ids=tuple(referents),
+        request_key=request_key, read_seq=read_seq, referent_entity_ids=tuple(referents),
         user_entity_id=USER, take=tuple(takes),
         withheld=tuple(SpanRef(span.evidence_id, span.byte_start, span.byte_end)
                        for span in withheld),
@@ -193,8 +261,23 @@ def prepare_facts(
         user_names=tuple(UserName(str(row["object_id"]), integrity_digest(
             {"name_norm": row["name_norm"]}), str(row["naming_memory_id"]))
             for row in user_rows),
-        forgets_own_name=any(own_name(request, store=store) for request in requests),
-        store=store)
+        forgets_own_name=reading is None and any(
+            own_name(request, store=store) for request in requests),
+        requested_user_name_rows=None if reading is None else tuple(
+            str(row["object_id"]) for row in user_rows if row["name_norm"] in asked_names),
+        requests=tuple(requests),
+        asked_names=tuple(dict.fromkeys(name for request in requests
+                                        for name in request_names(request, statements))),
+        store=store, value_requests=tuple(value_requests))
+
+
+def request_names(request: str, statements: Sequence[str]) -> list[str]:
+    """The names, codes and e-mail addresses a request names alone, as the request readers
+    read them (``forget_statement._request_names``): "Halberd Choir" of "forget the Halberd
+    Choir", none of "forget that I sing in a choir"."""
+    from quotemem.service.forget_statement import request_names as read
+
+    return read(request, statements)
 
 
 def own_name(request: str, *, store: HookStore | None = None) -> bool:
@@ -232,14 +315,16 @@ def arm_in_turn(
     if not HOOKS.on_arm:
         yield
         return
-    armed(ArmEvent(
+    event = ArmEvent(
         scope_kind=scope.scope_kind, scope_id=scope.scope_id, route=route,
         plan_ref=plan_ref, arm_seq=commit_seq(writer), clock_ms=clock(),
         user_folded_names=tuple(sorted({str(row["name_norm"])
                                         for row in _names(writer, scope, USER)})),
-        store=WriterStore(writer, clock)))
-    with run_of(facts_of(plan_ref)):
-        yield
+        store=WriterStore(writer, clock))
+    with kept_name_guard(event):
+        armed(event)
+        with run_of(facts_of(plan_ref)):
+            yield
 
 
 @contextmanager
@@ -358,24 +443,14 @@ def _substitutions(
     return found
 
 
-_USERS: dict[str, str] = {}
-"""By scope id, the external user whose forget resolved it (`note_user`); a Search probe
-names the user."""
-_USERS_KEPT = 4096
-
-
-def note_user(scope_id: str, user_id: str) -> None:
-    """Remember which user a scope is, for `search_probe` (bounded)."""
-    with _EXTRAS_LOCK:
-        _USERS[scope_id] = user_id
-        while len(_USERS) > _USERS_KEPT:
-            _USERS.pop(next(iter(_USERS)))
-
-
-def user_of(scope_id: str) -> str | None:
-    """The user `note_user` noted for the scope."""
-    with _EXTRAS_LOCK:
-        return _USERS.get(scope_id)
+def registered_user(writer: Writer, scope_id: str) -> str | None:
+    """The external user a user scope is registered to, which a Search probe names; None for
+    a scope no Add registered."""
+    with writer.write_scope():
+        row = writer.get_control(f"scope:{scope_id}")
+    value = None if row is None else ControlRowV1.model_validate(row).value
+    return value.raw_external_id if isinstance(value, ScopeRegistrationV1) \
+        and value.scope_kind == _USER else None
 
 
 PROBE_SECONDS: Final = 30.0
@@ -419,12 +494,14 @@ class ProbeDelivery:
 
 def search_prober(
     search: Callable[[SearchRequest, ProbeDelivery], None], top_k: int,
+    registered: Callable[[str], str | None],
 ) -> Callable[[str, Sequence[str]], Iterable[tuple[str, str]]]:
-    """A `HookStore.search_probe` over ``search``, a Search whose embedding never answers, so
-    it runs on its keyword routes alone and sends no embedding request."""
+    """A `HookStore.search_probe` over ``search``: with a Search whose embedding never answers,
+    its keyword routes alone and no embedding request; with the interactive Search, every
+    route (`HookStore.search_embedded`)."""
 
     def probe(scope_id: str, queries: Sequence[str]) -> Iterable[tuple[str, str]]:
-        user = user_of(scope_id)
+        user = registered(scope_id)
         if user is None:
             return []
         found: list[tuple[str, str]] = []

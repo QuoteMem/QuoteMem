@@ -1,5 +1,13 @@
 # The desktop app
 
+**0.6.0 starts with an empty folder. Import your conversations.**
+
+Before opening 0.6.0, quit connected tools and stop the old service. Move
+the old [data folder](#where-things-are) aside and keep it separate.
+Replacing the app leaves that folder in place. 0.6.0 cannot open data from
+earlier releases. After setup, use [the import command](service.md#import-past-conversations)
+to read saved Claude Code, Codex or Cursor chats.
+
 The desktop app is for people who use an AI app such as WorkBuddy, Claude
 Desktop, Cherry Studio or Cursor, and have no Python, Node or terminal. It
 needs nothing installed first. You download one file, open it, enter your
@@ -81,17 +89,18 @@ In the `QuoteMem` folder:
 `QuoteMem.exe signin`. It starts the service and opens nothing. No
 administrator rights are needed.
 
-**Upgrade.** Extract the new zip and double-click its `QuoteMem.exe`. It stops
-the older version's memory service, and the sign-in entry and the connected
-apps move to the new folder by themselves. Then you can delete the old folder.
-A second copy of the same version keeps its own entries. There is no
-automatic update: watch the Releases page.
+**Replace the Windows app.** Follow the empty-folder steps above first.
+Extract the new ZIP to a separate folder and open its `QuoteMem.exe`.
+Check your sign-in and connected apps in Settings.
 
 **Remove.** Double-click `Uninstall QuoteMem.exe` in the `QuoteMem` folder
 and click **Yes** (是). It stops the service, removes the sign-in entry, and
 takes QuoteMem's entries out of the connected apps (`QuoteMem.exe --remove`
 does the same without asking). The sign-in entry and the service of a newer
-QuoteMem folder are left alone. Then delete the folder. Your memories and settings
+QuoteMem folder are left alone. The uninstaller waits for background senders.
+If it names a program that is still open, close that program and try again.
+Unsent turns stay on disk. After uninstall finishes, you can remove the old
+application folder. Your memories and settings
 stay (see [Where things are](#where-things-are)).
 The **Uninstall QuoteMem…** button at the bottom of QuoteMem Settings opens
 the same program.
@@ -117,7 +126,9 @@ in `SHA256SUMS`.
 3. Open QuoteMem from Applications.
 
    The first time, macOS says it cannot verify the developer, or that Apple
-   could not check QuoteMem for malicious software. Click **Done** (完成).
+   could not check QuoteMem for malicious software. Dismiss the dialog with
+   **Done** (完成) or **Cancel** (取消) to keep the app in Applications.
+   The dialog may also offer **Move to Trash**.
    Then open **System Settings** > **Privacy & Security**, scroll down to
    "QuoteMem was blocked", click **Open Anyway**, enter your login password,
    and click **Open**. macOS does not ask again for this copy.
@@ -139,13 +150,13 @@ nothing.
 **Change settings later.** Open **QuoteMem Settings** from Applications: it
 opens the setup page again (change the key or the models, connect an app
 installed later, turn the start at sign-in on or off). The first time, macOS
-asks about it as it did for QuoteMem: allow it the same way, with **Open
-Anyway**.
+asks about it as it did for QuoteMem. Dismiss that dialog with **Done** or
+**Cancel**, then click **Open Anyway** separately for QuoteMem Settings.
 
-**Upgrade.** Control-click (or right-click) the QuoteMem icon in the menu bar
-and choose **Stop memory service** (停止记忆服务); a plain click opens the
-console. Open the new disk image, drag QuoteMem onto Applications and replace
-the old one, then open it.
+**Replace the Mac app.** Control-click the menu bar icon and choose
+**Stop memory service** (停止记忆服务). Follow the empty-folder steps above.
+Open the new disk image and replace the apps in Applications before opening
+QuoteMem.
 
 **Remove.** Open **QuoteMem Settings**, click **Uninstall QuoteMem…**
 (卸载 QuoteMem…) at the bottom of the page, and confirm with **Uninstall**. It
@@ -155,6 +166,11 @@ icon, and moves QuoteMem and QuoteMem Settings to the Trash (to restore
 them, drag them out of the Trash). The sign-in item and the service of
 another QuoteMem copy that still exists are left alone. Your memories and
 settings stay (see [Where things are](#where-things-are)).
+
+Use **Uninstall** before dragging the app to the Trash. Dragging it by
+itself leaves its sign-in item, connected-app entries, WorkBuddy rule and
+running service in place. The app configuration backup named
+`mcp.json.quotemem.bak` is kept so you can restore the previous settings.
 
 If your user cannot change the folder the apps are in (a standard account
 and `/Applications`), or macOS refuses the move, a Finder window shows the
@@ -300,7 +316,8 @@ app that was closed no longer blocks the model calls.
 | Connected apps | `~/.quotemem/connected.json` |
 | Memories | `~/.local/share/quotemem` (on Windows `C:\Users\<you>\.local\share\quotemem`) |
 
-These stay when you uninstall or upgrade the app. To delete the memories too, see
+Uninstalling or replacing the app leaves these files in place. Keep the old
+data folder separate when starting 0.6.0. To delete the memories too, see
 [Run the memory service](service.md). The npm plugins of the terminal agents
 on the same computer use the same service: when the desktop app is set up,
 they start it with the desktop app's Python, so `uv` is not needed for them

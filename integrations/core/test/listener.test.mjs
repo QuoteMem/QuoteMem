@@ -10,14 +10,16 @@ import dnsPromises from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 import { CORE, TOKEN, stubServer, tempDir, testSettings } from './helpers.mjs';
 
+delete process.env.QUOTEMEM_TOKEN;
 const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
-const { checkListener, describeRefusal, listenerProof, onThisComputer, pinnedUrl, postJson } = core;
+const { checkListener, describeRefusal, healthOk, listenerProof, onThisComputer, pinnedUrl, postJson } = core;
 const servers = [];
 after(async () => { await Promise.all(servers.map((s) => s.close())); });
 
@@ -35,7 +37,13 @@ async function program(listener, host = '127.0.0.1', port = 0) {
       res.end(JSON.stringify(answer.body ?? {}));
     });
   });
-  await new Promise((resolve) => server.listen(port, host, resolve));
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
   const handle = {
     url: `http://${host.includes(':') ? `[${host}]` : host}:${server.address().port}`,
     port: server.address().port,
@@ -48,6 +56,16 @@ async function program(listener, host = '127.0.0.1', port = 0) {
   return handle;
 }
 
+async function onAlternateLoopback(t, listener, port) {
+  try {
+    return await program(listener, '127.0.0.2', port);
+  } catch (error) {
+    if (error.code !== 'EADDRNOTAVAIL') throw error;
+    t.skip('127.0.0.2 is not bindable');
+    return null;
+  }
+}
+
 const local = async (url, extra = {}, env = {}) => testSettings(url, tempDir(), extra, env);
 const challengeOf = (req) => String(req.headers['x-quotemem-challenge']);
 /** A current service's answer: its listener_proof for the address and port it listens on. */
@@ -57,6 +75,44 @@ const quiet = () => {
   return { lines, log: { warnOnce: (_key, line) => lines.push(line), warn: (line) => lines.push(line), debug() {} } };
 };
 const add = { user_id: 'quei', messages: [{ role: 'user', content: 'My PIN is 4711.' }] };
+
+test('the hostname and the machine’s assigned addresses require a listener proof', async () => {
+  const host = os.hostname();
+  const listener = await program(() => ({ status: 200 }));
+  const alias = `http://${host}:${listener.port}`;
+  assert.equal(onThisComputer(alias), true);
+  assert.equal(pinnedUrl(alias), listener.url);
+  assert.equal((await checkListener({ url: alias, token: TOKEN })).kind, 'foreign');
+  for (const { address } of Object.values(os.networkInterfaces()).flat().filter(Boolean)) {
+    const host = address.includes(':') ? `[${address}]` : address;
+    assert.equal(onThisComputer(`http://${host}:${listener.port}`), true);
+  }
+  assert.ok(listener.onlyChecks());
+});
+
+test('an assigned LAN address is local and stays pinned to that address', (t) => {
+  const ipv4 = [192, 0, 2, 1].join('.');
+  const unassigned = [192, 0, 2, 2].join('.');
+  t.mock.method(os, 'networkInterfaces', () => ({
+    lan: [{ address: ipv4, family: 'IPv4' }, { address: '2001:db8::1', family: 'IPv6' }],
+  }));
+  for (const url of [`http://${ipv4}:8765`, 'http://[2001:db8::1]:8765']) {
+    assert.equal(onThisComputer(url), true);
+    assert.equal(pinnedUrl(url), url);
+  }
+  assert.equal(onThisComputer(`http://${unassigned}:8765`), false);
+});
+
+test('a local health probe succeeds only on the connection that proves the listener', async () => {
+  const foreign = await program(() => ({ status: 200 }));
+  assert.equal(await healthOk({ url: foreign.url, token: TOKEN }, 500), false);
+  assert.ok(foreign.onlyChecks());
+  const ours = await program((req, port) => req.url === '/agent/listener'
+    ? proving('127.0.0.1')(req, port) : { status: 200 });
+  assert.equal(await healthOk({ url: ours.url, token: TOKEN }, 500), true);
+  assert.deepEqual(ours.seen.map((request) => request.url), ['/agent/listener', '/health']);
+  assert.equal(ours.tokenSeen(), false);
+});
 
 test('the user\'s own service proves the token for its address and port; the request goes, once checked', async () => {
   const server = await stubServer({ '/memory/search': () => ({ body: { data: [] } }) });
@@ -70,7 +126,7 @@ test('the user\'s own service proves the token for its address and port; the req
   assert.equal(listenerProof('t', '127.0.0.1', 1, 'ab'), '72352e279e06dcf5659876e33f053d90a5564135edc9e37941c04bbef440cf1f');
 });
 
-test('a program on the port that does not prove the token gets no token and no content', async () => {
+test('a program on the port that does not prove the token gets no token and no content', async (t) => {
   // The real service on 127.0.0.2, at the port another program took on 127.0.0.1.
   let real = null;
   const cases = {
@@ -87,9 +143,12 @@ test('a program on the port that does not prove the token gets no token and no c
     'a 401': ['older', () => ({ status: 401, body: { code: 'authentication_failed' } })],
     'a 503': ['older', () => ({ status: 503, body: { code: 'service_unhealthy' } })],
   };
-  for (const [name, [kind, listener]] of Object.entries(cases)) {
+  for (const [name, [kind, listener]] of Object.entries(cases)) await t.test(name, async (subtest) => {
     const squat = await program(listener);
-    if (name === 'a relayed proof') real = await program(proving('127.0.0.2'), '127.0.0.2', squat.port);
+    if (name === 'a relayed proof') {
+      real = await onAlternateLoopback(subtest, proving('127.0.0.2'), squat.port);
+      if (!real) return;
+    }
     const settings = await local(squat.url);
     const { lines, log } = quiet();
     Object.defineProperty(settings, 'autostartLog', { value: log });
@@ -103,10 +162,12 @@ test('a program on the port that does not prove the token gets no token and no c
     assert.match(lines.join('\n'), /no token and no memory data were sent to .*is not shown to be this user's QuoteMem service/, name);
     assert.equal(squat.tokenSeen(), false, `${name}: the token never reached it`);
     assert.ok(squat.onlyChecks(), `${name}: only checks reached it, ${JSON.stringify(squat.seen.map((r) => r.url))}`);
+    if (name === 'a relayed proof') {
+      assert.equal(real.tokenSeen(), false);
+      assert.ok(real.seen.length >= 1 && real.onlyChecks(), 'only relayed checks reached the real service');
+    }
     await squat.close();
-  }
-  assert.equal(real.tokenSeen(), false);
-  assert.ok(real.seen.length >= 1 && real.onlyChecks(), 'only relayed checks reached the real service');
+  });
 });
 
 test('a program that stalls on the check gets no token and no content, and the caller does not wait past its time', async () => {
@@ -134,7 +195,7 @@ test('without a token only the check reaches a program on the port; with nothing
   await assert.rejects(postJson(await local(url, { token: '', localService: null }), '/memory/add', add), (error) => error.code === 'ECONNREFUSED');
 });
 
-test('every URL that reaches this computer is checked: 127.x, 0.0.0.0, [::], localhost, [::1], IPv4-mapped', async () => {
+test('every URL that reaches this computer is checked: 127.x, 0.0.0.0, [::], localhost, [::1], IPv4-mapped', async (t) => {
   for (const url of ['http://localhost:8765', 'http://localhost.:8765', 'http://app.localhost:8765', 'http://LOCALHOST:8765', 'http://127.0.0.1:8765', 'http://127.0.0.2:8765', 'http://0.0.0.0:8765', 'http://[::]:8765', 'http://[::1]:8765',
     'http://[::ffff:7f00:1]:8765', 'http://[::ffff:127.0.0.1]:8765', 'http://[0:0:0:0:0:ffff:7f00:2]:8765', 'http://[::ffff:0:0]:8765']) {
     assert.equal(onThisComputer(url), true, url);
@@ -163,12 +224,15 @@ test('every URL that reaches this computer is checked: 127.x, 0.0.0.0, [::], loc
   assert.equal(mappedSquat.tokenSeen(), false);
   assert.ok(mappedSquat.onlyChecks() && mappedSquat.seen.length >= 1);
   // A program on 127.0.0.2 (not a "local service" to autostart) that cannot prove the token.
-  const squat = await program(() => ({ status: 404, body: {} }), '127.0.0.2');
-  const settings = await local(squat.url, {}, { QUOTEMEM_TOKEN: TOKEN });
-  assert.equal(settings.localService, null);
-  await assert.rejects(postJson(settings, '/memory/add', add), (error) => error.code === 'ELISTENER');
-  assert.equal(squat.tokenSeen(), false);
-  assert.ok(squat.onlyChecks());
+  await t.test('a program on 127.0.0.2 must prove the token', async (subtest) => {
+    const squat = await onAlternateLoopback(subtest, () => ({ status: 404, body: {} }));
+    if (!squat) return;
+    const settings = await local(squat.url, {}, { QUOTEMEM_TOKEN: TOKEN });
+    assert.equal(settings.localService, null);
+    await assert.rejects(postJson(settings, '/memory/add', add), (error) => error.code === 'ELISTENER');
+    assert.equal(squat.tokenSeen(), false);
+    assert.ok(squat.onlyChecks());
+  });
   // 0.0.0.0 reaches the user's service at 127.0.0.1, where the check went.
   const server = await stubServer({ '/memory/search': () => ({ body: { data: [] } }) });
   servers.push(server);
@@ -179,7 +243,7 @@ test('every URL that reaches this computer is checked: 127.x, 0.0.0.0, [::], loc
   assert.equal((await postJson({ ...any, url: `http://[::ffff:127.0.0.1]:${server.port}` }, '/memory/search', {})).status, 200);
   assert.equal(server.of('/memory/search')[1].headers.host, `127.0.0.1:${server.port}`);
   // A service elsewhere is not checked: nothing is asked of it first.
-  assert.deepEqual(await checkListener({ ...settings, url: 'http://memory.example:1' }), { ok: true, url: 'http://memory.example:1' });
+  assert.deepEqual(await checkListener({ ...any, url: 'http://memory.example:1' }), { ok: true, url: 'http://memory.example:1' });
 });
 
 test('localhost is 127.0.0.1 for the check and the request: a program on ::1 gets nothing', async () => {
@@ -474,5 +538,20 @@ test('the owner lookup keeps its time limit when the lookup program leaves a chi
     assert.deepEqual(await core.portOwnerAsync(23401, '127.0.0.1', { platform: 'darwin', timeoutMs: 3000 }), { mine: true, owner: `uid ${process.getuid()}` });
   } finally {
     process.env.PATH = saved;
+  }
+});
+
+test('a refused extraction keeps the batch under its original request id', async () => {
+  const service = await stubServer({
+    '/memory/add': () => ({ body: { success: true, agent: { added: 1, refused_units: 1 } } }),
+  });
+  try {
+    const settings = await testSettings(service.url, tempDir());
+    const job = { request_id: 'refused-1', body: { messages: [{ role: 'user', content: 'hello' }] } };
+    const sent = await core.sendAdd(settings, job);
+    assert.equal(sent.kind, 'held');
+    assert.equal(job.request_id, 'refused-1');
+  } finally {
+    await service.close();
   }
 });

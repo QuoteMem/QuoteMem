@@ -1,4 +1,4 @@
-"""The kept values of one data folder (``QUOTEMEM_KEEP_SECRETS``).
+"""The kept values of one data folder (``QUOTEMEM_PRIVACY_DATA``).
 
 A value said with a label ("my password is hunter22") is recognized there; once a model
 wrote it again without the label ("The user's Wi-Fi password, hunter22, ...") nothing
@@ -31,7 +31,8 @@ every value the folder registered, forgotten ones too, in the statements of its 
 A registry an earlier version wrote (digests only) gets the new columns and tables when it
 opens; its values keep their digests alone, which match whole tokens only.
 
-`KeptSecrets` bundles the start's setting with the registry, opened on first use.
+`KeptSecrets` bundles the service's privacy-data setting with the registry, opened on first use
+once the folder keeps or kept privacy data.
 """
 
 from __future__ import annotations
@@ -61,8 +62,11 @@ from quotemem.agent.secrets import (
     SecretMatcher,
     SecretsSetting,
     ValueKey,
+    change_setting,
     is_short,
+    refuse_pinned,
 )
+from quotemem.core import privacy_epoch
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import open_private_file
 
@@ -424,6 +428,7 @@ class SecretRegistry:
                 rows[(user_id, digest)] = (short, now)
                 marked.append(digest)
             self._changed(user_id)
+            privacy_epoch.advance()
         return marked
 
     def forgotten(self, user_id: str) -> Mapping[str, int]:
@@ -477,15 +482,17 @@ class SecretRegistry:
             changed = connection.execute(
                 "UPDATE value SET sealed = NULL WHERE forgotten_ms IS NOT NULL AND "
                 "sealed IS NOT NULL AND coalesce(mark_ms, forgotten_ms) < ?", (cutoff,)).rowcount
-            connection.execute(
+            occurrences = connection.execute(
                 "DELETE FROM occurrence WHERE (user_id, digest) IN (SELECT user_id, digest "
                 "FROM value WHERE forgotten_ms IS NOT NULL AND "
-                "coalesce(mark_ms, forgotten_ms) < ?)", (cutoff,))
-            connection.execute(
+                "coalesce(mark_ms, forgotten_ms) < ?)", (cutoff,)).rowcount
+            sweeps = connection.execute(
                 "DELETE FROM sweep WHERE state NOT IN ('planned', 'marked') AND created_ms < ?",
-                (cutoff,))
+                (cutoff,)).rowcount
             if changed:
                 self._changed(None)
+            if changed or occurrences or sweeps:
+                privacy_epoch.advance()
             return changed
 
     def delete_user(self, user_id: str) -> int:
@@ -499,6 +506,7 @@ class SecretRegistry:
             for key in gone:
                 del rows[key]
             self._changed(user_id)
+            privacy_epoch.advance()
         return len(gone)
 
     def has_values(self) -> bool:
@@ -528,6 +536,7 @@ class SecretRegistry:
                  row.created_ms))
             if before is None or tuple(before) != (row.state, row.mark_ms):
                 self.generation += 1
+                privacy_epoch.advance()
 
     def sweep_abandon(self, sweep_id: str) -> bool:
         """Abandon a sweep that is still ``planned``, in one conditional update: a sweep
@@ -538,6 +547,7 @@ class SecretRegistry:
                 (sweep_id,)).rowcount
             if changed:
                 self.generation += 1
+                privacy_epoch.advance()
             return bool(changed)
 
     def sweeps(self, *, states: Iterable[str] | None = None, user_id: str | None = None,
@@ -658,6 +668,16 @@ def _tenant_key(workspace: Path) -> bytes:
     return key
 
 
+def store_key(workspace: Path) -> bytes:
+    """The store's 32-byte key file (``workspace/tenant.key``), from which each sidecar derives
+    its own key (HKDF with its own label).
+
+    Raises:
+        QuoteMemError: ``keyring_unavailable`` or ``keyring_invalid``.
+    """
+    return _tenant_key(workspace)
+
+
 def tenant_value_key(workspace: Path) -> ValueKey:
     """The registry key, derived from the store's key file (``tenant.key``).
 
@@ -675,11 +695,14 @@ def tenant_keys(workspace: Path) -> tuple[ValueKey, SealKey]:
 
 @dataclass
 class KeptSecrets:
-    """One service's secrets setting and, in a kept store, its registry (opened on first
-    use, once the store's key file exists).
+    """One service's privacy-data setting and, in a kept store, its registry (opened on
+    first use, once the store's key file exists). The setting changes while the service
+    runs (`change`): the object is replaced whole under the lock and `epoch` counts the
+    changes, so the ingest side and every read take one consistent snapshot of it for each
+    use (``AgentGateway.privacy``, ``AgentGateway.privacy_epoch``).
 
     Attributes:
-        setting: The start's switch.
+        setting: The current setting.
         data_dir: The data folder (the registry's home).
         workspace: The store directory (its ``tenant.key``).
     """
@@ -688,6 +711,9 @@ class KeptSecrets:
     data_dir: Path
     workspace: Path
     clock_ms: Callable[[], int] = field(default=lambda: time.time_ns() // 1_000_000)
+    epoch: int = 0
+    """How many times the setting changed while the service runs (`change`): what a cache of
+    anything a read shows keys on, with the setting itself."""
     _registry: SecretRegistry | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _wire: tuple[int, SecretMatcher] | None = None
@@ -724,6 +750,34 @@ class KeptSecrets:
         registry = self.registry()
         return SecretMatcher() if registry is None else registry.matcher(
             user_id, forgotten=forgotten)
+
+    def change(self, keep: bool,
+               prepare: Callable[[SecretsSetting], None] = lambda _setting: None,
+               ) -> SecretsSetting:
+        """Change the setting to ``keep`` and save it (`secrets.change_setting`); the new
+        setting. ``prepare`` runs first with the setting to come (the service marks a folder
+        that is to keep privacy data), so its failure changes nothing. A change also advances
+        the process's privacy epoch (``core.privacy_epoch``): every cache of what an answer
+        shows is dropped, as after a forget.
+
+        Raises:
+            QuoteMemError: ``operation_conflict`` for a pinned setting.
+            OSError: When ``prepare`` or the file write fails; nothing changed.
+        """
+        with self._lock:
+            refuse_pinned(self.setting)
+            prepare(SecretsSetting(keep, "data_dir", keep or self.setting.marker))
+            self.setting = change_setting(self.setting, keep, self.data_dir,
+                                          clock_ms=self.clock_ms)
+            self.epoch += 1
+            privacy_epoch.advance()
+            return self.setting
+
+    def wire(self) -> SecretMatcher | None:
+        """What never goes to a model provider (`wire_matcher`), read for each request: None
+        while the folder has never kept privacy data, whose Adds and queries carry redaction
+        markers instead of secrets (a label before a marker is no value to replace)."""
+        return self.wire_matcher() if self.setting.kept_store else None
 
     def wire_matcher(self) -> SecretMatcher:
         """What never goes to a model provider: the detector with every value the folder

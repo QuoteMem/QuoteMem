@@ -108,7 +108,14 @@ from quotemem.core.controls import (
     EvidenceHoldV1,
     ForgetShadowV1,
 )
-from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1, RevisionReason
+from quotemem.core.entities import (
+    USER,
+    LinkType,
+    MemorySnapshotV2,
+    QuoteSpanV1,
+    RevisionReason,
+    given_naming,
+)
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import CHAT_FORGET_COMPLETE
 from quotemem.core.failure_reason import failure_reason
@@ -146,6 +153,7 @@ from quotemem.core.forget_reword import (
     kin_word,
     kind_of,
     left_out,
+    member_removed,
     name_kinds,
     named_part,
     replaced_values,
@@ -169,6 +177,7 @@ from quotemem.core.forget_state import (
     ForgetRewordV1,
     ForgetSeedV1,
 )
+from quotemem.core.forgotten_names import gives, occurrences, tie_of
 from quotemem.core.identity import ContentBindingDigest, canonical_json, new_ulid
 from quotemem.core.inference import DEFAULT_PROVIDER_TIMEOUT_MS, default_retry_policy
 from quotemem.core.judge_records import (
@@ -184,6 +193,7 @@ from quotemem.core.privacy import (
     fact_terms,
     kept_beside,
     naming_value,
+    reached,
     shown_terms,
     support_words,
     trimmed_support,
@@ -204,6 +214,9 @@ from quotemem.core.statement import (
     statement_digest,
     token_contained,
 )
+from quotemem.forget.remainders import shared_role_terms
+from quotemem.forget.substitute import deletes_span
+from quotemem.forget_kernel.protect import ProtectKind, ProtectRemain, ProtectSurface
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.ingestion.forget_requests import is_request
 from quotemem.providers.auth import PrincipalGrant
@@ -212,6 +225,7 @@ from quotemem.service.forget_hooks import (
     HOOKS,
     ApplyEffects,
     Refusal,
+    RemainRef,
     SpanRef,
     applied,
     facts_of,
@@ -243,6 +257,7 @@ from quotemem.store.erasure_gate import (
 )
 from quotemem.store.failures import is_runtime_failure
 from quotemem.store.forget_admission import (
+    EMBED_FAILURES,
     CorrectionEdge,
     ForgetVersionSelection,
     ForgottenCitation,
@@ -264,11 +279,14 @@ from quotemem.store.forget_admission import (
     restated_by_vector,
     said_terms,
     states_value,
+    value_phrases,
 )
 from quotemem.store.forget_final_scan import privacy_quiescence
+from quotemem.store.forget_values import MAX_VALUES, sealed_values, values_key
 from quotemem.store.indexed import (
     MAX_PAGE_SIZE,
     CandidateRows,
+    EntityNameRows,
     EvidenceRows,
     LinkTargetRows,
     MemoryTableRows,
@@ -295,6 +313,7 @@ from quotemem.store.records_scrub import pending_rows
 from quotemem.store.withheld_bytes import (
     filled_row,
     opened_tombstone,
+    opened_tombstones,
     original_row,
     sealed_tombstone,
 )
@@ -312,12 +331,6 @@ _SPAN_BATCH = 256
 MAX_REMAINDERS: Final = 64
 """The most Evidence parts one forget embeds the readable rest of (``ForgetOwner._prefill``);
 a later forget embeds those left."""
-_EMBED_FAILURES: Final = frozenset({
-    "provider_unavailable", "schema_invalid", "embedding_space_mismatch", "rate_limited",
-    "deadline_exceeded", "budget_exceeded",
-})
-"""Embedding failures after which a forget's run keeps no remainder: its parts stay unfound,
-as ``p_evr`` keeps them, until a later complete forget embeds them."""
 type RemainderEmbedder = Callable[[Sequence[str]], tuple[str, list[tuple[float, ...]]]]
 """Embeds readable texts in the workspace's space: that space and one vector per text."""
 """Spans withheld per ``admit`` or ``delete`` transaction; each touches at most this many
@@ -588,6 +601,17 @@ def _probe(wording: ForgetRewordV1, statement: str = "") -> str:
     return " ".join(rest.split())
 
 
+def _clock_contrast(statement: str, wording: str, withheld: Sequence[str]) -> list[str]:
+    """Recognize a clock removed by the same registered contrast renderer."""
+    from quotemem.forget.past import clock_values
+
+    asked = {value for text in withheld for value in clock_values(text)}
+    if len(asked) != 1 or len(clock_values(wording)) != 1:
+        return []
+    removed = [value for value in clock_values(statement) if value in asked]
+    return removed if len(removed) == 1 else []
+
+
 def _contrast_values(statement: str, wording: ForgetRewordV1,
                      forgotten: _Forgotten) -> list[str]:
     """The forgotten values a rewording leaves out with the phrases naming them as replaced,
@@ -605,6 +629,8 @@ def _contrast_values(statement: str, wording: ForgetRewordV1,
     values = replaced_values(statement, [*forgotten.statements, *forgotten.said]) or [
         value for value in left_out(statement, wording.statement)
         if replaced_values(statement, [value])]
+    if not values:
+        values = _clock_contrast(statement, wording.statement, forgotten.said)
     found = reworded_statement(statement, names={}, values=values) if values else None
     if found is None or found[1] is not None or (
             canonical_statement(found[0]) != canonical_statement(wording.statement)):
@@ -642,6 +668,130 @@ class _Forgotten:
     (`_contrast_values`), as one naming a value of a tombstone's statement does."""
 
 
+def _holds_text(value: object, texts: Sequence[str]) -> bool:
+    """Whether a stored query bundle (its query, options and choices) holds one of
+    ``texts`` whole in one of its strings."""
+    if isinstance(value, str):
+        return any(text.strip() and text in value for text in texts)
+    if isinstance(value, Mapping):
+        return any(_holds_text(item, texts) for item in cast(Mapping[str, object], value).values())
+    if isinstance(value, list | tuple):
+        return any(_holds_text(item, texts) for item in cast(Sequence[object], value))
+    return False
+
+
+class _ScopeIndex:
+    """One scope's memories as a transaction that writes nothing reads them, read once.
+
+    A forget's plans read the whole scope for each target in each round (`_left_unreadable`,
+    `_keeper_groups`, `_reworded`, ``preview_plan``): a prepare of 600 targets over a user's
+    1,000 memories paged the scope and read every head about a million times, eight minutes
+    in all. The index pages the scope once and holds, by place in page order, each item and
+    its head as the transaction reads it, the places of the heads citing each Evidence row
+    and of those carrying each verdict; it reads each head's snapshot, each memory's
+    revisions and each revision's and target's links the first time they are asked. The
+    readers keep every test they made of each row, and only skip the rows that cannot pass
+    one (a head citing none of the withheld Evidence), so each reads what a page of the
+    stored rows gives. `ForgetOwner._scope_index` keeps it while the transaction writes
+    nothing and the stored rows stay as they were (``Writer.storage_epoch``).
+    """
+
+    __slots__ = ("_citing", "_links_of", "_links_to", "_readable", "_reading", "_revisions",
+                 "_snapshots", "_txn", "_verdicts", "heads", "items", "scope", "token")
+
+    def __init__(self, txn: TxnRows, items: Iterable[Row], scope: tuple[str, str],
+                 previous: _ScopeIndex | None = None) -> None:
+        self._txn = txn
+        self.scope = scope
+        self._reading: Readability | None = None
+        self._readable: dict[int, bool] = {}
+        self._revisions: dict[str, list[Row]] = {}
+        self._links_of: dict[str, list[Row]] = {}
+        self._links_to: dict[tuple[str, str], list[Row]] = {}
+        self.token = None if txn.written or txn.deleted else txn.writer.head_token()
+        # A different transaction starts with fresh Evidence, readability, link and history
+        # reads. Only the item/head pairs and what follows from them alone can be shared.
+        # The token changes on every item or revision mutation and at request boundaries.
+        if (previous is not None and self.token is not None and self.token is previous.token
+                and scope == previous.scope):
+            self.items, self.heads = previous.items, previous.heads
+            self._citing, self._verdicts = previous._citing, previous._verdicts
+            self._snapshots = previous._snapshots
+            return
+        self.items: tuple[Row, ...] = tuple(items)
+        """The scope's items in page order (``MemoryTableRows``)."""
+        self.heads: tuple[Row | None, ...] = tuple(
+            head for _, head in txn.heads(self.items))
+        """Each item's head as the transaction reads it, by place."""
+        citing: dict[str, list[int]] = {}
+        verdicts: dict[str, list[int]] = {}
+        for place, head in enumerate(self.heads):
+            if head is None:
+                continue
+            for evidence_id in head.get("evidence_ids", ()):
+                citing.setdefault(evidence_id, []).append(place)
+            verdict = head["snapshot"].get("verdict_ref")
+            if verdict is not None:
+                verdicts.setdefault(verdict, []).append(place)
+        self._citing = citing
+        self._verdicts = verdicts
+        self._snapshots: dict[int, MemorySnapshotV2] = {}
+
+    def citing(self, evidence: Iterable[str]) -> list[int]:
+        """The places of the heads citing any of ``evidence``, in page order."""
+        return sorted({place for evidence_id in evidence
+                       for place in self._citing.get(evidence_id, ())})
+
+    def carrying(self, verdicts: Iterable[str]) -> list[int]:
+        """The places of the heads whose snapshot carries any of ``verdicts``, in page order."""
+        return sorted({place for verdict in verdicts for place in self._verdicts.get(verdict, ())})
+
+    def everywhere(self) -> range:
+        """Every place, in page order."""
+        return range(len(self.items))
+
+    def snapshot(self, place: int) -> MemorySnapshotV2:
+        """The snapshot of the head at ``place``, which must exist."""
+        found = self._snapshots.get(place)
+        if found is None:
+            head = self.heads[place]
+            assert head is not None
+            found = self._snapshots[place] = MemorySnapshotV2.model_validate(head["snapshot"])
+        return found
+
+    def readable(self, place: int) -> bool:
+        """Whether the head at ``place`` is readable as the transaction reads it
+        (``Readability.p_ver`` of ``readability``), read once."""
+        found = self._readable.get(place)
+        if found is None:
+            if self._reading is None:
+                self._reading = readability(self._txn)
+            found = self._readable[place] = self._reading.p_ver(self.snapshot(place))
+        return found
+
+    def revisions(self, memory_id: str, read: Callable[[], list[Row]]) -> list[Row]:
+        """A memory's revisions, read by ``read`` the first time."""
+        found = self._revisions.get(memory_id)
+        if found is None:
+            found = self._revisions[memory_id] = read()
+        return list(found)
+
+    def links_of(self, revision_id: str) -> list[Row]:
+        """Every link a revision carries (``TxnRows.links_of``)."""
+        found = self._links_of.get(revision_id)
+        if found is None:
+            found = self._links_of[revision_id] = self._txn.links_of(revision_id)
+        return list(found)
+
+    def links_to(self, link_type: LinkType, target_key: str) -> list[Row]:
+        """Every link of one type targeting one key (``TxnRows.links_to``)."""
+        found = self._links_to.get((link_type, target_key))
+        if found is None:
+            found = self._links_to[(link_type, target_key)] = self._txn.links_to(
+                link_type, target_key)
+        return list(found)
+
+
 def _quoted_text(txn: TxnRows, span: QuoteSpanV1) -> str | None:
     """The text a span quotes, or None when its Evidence cannot show it."""
     row = original_row(lambda: txn.writer, txn.get("evidence", span.evidence_id))
@@ -657,10 +807,36 @@ def _quoted_text(txn: TxnRows, span: QuoteSpanV1) -> str | None:
         return None
 
 
+def _reach(txn: TxnRows, read: Readability, span: QuoteSpanV1) -> tuple[QuoteSpanV1, ...]:
+    """The readable bytes a rewording's quote reaches in its Evidence sentence under the
+    plan's withholding (``read``, `reached`): none when the Evidence cannot show them."""
+    row = original_row(lambda: txn.writer, txn.get("evidence", span.evidence_id))
+    evidence = read.evidence(span.evidence_id)
+    if row is None or evidence is None or not read.p_src(evidence):
+        return ()
+    return reached(span, str(row["text"]), int(row["byte_start"]), evidence.withheld_spans)
+
+
+_UNTRIMMED: ContextVar[list[RemainRef] | None] = ContextVar("forget_untrimmed", default=None)
+
+
+@contextmanager
+def untrimmed() -> Iterator[list[RemainRef]]:
+    """The dependents the forgets of the ``with`` body left unreadable when their dependents
+    batch was refused (`ForgetOwner._settle_untrimmed`), as ``bundled`` remains: a caller that
+    answers for a whole plan reports them."""
+    kept: list[RemainRef] = []
+    token = _UNTRIMMED.set(kept)
+    try:
+        yield kept
+    finally:
+        _UNTRIMMED.reset(token)
+
+
 # The method groups that live in their own modules; they import this module's helpers
 # back, so they are imported here, after those helpers and before the class.
 from quotemem.store.forget_exact import OwnerExact  # noqa: E402
-from quotemem.store.forget_wording import OwnerWording  # noqa: E402
+from quotemem.store.forget_wording import OwnerWording, independent_support  # noqa: E402
 
 
 class ForgetOwner(OwnerExact, OwnerWording):
@@ -671,23 +847,46 @@ class ForgetOwner(OwnerExact, OwnerWording):
         policy_release_ref: str | None = None,
         checkpoint: Callable[[str], None] | None = None,
         groups_of: GroupsOf | None = None, complete: bool | None = None,
-        embed_remainders: RemainderEmbedder | None = None,
+        embed_remainders: RemainderEmbedder | None = None, replay_at: int | None = None,
     ) -> None:
         self._writer, self._publisher, self._clock = writer, publisher, clock
         self._groups_of: GroupsOf = groups_of or proposal_groups(writer)
         self._policy_release_ref = policy_release_ref
         self._checkpoint: Callable[[str], None] = checkpoint or _no_checkpoint
         self._complete_rule = complete
+        self._replay_at = replay_at
         self._embed_remainders = embed_remainders
         self._prefilled: dict[str, Mapping[str, tuple[str, list[float], str]]] = {}
         """The remainders each running forget embedded before its admission, by controller."""
+        self._embed_values: RemainderEmbedder | None = None
+        self._valued: dict[str, Mapping[str, tuple[str, list[list[float]]]]] = {}
+        """The values each running forget embedded before its admission (`_prevalue`), by
+        controller."""
+        self._seed_values: tuple[str, list[list[float]]] | None = None
+        """The value vectors a seed tombstone keeps instead of embedding its values
+        (`carry_seed_values`)."""
         self._turns = threading.local()
         """How many erasure turns this thread holds (`_turn`)."""
+        self._index_kept: tuple[TxnRows, int, _ScopeIndex] | None = None
+        """The scope index `_scope_index` read last, with the transaction and storage epoch."""
 
     def embed_remainders_with(self, embed: RemainderEmbedder | None) -> None:
         """Give the owner the workspace's embedder for the remainders a complete forget keeps
         (``_prefill``): a complete workspace's services give it; without one, none is kept."""
         self._embed_remainders = embed
+
+    def embed_values_with(self, embed: RemainderEmbedder | None) -> None:
+        """Give the owner the workspace's embedder for the values its tombstones keep
+        (`_prevalue`); without one, a tombstone keeps none."""
+        self._embed_values = embed
+
+    def carry_seed_values(self, values: tuple[str, Sequence[Sequence[float]]] | None) -> None:
+        """The value vectors, with their space, that the seed tombstone of this owner's forgets
+        keeps (``store.forget_values``) in place of embedding its values: a rebuild's, carried
+        from the tombstone of the store it replays, in the same space, so no forgotten value is
+        sent to be embedded again. None embeds them as any forget does."""
+        self._seed_values = None if values is None else (
+            values[0], [list(vector) for vector in values[1]])
 
     def _complete(self) -> bool:
         """Whether the workspace forgets completely (``explicit-request-v2``, the ``agent``
@@ -714,7 +913,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
         support_only: bool = False, modifier_only: bool = False,
         rewordings: Sequence[ForgetRewordV1] = (),
         asked: Sequence[ContentBindingDigest] = (), name_asked: bool = False,
-        requests: Sequence[ContentBindingDigest] = (),
+        requests: Sequence[ContentBindingDigest] = (), deletes: Sequence[str] = (),
+        naming: ForgetSeedV1 | None = None, local_only: bool = False,
     ) -> ForgetPrepared:
         """Issue one bounded intent bound to the memory's current head, in the
         scope's erasure turn (`quotemem.store.erasure_gate`): behind another erasure of the scope
@@ -725,7 +925,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
             expected_revision_id=expected_revision_id, restating=restating, seed=seed,
             enforces=enforces, allowed=allowed, listed=listed, support_only=support_only,
             modifier_only=modifier_only, rewordings=rewordings, asked=asked,
-            name_asked=name_asked, requests=requests))
+            name_asked=name_asked, requests=requests, deletes=deletes, naming=naming,
+            local_only=local_only))
 
     def _prepare(
         self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str, memory_id: str,
@@ -735,7 +936,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
         support_only: bool = False, modifier_only: bool = False,
         rewordings: Sequence[ForgetRewordV1] = (),
         asked: Sequence[ContentBindingDigest] = (), name_asked: bool = False,
-        requests: Sequence[ContentBindingDigest] = (),
+        requests: Sequence[ContentBindingDigest] = (), deletes: Sequence[str] = (),
+        naming: ForgetSeedV1 | None = None, local_only: bool = False,
     ) -> ForgetPrepared:
         """Issue one bounded intent bound to the memory's current head.
 
@@ -771,6 +973,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
         (`_reword_planned`). ``asked`` (keyed digests of the asked values' shadow names)
         keeps the value the user kept out of the forget shadow (`_shadow`). ``requests``
         names the forget requests the intent is run for (``ForgetIntentV1.requests``).
+        ``naming`` is the name a request for all of who or what a name names asked, which
+        admission tombstones apart (``ForgetIntentV1.naming``); the intent binds it.
 
         Raises:
             QuoteMemError: ``scope_denied`` for an absent or other-scope memory,
@@ -795,7 +999,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
                     **seed.model_dump(mode="json"),
                     "entity_id": MemorySnapshotV2.model_validate(head["snapshot"]).entity_id})
             binding = self._bind_selection(scope, grant.principal_id, session, item, head,
-                                           erase_epoch, seed=seed)
+                                           erase_epoch, seed=seed, naming=naming)
             key = intent_key(scope.scope_id, grant.principal_id, str(binding), new_ulid())
             _note_prepared(key)
             value = ForgetIntentV1(
@@ -817,6 +1021,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 asked=tuple(sorted(set(asked)))[:MAX_KEYWORDS] if self._complete() else (),
                 name_asked=name_asked and self._complete(),
                 requests=tuple(dict.fromkeys(requests)),
+                deletes=tuple(sorted(set(deletes) - {memory_id})) or None,
+                naming=naming, local_only=local_only,
             )
             control = writer.materialize_control(key, value.model_dump(mode="json"), 0, now)
             _, plan = writer.plan_rows(
@@ -830,18 +1036,18 @@ class ForgetOwner(OwnerExact, OwnerWording):
         self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str,
         spans: Sequence[QuoteSpanV1], seed: ForgetSeedV1, enforces: int | None = None,
         rewordings: Sequence[ForgetRewordV1] = (),
-        requests: Sequence[ContentBindingDigest] = (),
+        requests: Sequence[ContentBindingDigest] = (), naming: ForgetSeedV1 | None = None,
     ) -> SpansPrepared:
         """`_prepare_spans` in the scope's erasure turn, as `prepare` runs `_prepare`."""
         return self._in_turn(scope, enforces is None, lambda: self._prepare_spans(
             scope, grant, session_id=session_id, spans=spans, seed=seed, enforces=enforces,
-            rewordings=rewordings, requests=requests))
+            rewordings=rewordings, requests=requests, naming=naming))
 
     def _prepare_spans(
         self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str,
         spans: Sequence[QuoteSpanV1], seed: ForgetSeedV1, enforces: int | None = None,
         rewordings: Sequence[ForgetRewordV1] = (),
-        requests: Sequence[ContentBindingDigest] = (),
+        requests: Sequence[ContentBindingDigest] = (), naming: ForgetSeedV1 | None = None,
     ) -> SpansPrepared:
         """Issue one bounded intent that forgets sentences no memory states.
 
@@ -849,7 +1055,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
         asked to forget; ``seed`` is that fact in the user's words with its vector, the
         forget's one tombstone. The intent binds the sentences, the seed and the scope's
         ``erase_epoch``; admission refuses it when the epoch moved (``operation_conflict``).
-        ``enforces``, ``rewordings`` and ``requests`` are as `prepare`'s.
+        ``enforces``, ``rewordings``, ``requests`` and ``naming`` are as `prepare`'s.
 
         Raises:
             QuoteMemError: ``reference_missing`` for a sentence outside the scope's active
@@ -872,7 +1078,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
             read_seq = writer.get_counter("commit_seq")
             read_stones = writer.get_counter(f"tombstone_seq:{scope.scope_id}")
             binding = self._bind_span_selection(scope, grant.principal_id, session, selected, seed,
-                                                erase_epoch)
+                                                erase_epoch, naming=naming)
             key = intent_key(scope.scope_id, grant.principal_id, str(binding), new_ulid())
             _note_prepared(key)
             value = ForgetIntentV1(
@@ -884,6 +1090,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 enforces=enforces,
                 rewordings=tuple(rewordings)[:MAX_REWORDINGS] if self._complete() else (),
                 requests=tuple(dict.fromkeys(requests)),
+                naming=naming,
             )
             control = writer.materialize_control(key, value.model_dump(mode="json"), 0, now)
             _, plan = writer.plan_rows(
@@ -968,13 +1175,13 @@ class ForgetOwner(OwnerExact, OwnerWording):
         current intent until it ends (`quotemem.store.erasure_gate`), also while it waits."""
         with self._withheld(scope, grant, intent, None), \
                 self._turn(scope, user_request()) as deadline:
-            prefilled = self._prefill(scope, intent, None)
+            prefilled, values = self._prefill(scope, intent, None)
             controller = self._admit_in_turn(scope, deadline, lambda: self._admit(
                 scope, grant, session_id=session_id, memory_id=None, expected_revision_id=None,
                 expected_content_hash=None, intent=intent,
             ))
             note_admitted()
-            return self._run(scope, controller, prefilled)
+            return self._run(scope, controller, prefilled, values)
 
     def preview(
         self, scope: ScopeV1, memory_ids: Sequence[str], *,
@@ -1060,7 +1267,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
                     told.append(forgotten_head.statement)
                     told_vectors.append((tuple(forgotten_head.embedding),
                                          forgotten_head.embedding_space))
-                    forgotten_names |= {entry.name for entry in forgotten_head.naming}
+                    forgotten_names |= {entry.name for entry in given_naming(forgotten_head.naming)}
                     forgotten_quotes += forgotten_head.quote_spans
             read = readability(txn)
 
@@ -1094,18 +1301,18 @@ class ForgetOwner(OwnerExact, OwnerWording):
                     return [], ()
                 lost = []
                 dependents: list[tuple[str, MemorySnapshotV2]] = []
-                for item in self._pages(MemoryTableRows(scope_kind=scope.scope_kind,
-                                                        scope_id=scope.scope_id)):
+                index = self._scope_index(txn, scope)
+                for place in index.citing(withheld):
                     # A past memory the list shows is named too: the plan may leave it
                     # unreadable as well as a current one.
+                    item, head = index.items[place], index.heads[place]
                     memory_id = item["object_id"]
                     if memory_id in forgotten_all or memory_id in reworded or (
                             item["lifecycle_state"] == "erased"):
                         continue
-                    head = txn.get("revision", item["current_revision_id"])
                     if head is None or not set(withheld).intersection(head["evidence_ids"]):
                         continue
-                    snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+                    snapshot = index.snapshot(place)
                     if not (read.p_mem(item["lifecycle_state"], snapshot)
                             if item["lifecycle_state"] == "active" else read.p_ver(snapshot)):
                         continue
@@ -1155,14 +1362,14 @@ class ForgetOwner(OwnerExact, OwnerWording):
             # unreadable tells no entity.
             unreadable = {memory_id for memory_id, _ in lost}
             left: list[tuple[str, MemorySnapshotV2]] = []
-            for item in self._pages(MemoryTableRows(scope_kind=scope.scope_kind,
-                                                    scope_id=scope.scope_id)):
+            index = self._scope_index(txn, scope)
+            for place in index.everywhere():
+                item, head = index.items[place], index.heads[place]
                 memory_id = item["object_id"]
-                head = txn.get("revision", item["current_revision_id"])
                 if (memory_id in forgotten_all or memory_id in unreadable or head is None
                         or item["lifecycle_state"] != "active"):
                     continue
-                snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+                snapshot = index.snapshot(place)
                 if not read.p_ver(snapshot):
                     continue
                 if memory_id in reworded and memory_id in wordings:
@@ -1172,7 +1379,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 left.append((memory_id, snapshot))
             about = {entity for _, snapshot in left if not naming_only(snapshot)
                      for entity in (snapshot.entity_id, *snapshot.about_entity_ids)}
-            names = {entry.name for _, snapshot in [*left, *lost] for entry in snapshot.naming}
+            names = {entry.name for _, snapshot in [*left, *lost]
+                     for entry in given_naming(snapshot.naming)}
             names |= forgotten_names
             tied = names_tied([*((snapshot.statement, snapshot.entity_id,
                                   snapshot.about_entity_ids) for _, snapshot in [*left, *lost]),
@@ -1208,13 +1416,13 @@ class ForgetOwner(OwnerExact, OwnerWording):
             # The heads a target's forget refutes go with it, current or past: named so, as
             # the plans read them gone (a replacer keeps what it says of its own).
             along = refuted_all - set(memory_ids)
-            for row in self._pages(MemoryTableRows(scope_kind=scope.scope_kind,
-                                                   scope_id=scope.scope_id)) if along else ():
+            index = self._scope_index(txn, scope)
+            for place in index.everywhere() if along else ():
+                row, head = index.items[place], index.heads[place]
                 memory_id, state = row["object_id"], row["lifecycle_state"]
-                head = txn.get("revision", row["current_revision_id"])
                 if memory_id not in along or head is None or state == "erased":
                     continue
-                snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+                snapshot = index.snapshot(place)
                 if read.p_mem(state, snapshot) if state == "active" else read.p_ver(snapshot):
                     found.append((memory_id, True))
         return sorted(found), tuple(
@@ -1339,11 +1547,27 @@ class ForgetOwner(OwnerExact, OwnerWording):
                             statement_digest=snapshot.statement_digest))):
                     continue  # its own wording is forgotten
                 if wording.base_digest == statement_digest(wording.statement):
-                    # A replacer kept as it is stays when no forget touches what it rests on.
-                    if read.p_ver(snapshot) and wording.base_digest == snapshot.statement_digest:
-                        admitted.append(wording)
+                    if wording.base_digest == snapshot.statement_digest:
+                        if read.p_ver(snapshot):
+                            admitted.append(wording.model_copy(update={"support": ()}))
+                        elif wording.support and (keywords := self._admit_wording(
+                                txn, read, wording, forgotten, told)) is not None:
+                            admitted.append(wording.model_copy(update={"keywords": keywords}))
                     continue
-                support = self._planned_support(txn, read, snapshot, wording, forgotten)
+                # A namesake keeps its original support. The same spelling belongs to
+                # both bearers, so word subtraction would discard the independent quote.
+                # Admission still checks each span and recomputes the exact deletion.
+                aside = deletes_span(snapshot.statement, wording.statement,
+                                     wording.substitution) and wording.support == tuple(
+                    tuple(snapshot.quote_spans[i] for i in group)
+                    for group in snapshot.support_groups)
+                if wording.support and (aside or independent_support(
+                        txn, snapshot, wording, forgotten)
+                        or _contrast_values(
+                        snapshot.statement, wording, forgotten)):
+                    support = wording.support
+                else:
+                    support = self._planned_support(txn, read, snapshot, wording, forgotten)
                 if not support:
                     continue
                 planned_wording = wording.model_copy(update={
@@ -1367,6 +1591,10 @@ class ForgetOwner(OwnerExact, OwnerWording):
         words = self._wording_words(snapshot.statement, wording, forgotten)
         if words is None:
             return ()
+        shared_role = shared_role_terms(snapshot, wording.statement, read,
+                                        lambda span: _quoted_text(txn, span),
+                                        any_script=forgotten.any_script)
+        words -= shared_role
         attributed = attribute_reworded(snapshot.statement, wording.statement)
         if attributed is not None:
             # Having the thing rests on what says so ("我的" of "我的金毛叫旺财"), never on the
@@ -1421,14 +1649,30 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 word[:1].isupper() and word.strip(".,;").isascii()
                 and token_contained(word.strip(".,;"), snapshot.statement)
                 and word.strip(".,;").casefold() not in {"the", "a", "an"}))
-        probe = snapshot.model_copy(update={"statement": said})
+        # The class of a memory losing one person of a list refuses no such trim
+        # (`_admit_wording` lets no other rewording of it through).
+        probe = snapshot.model_copy(update={"statement": said, **(
+            {"sensitivity_classes": []} if member_removed(
+                snapshot.statement, wording.statement) is not None else {})})
         # The word a kept name ends with that the forgotten one ends with too ("幼儿园" of a
         # kept 蓝湾幼儿园 beside a forgotten 启明幼儿园, "Kindergarten" of Lanwan and Qiming
         # Kindergarten) names neither: a rewording that only drops the phrases naming
         # forgotten values as replaced keeps it (`_contrast_values`).
+        contrast = _contrast_values(snapshot.statement, wording, forgotten)
         shared = frozenset(term for suffix in name_kinds(wording.statement)
                            for term in (*shown(suffix), *fact_terms(suffix))) if (
-            _contrast_values(snapshot.statement, wording, forgotten)) else frozenset[str]()
+            contrast) else frozenset[str]()
+        # Nor is a word of the value that holds now which the left-out tail shares with it, as
+        # `_wording_words` reads it: "BA" of "BA 1170 now" beside a withheld "not BA 2490".
+        if contrast:
+            shared |= shown(wording.statement) - words
+        # So does the part a value that holds now shares with the forgotten one it replaced
+        # ("苏" and "E" of a kept plate 苏E·83M52 beside a withheld 苏E·47K19): the new wording
+        # shows it itself, and what the forgotten value has of its own stays forgotten.
+        shared |= shared_role
+        new_terms = {*shown(wording.statement), *fact_terms(wording.statement)}
+        shared |= {term for value in contrast for term in (*shown(value), *fact_terms(value))
+                   if term in new_terms}
         # A Han form is read by its terms, as the withheld spans are (``fact_terms``): "琴"
         # of a forgotten "陈雅琴" is no word of a kept "钢琴老师".
         trimmed = trimmed_support(probe, read, forgotten=words.union(*(
@@ -1436,7 +1680,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
                                   - shared,
                                   quoted=lambda span: _quoted_text(txn, span),
                                   speakers=lambda span: _speaker_words(txn, span),
-                                  any_script=forgotten.any_script, shared=shared)
+                                  any_script=forgotten.any_script, shared=shared,
+                                  reach=lambda span: _reach(txn, read, span))
         groups += [] if trimmed is None else list(trimmed.groups)
         return tuple(dict.fromkeys(groups))[:MAX_SUPPORT_GROUPS]
 
@@ -1444,6 +1689,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
     def forget(
         self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str, memory_id: str,
         expected_revision_id: str, expected_content_hash: str, intent: str,
+        local_only: bool = False,
     ) -> ForgetOutcome:
         """Admit, run the phases and return the verified receipt.
 
@@ -1453,23 +1699,26 @@ class ForgetOwner(OwnerExact, OwnerWording):
         for the scope's erasure turn (`quotemem.store.erasure_gate`).
         """
         with self._withheld(scope, grant, intent, memory_id, expected_revision_id,
-                            expected_content_hash), \
+                            expected_content_hash, local_only=local_only), \
                 self._turn(scope, user_request()) as deadline:
-            prefilled = self._prefill(scope, intent, memory_id)
+            prefilled, values = ({}, {}) if local_only else self._prefill(scope, intent, memory_id)
             controller = self._admit_in_turn(scope, deadline, lambda: self._admit(
                 scope, grant, session_id=session_id, memory_id=memory_id,
                 expected_revision_id=expected_revision_id,
                 expected_content_hash=expected_content_hash, intent=intent,
             ))
             note_admitted()
-            return self._run(scope, controller, prefilled)
+            return self._run(scope, controller, prefilled, values)
 
     def _run(self, scope: ScopeV1, controller: str,
-             prefilled: Mapping[str, tuple[str, list[float], str]]) -> ForgetOutcome:
+             prefilled: Mapping[str, tuple[str, list[float], str]],
+             values: Mapping[str, tuple[str, list[list[float]]]]) -> ForgetOutcome:
         """Run an admitted forget to its receipt, its keeping the ``prefilled`` remainders
-        (``_prefill``)."""
+        and its tombstones the ``values`` (``_prefill``)."""
         if prefilled:
             self._prefilled[controller] = prefilled
+        if values:
+            self._valued[controller] = values
         try:
             # A repeated confirm runs a forget left to repair again (`_attend`).
             _adopt(self._writer, scope, controller)
@@ -1477,10 +1726,12 @@ class ForgetOwner(OwnerExact, OwnerWording):
         except Exception as error:
             # A forget refused for good would hold its user until some boot resumes it.
             if _forget_alone(error) and not _transient(error):
-                _attend(self._writer, scope, controller, self._clock(), "forget_run", error)
+                _attend(self._writer, scope, controller, self._clock(), "forget_run", error,
+                        self._publisher)
             raise
         finally:
             self._prefilled.pop(controller, None)
+            self._valued.pop(controller, None)
 
     def _admission_plan(self, scope: ScopeV1, txn: TxnRows, value: ForgetIntentV1,
                         head: Row | None) -> _AdmissionPlan:
@@ -1495,7 +1746,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
             scope, txn, head, restating=value.restating_spans, seed=value.seed,
             words=() if value.seed is None else (value.seed.statement,),
             allowed=frozenset(value.allowed or ()), support_only=value.support_only,
-            rewordings=value.rewordings, modifier=value.modifier_only)
+            rewordings=value.rewordings, modifier=value.modifier_only, deletes=value.deletes)
 
     def _plan_of(
         self, scope: ScopeV1, txn: TxnRows, head: Row | None, *,
@@ -1503,6 +1754,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
         allowed: Set[str] | None, support_only: bool = False,
         rewordings: Sequence[ForgetRewordV1] = (), modifier: bool = False,
         gone: Set[str] = frozenset(), excluded: Set[str] = frozenset(),
+        deletes: Sequence[str] | None = None,
     ) -> _AdmissionPlan:
         """The plan of one forget (`_admission_plan`), which a prepare's preview reads too
         (``preview``, ``admit_rewordings``): of the memory at ``head`` withholding ``restating``,
@@ -1540,7 +1792,9 @@ class ForgetOwner(OwnerExact, OwnerWording):
         memory_id = cast(str, head["memory_id"])
         # A complete forget takes beyond the base links and its linked replacers only what its
         # judge confirmed (``ForgetIntentV1.allowed``), and nothing its prepare did not name.
-        refuted, replacers = self._chain_parts(
+        # A user deletion's page takes the memories it names as its chain (`delete_user`):
+        # every memory of the user goes, so no link or replacer is read for them.
+        refuted, replacers = (tuple(deletes), ()) if deletes else self._chain_parts(
             txn, memory_id, self._restating(scope, restating), words, allowed=allowed,
             support_only=support_only)
         # A replacer the forget rewords stays (``ForgetRewordV1``): its quotes' parts naming the
@@ -1549,7 +1803,9 @@ class ForgetOwner(OwnerExact, OwnerWording):
         replacers = tuple(memory for memory in replacers if memory not in staying)
         chain = tuple(sorted({*refuted, *replacers}))
         forgotten = (memory_id, *chain)
-        reworded = self._reworded(scope, txn, forgotten)
+        # A user deletion rewords no survivor: none survives it, and the search for one
+        # read every memory of the scope on each page.
+        reworded = () if deletes else self._reworded(scope, txn, forgotten)
         # A bundle naming the user's words as a value it replaced goes for them: its own
         # quotes are cited as a replacer's are, so a memory sharing its clause keeps the
         # words that name no forgotten value (``_chain_parts``).
@@ -1569,6 +1825,23 @@ class ForgetOwner(OwnerExact, OwnerWording):
                       if not shows(row.statement, value))])), forgotten_quotes)
                 for row in rewordings if (memory := row.memory_id) in staying
                 and (statement := self._head_statement(txn, memory)) not in (None, row.statement)}
+        # A correction can mention the previous value only in its generated
+        # statement. Its old wording is tombstoned below. Never invent a
+        # translated occurrence in the independently asserted new quote.
+        independent: set[str] = set()
+        for wording in rewordings:
+            mid = wording.memory_id
+            if mid not in left or not restating:
+                continue
+            item = txn.get("item", mid)
+            current = txn.get("revision", item["current_revision_id"]) if item else None
+            if current is None:
+                continue
+            snapshot = MemorySnapshotV2.model_validate(current["snapshot"])
+            if independent_support(txn, snapshot, wording, _Forgotten(
+                    frozenset(), tuple(told)), restating):
+                independent.add(mid)
+                left[mid] = left_out(snapshot.statement, wording.statement)
         cited_as = (*replacers, *(memory for memory in staying if memory not in left))
         versions, entity_ids, cited = self._chain_plan(
             (*forgotten, *staying), reworded,
@@ -1601,7 +1874,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
         spans, live = plan_stating(
             cited, keepers, withdrawn=self._withdrawn(txn, {*forgotten, *staying, *gone}, cited),
             any_script=any_script, quoted=lambda span: _quoted_text(txn, span))
-        exposed = {memory for memory in left
+        exposed = {memory for memory in left.keys() - independent
                    if not left[memory] or not self._breaks(txn, memory, spans)}
         if exposed:
             # A replacer kept under a new wording that S leaves a group of whole, or whose left
@@ -1707,40 +1980,53 @@ class ForgetOwner(OwnerExact, OwnerWording):
         return [merged[pair] for pair in sorted(merged)]
 
     def _prefill(self, scope: ScopeV1, intent: str, memory_id: str | None,
-                 ) -> dict[str, tuple[str, list[float], str]]:
+                 ) -> tuple[dict[str, tuple[str, list[float], str]],
+                            dict[str, tuple[str, list[list[float]]]]]:
         """The remainders a complete forget of ``intent`` will keep (``ForgetRemainderV1``),
-        embedded before its admission, outside every lock and before any fence holds the
-        scope, so neither its Search nor its Adds wait for the call.
+        and the values of the statements it will tombstone (`_prevalue`), embedded before its
+        admission, outside every lock and before any fence holds the scope, so neither its
+        Search nor its Adds wait for the call.
 
         The admission's plan is read ahead (``_admission_plan``): each Evidence part its S
         withholds bytes of, and each earlier one a forget withheld bytes of that still keeps
         no remainder, gets its readable text once S is withheld (``remainder_text``), embedded
         by one call. ``delete`` keeps a vector only on a part whose readable text is still exactly
         that one (``_keep_prefilled``); a crash, a plan that moved or a failed call keeps
-        none, and the part stays unfound (``p_evr``) until a later forget's prefill. Empty without
-        an embedder or a complete workspace, for an intent no longer active, or when the
-        call fails (``_EMBED_FAILURES``)."""
-        if self._embed_remainders is None or not self._complete():
-            return {}
+        none, and the part stays unfound (``p_evr``) until a later forget's prefill. No
+        remainder without an embedder or a complete workspace, no value without a values
+        embedder; neither for an intent no longer active, or when the call fails
+        (``EMBED_FAILURES``)."""
+        remainders = self._embed_remainders is not None and self._complete()
+        if not remainders and self._embed_values is None and self._seed_values is None:
+            return {}, {}
         writer = self._writer
         with writer.write_scope():
             stored = writer.get_control(intent)
             if stored is None or not intent.startswith(f"intent:{scope.scope_id}:"):
-                return {}
+                return {}, {}
             value = ForgetIntentV1.model_validate(stored["value"])
             if value.state != "active" or value.memory_id != memory_id:
-                return {}
+                return {}, {}
             txn = self._open_txn(scope, None, self._clock())
             try:
                 head = None if memory_id is None else self._current(scope, memory_id)[1]
                 planned = self._admission_plan(scope, txn, value, head)
             except QuoteMemError:
-                return {}  # the admission refuses it itself
+                return {}, {}  # the admission refuses it itself
+            statements = {version.snapshot.statement_digest: version.snapshot.statement
+                          for version in planned.versions}
+            carried: dict[str, tuple[str, list[list[float]]]] = {}
+            if value.seed is not None:
+                if self._seed_values is not None:
+                    carried[statement_digest(value.seed.statement)] = self._seed_values
+                elif self._seed_stored(scope, value.seed) is None:
+                    # A stored tombstone keeps its values: they are not sent again.
+                    statements[statement_digest(value.seed.statement)] = value.seed.statement
             added: dict[str, list[tuple[int, int]]] = {}
-            for span in planned.spans:
+            for span in planned.spans if remainders else ():
                 added.setdefault(span.evidence_id, []).append((span.byte_start, span.byte_end))
             texts: dict[str, str] = {}
-            for row, text in self._remainder_parts(txn):
+            for row, text in self._remainder_parts(txn) if remainders else ():
                 if row["object_id"] not in added:
                     texts[row["object_id"]] = text
             for evidence_id, ranges in added.items():
@@ -1754,16 +2040,54 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 if any(character.isalnum() for character in text):
                     texts[evidence_id] = text
             texts = dict(list(texts.items())[:MAX_REMAINDERS])
-        if not texts:
-            return {}
+        # Outside the scope's lock, as the remainders; a carried seed's values are not embedded.
+        values = {**self._prevalue(statements), **carried}
+        if not texts or self._embed_remainders is None:
+            return {}, values
         try:
             space, vectors = self._embed_remainders(list(texts.values()))
         except QuoteMemError as error:
-            if error.code not in _EMBED_FAILURES:
+            if error.code not in EMBED_FAILURES:
+                raise
+            return {}, values
+        return {evidence_id: (text, list(vector), space)
+                for (evidence_id, text), vector in zip(texts.items(), vectors, strict=True)
+                }, values
+
+    def _prevalue(self, statements: Mapping[str, str],
+                  ) -> dict[str, tuple[str, list[list[float]]]]:
+        """The vectors of what each statement a forget will tombstone states as its values
+        (`forget_admission.value_phrases`), by its digest, with their space, by one call of
+        the values embedder: the forget still holds the statement, so nothing forgotten is
+        sent after it answers. Empty without that embedder or when the call fails
+        (``EMBED_FAILURES``)."""
+        embed = self._embed_values
+        phrases = {digest: value_phrases(statement)[:MAX_VALUES]
+                   for digest, statement in statements.items()}
+        texts = [phrase for each in phrases.values() for phrase in each]
+        if embed is None or not texts:
+            return {}
+        try:
+            space, vectors = embed(texts)
+        except QuoteMemError as error:
+            if error.code not in EMBED_FAILURES:
                 raise
             return {}
-        return {evidence_id: (text, list(vector), space)
-                for (evidence_id, text), vector in zip(texts.items(), vectors, strict=True)}
+        found = iter(vectors)
+        return {digest: (space, [list(next(found)) for _ in each])
+                for digest, each in phrases.items() if each}
+
+    def _values_rows(self, scope: ScopeV1, fence: ErasureFenceV1, now: int,
+                     created: Sequence[tuple[str, str]]) -> list[RowWrite]:
+        """The sealed Controls of the value vectors the forget embedded before its admission
+        (`_prevalue`) for each tombstone it writes, ``created`` as (tombstone id, statement
+        digest) (``store.forget_values``); none after a restart."""
+        valued = self._valued.get(fence.controller_run_id, {})
+        seal = self._writer.withheld_seal()
+        return [RowWrite("control", self._writer.materialize_control(
+            values_key(scope.scope_id, tombstone_id), sealed_values(
+                seal, scope.scope_id, tombstone_id, *valued[digest]).model_dump(mode="json"),
+            0, now, fence.worker_run_id)) for tombstone_id, digest in created if digest in valued]
 
     def admit(
         self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str, memory_id: str | None,
@@ -1844,7 +2168,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
                         scope, grant.principal_id, session, seed, value.sources,
                         value.erase_epoch) if value.seed_only else self._bind_span_selection(
                         scope, grant.principal_id, session, selected, seed,
-                        value.erase_epoch)) != value.selection_digest:
+                        value.erase_epoch, naming=value.naming)) != value.selection_digest:
                     raise QuoteMemError("operation_conflict",
                                         "The scope changed since the selection")
                 planned = self._admission_plan(scope, self._open_txn(scope, None, now), value, None)
@@ -1859,7 +2183,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
                     item["current_revision_id"] != expected_revision_id
                     or head["content_hash"] != expected_content_hash
                     or self._bind_selection(scope, grant.principal_id, session, item, head,
-                                            value.erase_epoch, seed=seed) != value.selection_digest
+                                            value.erase_epoch, seed=seed,
+                                            naming=value.naming) != value.selection_digest
                 ):
                     raise QuoteMemError("operation_conflict",
                                         "The memory changed since it was selected")
@@ -1923,12 +2248,15 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 trim_dependents=not sensitive, seed=seed, any_script=any_script,
                 rewordings=value.rewordings, name_asked=value.name_asked, asked=value.asked,
                 seed_only=value.seed_only, sources=value.sources,
+                deleting=value.deletes is not None,
+                naming=value.naming,
+                replay_at=self._replay_at if self._replay_at is not None else value.enforces,
             )
             # The fence carries the seed now; the consumed intent keeps only its digest
             # (``selection_digest``), so no second copy of the forgotten words remains.
             consumed = value.model_copy(update={
                 "state": "consumed", "controller_run_id": controller_id, "seed": None,
-                "rewordings": (), "asked": (),
+                "naming": None, "rewordings": (), "asked": (),
             })
             rows = [
                 RowWrite("run", writer.parse_row("run", worker)),
@@ -1998,6 +2326,10 @@ class ForgetOwner(OwnerExact, OwnerWording):
         forget (``explicit-request-v2``, the ``agent`` Add mode) forgets sentences alone, so
         no benchmark workspace gains a shadow this way.
 
+        A forget of sentences that ``enforces`` an earlier one has that one's statement as its
+        seed and adds none of it: what the earlier forget kept out of the shadow, a word its
+        rewording keeps ("Huangshan" of a trip told without one of its members), stays found.
+
         A memory the forget rewords keeps its words found; only the names and values its new
         wording leaves out (``left``, "Henrik", "林晓雨") join the shadow, a place's by what
         names it (`named_part`: "Qiming" of "Qiming Kindergarten"): the word ending it names
@@ -2018,7 +2350,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 if own and own != set(found.names):
                     found = ForgetShadowTerms(frozenset(own), found.topics)
             terms = terms | found
-        if seed is not None:
+        if seed is not None and enforces is None:
             terms = terms | shadow_terms(seed.statement)
         for form in left:
             terms = terms | shadow_terms(f"the name {named_part(form)}")
@@ -2204,6 +2536,14 @@ class ForgetOwner(OwnerExact, OwnerWording):
                     if row["memory_id"] not in fence.replacer_ids]
         written = 0
         created = list(fence.created_tombstone_ids)
+        valued: list[tuple[str, str]] = []
+        # Persist the original cutoff at creation. A tombstone cannot be
+        # rewritten later without advancing the erasure epoch.
+        at = now if fence.replay_at is None else fence.replay_at
+        naming = None if fence.naming is None else self._naming_row(scope, fence, versions, at)
+        if naming is not None:
+            # The name the request asked, apart: no count or list names it.
+            txn.put("tombstone", sealed_tombstone(writer.withheld_seal(), naming))
         if fence.seed is not None:
             # The seed stands for the head's statement (a forget of sentences
             # has no version); a new seed tombstone took the last created id (`_with_seed`).
@@ -2215,8 +2555,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
             if (fence.seed.entity_id, statement_digest(fence.seed.statement)) not in pairs and (
                     self._seed_stored(scope, fence.seed) is None):
                 txn.put("tombstone", sealed_tombstone(
-                    writer.withheld_seal(), self._seed_row(scope, fence, now, created[-1])))
-                created.pop()
+                    writer.withheld_seal(), self._seed_row(scope, fence, at, created[-1])))
+                valued.append((created.pop(), statement_digest(fence.seed.statement)))
                 written += 1
         for version, tombstone_id in self._creations(scope, versions, created):
             snapshot = version["snapshot"]
@@ -2233,19 +2573,23 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 "embedding_space": snapshot["embedding_space"],
                 "source_evidence_ids": version["evidence_ids"],
                 "tombstone_seq": writer.get_counter(f"tombstone_seq:{scope.scope_id}") + 1,
-                "forget_run_id": fence.worker_run_id, "created_at": now,
+                "forget_run_id": fence.worker_run_id, "created_at": at,
             }).model_dump(mode="json")
             txn.put("tombstone", sealed_tombstone(writer.withheld_seal(), stone))
+            valued.append((tombstone_id, snapshot["statement_digest"]))
             written += 1
         first = fence.spans[:_span_batch_end(fence.spans, 0)]
-        touched = withhold_spans(txn, first, reason="forgotten", run_id=fence.worker_run_id)
+        touched = withhold_spans(
+            txn, first, reason="forgotten", run_id=fence.worker_run_id,
+            echoes=() if fence.seed is None else fence.seed.echoes)
         counts = fence.counts.model_copy(update={
             "tombstones_written": written,
             "evidence_spans_withheld": _count_newly_withheld(first, touched),
             "evidence_rows_withheld": len(touched),
         })
+        # Each tombstone's value vectors go in the same transaction (``store.forget_values``).
         self._commit(scope, ticket, txn, fence, control, "admitted", counts, tombstones=True,
-                     spans_done=len(first))
+                     values=self._values_rows(scope, fence, now, valued), spans_done=len(first))
 
     def _seed_row(
         self, scope: ScopeV1, fence: ErasureFenceV1, now: int, tombstone_id: str,
@@ -2263,6 +2607,53 @@ class ForgetOwner(OwnerExact, OwnerWording):
             "time_granularity": "unanchored", "embedding": list(seed.embedding),
             "embedding_space": seed.embedding_space,
             "source_evidence_ids": sorted(fence.evidence_ids | set(fence.sources)),
+            "tombstone_seq": self._writer.get_counter(f"tombstone_seq:{scope.scope_id}") + 1,
+            "forget_run_id": fence.worker_run_id, "created_at": now,
+        }).model_dump(mode="json")
+
+    def _naming_row(
+        self, scope: ScopeV1, fence: ErasureFenceV1, versions: Sequence[Row], now: int,
+    ) -> dict[str, Any] | None:
+        """The tombstone of the name the forget's request asked (``ErasureFenceV1.naming``,
+        "A thing is named 瑞金医院."), so a later Add withholds the name
+        (``core/forgotten_names``): it cites the Evidence of the forgotten versions whose
+        statement shows the name. None when none shows it, when one of the forget's own
+        tombstones or a stored one gives the name already (`gives`: an entity forget with a
+        naming memory), or while an entity bears it (a naming memory left readable, or one a
+        later forget of the same request takes)."""
+        naming = fence.naming
+        assert naming is not None
+        tied = tie_of(naming.statement)
+        if tied is None:
+            return None
+        name = tied[0]
+        sources = sorted({evidence_id for row in versions
+                          if occurrences(name, row["snapshot"]["statement"])
+                          for evidence_id in row["evidence_ids"]})
+        if not sources:
+            return None
+        own = [(row["snapshot"]["entity_id"], row["snapshot"]["about_entity_ids"],
+                row["snapshot"]["statement"]) for row in versions]
+        if fence.seed is not None:
+            own.append((fence.seed.entity_id, [], fence.seed.statement))
+        stored = [(row["entity_id"], row["about_entity_ids"], row["statement"])
+                  for row in opened_tombstones(self._writer, self._pages(TombstoneRows(
+                      scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                      after_tombstone_seq=0)))]
+        norm = name_norm(name)
+        if any(gives(name, *stone) for stone in [*own, *stored]) or not norm or any(
+                row["name_norm"] == norm for row in self._pages(EntityNameRows(
+                    scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                    name_norms=(norm,)))):
+            return None
+        return TombstoneRowV1.model_validate({
+            "object_id": new_ulid(), "scope_kind": scope.scope_kind,
+            "scope_id": scope.scope_id, "entity_id": naming.entity_id, "about_entity_ids": [],
+            "statement": naming.statement, "statement_digest": statement_digest(naming.statement),
+            "kind": "state", "valid_from": None, "valid_to": None,
+            "time_granularity": "unanchored", "embedding": list(naming.embedding),
+            "embedding_space": naming.embedding_space,
+            "source_evidence_ids": sources[:MAX_TOMBSTONE_SOURCES],
             "tombstone_seq": self._writer.get_counter(f"tombstone_seq:{scope.scope_id}") + 1,
             "forget_run_id": fence.worker_run_id, "created_at": now,
         }).model_dump(mode="json")
@@ -2288,7 +2679,9 @@ class ForgetOwner(OwnerExact, OwnerWording):
         done = fence.spans_done
         if done < len(fence.spans):
             batch = fence.spans[done:_span_batch_end(fence.spans, done)]
-            touched = withhold_spans(txn, batch, reason="forgotten", run_id=fence.worker_run_id)
+            touched = withhold_spans(
+                txn, batch, reason="forgotten", run_id=fence.worker_run_id,
+                echoes=() if fence.seed is None else fence.seed.echoes)
             counts = fence.counts.model_copy(update={
                 "evidence_spans_withheld": fence.counts.evidence_spans_withheld
                 + _count_newly_withheld(batch, touched),
@@ -2340,8 +2733,12 @@ class ForgetOwner(OwnerExact, OwnerWording):
             counts = fence.counts.model_copy(update={"link": fence.counts.link + len(incoming)})
             self._advance(scope, ticket, txn, fence, control, counts)
             return
+        # A pending candidate whose own statement shows a word S withholds goes too: a later
+        # Add would re-enter it and send that statement to the judge (``expire_unusable``).
         expired = expire_unusable(txn, set(fence.evidence_ids), groups_of=self._groups_of,
-                                  after=fence.expired_after, limit=_EXPIRY_BATCH)
+                                  after=fence.expired_after, limit=_EXPIRY_BATCH,
+                                  forgotten=self._withheld_words(txn, fence),
+                                  statement_of=self._proposal_statement)
         if expired:
             counts = fence.counts.model_copy(update={
                 "candidate_expired": fence.counts.candidate_expired + len(expired),
@@ -2350,6 +2747,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
             return
         removed, artifacts, controls, recalls = self._delete_unit(
             scope, txn, unit, fence.evidence_ids,
+            [text for span in fence.spans if (text := _quoted_text(txn, span))],
         )
         if fence.cancelled_owner_run_id is not None:
             artifacts = tuple(sorted(
@@ -2377,7 +2775,9 @@ class ForgetOwner(OwnerExact, OwnerWording):
 
         The planned rewordings are written first, one per call, since no read may tell an old
         wording once the fence is gone; then the fence allows no trim any more. The
-        unsettled dependents stay unreadable because deletion and the final scan use this fence."""
+        unsettled dependents stay unreadable because deletion and the final scan use this fence:
+        the forget took them with what it forgot, which its prepare did not list, so each one
+        citing what it withholds is a ``bundled`` remain of its verdict."""
         logging.getLogger(__name__).warning(
             "A forget's dependents batch was refused: %s",
             canonical_json(failure_reason("forget_dependents", error).to_dict()),
@@ -2388,6 +2788,28 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 "dependent_requoted": fence.counts.dependent_requoted + 1}))
             return
         self._write_progress(scope, fence, control, "admitted", fence.counts, trim_dependents=False)
+        left = self._untrimmed(scope, txn, fence, statements)
+        applied(left)
+        kept = _UNTRIMMED.get()
+        if kept is not None:
+            kept.extend(left)
+
+    def _untrimmed(self, scope: ScopeV1, txn: TxnRows, fence: ErasureFenceV1,
+                   statements: Sequence[str]) -> tuple[RemainRef, ...]:
+        """The dependents left to settle whose head cites what the forget withholds and no
+        longer reads, as ``bundled`` remains: without trims none of them is read again."""
+        unit = set(self._unit(txn, _items(fence.memory_id, fence.chain_ids)))
+        read = readability(txn)
+        remains: list[RemainRef] = []
+        for memory_id in self._dependents(scope, txn, fence, statements=statements, unit=unit,
+                                          after=fence.dependents_after):
+            item = txn.get("item", memory_id)
+            head = None if item is None else txn.get("revision", item["current_revision_id"])
+            if head is not None and fence.evidence_ids.intersection(head["evidence_ids"]) and (
+                    not read.p_ver(MemorySnapshotV2.model_validate(head["snapshot"]))):
+                remains.append(ProtectRemain(ProtectSurface.MEMORY_HEAD, memory_id,
+                                             ProtectKind.BUNDLED).ref())
+        return tuple(remains)
 
     def _settle_cohort(
         self, scope: ScopeV1, ticket: WriteTicket, txn: TxnRows, fence: ErasureFenceV1,
@@ -2595,18 +3017,23 @@ class ForgetOwner(OwnerExact, OwnerWording):
         past each committed batch, so every dependent is settled once,
         however many there are; the final scan visits them all. The
         retention unit's memories are deleted, not compensated: only surviving
-        memories are dependents, and their own rows stay as ``admit`` counted.
+        memories are dependents, and their own rows stay as ``admit`` counted. In a user
+        deletion (``fence.deleting``) no memory of the scope survives: every one goes in one
+        of its pages (``agent.admin``'s ``delete_user``), so there are none, and no page
+        reads every survivor against its forgotten statements, which made deleting a scope
+        quadratic in its memories.
         """
+        if fence.deleting:
+            return []
         evidence = fence.evidence_ids
         reader = self._writer.indexed_reader()
         query = MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
         found: list[str] = []
         while True:
             page = reader.page(query, after=after, limit=MAX_PAGE_SIZE)
-            for item in page:
-                if item["object_id"] == fence.memory_id or item["object_id"] in unit:
-                    continue
-                head = txn.get("revision", item["current_revision_id"])
+            survivors = (item for item in page if item["object_id"] != fence.memory_id
+                         and item["object_id"] not in unit)
+            for item, head in txn.heads(survivors):
                 if head is not None and (evidence.intersection(head["evidence_ids"]) or (
                         forgotten_keywords(head["snapshot"]["statement"],
                                            head["snapshot"]["keywords"], statements))):
@@ -2781,15 +3208,18 @@ class ForgetOwner(OwnerExact, OwnerWording):
             item = txn.get("item", wording.memory_id)
             head = None if item is None else txn.get("revision", item["current_revision_id"])
             if item is None or head is None or item["lifecycle_state"] != "active" or (
-                    head["snapshot"]["statement_digest"] != wording.base_digest) or (
-                    wording.base_digest == statement_digest(wording.statement)):
+                    head["snapshot"]["statement_digest"] != wording.base_digest):
+                continue
+            unchanged = wording.base_digest == statement_digest(wording.statement)
+            if unchanged and (not wording.support or read.p_ver(
+                    MemorySnapshotV2.model_validate(head["snapshot"]))):
                 continue
             keywords = self._admit_wording(txn, read, wording, forgotten, statements)
             if keywords is None:
                 continue
             requote_on(txn, wording.memory_id, version=head,
                        support=[list(group) for group in wording.support],
-                       keywords=list(keywords), wording=wording,
+                       keywords=list(keywords), wording=None if unchanged else wording,
                        policy_release_ref=self._policy_release_ref or head["policy_release_ref"])
             return True
         return False
@@ -2876,6 +3306,25 @@ class ForgetOwner(OwnerExact, OwnerWording):
             if not asks_name(other) and not detailed(other)))
         return (_forgotten_terms(forgotten, statement)
                 | _forgotten_terms(forgotten, wording.statement)) - tie - asked - kept
+
+    @staticmethod
+    def _withheld_words(txn: TxnRows, fence: ErasureFenceV1) -> frozenset[str]:
+        """The ``support_words`` of every span of S the transaction can read, whatever the
+        fence allows to trim (``_forgotten_words``' first part)."""
+        return frozenset(word for span in fence.spans
+                         if (text := _quoted_text(txn, span)) is not None
+                         for word in support_words(text))
+
+    def _proposal_statement(self, reference: str) -> str:
+        """The statement of a stored ``ProposalV2``; empty for one no longer stored, which
+        states nothing a later Add could send."""
+        try:
+            body = self._writer.read_logical(reference, "proposal_snapshot")
+        except QuoteMemError as error:
+            if error.code != "reference_missing":
+                raise
+            return ""
+        return cast(ProposalV2, body).statement
 
     def _forgotten_words(self, txn: TxnRows, fence: ErasureFenceV1) -> _Forgotten | None:
         """What no trimmed dependent may show: ``support_words`` of every span
@@ -3002,7 +3451,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
             revisions = self._revisions(txn, current)
             verdicts = _verdicts(revisions)
             for revision in revisions:
-                for link in txn.links_of(revision["object_id"]):
+                for link in self._links_of(txn, revision["object_id"]):
                     target = link["target_key"]
                     if link["link_type"] == "contradicts":
                         if not link["correction_requested"] or self._reworded_by(
@@ -3198,14 +3647,15 @@ class ForgetOwner(OwnerExact, OwnerWording):
             return set()
         read = readability(txn)
         found: set[str] = set()
-        for item in self._pages(MemoryTableRows(scope_kind=txn.scope_kind, scope_id=txn.scope_id)):
+        index = self._scope_index(txn)
+        for place in index.citing(withheld):
+            item, head = index.items[place], index.heads[place]
             memory_id = item["object_id"]
             if memory_id in taken or item["lifecycle_state"] == "erased":
                 continue
-            head = txn.get("revision", item["current_revision_id"])
             if head is None or not set(withheld).intersection(head["evidence_ids"]):
                 continue
-            snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+            snapshot = index.snapshot(place)
             if not read.p_ver(snapshot):
                 continue
             groups = [tuple(snapshot.quote_spans[index] for index in group)
@@ -3252,20 +3702,54 @@ class ForgetOwner(OwnerExact, OwnerWording):
         Shanghai." with no update link. "The user's sister moved from Shanghai." is about
         another entity and stays."""
         found: list[str] = []
-        for item in self._pages(MemoryTableRows(scope_kind=txn.scope_kind, scope_id=txn.scope_id)):
-            memory_id = item["object_id"]
-            if memory_id in taken or item["lifecycle_state"] == "erased":
+        index = self._scope_index(txn)
+        # A kept index reads each head's readability once, as ``read`` (the transaction's) does.
+        kept = self._kept_index(txn) is index
+        for place in index.everywhere():
+            item = index.items[place]
+            if item["lifecycle_state"] == "erased" or index.heads[place] is None:
                 continue
-            head = txn.get("revision", item["current_revision_id"])
-            if head is None:
+            memory_id, snapshot = item["object_id"], index.snapshot(place)
+            if memory_id in taken:
                 continue
-            snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
-            if snapshot.entity_id in entities and read.p_ver(snapshot) and any(
+            if snapshot.entity_id in entities and (
+                    index.readable(place) if kept else read.p_ver(snapshot)) and any(
                     not other_subject(value, snapshot.statement)
                     and names_replaced(snapshot.statement, value, unsure=False)
                     for value in values):
                 found.append(memory_id)
         return found
+
+    def _scope_index(self, txn: TxnRows, scope: ScopeV1 | None = None) -> _ScopeIndex:
+        """The index of a scope (``txn``'s by default) as ``txn`` reads it (`_ScopeIndex`).
+
+        A prepare's preview plans every target in every round over one transaction that writes
+        nothing (``preview_plan``), and so does a confirmation's withhold (``withhold``): the
+        index of such a transaction is kept while the store's rows stay as they were read
+        (``Writer.storage_epoch``). A transaction that writes, and any other scope, read one
+        afresh at each call."""
+        where = ((txn.scope_kind, txn.scope_id) if scope is None
+                 else (scope.scope_kind, scope.scope_id))
+        kept = self._kept_index(txn)
+        if kept is not None and kept.scope == where:
+            return kept
+        epoch = self._writer.storage_epoch
+        previous = self._index_kept
+        index = _ScopeIndex(txn, self._pages(MemoryTableRows(
+            scope_kind=where[0], scope_id=where[1])), where,
+            None if previous is None else previous[2])
+        if (where == (txn.scope_kind, txn.scope_id) and not (txn.written or txn.deleted)
+                and self._writer.storage_epoch == epoch):
+            self._index_kept = (txn, epoch, index)
+        return index
+
+    def _kept_index(self, txn: TxnRows) -> _ScopeIndex | None:
+        """The kept index of ``txn``, while it writes nothing and the stored rows stay."""
+        kept = self._index_kept
+        if kept is None or kept[0] is not txn or kept[1] != self._writer.storage_epoch or (
+                txn.written or txn.deleted):
+            return None
+        return kept[2]
 
     def _entities_of(self, txn: TxnRows, memory_ids: Iterable[str]) -> set[str]:
         """The primary entities of the memories' heads."""
@@ -3599,17 +4083,17 @@ class ForgetOwner(OwnerExact, OwnerWording):
         found: set[str] = set()
         for memory_id in forgotten:
             for revision in self._revisions(txn, memory_id):
-                for link in txn.links_of(revision["object_id"]):
+                for link in self._links_of(txn, revision["object_id"]):
                     target = link["target_key"]
                     if (link["link_type"] == "contradicts" and target not in excluded
                             and self._reworded_by(txn, target, verdicts)):
                         found.add(target)
-        for item in self._pages(
-            MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
-        ):
+        index = self._scope_index(txn, scope)
+        for place in index.carrying(verdicts):
+            item = index.items[place]
             if item["object_id"] in excluded:
                 continue
-            head = txn.get("revision", item["current_revision_id"])
+            head = index.heads[place]
             if head is not None and head["reason_code"] == "rewording" and (
                     head["snapshot"].get("verdict_ref") in verdicts):
                 found.add(item["object_id"])
@@ -3687,11 +4171,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
         def trims(snapshot: MemorySnapshotV2) -> bool:
             if _trim_refused(txn, snapshot, forgotten):
                 return False
-            return trimmed_support(
-                snapshot, planned, forgotten=_forgotten_terms(forgotten, snapshot.statement),
-                quoted=lambda span: _quoted_text(txn, span),
-                speakers=lambda span: _speaker_words(txn, span), any_script=True,
-            ) is not None or bool(_bare_name_support(txn, planned, snapshot, forgotten.words))
+            return _trimmed_dependent(txn, planned, snapshot, forgotten) is not None or bool(
+                _bare_name_support(txn, planned, snapshot, forgotten.words))
 
         return trims
 
@@ -3712,20 +4193,20 @@ class ForgetOwner(OwnerExact, OwnerWording):
                  if (text := _quoted_text(txn, span))]
         read = readability(txn)
         heads: list[tuple[str, MemorySnapshotV2]] = []
-        rows = MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
-        for row in self._pages(rows):
-            head = txn.get("revision", row["current_revision_id"])
+        index = self._scope_index(txn, scope)
+        for place in index.everywhere():
+            row, head = index.items[place], index.heads[place]
             if head is None or row["lifecycle_state"] != "active":
                 continue
-            snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+            snapshot = index.snapshot(place)
             if read.p_ver(snapshot):
                 heads.append((row["object_id"], snapshot))
-        names = {entry.name for _, snapshot in heads for entry in snapshot.naming}
+        names = {entry.name for _, snapshot in heads for entry in given_naming(snapshot.naming)}
         tied = names_tied((snapshot.statement, snapshot.entity_id, snapshot.about_entity_ids)
                           for _, snapshot in heads)
         shown: dict[tuple[str, str], list[MemorySnapshotV2]] = {}
         for _, snapshot in heads:
-            for entry in snapshot.naming:
+            for entry in given_naming(snapshot.naming):
                 if entry.entity_id != USER and any(
                         token_contained(entry.name, text) for text in texts):
                     shown.setdefault((entry.entity_id, name_norm(entry.name)), []).append(
@@ -3775,9 +4256,10 @@ class ForgetOwner(OwnerExact, OwnerWording):
         joined = set(forgotten)
         for memory_id in forgotten:
             for revision in self._revisions(txn, memory_id):
-                joined.update(link["target_key"] for link in txn.links_of(revision["object_id"]))
+                joined.update(link["target_key"]
+                              for link in self._links_of(txn, revision["object_id"]))
             for kind in ("supersedes", "contradicts"):
-                for link in txn.links_to(kind, memory_id):
+                for link in self._links_to(txn, kind, memory_id):
                     source = txn.get("revision", link["source_revision_id"])
                     if source is not None:
                         joined.add(source["memory_id"])
@@ -3806,21 +4288,22 @@ class ForgetOwner(OwnerExact, OwnerWording):
             return result
 
         keepers: list[KeeperGroup] = []
-        for item in self._pages(
-            MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
-        ):
+        index = self._scope_index(txn, scope)
+        for place in index.citing(evidence):
+            item, head = index.items[place], index.heads[place]
             if item["object_id"] in joined or item["lifecycle_state"] != "active":
                 continue
-            head = txn.get("revision", item["current_revision_id"])
             if head is None or evidence.isdisjoint(head["evidence_ids"]):
                 continue
-            snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+            snapshot = index.snapshot(place)
             if not read.p_ver(snapshot):
                 continue
             names = frozenset((entry.entity_id, name_norm(entry.name))
-                              for entry in snapshot.naming if entry.entity_id not in ("", "user"))
+                              for entry in given_naming(snapshot.naming)
+                              if entry.entity_id not in ("", "user"))
             references: frozenset[tuple[str, str]] = (
-                reference_names(snapshot.entity_id) if not snapshot.naming else frozenset()
+                reference_names(snapshot.entity_id) if not given_naming(snapshot.naming)
+                else frozenset()
             )
             sole = snapshot.anchors[0] if len(snapshot.anchors) == 1 else None
             given = {name for entity, name in names if entity == sole}
@@ -3923,6 +4406,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
 
     def _delete_unit(
         self, scope: ScopeV1, txn: TxnRows, unit: Sequence[str], evidence: Set[str],
+        texts: Sequence[str] = (),
     ) -> tuple[dict[str, int], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
         """Delete the unit's own rows in ``txn``; find the records that leave with them.
 
@@ -3937,7 +4421,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
             scope_kind=scope.scope_kind, scope_id=scope.scope_id)))
         removed, deleted = self._delete_memory(txn, unit, candidates)
         artifacts, controls = self._retention_records(scope, deleted, candidates)
-        recalls = self._deliveries(scope, set(unit), evidence)
+        recalls = self._deliveries(scope, set(unit), evidence, texts)
         if len(recalls) > MAX_FORGET_RECALLS:
             raise QuoteMemError("budget_exceeded",
                                 "The forget's Search deliveries exceed their bound")
@@ -4072,13 +4556,18 @@ class ForgetOwner(OwnerExact, OwnerWording):
 
     def _deliveries(
         self, scope: ScopeV1, items: Set[str], evidence: Set[str],
+        texts: Sequence[str] = (),
     ) -> tuple[str, ...]:
-        """The scope's Search deliveries that returned one of ``items`` or ``evidence``.
+        """The scope's Search deliveries that returned one of ``items`` or ``evidence``, or
+        whose query bundle holds one of ``texts``.
 
         A delivery keeps its query, options and returned identities; one
         that returned a forgotten memory or an Evidence row whose spans the forget
-        withholds belongs to the retention unit. Its interactions cannot
-        exist: the Writer admits no ``interaction`` record.
+        withholds belongs to the retention unit, and so does one whose query or options
+        hold the words of a withheld span (``texts``): a Search the plugin ran with the
+        user's message before anything was stored returned nothing, yet keeps the
+        forgotten words. Its interactions cannot exist: the Writer admits no
+        ``interaction`` record.
 
         Returns:
             The delivery ids, sorted.
@@ -4088,6 +4577,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 scope_kind=scope.scope_kind, scope_id=scope.scope_id))
             if any(hit["object_id"] in (items if hit["kind"] == "memory" else evidence)
                    for hit in row["returned"])
+            or (texts and _holds_text(row["query_bundle"], texts))
         )
 
     def _proposal_records(self, candidate: Row) -> set[str]:
@@ -4404,7 +4894,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
     def _commit(
         self, scope: ScopeV1, ticket: WriteTicket, txn: TxnRows, fence: ErasureFenceV1,
         control: Row, phase: ErasurePhase, counts: ForgetCountsV1, *, tombstones: bool = False,
-        holds: RowWrite | None = None, **update: Any,
+        holds: RowWrite | None = None, values: Sequence[RowWrite] = (), **update: Any,
     ) -> None:
         writer = self._writer
         # A hook may refuse the transaction (`Refusal`): nothing of it is committed. What the
@@ -4419,7 +4909,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
             writer.commit_rows(
                 ticket, txn.row_writes(), deletes=txn.row_deletes(),
                 bumps=frozenset({"tombstone_seq", "erase_epoch"}) if tombstones else frozenset(),
-                updated_at=txn.now, progress=[progress, *([] if holds is None else [holds])],
+                updated_at=txn.now,
+                progress=[progress, *([] if holds is None else [holds]), *values],
                 publish=lambda committed: self._publisher.publish_commit(writer, committed),
             )
         applied(remains)
@@ -4458,6 +4949,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
     def _withheld(
         self, scope: ScopeV1, grant: PrincipalGrant, intent: str, memory_id: str | None,
         expected_revision_id: str | None = None, expected_content_hash: str | None = None,
+        *, local_only: bool = False,
     ) -> AbstractContextManager[None]:
         """Withhold from reads, while a confirmation of ``intent`` waits for its turn and
         runs, everything its erasure takes (`_held_by`), planned without writing as its
@@ -4473,6 +4965,9 @@ class ForgetOwner(OwnerExact, OwnerWording):
         with writer.write_scope():
             stored = writer.get_control(intent)
             value = None if stored is None else ForgetIntentV1.model_validate(stored["value"])
+            if (value is not None and value.principal_id == grant.principal_id
+                    and value.local_only != local_only):
+                raise QuoteMemError("operation_conflict", "The prepared check changed")
             if (value is None or value.state != "active"
                     or value.principal_id != grant.principal_id
                     or self._clock() >= value.expires_at or value.memory_id != memory_id):
@@ -4726,8 +5221,10 @@ class ForgetOwner(OwnerExact, OwnerWording):
     def _bind_selection(
         self, scope: ScopeV1, principal_id: str, session: str, item: Row, head: Row,
         erase_epoch: int, *, seed: ForgetSeedV1 | None = None,
+        naming: ForgetSeedV1 | None = None,
     ) -> ContentBindingDigest:
-        """A memory forget's selection; a bundled memory's seed joins it."""
+        """A memory forget's selection; a bundled memory's seed and the name a request asked
+        (``ForgetIntentV1.naming``) join it."""
         selection: dict[str, object] = {
             "scope": scope.scope_id, "principal": principal_id, "session": session,
             "memory": item["object_id"], "revision": head["object_id"],
@@ -4735,18 +5232,24 @@ class ForgetOwner(OwnerExact, OwnerWording):
         }
         if seed is not None:
             selection["seed"] = seed.model_dump(mode="json")
+        if naming is not None:
+            selection["naming"] = naming.model_dump(mode="json")
         return self._writer.bind_content("forget-selection", selection)
 
     def _bind_span_selection(
         self, scope: ScopeV1, principal_id: str, session: str, spans: Sequence[QuoteSpanV1],
-        seed: ForgetSeedV1, erase_epoch: int,
+        seed: ForgetSeedV1, erase_epoch: int, *, naming: ForgetSeedV1 | None = None,
     ) -> ContentBindingDigest:
-        """A forget of sentences' selection: its sentences, its seed and the scope's epoch."""
-        return self._writer.bind_content("forget-span-selection", {
+        """A forget of sentences' selection: its sentences, its seed and the scope's epoch; the
+        name its request asked joins it (``ForgetIntentV1.naming``)."""
+        selection: dict[str, object] = {
             "scope": scope.scope_id, "principal": principal_id, "session": session,
             "spans": [span.model_dump(mode="json") for span in spans],
             "seed": seed.model_dump(mode="json"), "erase_epoch": erase_epoch,
-        })
+        }
+        if naming is not None:
+            selection["naming"] = naming.model_dump(mode="json")
+        return self._writer.bind_content("forget-span-selection", selection)
 
     def _bind_seed_selection(
         self, scope: ScopeV1, principal_id: str, session: str, seed: ForgetSeedV1,
@@ -4828,7 +5331,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
         if value.state != "active" or (not refused and now < value.expires_at):
             return
         expired = ForgetIntentV1.model_validate(
-            {**value.model_dump(mode="json"), "state": "expired", "seed": None})
+            {**value.model_dump(mode="json"), "state": "expired", "seed": None, "naming": None})
         writer = self._writer
         control = writer.materialize_control(
             stored["key"], expired.model_dump(mode="json"), stored["version"] + 1, now)
@@ -4962,9 +5465,24 @@ class ForgetOwner(OwnerExact, OwnerWording):
         return TxnRows(self._writer, "user", "", 0, 0, "").pages(query)
 
     def _revisions(self, txn: TxnRows, memory_id: str) -> list[Row]:
-        """A memory's revisions as ``txn`` leaves them, in id order."""
-        return txn.merged("revision", self._pages(RevisionRows(memory_id=memory_id)),
-                          lambda row: row["memory_id"] == memory_id)
+        """A memory's revisions as ``txn`` leaves them, in id order (kept with its index)."""
+        def read() -> list[Row]:
+            return txn.merged("revision", self._pages(RevisionRows(memory_id=memory_id)),
+                              lambda row: row["memory_id"] == memory_id)
+
+        index = self._kept_index(txn)
+        return read() if index is None else index.revisions(memory_id, read)
+
+    def _links_of(self, txn: TxnRows, revision_id: str) -> list[Row]:
+        """``TxnRows.links_of``, kept with the transaction's index."""
+        index = self._kept_index(txn)
+        return txn.links_of(revision_id) if index is None else index.links_of(revision_id)
+
+    def _links_to(self, txn: TxnRows, link_type: LinkType, target_key: str) -> list[Row]:
+        """``TxnRows.links_to``, kept with the transaction's index."""
+        index = self._kept_index(txn)
+        return (txn.links_to(link_type, target_key) if index is None
+                else index.links_to(link_type, target_key))
 
     def _run_row(
         self, run_id: str, kind: str, mode: str, grant: PrincipalGrant, scope: ScopeV1 | None,
@@ -5125,10 +5643,27 @@ def _trimmed_dependent(txn: TxnRows, read: Readability, snapshot: MemorySnapshot
                        forgotten: _Forgotten) -> TrimmedSupport | None:
     """The readable parts of a dependent's groups that carry it
     and show nothing forgotten (``trimmed_support``)."""
+    own = own_name_terms(txn, forgotten.statements, snapshot)
     return trimmed_support(snapshot, read, forgotten=_forgotten_terms(
-        forgotten, snapshot.statement), quoted=lambda span: _quoted_text(txn, span),
+        forgotten, snapshot.statement) - own, quoted=lambda span: _quoted_text(txn, span),
                            speakers=lambda span: _speaker_words(txn, span),
-                           any_script=forgotten.any_script)
+                           any_script=forgotten.any_script, shared=own)
+
+
+def own_name_terms(txn: TxnRows, forgotten: Sequence[str],
+                   snapshot: MemorySnapshotV2) -> frozenset[str]:
+    """The words of the names of those a memory is about, as it or another memory gives them,
+    but of anyone a ``forgotten`` statement names: what they share with a forgotten name
+    ("Xiao" of "Xiao Li is a designer." beside a forgotten Xiao Wang) is theirs."""
+    names: dict[str, set[str]] = {
+        entity: {str(row["name"]) for row in txn.names_of(entity)}
+        for entity in {snapshot.entity_id, *snapshot.about_entity_ids} - {"", USER}}
+    for entry in given_naming(snapshot.naming):
+        names.setdefault(entry.entity_id, set()).add(entry.name)
+    return frozenset(term for given in names.values()
+                     if not any(shows(told, name) for told in forgotten
+                                for name in given)
+                     for name in given for term in (*shown_terms(name), *fact_terms(name)))
 
 
 def _detail_dependent(forgotten: _Forgotten, statement: str) -> _Forgotten | None:
@@ -5283,7 +5818,8 @@ def _bare_name_support(
     if (snapshot.erased or snapshot.sensitivity_classes or len(snapshot.anchors) != 1
             or snapshot.time_expr.kind != "none"):
         return ()
-    names = frozenset((entry.entity_id, name_norm(entry.name)) for entry in snapshot.naming)
+    names = frozenset((entry.entity_id, name_norm(entry.name))
+                      for entry in given_naming(snapshot.naming))
     if any(support_words(name) & forgotten for _, name in names):
         return ()
     kept: set[tuple[QuoteSpanV1, ...]] = set()
@@ -5340,7 +5876,8 @@ def naming_only(snapshot: MemorySnapshotV2) -> bool:
     """Whether a memory names its single non-user entity and anchors nothing else ("A person
     is named Alice.")."""
     return snapshot.entity_id != USER and not snapshot.about_entity_ids and bool(
-        snapshot.naming) and all(name.entity_id == snapshot.entity_id for name in snapshot.naming)
+        given_naming(snapshot.naming)) and all(
+            name.entity_id == snapshot.entity_id for name in given_naming(snapshot.naming))
 
 
 _NAME_ASKED: Final = re.compile(r"\bnames?\b|名字|姓名|叫什么", re.IGNORECASE)
@@ -5513,7 +6050,7 @@ def bare_name_stays(snapshot: MemorySnapshotV2, requests: Sequence[str], names: 
       the entity is ``told`` beyond them and no fact shows it as another entity's but as
       its possessor ("Leo", the subject or the possessor of the forgotten fact, stays).
     """
-    own = {entry.name for entry in snapshot.naming}
+    own = {entry.name for entry in given_naming(snapshot.naming)}
     mentioned = [_possessor(after) for name in own for text in requests
                  for _, after in _occurrences(name, text)]
     if mentioned:
@@ -5575,7 +6112,7 @@ def _entities(snapshot: MemorySnapshotV2) -> set[str]:
     if snapshot.erased:
         return set()
     return {snapshot.entity_id, *snapshot.about_entity_ids,
-            *(entry.entity_id for entry in snapshot.naming)}
+            *(entry.entity_id for entry in given_naming(snapshot.naming))}
 
 
 def _span_batch_end(spans: Sequence[QuoteSpanV1], done: int) -> int:
@@ -5700,7 +6237,7 @@ def recover_forgets(owner: ForgetOwner, scopes: Iterable[ScopeV1]) -> list[str]:
             if key.startswith(f"erasure:{scope.scope_id}:"):
                 controller = key.rsplit(":", 1)[1]
                 try:
-                    _adopt(writer, scope, controller)
+                    _adopt_barred(owner, scope, controller)
                     with background():
                         owner.resume(scope, controller)
                 except Exception as error:
@@ -5716,7 +6253,8 @@ def recover_forgets(owner: ForgetOwner, scopes: Iterable[ScopeV1]) -> list[str]:
                     else:
                         _attend(writer, scope, controller,
                                 owner._clock(),  # pyright: ignore[reportPrivateUsage]
-                                "forget_recovery", error)
+                                "forget_recovery", error,
+                                owner._publisher)  # pyright: ignore[reportPrivateUsage]
                     _drop_frames(error)
                     continue
                 resumed.append(controller)
@@ -5724,12 +6262,14 @@ def recover_forgets(owner: ForgetOwner, scopes: Iterable[ScopeV1]) -> list[str]:
 
 
 def _attend(writer: Writer, scope: ScopeV1, controller_id: str, now: int, site: str,
-            error: Exception) -> None:
-    """Leave a forget refused for good to the repair path: its fence stays, so nothing it
-    withholds is read, and its controller and worker go ``manual_attention``
-    (``parity_mismatch``) until the next boot or a repair (``quotemem repair``,
-    `resume_attended`) runs them again. The warning names the scope and the controller,
-    never content."""
+            error: Exception, publisher: StoreReadModel | None = None) -> None:
+    """Leave a forget refused for good to the repair path: its fence stays, so writes stay
+    fenced, and its controller and worker go ``manual_attention`` (``parity_mismatch``) until
+    the next boot or a repair (``quotemem repair``, `resume_attended`) runs them again. The
+    scope reads again meanwhile: ``publisher`` publishes its fence without the read barrier,
+    and every reader withholds what the forget covers (its memories and the spans it had not
+    withheld yet, `read_model.StoreReadModel._scope`). The warning names the scope and the
+    controller, never content."""
     logging.getLogger(__name__).warning(
         "A forget needs repair: scope %s, controller %s: %s", scope.scope_id, controller_id,
         canonical_json(failure_reason(site, error).to_dict()),
@@ -5750,6 +6290,8 @@ def _attend(writer: Writer, scope: ScopeV1, controller_id: str, now: int, site: 
         if rows:
             _, plan = writer.plan_rows(rows, None)
             writer.write_plan(plan)
+            if publisher is not None:
+                publisher.publish_scope_fence(scope)
 
 
 def attended_forgets(writer: Writer, scope: ScopeV1) -> list[str]:
@@ -5767,6 +6309,16 @@ def attended_forgets(writer: Writer, scope: ScopeV1) -> list[str]:
     return found
 
 
+def _adopt_barred(owner: ForgetOwner, scope: ScopeV1, controller_id: str) -> None:
+    """Adopt a fence's Runs (`_adopt`) and publish the scope's read barrier with them, before
+    the forget resumes: its privacy drain and verification read a published barrier, and a
+    process killed before the resume boots with the barrier up and resumes it."""
+    writer = owner._writer  # pyright: ignore[reportPrivateUsage]
+    with writer.write_scope():
+        _adopt(writer, scope, controller_id)
+        owner._publisher.publish_scope_fence(scope)  # pyright: ignore[reportPrivateUsage]
+
+
 def resume_attended(owner: ForgetOwner, scope: ScopeV1) -> list[str]:
     """Run each of the scope's forgets left ``manual_attention`` again (the repair path);
     the controllers that completed. A forget refused again is left to repair again.
@@ -5776,15 +6328,16 @@ def resume_attended(owner: ForgetOwner, scope: ScopeV1) -> list[str]:
     """
     writer = owner._writer  # pyright: ignore[reportPrivateUsage]
     done: list[str] = []
+    publisher = owner._publisher  # pyright: ignore[reportPrivateUsage]
     for controller in attended_forgets(writer, scope):
-        _adopt(writer, scope, controller)
+        _adopt_barred(owner, scope, controller)
         try:
             owner.resume(scope, controller)
         except Exception as error:
             if _forget_alone(error) and not _transient(error):
                 _attend(writer, scope, controller,
                         owner._clock(),  # pyright: ignore[reportPrivateUsage]
-                        "forget_repair", error)
+                        "forget_repair", error, publisher)
             raise
         done.append(controller)
     return done

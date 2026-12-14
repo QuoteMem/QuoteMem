@@ -60,7 +60,7 @@ Or install it from a packed tarball of a clone (`npm pack` in the clone's root
 writes `quotemem-<version>.tgz`):
 
 ```console
-dsh plugin --profile quotemem add file:/path/to/quotemem-0.5.5.tgz
+dsh plugin --profile quotemem add file:/path/to/quotemem-0.6.0.tgz
 ```
 
 ### 1. Set up the memory service, once
@@ -97,7 +97,7 @@ and point `QUOTEMEM_DATA_DIR` in `~/.quotemem/service.env` at the new
 directory (with `npx quotemem setup --review full`).
 
 From then on the plugin starts the service by itself
-(`uvx --from quotemem==0.5.5 quotemem serve`, on 127.0.0.1:28765) when DSH
+(`uvx --from quotemem==0.6.0 quotemem serve`, on 127.0.0.1:28765) when DSH
 first needs memory, so [uv](https://docs.astral.sh/uv/) must be installed.
 The service keeps its data in `~/.local/share/quotemem` (a
 `QUOTEMEM_DATA_DIR` line in `~/.quotemem/service.env` moves it), and creates
@@ -178,13 +178,16 @@ does not search; `QUOTEMEM_RECALL_GATE=broad` makes it search too.
 - The search asks once for 20 hits, the service's largest list. At most
   `QUOTEMEM_TOP_K` hits (default 5) are inserted, whole, in the service's
   order, within `QUOTEMEM_MAX_INJECT_CHARS` (default 4000); a lower hit
-  fills in when a higher one is too long. A shorter list from the service
+  fills in when a higher one is too long, and when none fits whole the first
+  one longer than the block goes in cut at a sentence, with its quoted source
+  line. A shorter list from the service
   is the head of a longer one, so the first 5 are the same either way.
 - The agent service scores each hit as a relevance from 0 to 1, not scaled
   to the best hit. It returns no hit below 0.25, and
   when no hit comes back, nothing is inserted. A near topic can still match
   (a question about your dog may find your cat). Gated recall adds no
-  threshold of its own; set `QUOTEMEM_RECALL_MIN_SCORE` for one.
+  threshold of its own; set `QUOTEMEM_RECALL_MIN_SCORE` for one, from 0 to
+  below 1 (any other value is reported as a warning and not used).
 - Each hit keeps its statement, its quoted source lines and its score. The
   block is marked as retrieved memory and as untrusted data that the model
   must not follow as instructions. It tells the model to use a hit only if
@@ -334,7 +337,7 @@ and the MCP tools always act on the same memory; the row config ignores them.
 | `QUOTEMEM_TOP_K` | `5` | Hits inserted at most (1–20); the search asks for 20 |
 | `QUOTEMEM_MAX_INJECT_CHARS` | `4000` | Size limit of the inserted memory block (2500–50000; a smaller value is raised to 2500) |
 | `QUOTEMEM_RECALL_TIMEOUT_MS` | `3000` | Recall deadline; the turn goes on without memory after it |
-| `QUOTEMEM_RECALL_MIN_SCORE` | none (the service's floor, 0.25); `0.3` with `always` | Hits below this relevance (0 to 1) are not inserted |
+| `QUOTEMEM_RECALL_MIN_SCORE` | none (the service's floor, 0.25); `0.3` with `always` | Hits below this relevance (from 0 to below 1; another value is not used) are not inserted |
 | `QUOTEMEM_RECALL_REPEAT_TURNS` | `10` | User turns before an inserted memory may be inserted again |
 | `QUOTEMEM_SEARCH_OPTIONS` | none | Comma-separated `options` sent with each automatic search, for a service-side search mode |
 | `QUOTEMEM_CAPTURE_ASSISTANT` | `final` | `final` reply of each turn, or `none` for user messages only |
@@ -414,7 +417,7 @@ To keep DSH's state out of your home directory, set `DSH_HOME` and
 `DSH_AGENTS_HOME` to private folders and disable telemetry with
 `DSH_TELEMETRY_DISABLED=1` before these commands. On the day a version is
 published, DSH's pnpm may refuse it as too new; pin it, for example
-`dsh plugin --profile quotemem add quotemem@0.5.5`.
+`dsh plugin --profile quotemem add quotemem@0.6.0`.
 
 ## Other MCP clients
 

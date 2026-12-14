@@ -17,11 +17,12 @@ const slash = (file) => file.split(path.sep).join('/');
 const TEST_NAME = /(^|[.\-_])test\.[cm]?js$|^test-.*\.[cm]?js$/;
 
 // What Node's own default would run: every script with a test file's name
-// in the tree (outside dot folders and node_modules), and every script in a
-// `test` folder.
+// in the public tree (outside dot folders and node_modules), and every
+// script in a `test` folder. Private developer tools have their own checks.
 function everyTestScript(folder = root, out = []) {
   for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
     if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+    if (folder === root && entry.name === 'private') continue;
     const file = path.join(folder, entry.name);
     if (entry.isDirectory()) everyTestScript(file, out);
     else if (entry.isFile() && /\.[cm]?js$/.test(entry.name)) {

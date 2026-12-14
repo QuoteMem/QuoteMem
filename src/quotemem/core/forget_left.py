@@ -30,12 +30,12 @@ confirmation finds them again among the values of its taken texts (`value_candid
 
 from __future__ import annotations
 
-import functools
 import re
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from decimal import Decimal
 from typing import Final, Literal
 
+from quotemem.core import privacy_epoch
 from quotemem.core.forget_match import TIES, tied_name
 from quotemem.core.forget_reword import (
     code_spans,
@@ -513,6 +513,13 @@ type _Sum = tuple[Decimal, str | None]
 """An amount of money by its value and the currency it names (None when it names none)."""
 
 
+def currency_anchors(text: str) -> Iterator[tuple[str, int, int]]:
+    """Known currency names and signs in existing precedence order and source coordinates."""
+    for name, sign in _CURRENCIES:
+        for match in sign.finditer(text):
+            yield name, match.start(), match.end()
+
+
 def _sums(text: str) -> list[tuple[str, _Sum]]:
     """The amounts of money a text gives (`_SUMS`, `_HAN_SUM`), each as written with its
     value and currency ("\u00a352,000" and "52000 pounds" are 52000 pounds, "\u20ac3.2k" is 3200
@@ -525,7 +532,7 @@ def _sums(text: str) -> list[tuple[str, _Sum]]:
             value *= {"k": 1000, "m": 1000000, "\u4e07": 10000}.get(scale, 1)
             form = match.group().strip()
             found.append((form, (value, next(
-                (name for name, sign in _CURRENCIES if sign.search(form)), None))))
+                (name for name, _, _ in currency_anchors(form)), None))))
     found += [(match.group(), (Decimal(_han_sum(match.group())), None))
               for match in _HAN_SUM.finditer(text)]
     return found
@@ -538,7 +545,7 @@ def _same_sum(first: _Sum, second: _Sum) -> bool:
         first[1] is None or second[1] is None or first[1] == second[1])
 
 
-@functools.lru_cache(maxsize=4096)
+@privacy_epoch.memo(maxsize=4096)
 def date_or_amount(value: str) -> bool:
     """Whether a value is a date of a day or an amount of money as a text writes it whole
     (`_dated`, `_sums`): a text shows it in another written form of the same day or amount

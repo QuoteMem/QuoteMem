@@ -38,8 +38,10 @@ from quotemem.core.provider_budget import (
     EXTRACTION_REQUEST_CAP,
     JudgeTimeShortfall,
     ProviderCallBudgetV2,
+    SendsSpent,
 )
 from quotemem.core.provider_diagnostics import (
+    ACCESS_REFUSAL_STATUSES,
     ProviderAttemptV1,
     ProviderErrorClass,
     ProviderFailureDetailV1,
@@ -559,7 +561,23 @@ class JsonTransport:
                     connect=call_budget.connect_ms / 1000, pool=call_budget.pool_ms / 1000,
                     write=call_budget.write_ms / 1000, read=call_budget.read_ms / 1000,
                 )
-            check_provider_attempt()
+            try:
+                check_provider_attempt()
+            except SendsSpent:
+                # A resumed extraction may have only one send. Its 429 still
+                # pauses the owner when the adapter cannot reserve a retry.
+                if failure is None or not attempts or (
+                    attempts[-1].status_code not in ACCESS_REFUSAL_STATUSES
+                ):
+                    raise
+                attempts[-1] = attempts[-1].model_copy(update={
+                    "decision": "exhausted", "backoff_ms": 0,
+                })
+                failure.diagnostics = ProviderFailureDetailV1(
+                    error_class=failure.error_class, attempts=attempts,
+                    schema_refusal=failure.schema_refusal,
+                )
+                raise failure from None
             attempt_timeout_ms = timeout_ms
             extensions = request_extensions
             if judge_attempt is not None:

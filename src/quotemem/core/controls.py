@@ -33,7 +33,7 @@ from quotemem.core.identity import (
 from quotemem.core.inference import InferenceBindingV1
 from quotemem.core.judge_records import CheckedSourceV1, JudgeOutputLocatorV1
 from quotemem.core.privacy_persistence import PrivacyEraseProgressV1
-from quotemem.core.provider_budget import ExtractionOwnerBudgetV1
+from quotemem.core.provider_budget import NAME_VOTE_COORDINATE, ExtractionOwnerBudgetV1
 from quotemem.core.references import ReferenceProjectionV1
 from quotemem.core.request_budget import DEFAULT_COMPLETION_WORK_BUDGET_MS, MAX_OWNER_RESUMES
 from quotemem.core.semantic import EmbeddingVector
@@ -57,16 +57,21 @@ from quotemem.core.technical_types import (
     SessionHash,
     Timestamp,
 )
-from quotemem.forget.hidden import ForgetRequestHiddenV1
+from quotemem.forget.hidden import ForgetRequestHiddenV2
 from quotemem.forget_kernel.api import NeedleSetV1
 from quotemem.store.forget_ledger import CONTROL_FAMILIES as LEDGER_FAMILIES
 from quotemem.store.forget_ledger import (
     KEPT_FAMILY,
+    REQUEST_FAMILY,
+    TURN_FAMILY,
     ForgetCheckV1,
     ForgetPlanItemV1,
     ForgetPlanV2,
+    ForgetRequestPlanV1,
+    ForgetTurnRequestsV1,
     ReferenceSetV1,
 )
+from quotemem.store.forget_values import VALUES_FAMILY, ForgetValuesV1
 from quotemem.store.forgotten_needles import ARMED_FAMILY, ArmedValuesV1
 from quotemem.store.metadata import DerivedSpec, OpaqueIdSpec, RefSpec, StrictModel
 
@@ -420,31 +425,78 @@ class ForgetAddRequestV1(StrictModel):
     Attributes:
         request: The keyed digest of the Add, the request's position and its words
             (``forget-handled-request``); nothing of what they say is copied.
-        status: Something was forgotten for it, nothing matched, or the plugin's forget by
-            statement holds a plan for it not yet confirmed.
+        status: The outcome, including ``which_one`` when the user needs to distinguish
+            several possible targets and ``pending`` for a plan awaiting confirmation.
         forgotten: The memories removed for it.
         withheld: The sentences restating the fact withheld for it besides the forgotten
             memories' own quotes.
         bundled: Its forgotten memories that bundled an unrelated fact.
         earlier: The plugin's forget by statement had forgotten it before the Add read it.
+        lost: Opaque ids of other memories the request removed or hid.
+        unchecked_evidence: Evidence candidates the native request did not inspect.
     """
 
     request: ContentDigest
-    status: Literal["forgotten", "nothing_matched", "pending"]
+    status: Literal["forgotten", "nothing_matched", "pending", "incomplete", "which_one"]
     forgotten: NonNegativeInt = 0
     withheld: NonNegativeInt = 0
     bundled: NonNegativeInt = 0
     earlier: bool = False
+    lost: Annotated[list[Annotated[ULID, OpaqueIdSpec("local")]], Field(
+        max_length=MAX_FORGET_MARKS, exclude_if=lambda value: not value)] = []
+    unchecked_evidence: Annotated[NonNegativeInt, Field(exclude_if=lambda value: value == 0)] = 0
+
+
+MAX_FORGET_ADD_PARTS: Final = 16
+"""User messages of one Add whose request ranges ``forget_add:{s}`` keeps."""
+MAX_FORGET_ADD_RANGES: Final = 16
+"""Request ranges one message keeps."""
+MAX_FORGET_ADD_ASKED: Final = 8
+"""Asked quotes one request range keeps."""
+
+_Offsets = Annotated[list[NonNegativeInt], Field(min_length=2, max_length=2)]
+
+
+class ForgetAddRangeV1(StrictModel):
+    """One request the request parse settled in a user message of an Add, as UTF-8 byte
+    offsets in the message (no word of it): ``[start, end)`` the request, ``[end, stop)``
+    what the user told with it in its sentence (its replacement on), ``asked`` the parse's
+    asked quotes."""
+
+    start: NonNegativeInt
+    end: NonNegativeInt
+    stop: NonNegativeInt
+    asked: Annotated[list[_Offsets], Field(max_length=MAX_FORGET_ADD_ASKED)] = []
+
+    @model_validator(mode="after")
+    def validate_range(self) -> Self:
+        """Require ordered offsets and asked quotes inside the request."""
+        if not self.start <= self.end <= self.stop or any(
+                not self.start <= low < high <= self.end for low, high in self.asked):
+            raise ValueError("A request range is ordered")
+        return self
+
+
+class ForgetAddPartV1(StrictModel):
+    """The request parse's reading of one user message of an Add (its ``ordinal``): the
+    requests it settled, none for a message it read as asking nothing."""
+
+    ordinal: NonNegativeInt
+    requests: Annotated[list[ForgetAddRangeV1], Field(max_length=MAX_FORGET_ADD_RANGES)] = []
 
 
 class ForgetAddEntryV1(StrictModel):
     """One Add's in-chat forget: its requests' outcomes and ``taken``, the memories the
-    Add itself made that its forget took (no memory it added)."""
+    Add itself made that its forget took (no memory it added), and the request parse's
+    ranges in its user messages (``parts``), which the agent reads take in place of the
+    request rules (``core/recall._agent_scope``)."""
 
     add: ContentDigest
     at: Timestamp
     taken: NonNegativeInt = 0
     requests: Annotated[list[ForgetAddRequestV1], Field(max_length=MAX_FORGET_ADD_REQUESTS)]
+    parts: Annotated[list[ForgetAddPartV1], Field(max_length=MAX_FORGET_ADD_PARTS,
+                                                  exclude_if=lambda value: not value)] = []
 
 
 class ForgetAddV1(StrictModel):
@@ -535,6 +587,37 @@ class ForgetPlanWordsV1(StrictModel):
         return self
 
 
+class ForgetNameSupportV1(StrictModel):
+    """The exact row and head revision that supported an own name at prepare."""
+
+    row_id: _LocalId
+    memory_id: _LocalId
+    revision_id: _LocalId
+
+
+class ForgetNameProtectionV1(StrictModel):
+    """Own-name evidence from a bound reading, held only with the pending plan.
+
+    Each allowed row must have a supporting head in this snapshot. Whole takes
+    are the memories the plan expects to remove, including its planned residue.
+    """
+
+    read_seq: NonNegativeInt
+    supports: Annotated[list[ForgetNameSupportV1], Field(max_length=MAX_FORGET_KEPT_HITS)]
+    allowed_row_ids: Annotated[list[_LocalId], Field(max_length=MAX_FORGET_KEPT_HITS)]
+    taken_memory_ids: Annotated[list[_LocalId], Field(max_length=MAX_FORGET_KEPT_HITS)]
+
+    @model_validator(mode="after")
+    def validate_allowed_rows(self) -> Self:
+        """Require unique row refs and snapshot support for each authorization."""
+        rows = {support.row_id for support in self.supports}
+        if len(rows) != len(self.supports) or not rows.issuperset(self.allowed_row_ids):
+            raise ValueError("Own-name authorization requires exact snapshot rows")
+        return self
+MAX_STATEMENT_RESUME_CHARS: Final = 128 * 1024
+"""One statement confirmation's sealed JSON, including its scoped references, nonce and tag."""
+
+
 class ForgetKeptPlanV1(StrictModel):
     """A complete prepare's judged-and-kept candidates, until its plan is confirmed.
 
@@ -542,6 +625,7 @@ class ForgetKeptPlanV1(StrictModel):
         plan: The plan's binding (``plan_binding``).
         expires_at: When the plan expires; the record goes with it.
         memories: The memories the prepare judged and did not take.
+        part_marked: Targets whose removal also takes an unrequested fact.
         spans: The sentences it judged and did not take.
         listed: The memories the prepare named as taken or changed (its targets and
             ``affected``): the confirmation's cascade forgets no other memory.
@@ -572,8 +656,9 @@ class ForgetKeptPlanV1(StrictModel):
             what the plan takes and of the verb it gives them (``forget_left.fact_names``,
             ``fact_verbs``), which its confirmation's check reads in the memories it hides
             and in a text still stating that fact.
-        read_seq: The commit a forget by memory id's prepare read before it read the scope:
-            its confirmation checks what was stored after it against its tombstones.
+        read_seq: The commit the plan read before prepare read the scope. Its confirmation
+            checks what was stored after it against the plan's tombstones.
+        bound_people: Scope-local entity IDs resolved during statement prepare.
         stones: The keyed digests of the statements of the versions a forget by memory id
             tombstones, by which its confirmation finds its tombstones again, those it
             reuses included.
@@ -581,15 +666,24 @@ class ForgetKeptPlanV1(StrictModel):
             takes by the link the Add recorded (``StatementForget._held_due``): its
             confirmation answers ``incomplete`` while a memory about one of them, or about
             one held apart from them since, is still current.
+        whole: Whether the request asks for a name, or for all of who or what its words name:
+            its confirmation tombstones the name itself too (``StatementForget._naming_seed``).
         words: The user's words of a forget by statement's fact, sealed for the plan, with
             their vector: its confirmation tombstones a bundled target by them and checks
             what was stored after its prepare against them for a target another forget took
             first.
+        name_protection: Opaque row and revision evidence for a bound own-name guard.
+        cut: Whether the plan's bound left occurrences of an asked value out of what it
+            withholds: its confirmation answers incomplete, and a next round takes them.
+        resume: The exact authorized confirmation sealed for its scope, plan, user and session.
+            Its request fields are opened only while the plan can still apply.
     """
 
     plan: ContentDigest
     expires_at: Timestamp
     memories: Annotated[list[_LocalId], Field(max_length=MAX_FORGET_KEPT_HITS)] = []
+    part_marked: Annotated[list[_LocalId], Field(
+        max_length=MAX_FORGET_KEPT_HITS, exclude_if=lambda value: not value)] = []
     spans: Annotated[list[QuoteSpanV1], Field(max_length=MAX_FORGET_KEPT_HITS)] = []
     listed: Annotated[list[_LocalId], Field(max_length=MAX_FORGET_KEPT_HITS)] = []
     past: Annotated[list[_LocalId], Field(max_length=MAX_FORGET_KEPT_HITS)] = []
@@ -600,6 +694,7 @@ class ForgetKeptPlanV1(StrictModel):
                                              exclude_if=lambda value: not value)] = []
     modifier: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     name_or_all: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    whole: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     rewordings: Annotated[list[ForgetRewordPlanV1], Field(
         max_length=MAX_REWORDINGS, exclude_if=lambda value: not value)] = []
     asked: Annotated[list[ContentDigest], Field(
@@ -613,10 +708,19 @@ class ForgetKeptPlanV1(StrictModel):
                         Field(exclude_if=lambda value: value is None)] = None
     stones: Annotated[list[ContentDigest], Field(
         max_length=MAX_FORGET_KEPT_HITS, exclude_if=lambda value: not value)] = []
+    bound_people: Annotated[list[_LocalId], Field(
+        max_length=MAX_FORGET_KEPT_HITS, exclude_if=lambda value: not value)] = []
     held_due: Annotated[list[_LocalId], Field(max_length=MAX_FORGET_KEPT_HITS,
                                               exclude_if=lambda value: not value)] = []
     words: Annotated[ForgetPlanWordsV1 | None,
                      Field(exclude_if=lambda value: value is None)] = None
+    cut: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    name_protection: Annotated[ForgetNameProtectionV1 | None,
+                               Field(exclude_if=lambda value: value is None)] = None
+    unchecked_sentences: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
+    resume: Annotated[str | None, Field(
+        min_length=1, max_length=MAX_STATEMENT_RESUME_CHARS, repr=False,
+        exclude_if=lambda value: value is None)] = None
 
 
 class ForgetKeptV1(StrictModel):
@@ -987,12 +1091,15 @@ ControlValue = (
     | ForgetIntentV1
     | ErasureFenceV1
     | ForgetPlanV2
+    | ForgetRequestPlanV1
+    | ForgetTurnRequestsV1
     | ForgetPlanItemV1
     | ForgetCheckV1
     | ReferenceSetV1
     | NeedleSetV1
-    | ForgetRequestHiddenV1
+    | ForgetRequestHiddenV2
     | ArmedValuesV1
+    | ForgetValuesV1
 )
 type PolicyTier = Literal["fast"]
 """A per-user Add tier with its own released extraction policy (``ProviderConfig.add_tiers``);
@@ -1025,8 +1132,9 @@ HOOK_CONTROL_FAMILIES: Final[Mapping[str, tuple[type[StrictModel], int]]] = Mapp
     **LEDGER_FAMILIES,
     "forget_needles": (NeedleSetV1, 2),
     KEPT_FAMILY: (ForgetKeptPlanV1, 2),
-    "forget_hidden": (ForgetRequestHiddenV1, 2),
+    "forget_hidden": (ForgetRequestHiddenV2, 2),
     ARMED_FAMILY: (ArmedValuesV1, 2),
+    VALUES_FAMILY: (ForgetValuesV1, 2),
 })
 """The Control families of the forget path's modules: each family's value model and how many
 colon-separated coordinates follow it (the scope first, then opaque ids of at most 256
@@ -1135,6 +1243,8 @@ class ControlRowV1(StrictModel):
                 (self.version == 0) != (self.value.owner == self.value.first_origin)
             ):
                 raise ValueError("Source-label reservation changed its original or current owner")
+        elif isinstance(self.value, ForgetRequestHiddenV2) and self.key != self.value.key:
+            raise ValueError("Hidden request key differs from its scope or request")
         return self
 
 
@@ -1258,8 +1368,9 @@ def _control_key_parts(key: object) -> tuple[str, str | None]:
         suffix = key.removeprefix(prefix + ":").split(":")
         # An extraction call has no child Run: its allowance is keyed by the
         # accounting unit, extraction_budget:{scope}:{owner_run_id}:{unit_no}:{call_no};
-        # a judge child keeps extraction_budget:{scope}:{child}.
-        unit_call = prefix == "extraction_budget" and len(suffix) == 4
+        # name votes add :name:{vote_no}; a judge child keeps extraction_budget:{scope}:{child}.
+        vote_call = len(suffix) == 6 and suffix[4] == NAME_VOTE_COORDINATE
+        unit_call = prefix == "extraction_budget" and (len(suffix) == 4 or vote_call)
         if len(suffix) != 2 and not unit_call:
             raise QuoteMemError("schema_invalid", "Child Control key lost its scope or child")
         try:
@@ -1268,7 +1379,8 @@ def _control_key_parts(key: object) -> tuple[str, str | None]:
         except ValidationError as error:
             raise QuoteMemError("schema_invalid", "Child Control key is noncanonical") from error
         if unit_call and (
-            _CANONICAL_UNIT_NO.fullmatch(suffix[2]) is None or suffix[3] not in {"0", "1"}
+            any(_CANONICAL_UNIT_NO.fullmatch(number) is None for number in suffix[2::3])
+            or suffix[3] not in {"0", "1"}
         ):
             raise QuoteMemError("schema_invalid",
                                 "Extraction call key has a noncanonical unit or call")
@@ -1282,6 +1394,13 @@ def _control_key_parts(key: object) -> tuple[str, str | None]:
             scope = _SCOPE_KEY_ADAPTER.validate_python(parts[1])
         except ValidationError as error:
             raise QuoteMemError("schema_invalid", "Control key has a noncanonical scope") from error
+        if family in (REQUEST_FAMILY, TURN_FAMILY):
+            try:
+                _BINDING_KEY_ADAPTER.validate_python(parts[2])
+            except ValidationError as error:
+                raise QuoteMemError(
+                    "schema_invalid", "Control key has a noncanonical request or turn digest"
+                ) from error
         if any(not part or len(part) > 256 for part in parts[2:]):
             raise QuoteMemError("schema_invalid", "Control key has an empty or long coordinate")
         return family, scope

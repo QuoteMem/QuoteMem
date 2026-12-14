@@ -234,7 +234,10 @@ def take_over(layout: Layout, read_run: ReadRun, node: Node) -> list[str]:
     folder = bundled(python, "python", "python.exe") if python else None
     if other_copy(folder, python, layout) and folder is not None:
         if replaced(folder, python, layout):
-            code = node(["stop"])
+            code = node(["stop", f"--runtime={python}"])
+            if code != 0:
+                raise RuntimeError(f"The older QuoteMem at {folder} is still open. "
+                                   "Close QuoteMem and its connected agent windows, then try again.")
             notes.append(f"the service of the older copy {folder} stopped (exit {code})")
         else:
             notes.append(f"the service runs from {folder}, a copy of the same or a newer "
@@ -257,65 +260,11 @@ def take_over(layout: Layout, read_run: ReadRun, node: Node) -> list[str]:
 
 # --- remove ---------------------------------------------------------------------------------
 
-def remove_runtime_record(layout: Layout) -> bool:
-    """Delete ~/.quotemem/runtime.json when it names this folder's Python."""
-    record = layout.data / "runtime.json"
-    if same_path(service_python(layout), layout.python):
-        record.unlink(missing_ok=True)
-        return True
-    return False
-
-
-AUTOSTART_OFF = (("autostart", "off"), "turn the sign-in start off / 关闭开机启动")
-APPS_OUT = (("install", "--remove", "--all", "--write"),
-            "take QuoteMem out of the connected apps / 从已连接的应用中移除")
-STOP = (("stop",), "stop the memory service / 停止记忆服务")
-
-
-def remove(layout: Layout, read_run: ReadRun, node: Node) -> tuple[int, str]:
-    """Undo what this QuoteMem folder set up on the computer; keep memories and settings.
-    The sign-in start and the service of another QuoteMem folder that still exists (a newer
-    copy, say) are that folder's and stay."""
-    steps: list[tuple[tuple[str, ...], str]] = []
-    kept: list[str] = []
-    program = run_program(read_run())
-    if program is not None and other_copy(ntpath.dirname(program), program, layout):
-        kept.append(f"开机启动 / the sign-in start: {program}")
-    else:
-        steps.append(AUTOSTART_OFF)
-    steps.append(APPS_OUT)
-    python = service_python(layout)
-    folder = bundled(python, "python", "python.exe") if python else None
-    if other_copy(folder, python, layout):
-        kept.append(f"记忆服务 / the memory service: {folder}")
-    else:
-        steps.append(STOP)
-    failed = [what for args, what in steps if node(list(args)) != 0]
-    remove_runtime_record(layout)
-    others = ""
-    if kept:
-        lines = "\n".join(f"  - {item}" for item in kept)
-        others = ("\n\n另一个 QuoteMem 文件夹仍在使用以下内容，保持不变 / "
-                  f"Kept, because another QuoteMem folder uses them:\n{lines}")
-    if failed:
-        lines = "\n".join(f"  - {item}" for item in failed)
-        return 1, ("QuoteMem 没能完成以下步骤 / QuoteMem could not:\n"
-                   f"{lines}\n\n详情 / Details: {layout.data / 'launch.log'}{others}")
-    return 0, ("QuoteMem 已从这台电脑移除：开机启动已关闭，"
-               "应用里的 QuoteMem 条目已删除，服务已停止。"
-               "现在可以删除这个文件夹。记忆和设置仍保存在 "
-               f"{layout.data}（以及数据文件夹）。\n\n"
-               "QuoteMem is removed from this computer: the sign-in start is off, the QuoteMem "
-               "entries in your apps are gone and the service is stopped. You can delete this "
-               f"folder now. Your memories and settings stay in {layout.data} (and the data "
-               f"folder).{others}")
-
-
 UNINSTALL_QUESTION = ("要把 QuoteMem 从这台电脑移除吗？"
                       "会关闭开机启动、删除应用里的 QuoteMem 条目，"
-                      "并停止记忆服务。记忆和设置会保留。\n\n"
-                      "Remove QuoteMem from this computer? This turns the sign-in start off, "
-                      "takes QuoteMem out of your apps and stops the memory service. Your "
+                      "并停止此副本启动的记忆服务。记忆和设置会保留。\n\n"
+                      "Remove QuoteMem from this computer? This removes this copy's sign-in and "
+                      "app entries and stops the memory service it started. Your "
                       "memories and settings are kept.")
 
 
@@ -338,8 +287,28 @@ def _yes(_question: str) -> bool:
     return True
 
 
+def uninstall_details(output: str) -> str:
+    """Read the failed steps from this invocation's CLI report."""
+    try:
+        report: object = json.loads(output)
+    except ValueError:
+        return ""
+    if not isinstance(report, dict):
+        return ""
+    steps = cast("dict[str, object]", report).get("steps")
+    lines: list[str] = []
+    if isinstance(steps, list):
+        for step in cast("list[object]", steps):
+            if isinstance(step, dict):
+                item = cast("dict[str, object]", step)
+                messages = item.get("lines")
+                if item.get("ok") is False and isinstance(messages, list):
+                    lines.extend(line for line in cast("list[object]", messages) if isinstance(line, str))
+    return "\n".join(lines)
+
+
 def run(command: str, layout: Layout, read_run: ReadRun, node: Node, tell: Tell,
-        ask: Ask = _yes) -> int:
+        ask: Ask = _yes, uninstall: Callable[[], tuple[int, str]] | None = None) -> int:
     """Carry out one launcher command; ``node`` runs one quotemem step, ``tell`` shows a box,
     ``ask`` asks a yes-or-no question."""
     log = layout.data / "launch.log"
@@ -360,7 +329,12 @@ def run(command: str, layout: Layout, read_run: ReadRun, node: Node, tell: Tell,
 
     if command in ("launch", "signin"):
         clicked = command == "launch"
-        for line in take_over(layout, read_run, node):
+        try:
+            notes = take_over(layout, read_run, node)
+        except RuntimeError as error:
+            tell(str(error), True)
+            return 1
+        for line in notes:
             with log.open("ab") as out:
                 out.write(f"-- {line}\n".encode())
         code = node(["start"])
@@ -379,8 +353,15 @@ def run(command: str, layout: Layout, read_run: ReadRun, node: Node, tell: Tell,
         return node([command])
     if command == "uninstall" and not ask(UNINSTALL_QUESTION):
         return 0
-    code, text = remove(layout, read_run, node)
-    tell(text, code != 0)
+    code, text = uninstall() if uninstall is not None else (node(["uninstall", "--json"]), "")
+    if code == 0:
+        tell("这个 QuoteMem 副本已卸载。现在可以删除这个文件夹。记忆和设置会保留。\n\n"
+             "This copy of QuoteMem is uninstalled. You can delete this folder now. "
+             f"Your memories and settings are kept.\n\n详情 / Details: {log}", False)
+    else:
+        message = failure_text("uninstall", code, log)
+        details = uninstall_details(text)
+        tell(f"{details}\n\n{message}" if details else message, True)
     return code
 
 
@@ -392,27 +373,32 @@ def _cut(log: Path) -> None:
         pass
 
 
-def hidden_node(layout: Layout) -> Node:
-    """Run one quotemem step on the bundled node, hidden, its output added to launch.log."""
+def run_node(layout: Layout, args: Sequence[str], *, capture: bool = False) -> tuple[int, str]:
+    """Run a bundled command with output in launch.log, optionally returning its report."""
     log = layout.data / "launch.log"
-
-    def node(args: Sequence[str]) -> int:
-        command = node_command(layout, args)
-        with log.open("ab") as out:
-            out.write(f"== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(args)}\n".encode())
-            out.flush()
-            try:
-                code = subprocess.run(command, cwd=layout.root, env=node_env(layout, os.environ),
-                                      stdin=subprocess.DEVNULL, stdout=out,
+    command = node_command(layout, args)
+    text = b""
+    with log.open("ab") as out:
+        out.write(f"== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(args)}\n".encode())
+        out.flush()
+        try:
+            finished = subprocess.run(command, cwd=layout.root, env=node_env(layout, os.environ),
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else out,
                                       stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW,
-                                      check=False).returncode
-            except OSError as exc:
-                out.write(f"could not run {command[0]}: {exc}\n".encode())
-                code = -1
-            out.write(f"== exit {code}\n".encode())
-        return code
+                                      check=False)
+            code = finished.returncode
+            if capture:
+                text = finished.stdout
+                out.write(text)
+        except OSError as exc:
+            out.write(f"could not run {command[0]}: {exc}\n".encode())
+            code = -1
+        out.write(f"== exit {code}\n".encode())
+    return code, text.decode("utf-8", errors="replace")
 
-    return node
+
+def hidden_node(layout: Layout) -> Node:
+    return lambda args: run_node(layout, args)[0]
 
 
 def has_desktop() -> bool:
@@ -484,7 +470,7 @@ def main(argv: Sequence[str]) -> int:
         return 2
     try:
         return run(command, layout, read_run_value, hidden_node(layout), tell,
-                   question_box(log))
+                   question_box(log), uninstall=lambda: run_node(layout, ["uninstall", "--json"], capture=True))
     except Exception:  # noqa: BLE001 - pythonw has nowhere else to report it
         with log.open("ab") as out:
             out.write(traceback.format_exc().encode())

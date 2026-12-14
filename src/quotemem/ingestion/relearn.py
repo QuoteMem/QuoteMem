@@ -12,8 +12,10 @@ refusing a real restatement that happens to name forgetting only keeps the fact 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import Final
 
+from quotemem.core.relearn import Told, after
 from quotemem.ingestion.extraction_admission import only_questions
 from quotemem.ingestion.forget_requests import is_request
 
@@ -35,3 +37,12 @@ def asserts(text: str) -> bool:
     (`FORGET_CUE`), not only questions."""
     return (bool(text.strip()) and FORGET_CUE.search(text) is None
             and not is_request(text, complete=True) and not only_questions([text]))
+
+
+def told_after(groups: Iterable[Told | None], at: int) -> bool:
+    """Whether one of a member's support groups is the user's own statement
+    (``relearn.group_told``) received and dated after a forget admitted at ``at``
+    (``relearn.after``): the structural
+    test that lets the judge find the forgotten fact ``told_again``. It reads no words; what
+    those words say is the judge's to decide."""
+    return any(group is not None and after(group, at) for group in groups)

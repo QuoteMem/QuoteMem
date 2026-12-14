@@ -82,13 +82,10 @@ body.skin-comic .u-tele-t, body.skin-comic .tele-t { color: var(--c-ink); font-f
 body.skin-comic .tele-v { color: #c4166c; font-weight: 900; }
 body.skin-comic .tele-k { opacity: 0.75; }
 body.skin-comic .tele-bar { border-color: var(--c-ink); border-width: 2px; }
-body.skin-comic .scan-beam, body.skin-comic .scan-cross-line { stroke: var(--c-paper-hi); }
 
 /* The caption over the stage */
 body.skin-comic .caption-title { font-family: var(--c-letter); font-weight: 800; font-style: italic; opacity: 1; color: var(--c-paper-hi); }
 
-/* The legend's swatches follow the comic look */
-body.skin-comic .key-star { background: radial-gradient(circle, #ffc928 0 4.5px, var(--c-paper) 5px 6.5px, transparent 7px); }
 
 
 /* A crowded web: only the first names by mass (web-kit MAJOR_NAMES, plus the selected one) are
@@ -169,7 +166,8 @@ body.skin-comic:where(:not([data-view="transit"])) .card-panel .icon-btn {
   background: var(--c-balloon); color: var(--c-ink); box-shadow: 2px 2px 0 var(--c-ink);
 }
 body.skin-comic:where(:not([data-view="transit"])) .card-panel .icon-btn:hover { background: var(--c-paper-hi); color: var(--c-ink); }
-body.skin-comic:where(:not([data-view="transit"])) .close-x { font-weight: 800; }
+body.skin-comic:where(:not([data-view="transit"])) .close-x, body.skin-comic:where(:not([data-view="transit"])) .back-mark { font-weight: 800; }
+body.skin-comic:where(:not([data-view="transit"])) .card-back { margin-left: 0; }
 body.skin-comic:where(:not([data-view="transit"])) .card-title { color: var(--c-ink); font-weight: 700; letter-spacing: 0; }
 /* section headings: small ink caption boxes with yellow lettering */
 body.skin-comic:where(:not([data-view="transit"])) .card-h {
@@ -209,6 +207,12 @@ body.skin-comic:where(:not([data-view="transit"])) .quote[data-voice="assistant"
 /* words said after the scrubbed time: a dashed balloon in softer ink (full opacity keeps it legible) */
 body.skin-comic:where(:not([data-view="transit"])) .quote.is-future { opacity: 1; }
 body.skin-comic:where(:not([data-view="transit"])) .quote.is-future .quote-text { border-style: dashed; color: var(--c-ink-soft); box-shadow: none; }
+
+/* Photos: panels of the page, a thick ink rule round a white gutter */
+body.skin-comic:where(:not([data-view="transit"])) .photo-frame {
+  padding: 3px; border: 2.5px solid var(--c-ink); border-radius: 1px; background: var(--c-balloon); box-shadow: 3px 3px 0 var(--c-ink);
+}
+body.skin-comic:where(:not([data-view="transit"])) .photo-more { color: var(--c-ink); font-family: var(--c-letter); font-weight: 800; font-style: italic; }
 
 /* Strength: an inked bar, filled with a halftone screen */
 body.skin-comic:where(:not([data-view="transit"])) .meter { height: 12px; border: 2px solid var(--c-ink); border-radius: 0; background: var(--c-balloon); }
@@ -266,7 +270,7 @@ body.skin-comic:where(:not([data-view="transit"])) .mini-meter { height: 8px; ma
   body.skin-comic:where(:not([data-view="transit"])) .card-panel { box-shadow: 4px 4px 0 var(--c-ink), 4px 4px 0 2px var(--c-pink); }
 }
 
-/* The legend: an ink caption panel (its keys are drawn for a dark ground), its title a yellow box */
+/* The guide: an ink caption panel (its keys, guide.js, are drawn for a dark ground), its title a yellow box */
 body.skin-comic:where(:not([data-view="transit"])) .legend {
   background: var(--c-ink); color: #ffffff; border: 2px solid var(--c-paper); border-radius: 2px;
   box-shadow: 4px 4px 0 var(--c-pink); backdrop-filter: none; -webkit-backdrop-filter: none;

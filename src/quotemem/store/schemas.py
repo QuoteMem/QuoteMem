@@ -120,15 +120,16 @@ def schema_registry() -> Registry:
 
 
 def schema_fingerprint(dimension: int) -> IntegrityDigest:
-    """Bind the current normalized physical declaration."""
+    """Bind the normalized physical declaration and stored visibility contract."""
     from quotemem.store.entities import physical_schema_description
     from quotemem.store.normalization import NORMALIZED_SCHEMA_SPECS
 
     if dimension not in {1024, 2048}:
         raise ValueError("Workspace embedding dimension must be 1024 or 2048")
-    return integrity_digest(
-        physical_schema_description(dimension, specs=NORMALIZED_SCHEMA_SPECS),
-    )
+    return integrity_digest({
+        "physical": physical_schema_description(dimension, specs=NORMALIZED_SCHEMA_SPECS),
+        "forget_hidden": 2,
+    })
 
 
 def conformance_digest() -> IntegrityDigest:

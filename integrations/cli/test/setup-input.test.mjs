@@ -13,7 +13,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { checkFailure, cmdSetup, prompter } = await import(pathToFileURL(path.join(here, '..', 'service.mjs')).href);
+const { checkFailure, cmdSetup, prompter, setupInGitBash } = await import(pathToFileURL(path.join(here, '..', 'service.mjs')).href);
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
@@ -97,6 +97,23 @@ test('Enter is \\r, \\n or \\r\\n; answers typed ahead wait for their question',
   ask.close();
 });
 
+test('a lone Escape leaves the next answer and Ctrl-C intact', async () => {
+  const input = terminal();
+  const output = collect(true);
+  const ask = prompter(input, output, null);
+  for (const ending of ['\r', '\n', 'x\r']) {
+    const answer = ask.ask('key: ', { secret: true });
+    input.write('\x1b');
+    input.write(ending);
+    assert.equal(await answer, ending.startsWith('x') ? 'x' : '');
+  }
+  const cancelled = ask.ask('key: ', { secret: true });
+  input.write('\x1b\x03');
+  await assert.rejects(cancelled, { code: 'ABORT' });
+  assert.doesNotMatch(output.text, /x/);
+  ask.close();
+});
+
 test('Ctrl-C ends the questions as ABORT and Ctrl-D on an empty answer as EOF', async () => {
   const input = terminal();
   const output = collect(true);
@@ -138,14 +155,57 @@ test('when only stdin is a terminal the echo goes to stderr; piped answers are n
 
   const piped = new PassThrough();
   const out = collect(false);
-  const lines = prompter(piped, out, collect(true));
+  const warning = collect(true);
+  const lines = prompter(piped, out, warning);
   piped.write('sk-piped-1\nsecond\n');
   assert.equal(await lines.ask('key: ', { secret: true }), 'sk-piped-1');
   assert.equal(await lines.ask('a: '), 'second');
   piped.end();
   await assert.rejects(lines.ask('b: '), { code: 'EOF' });
   assert.equal(out.text, 'key: a: b: ', 'no echo and no * when the input is not a terminal');
+  assert.match(warning.text, /cannot hide typing.*QuoteMem Settings/);
+  assert.doesNotMatch(warning.text, /sk-piped-1/);
   lines.close();
+});
+
+test('Git Bash setup uses a native console for the old mintty terminal and gives the child its arguments', () => {
+  const env = { MSYSTEM: 'MINGW64' };
+  const calls = [];
+  const result = setupInGitBash(['--preset', 'custom'], {
+    env, platform: 'win32', input: { isTTY: false }, echo: collect(false),
+    run(file, args, options) {
+      calls.push({ file, args, options });
+      return { status: file === 'stty.exe' ? 0 : 130 };
+    },
+  });
+  assert.equal(result, 130);
+  assert.deepEqual(calls.map(({ file }) => file), ['stty.exe', 'winpty.exe']);
+  assert.deepEqual(calls[0].args, ['-g']);
+  assert.equal(calls[0].options.stdio[0], 'inherit');
+  assert.equal(calls[1].args[0], process.execPath);
+  assert.equal(path.basename(calls[1].args[1]), 'quotemem.mjs');
+  assert.deepEqual(calls[1].args.slice(2), ['setup', '--preset', 'custom']);
+  assert.deepEqual(calls[1].options, { env: { ...env, QUOTEMEM_SETUP_WINPTY: '1' }, stdio: 'inherit' });
+});
+
+test('Git Bash setup keeps a real pipeline and refuses to read keys if winpty cannot open a console', () => {
+  const echo = collect(false);
+  const context = { env: { MSYSTEM: 'MINGW64' }, platform: 'win32', input: { isTTY: false }, echo };
+  const checked = [];
+  assert.equal(setupInGitBash([], { ...context, run(file) { checked.push(file); return { status: 1 }; } }), null);
+  assert.deepEqual(checked, ['stty.exe']);
+  assert.equal(echo.text, '');
+
+  assert.equal(setupInGitBash([], {
+    ...context, run(file) { return file === 'stty.exe' ? { status: 0 } : { status: null, error: { code: 'ENOENT' } }; },
+  }), 2);
+  assert.match(echo.text, /cannot hide your key.*PowerShell/);
+  assert.equal(setupInGitBash([], {
+    ...context, env: { ...context.env, QUOTEMEM_SETUP_WINPTY: '1' }, run() { assert.fail('Do not bridge twice'); },
+  }), 2);
+  assert.equal(setupInGitBash([], {
+    ...context, input: { isTTY: true }, run() { assert.fail('A native console is ready'); },
+  }), null);
 });
 
 test('setup: Ctrl-C at the key cancels, saves nothing and gives the terminal back', async () => {
@@ -189,6 +249,7 @@ test('a failed check is two short lines: what failed, with the provider\'s code,
   assert.match(refused[1], /Model Studio key \(bailian\.console\.aliyun\.com, China region\), not a DeepSeek key/);
   // A release whose report has no provider code: the HTTP status alone.
   assert.equal(checkFailure(chat('http_403'), 1, 'default')[0], 'Check failed: chat model, HTTP 403.');
+  assert.match(checkFailure(chat('http_403', 'AccessDenied'), 1, 'default')[1], /model is activated/);
   assert.deepEqual(checkFailure(chat('http_401'), 1, null), ['Check failed: chat model, HTTP 401.', 'The chat key was refused. Run `quotemem setup` again with a working key.']);
   assert.match(checkFailure(chat('http_429'), 1, 'default')[1], /rate limiting or out of quota/);
   assert.deepEqual(checkFailure(chat('ConnectError', null, 'The chat provider is unreachable; check QUOTEMEM_CHAT_BASE_URL'), 1, null),

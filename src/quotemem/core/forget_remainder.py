@@ -18,7 +18,9 @@ from dataclasses import replace
 from typing import Any, Final
 
 from quotemem.core.entities import ForgetRemainderV1
-from quotemem.core.recall_snapshot import SourceRowV2
+from quotemem.core.readability import Readability
+from quotemem.core.recall_snapshot import RecallSnapshot, SourceRowV2
+from quotemem.core.snapshot_memo import decoded_snapshot
 
 FORGET_REASONS: Final = frozenset({"forgotten", "restated_forgotten", "forgotten_value"})
 """Why a forget withholds a range: a part withheld for any other reason keeps no remainder."""
@@ -85,3 +87,57 @@ def masked(row: SourceRowV2) -> SourceRowV2:
     if remainder is None:
         return replace(row, text=text)
     return replace(row, text=text, embedding=tuple(remainder.embedding))
+
+
+def after_reteach(
+    root: RecallSnapshot, scope_id: str, now: int,
+) -> tuple[RecallSnapshot, frozenset[str]]:
+    """Project replies the user has since taught again, without altering stored withholdings.
+
+    Only a current reviewed memory with a readable group of later user quotes can lift a
+    sentence. Admission blanks stay in force even after the review is lifted.
+    A separate forget, a merged range or a withdrawn teaching keeps the part closed.
+    """
+    from quotemem.core.run_inputs import (
+        MESSAGE_ROLE_ASSISTANT,
+        MESSAGE_ROLE_TOOL,
+        MESSAGE_ROLE_USER,
+    )
+
+    replies = [row for row in root.reviewed_replies(scope_id)
+               if row.role in {MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL}]
+    if not replies:
+        return root, frozenset()
+    read = Readability(replies[0].scope_kind, scope_id, now, root.get_source)
+    taught: dict[str, int] = {}
+    for memory in root.memory_rows(scope_id):
+        head = decoded_snapshot(memory.snapshot_json)
+        if not head.told_again or not read.p_mem(memory.lifecycle_state, head):
+            continue
+        for group in head.support_groups:
+            spans = [head.quote_spans[index] for index in group]
+            dates = [row.ingested_commit_seq for span in spans if read.p_span(span)
+                     and (row := root.get_source(span.evidence_id)) is not None
+                     and row.role == MESSAGE_ROLE_USER]
+            if dates and len(dates) == len(spans):
+                for stone in head.told_again:
+                    taught[stone] = max(taught.get(stone, 0), min(dates))
+    released: list[SourceRowV2] = []
+    for row in replies:
+        if not all(taught.get(stone, 0) > row.ingested_commit_seq
+                   for span in row.withheld_spans for stone in span.echoes):
+            continue
+        # Recreate only the read view the masked Add had at admission.
+        # Its stored vector was embedded over exactly these remaining ranges.
+        blanks = [span.model_copy(update={"echoes": [], "remainder": None})
+                  for span in row.withheld_spans if span.reason == "forgotten_value"]
+        if blanks:
+            remainder = ForgetRemainderV1(
+                ranges=[[span.byte_start, span.byte_end] for span in blanks],
+                embedding=list(row.embedding), embedding_space=row.embedding_space)
+            blanks[-1] = blanks[-1].model_copy(update={"remainder": remainder})
+        released.append(replace(row, withheld_spans=tuple(blanks)))
+    if not released:
+        return root, frozenset()
+    return (root.apply(generation=root.generation + 1, source_changes=released),
+            frozenset(row.object_id for row in released))

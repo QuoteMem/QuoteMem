@@ -13,23 +13,38 @@ import re
 from array import array
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Literal, Self, cast
+from typing import Annotated, Final, Literal, Self, cast
 
 from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from quotemem.core.admission import CanonicalRunAdmission, EmptyOptionsV1, admission_identity
-from quotemem.core.entities import EntityBindingV1
+from quotemem.core.entities import EntityBindingV1, SourceRole
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.identity import ContentBindingDigest, PrincipalId, base64url, scope_id
+from quotemem.core.identity import (
+    ContentBindingDigest,
+    PrincipalId,
+    base64url,
+    forget_turn_binding,
+    scope_id,
+)
 from quotemem.core.ingestion_limits import (
     MAX_ADD_MESSAGES,
     MAX_ADD_UTF8_BYTES,
     MAX_EVIDENCE_PART_BYTES,
 )
-from quotemem.core.run_inputs import InputMessageV1, MessagesRequestPayloadV1, SessionBusinessKeyV1
+from quotemem.core.run_inputs import (
+    MESSAGE_ROLE_ASSISTANT,
+    MESSAGE_ROLE_TOOL,
+    MESSAGE_ROLE_USER,
+    InputMessageV1,
+    MessagesRequestPayloadV1,
+    SessionBusinessKeyV1,
+)
+from quotemem.core.semantic import UNTRUSTED, TrustTier
 from quotemem.core.source_participants import SourceMetadataVersion, SourceParticipantV1
 from quotemem.core.technical_types import ExternalId
 from quotemem.ingestion import credential_lexicon
+from quotemem.store.domain import SourceDescriptorV1
 from quotemem.store.metadata import StrictModel
 
 MAX_EVIDENCE_BYTES = MAX_EVIDENCE_PART_BYTES
@@ -192,6 +207,28 @@ def build_add_admission(
     return AddAdmissionBinding(admission, identity, admission_digest, payload_digest, request_key)
 
 
+def source_descriptors(
+    request: AddRequestV1, bind: Callable[[str, object], str],
+) -> tuple[SourceDescriptorV1 | None, ...]:
+    """Project source metadata once per message for the Writer and Evidence producer."""
+    target = scope_id("user", request.user_id)
+    result: list[SourceDescriptorV1 | None] = []
+    for message in request.messages:
+        key = message.forget_turn_key
+        offset = message.utc_offset_minutes
+        turn_binding = (None if key is None else
+                        forget_turn_binding(bind, target, request.session_id, key, message.content))
+        if message.role == MESSAGE_ROLE_TOOL:
+            result.append(SourceDescriptorV1(tool_name="external", utc_offset_minutes=offset))
+            continue
+        result.append(None if offset is None and turn_binding is None else SourceDescriptorV1(
+            utc_offset_minutes=offset, forget_turn_binding=(
+                None if turn_binding is None else ContentBindingDigest(turn_binding)
+            ),
+        ))
+    return tuple(result)
+
+
 @dataclass(frozen=True)
 class EvidencePart:
     """A proposed physical part with byte coordinates in its original message.
@@ -202,7 +239,7 @@ class EvidencePart:
 
     ordinal: int
     part_no: int
-    role: Literal["system", "user", "assistant", "tool"]
+    role: SourceRole
     source_observed_at: int | None
     speaker: str | None
     text: str = field(repr=False)
@@ -210,6 +247,13 @@ class EvidencePart:
     byte_end: int
     entity_bindings: tuple[EntityBindingV1, ...] = ()
     source_participant: SourceParticipantV1 | None = None
+
+    @property
+    def trust_tier(self) -> TrustTier:
+        """The source role determines trust, independently of message metadata."""
+        if self.role == MESSAGE_ROLE_USER:
+            return "reported"
+        return "inferred" if self.role == MESSAGE_ROLE_ASSISTANT else UNTRUSTED
 
 
 def split_evidence(request: AddRequestV1) -> tuple[EvidencePart, ...]:
@@ -396,7 +440,42 @@ _PATTERNS: tuple[tuple[SecretCategory, re.Pattern[str]], ...] = (
         ),
     ),
 )
-_PLACEHOLDERS = frozenset({"[redacted]", "[removed]"})
+_PLACEHOLDERS: Final = ("[redacted]", "[redacted credential]", "[redacted:", "[removed]")
+"""What a placeholder that hid a value begins with, folded: ``[redacted]``, the service's
+``[redacted credential]`` and the plugins' ``[REDACTED:kind]``. A placeholder after a label
+is no value, so a text the service redacted ("password: [redacted credential]") holds no
+credential."""
+
+
+def placeholder_at(text: str, offset: int) -> bool:
+    """Whether a placeholder that hid a value (`_PLACEHOLDERS`) begins at ``offset``."""
+    return text[offset:offset + 21].lower().startswith(_PLACEHOLDERS)
+
+
+def _in_placeholder(text: str, start: int, end: int) -> bool:
+    """Whether ``text[start:end]`` begins or lies inside a placeholder (`placeholder_at`
+    up to its closing bracket): the colon of ``[REDACTED:credential]`` separates no value."""
+    opening = text.rfind("[", 0, start + 1)
+    return opening >= 0 and placeholder_at(text, opening) and (
+        text.find("]", opening) + 1 or len(text)) >= end
+
+
+def bare_value_counts(text: str, start: int, end: int) -> bool:
+    """Whether a value said bare after a label (``text[start:end]``, not quoted) is hidden.
+
+    It is, unless it reads as the first word of ordinary text: a plain word (fewer than 8
+    characters, ASCII letters only, no capital after the first) that more words follow (spaces
+    or tabs, then an ASCII letter): "password: what do I use", "api_key: which service". A
+    single token is hidden whatever it is ("password: kitten", "my password is long"), and so
+    is a value shaped like a secret that words follow ("my password is hunter2 for the gym").
+    The plugins' ``redact.mjs`` applies the same test (``bareValueCounts``)."""
+    value = text[start:end]
+    rest = text[end:]
+    after = rest.lstrip(" \t")
+    joined = value + after[:1]
+    letters = joined.isascii() and joined.isalpha()
+    plain = len(value) < 8 and value[1:] == value[1:].lower()
+    return not (letters and plain and after and len(after) < len(rest))
 
 
 def _value_span(match: re.Match[str]) -> tuple[int, int]:
@@ -427,7 +506,11 @@ def _matches(content: bytes, *, values: bool = False) -> list[tuple[SecretCatego
         for match in pattern.finditer(text):
             groups = match.groupdict()
             value = groups.get("quoted") or groups.get("bare") or ""
-            if value.casefold() in _PLACEHOLDERS or re.fullmatch(r"\$\{[A-Z_][A-Z0-9_]*\}", value):
+            hidden = _in_placeholder(text, *_value_span(match))
+            if hidden or re.fullmatch(r"\$\{[A-Z_][A-Z0-9_]*\}", value):
+                continue
+            if groups.get("quoted") is None and not bare_value_counts(
+                    text, *match.span("bare")):
                 continue
             start, end = _value_span(match) if values else match.span()
             found.add((category, offsets[start], offsets[end]))

@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+
+import { runHook as claudeHook } from '../../claude-code/scripts/adapter.mjs';
+import { handle as codexHook } from '../../codex/hook.mjs';
+import { runHook } from '../../hooks/quotemem-hook.mjs';
+import { registerQuoteMem } from '../../openclaw/index.mjs';
+import { createAdapter } from '../../opencode/adapter.js';
+import { ensureService, resumeService, SERVICE_RELEASE } from '../autostart.mjs';
+import { buildJobs } from '../capture.mjs';
+import { DiskQueue, runFlusher, STOPPED_CAPTURE_AGE_MS, STOPPED_CAPTURE_BYTES } from '../diskqueue.mjs';
+import { requestHistory } from '../history.mjs';
+import { HookMemory } from '../hooks.mjs';
+import { beginWorker, lifecycleDir, pauseEpoch, shutdownLifecycle } from '../lifecycle.mjs';
+import { writeFileAtomic } from '../lock.mjs';
+import { memoryLog, stubServer, tempDir, testSettings, TOKEN, waitFor } from './helpers.mjs';
+
+const command = process.platform === 'win32' ? 'quotemem.exe' : 'quotemem';
+
+async function workspace({ captureQueueMax = 200, lang = 'en_US', url = 'http://127.0.0.1:29939' } = {}) {
+  const home = tempDir('qm-pause-');
+  const bin = path.join(home, 'bin');
+  fs.mkdirSync(bin);
+  const env = { ...process.env, HOME: home, USERPROFILE: home, LANG: lang, LC_ALL: lang,
+    PATH: bin, UV_TOOL_BIN_DIR: bin, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_USER_ID: 'quei', QUOTEMEM_URL: url,
+    QUOTEMEM_RECALL: 'off', QUOTEMEM_FORGET: 'off', QUOTEMEM_AUTOSTART: '0', QUOTEMEM_CAPTURE_EVERY: '1',
+    QUOTEMEM_STATE_DIR: path.join(home, 'plugin'), QUOTEMEM_DATA_DIR: path.join(home, 'store') };
+  const dir = lifecycleDir(env);
+  const log = memoryLog();
+  const settings = await testSettings(url, env.QUOTEMEM_STATE_DIR, { captureQueueMax, captureMaxAgeMs: 1000 }, env);
+  return {
+    home, bin, dir, env, log, settings,
+    memory: new HookMemory({ settings, log, host: 'test', env }),
+    stop: (extra = {}) => shutdownLifecycle(dir, { env, release: SERVICE_RELEASE, ...extra }, (error) => { assert.equal(error, null); }),
+    epoch: (release = SERVICE_RELEASE) => pauseEpoch(dir, { env, release }),
+  };
+}
+
+test('stop is shared, captured turns stay on disk, and notices are once per chat for each stop', async () => {
+  const w = await workspace({ lang: 'zh_CN' });
+  await w.stop();
+  assert.ok(w.epoch());
+  assert.match(await w.memory.captureNotice('first', { direct: true }), /记忆已停止/);
+  assert.equal(await w.memory.captureNotice('first'), null);
+  assert.match((await w.memory.prompt({ session: 'another', text: 'What shall we work on?' })).context, /Tell the user once, in their language.*quotemem start/);
+  await w.memory.reply({ session: 'another', text: 'Let us start.', completed: true });
+  assert.equal(w.memory.queue.entries().length, 1);
+  assert.equal(w.memory.flush(), false);
+  assert.equal(ensureService(w.settings, { env: w.env }).state, 'paused');
+  await w.stop();
+  assert.match(await w.memory.captureNotice('first'), /memory is stopped/);
+});
+
+test('native hooks post a localized stopped message once in each chat', async (t) => {
+  const cases = {
+    'Claude Code': (input, env) => claudeHook(input.hook_event_name, input, env),
+    Codex: (input, env) => codexHook(input.hook_event_name, input, { env }),
+    'Gemini CLI': (input, env) => runHook({ host: 'gemini', input, env }),
+  };
+  for (const [host, invoke] of Object.entries(cases)) await t.test(host, async () => {
+    const w = await workspace({ lang: 'fr_FR' });
+    await w.stop();
+    const start = (session_id) => invoke({ session_id, hook_event_name: 'SessionStart' }, w.env);
+    assert.match(JSON.parse(await start('one')).systemMessage, /mémoire de QuoteMem est arrêtée.*quotemem start/);
+    assert.equal(JSON.parse((await start('one')) || '{}').systemMessage, undefined);
+    assert.ok(JSON.parse(await start('two')).systemMessage);
+  });
+  const w = await workspace({ lang: 'hi_IN' });
+  await w.stop();
+  assert.equal(await codexHook('SessionStart', { session_id: 'hindi' }, { env: w.env }), '');
+  const prompt = await codexHook('UserPromptSubmit', { session_id: 'hindi', turn_id: 'one', prompt: 'Hello' }, { env: w.env });
+  assert.match(JSON.parse(prompt).hookSpecificOutput.additionalContext, /Tell the user once, in their language/);
+});
+
+test('the stopped notice and the new-chat advice both reach the next prompt once', async (t) => {
+  const cases = {
+    codex: (input, env) => codexHook(input.hook_event_name, input, { env }),
+    'claude-code': (input, env) => claudeHook(input.hook_event_name, input, env),
+    devin: (input, env) => runHook({ host: 'devin', input, env }),
+  };
+  for (const [host, invoke] of Object.entries(cases)) await t.test(host, async () => {
+    const w = await workspace();
+    await w.stop();
+    const memory = new HookMemory({ settings: w.settings, log: w.log, host, env: w.env });
+    await memory.update(memory.sessionId('one'), (state) => { state.historyNotice = true; });
+    const submit = (id, prompt) => invoke({
+      hook_event_name: 'UserPromptSubmit', session_id: 'one', turn_id: id, prompt_id: id, prompt,
+    }, w.env);
+    const first = await submit('first', 'What is next?');
+    assert.match(first, /memory is stopped.*quotemem start/);
+    assert.match(first, /can still show the model something you asked QuoteMem to forget/);
+    const next = await submit('next', 'Let us carry on.');
+    assert.doesNotMatch(next, /memory is stopped|can still show the model/);
+  });
+});
+
+test('checking old messages skips a paused service and resumes after an explicit start', async (t) => {
+  const service = await stubServer({ '/agent/history': () => ({ body: { ranges: [[[0, 6]]] } }) });
+  t.after(() => service.close());
+  const w = await workspace({ url: service.url });
+  const messages = [{ role: 'assistant', content: 'Nimbus' }, { role: 'user', content: 'Continue' }];
+  await w.stop();
+  assert.equal(await requestHistory(w.settings, messages), messages);
+  assert.equal(service.requests.length, 0);
+  assert.ok(w.epoch());
+  assert.equal(resumeService(w.env), true);
+  const result = await requestHistory(w.settings, messages);
+  assert.equal(result[0].content, '██████');
+  assert.equal(messages[0].content, 'Nimbus');
+  assert.equal(service.of('/agent/history').length, 1);
+});
+
+test('context-only hooks ask the agent to relay the message in the user’s language', async (t) => {
+  const cases = {
+    cursor: { hook_event_name: 'sessionStart', conversation_id: 'one' },
+    cline: { hookName: 'UserPromptSubmit', taskId: 'one', userPromptSubmit: { prompt: 'Hello' } },
+    devin: { hook_event_name: 'UserPromptSubmit', session_id: 'one', prompt: 'Hello' },
+    goose: { event: 'UserPromptSubmit', session_id: 'one', message: 'Hello' },
+  };
+  for (const [host, input] of Object.entries(cases)) await t.test(host, async () => {
+    const w = await workspace();
+    await w.stop();
+    const file = path.join(w.settings.stateDir, 'moim.md');
+    w.env.GOOSE_MOIM_MESSAGE_FILE = file;
+    const invoke = async () => {
+      const out = await runHook({ host, input, env: w.env });
+      return host === 'goose' ? fs.readFileSync(file, 'utf8') : out;
+    };
+    assert.match(await invoke(), /Tell the user once, in their language/);
+    assert.doesNotMatch(await invoke(), /memory is stopped/);
+  });
+});
+
+test('stopping drains the in-process OpenCode worker without closing OpenCode', async (t) => {
+  const service = await stubServer({ '/memory/add': () => ({ delay: 5000, body: { success: true } }) });
+  t.after(() => service.close());
+  const w = await workspace({ url: service.url });
+  const adapter = createAdapter({}, w.env, { runtime: null, watchExit: false });
+  t.after(() => adapter.dispose());
+  await adapter.userMessage({ sessionID: 'open', messageID: 'one', text: 'Here is the first turn.' });
+  await adapter.turnEnd('open');
+  await waitFor(() => service.of('/memory/add').length === 1, 6000, 'the OpenCode worker started sending');
+  await w.stop();
+  assert.equal(adapter.pump, null, 'stop waited for the sender to leave');
+  assert.equal(adapter.closed, false);
+  const next = await adapter.userMessage({ sessionID: 'open', messageID: 'two', text: 'Here is the next turn.' });
+  assert.match(next.context, /memory is stopped.*quotemem start/);
+  await adapter.turnEnd('open');
+  assert.equal(adapter.memory.queue.entries().length, 2);
+  assert.equal(adapter.pump, null);
+});
+
+test('OpenClaw relays the pause through its normal prompt context once', async () => {
+  const w = await workspace();
+  await w.stop();
+  const handlers = new Map();
+  const api = { pluginConfig: {}, on: (name, handler) => handlers.set(name, handler) };
+  assert.ok(registerQuoteMem(api, { env: w.env }));
+  const prompt = (runId) => handlers.get('before_prompt_build')({ currentUserMessage: 'Hello' }, {
+    sessionKey: 'agent:main:main', sessionId: 'one', runId, trigger: 'user', inputProvenance: { kind: 'external_user' },
+  });
+  assert.match((await prompt('first')).prependContext, /Tell the user once, in their language.*quotemem start/);
+  assert.equal(await prompt('second'), undefined);
+});
+
+test('legacy stops, newer releases, upgraded ZIPs and removed bundles expire; uninstall does not', async () => {
+  const w = await workspace();
+  const bundle = path.join(w.home, 'QuoteMem');
+  fs.mkdirSync(bundle);
+  const file = path.join(w.dir, 'lifecycle.json');
+  writeFileAtomic(file, JSON.stringify({ paused: true, epoch: 'old' }));
+  assert.equal(w.epoch(), null);
+  await w.stop({ bundle });
+  assert.ok(w.epoch());
+  assert.equal(w.epoch('99.0.0'), null);
+  // ZIP extraction can preserve the archive's mtime. Replacing a file still changes ctime.
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  fs.writeFileSync(path.join(bundle, 'bundle.json'), '{}');
+  fs.utimesSync(path.join(bundle, 'bundle.json'), new Date(0), new Date(0));
+  assert.equal(w.epoch(), null);
+  await w.stop({ bundle });
+  fs.rmSync(bundle, { recursive: true });
+  assert.equal(w.epoch(), null);
+  const source = path.join(w.home, 'old-npm-package');
+  fs.mkdirSync(source);
+  await w.stop({ source });
+  assert.ok(w.epoch());
+  fs.rmdirSync(source);
+  assert.equal(w.epoch(), null);
+  await w.stop({ retire: true });
+  assert.ok(w.epoch('99.0.0'));
+  assert.equal(beginWorker(w.dir, w.settings.stateDir, w.env, 'test worker', '99.0.0'), null);
+});
+
+test('a same-version replacement of the wheel or npm launcher resumes on the next saved turn', async (t) => {
+  const service = await stubServer({ '/memory/add': () => ({ body: { success: true } }) });
+  t.after(() => service.close());
+  const w = await workspace({ url: service.url });
+  const save = async (turn, text) => {
+    await w.memory.prompt({ session: 'upgrade', turn, text });
+    await w.memory.reply({ session: 'upgrade', turn, text: 'Acknowledged.', completed: true });
+  };
+  await w.stop();
+  await save('before', 'A turn saved during stop.');
+  assert.equal(service.of('/memory/add').length, 0);
+  // Spreading process.env into a host environment loses Windows's case folding.
+  w.env.Path = w.env.PATH;
+  delete w.env.PATH;
+  w.env.UV_TOOL_BIN_DIR = path.join(w.home, 'other-bin');
+  fs.writeFileSync(path.join(w.bin, command), 'replacement launcher');
+  assert.equal(w.epoch(), null);
+  await save('after', 'The turn after the upgrade.');
+  await waitFor(() => service.of('/memory/add').length === 2, 6000, 'both captured turns sent');
+  assert.deepEqual(service.of('/memory/add').map(({ body }) => body.messages[0].content),
+    ['A turn saved during stop.', 'The turn after the upgrade.']);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(w.dir, 'lifecycle.json'))).paused, false);
+});
+
+test('only unacknowledged capture counts toward the paused cap, and loss is reported after resume', async (t) => {
+  const service = await stubServer({ '/memory/add': () => ({ body: { success: true } }) });
+  t.after(() => service.close());
+  const w = await workspace({ url: service.url, captureQueueMax: 1 });
+  await w.stop();
+  const add = (turn, created = Date.now()) => buildJobs(w.settings, 'test:quota', turn, turn,
+    [{ role: 'user', content: `turn ${turn}`, timestamp: 1_763_500_000_000 }], created)[0];
+  const queue = new DiskQueue(w.settings, w.log);
+  const forget = { kind: 'forget', request_id: 'privacy', body: { user_id: 'quei' }, url: w.settings.url, created: Date.now() };
+  queue.enqueue([{ ...add(1), accepted: true }, forget, add(2, Date.now() - STOPPED_CAPTURE_AGE_MS - 1000), add(3), add(4)], { stopped: w.epoch() });
+  assert.equal(queue.entries().length, 3);
+  assert.ok(queue.has(forget.request_id));
+  assert.ok(queue.has(add(1).request_id));
+  assert.ok(queue.has(add(4).request_id));
+  assert.match(await w.memory.captureNotice('quota'), /dropped older turn batches/);
+  assert.equal(await w.memory.captureNotice('quota'), null);
+  assert.equal(STOPPED_CAPTURE_BYTES, 64 * 1024 * 1024);
+  queue.trimStoppedCapture(w.epoch(), 1);
+  assert.equal(queue.entries().length, 2, 'the byte ceiling also leaves forget and accepted jobs alone');
+  assert.equal(await w.memory.captureNotice('quota'), null, 'the same chat is warned only once per pause');
+  for (const entry of queue.entries()) fs.unlinkSync(entry.file);
+  queue.enqueue([add(5, Date.now() - STOPPED_CAPTURE_AGE_MS + 60_000)], { stopped: w.epoch() });
+  assert.equal(resumeService(w.env), true);
+  assert.equal(await runFlusher(w.settings, w.log), 'empty');
+  assert.deepEqual(service.of('/memory/add').map(({ body }) => body.messages[0].content), ['turn 5']);
+});

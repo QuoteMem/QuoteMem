@@ -1,0 +1,500 @@
+/* QuoteMem console: Original text. The user's conversations as the service keeps them, and one
+   conversation's messages in order (sessions and messages routes). The service renders every
+   message through the store's masking: a withheld run arrives as a piece with no text, shown as
+   one marker; a message still being processed arrives with no text. The list's filter is sent
+   to the service, which matches it against the shown text only; in an open conversation it
+   reads only the pieces received. Either way a forgotten word can never match. A piece the
+   listed memories quote is highlighted; it opens the memory. QM.openSource({conversation |
+   memory_id | evidence_id}) opens a conversation on its message (the memory drawer, Ask's
+   message hits). A conversation is opened and paged by the opaque handle the
+   service gives it (conversation); the session id a tool sent is never shown.
+
+   Nothing shown may outlive a forget. Every answer carries the view mark it was read under
+   (view_mark), which every forget changes when it is accepted, released, expired or committed,
+   and everything held here belongs to one mark: an answer under another (a later page, a late
+   first page, a conversation opened after a forget) is never drawn, and everything held is
+   dropped and read again. A forget made in this tab emits "memories-changed"; one made anywhere
+   else (in a chat, through MCP, in another tab) changes the mark, which this section reads
+   every 30 seconds while it is on screen, and before it draws anything held again (when it is
+   shown again, and on Back from a conversation, which may never have answered); a page
+   restored from the back/forward cache reads again. While a forget is accepted and not yet
+   applied, the service withholds every message and says so (pending_forget): the list shows a
+   note, never the first-run empty state. */
+(function () {
+  "use strict";
+  var QM = window.QM;
+  QM.views = QM.views || {};
+  var el = QM.el, icon = QM.icon, t = QM.t, tn = QM.tn;
+  var view = QM.views.source = {};
+  var dom = {};
+  var PAGE = 100;
+  var MARK_MS = 30000;   /* as the memory universe asks for the forget mark */
+  var QUERY_MS = 300;    /* the list's filter is sent once typing pauses */
+  var s = {
+    user: null, sessions: [], next: null, loading: false, error: null,
+    gen: 0,          /* the reads held; an answer of an older read is dropped */
+    query: "",       /* the filter the list was read with */
+    pending: false,  /* a forget is accepted and not yet applied: the service withholds every message */
+    open: null,      /* the conversation shown: { conversation, target, messages, memories, next, prev, total, focus } */
+    target: null,    /* a conversation to open on show: { conversation | memory_id | evidence_id } */
+    filter: "",
+    mark: undefined, /* the view mark of every answer held here (undefined: none held yet) */
+    settling: null,  /* the read (gen) whose mark must answer before anything held is drawn again */
+  };
+
+  function api(route, body) {
+    return QM.api.source(route, body);
+  }
+
+  /* The user's view mark (changed by every forget accepted, released, expired or committed);
+     undefined when it cannot be read. */
+  function readMark(user) {
+    return api("graph_mark", { schema_version: 1, user_id: user }).then(function (body) {
+      return body && (typeof body.mark === "string" || body.mark === null) ? body.mark : undefined;
+    }, function () { return undefined; });
+  }
+
+  /* A forget changed what may be shown since something held here was read: overlays that may
+     show the forgotten words close, and every view reads again ("memories-changed"; this
+     section drops everything it holds, dropAll). */
+  function changed() {
+    if (QM.closeAllOverlays) { QM.closeAllOverlays(); }
+    QM.emit("memories-changed");
+  }
+
+  /* Every answer belongs to exactly one view mark (view_mark), and everything held here to one:
+     the first answer held fixes it. An answer under another mark was read across a forget
+     (before or after it, whatever order answers arrive in): it is not drawn, and nothing held
+     is kept (changed). */
+  function under(mark) {
+    if (typeof mark !== "string" && mark !== null) { changed(); return false; }
+    if (s.mark === undefined) { s.mark = mark; return true; }
+    if (mark === s.mark) { return true; }
+    changed();
+    return false;
+  }
+
+  /* While the section is on screen: a mark other than the one of what is held means a forget
+     was accepted, released or committed since (in a chat, through MCP, in another tab). */
+  function checkMark() {
+    var user = QM.state.user;
+    if (!dom.root || dom.root.hidden || !user || s.mark === undefined) { return; }
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") { return; }
+    var gen = s.gen, held = s.mark;
+    readMark(user).then(function (mark) {
+      if (gen !== s.gen || QM.state.user !== user || mark === undefined) { return; }
+      if (mark !== held) { changed(); }
+    });
+  }
+
+  /* Drop everything held here; read again what was on screen when the section is shown. */
+  function dropAll() {
+    var open = !dom.root.hidden && s.open;
+    var again = open && open.conversation ? { conversation: open.conversation }
+      : open && open.target ? open.target : null;
+    s.gen += 1; s.mark = undefined; s.settling = null;
+    s.user = null; s.open = null; s.sessions = []; s.next = null; s.pending = false; s.target = again;
+    if (dom.root.hidden) { render(); } else { view.show(); }
+  }
+
+  view.skeleton = function (root) {
+    QM.clear(root);
+    root.appendChild(QM.skeletonLines(6));
+  };
+
+  view.mount = function (root) {
+    dom.root = root;
+    dom.filter = el("input.input.src-filter", { type: "search", autocomplete: "off",
+      "aria-label": t("source.filter"), placeholder: t("source.filter_hint"),
+      on: { input: function () {
+        s.filter = dom.filter.value;
+        render();
+        if (!s.open) { queryLater(); }
+      } } });
+    dom.back = el("button.btn.btn-secondary.src-back", { type: "button", on: { click: function () {
+      s.open = null; s.target = null;
+      /* A list dropped meanwhile (another user, a changed mark) is read again; a list held is
+         drawn again only once the mark is (settle): the conversation may never have answered,
+         and a forget may have been made since the list was read. */
+      if (s.user !== QM.state.user || s.query !== s.filter.trim()) { load(); } else { settle(); }
+      window.scrollTo(0, 0);
+    } } }, icon("back"), el("span", { text: t("source.back") }));
+    dom.bar = el("div.toolbar.src-bar", dom.back, el("div.src-filter-wrap", icon("search"), dom.filter),
+      el("span.spacer"), dom.count = el("span.muted.src-count"));
+    dom.body = el("div.src-body");
+    root.appendChild(dom.bar);
+    root.appendChild(dom.body);
+    QM.on("user", function () {
+      s.gen += 1; s.mark = undefined; s.settling = null;
+      s.user = null; s.open = null; s.sessions = []; s.next = null; s.pending = false;
+      if (!root.hidden) { load(); }
+    });
+    /* A forget may withhold words already shown: drop every message held here, and read the
+       open conversation again only while this section is on screen. A page restored from the
+       back/forward cache may be older than a forget made meanwhile: the same. */
+    QM.on("memories-changed", dropAll);
+    QM.on("page-restored", dropAll);
+    QM.on("serving", function () { s.user = null; if (!root.hidden) { load(); } });
+    setInterval(checkMark, MARK_MS);
+    if (typeof document !== "undefined" && document.addEventListener) {
+      document.addEventListener("visibilitychange", checkMark);
+    }
+    QM.on("lang", function () {
+      dom.filter.setAttribute("aria-label", t("source.filter"));
+      dom.filter.setAttribute("placeholder", t("source.filter_hint"));
+      dom.back.lastChild.textContent = t("source.back");
+      render();
+    });
+  };
+
+  view.show = function () {
+    if (s.target) { openTarget(s.target); s.target = null; return; }
+    if (s.user !== QM.state.user) { load(); return; }
+    settle();
+  };
+
+  /* Draw what is held only once the mark is read again: it was read before the section was
+     hidden, or before a conversation that never answered was asked for, and a forget may have
+     been made meanwhile (in a chat, through MCP). The same mark draws it; another tells every
+     view, and an unknown one drops what is held here and reads again. Any newer read (a load,
+     a drop, another user) ends the wait. */
+  function settle() {
+    if (s.mark === undefined) { render(); return; }
+    var user = s.user, gen = s.gen, held = s.mark;
+    s.settling = gen;
+    render();
+    readMark(user).then(function (mark) {
+      if (s.settling !== gen || s.gen !== gen || QM.state.user !== user) { return; }
+      s.settling = null;
+      if (mark !== undefined && mark === held) { render(); return; }
+      if (mark === undefined) { dropAll(); return; }
+      changed();
+    });
+  }
+
+  /* Open a conversation: from the drawer, Ask, or a conversation row. */
+  QM.openSource = function (target) {
+    if (QM.closeAllOverlays) { QM.closeAllOverlays(); }
+    s.target = target;
+    if (QM.state.section === "source") { view.show(); }
+    else { location.hash = "#source"; }
+  };
+
+  /* Read the list again from its first page, with the filter as it stands. */
+  function load() {
+    var user = QM.state.user;
+    s.gen += 1; s.settling = null;
+    s.user = user; s.query = s.filter.trim();
+    s.sessions = []; s.next = null; s.pending = false; s.error = null;
+    if (!s.open) { s.mark = undefined; }
+    if (!user) { render(); return; }
+    s.loading = true;
+    render();
+    more();
+  }
+
+  var queryTimer = null;
+  function queryLater() {
+    if (queryTimer) { clearTimeout(queryTimer); }
+    queryTimer = setTimeout(function () {
+      queryTimer = null;
+      if (!s.open && s.query !== s.filter.trim()) { load(); }
+    }, QUERY_MS);
+  }
+
+  /* The next page of the list. A page read under another mark than the pages shown is never
+     appended to them (under). */
+  function more() {
+    var user = s.user, gen = s.gen;
+    var body = { schema_version: 1, user_id: user, limit: 50, cursor: s.next };
+    if (s.query) { body.query = s.query; }
+    api("sessions", body).then(function (data) {
+      if (gen !== s.gen || user !== QM.state.user || !under(data.view_mark)) { return; }
+      s.loading = false;
+      s.sessions = s.sessions.concat(data.sessions || []);
+      s.next = data.next_cursor || null;
+      s.pending = data.pending_forget === true;
+      render();
+    }, function (error) {
+      if (gen !== s.gen || user !== QM.state.user) { return; }
+      s.loading = false; s.error = error; render();
+    });
+  }
+
+  /* Open a conversation. Its answer is drawn only while it is still the conversation asked for,
+     for the same user, and under the mark of everything else held here (under). */
+  function openTarget(target) {
+    var user = QM.state.user;
+    s.settling = null;
+    if (s.user !== user) { s.user = null; }
+    if (!s.sessions.length && !s.next && !s.pending && !s.loading) { s.mark = undefined; }
+    var body = { schema_version: 1, user_id: user, limit: PAGE };
+    ["conversation", "memory_id", "evidence_id"].forEach(function (key) { if (target[key]) { body[key] = target[key]; } });
+    var req = s.open = { loading: true, conversation: target.conversation || null, target: target,
+      messages: [], memories: {} };
+    function current() { return s.open === req && QM.state.user === user; }
+    render();
+    api("messages", body).then(function (data) {
+      if (!current() || !under(data.view_mark)) { return; }
+      s.open = { conversation: data.conversation, target: target, total: data.total,
+        messages: data.messages || [],
+        memories: memoryMap({}, data.memories), next: data.next_cursor, prev: data.prev_cursor,
+        focus: data.focus || null };
+      render();
+      if (s.open.focus) { scrollToFocus(); }
+      else { window.scrollTo(0, 0); }
+      if (s.user !== user) {
+        s.gen += 1; s.user = user; s.sessions = []; s.next = null; s.pending = false;
+        s.loading = true; more();
+      }
+    }, function (error) {
+      if (!current()) { return; }
+      s.open = { error: error, conversation: target.conversation || null, target: target,
+        messages: [], memories: {} };
+      render();
+    });
+  }
+
+  function memoryMap(into, list) {
+    (list || []).forEach(function (m) { into[m.memory_id] = m; });
+    return into;
+  }
+
+  /* Earlier (before) or later (cursor) messages of the open conversation, under its mark. */
+  function page(direction) {
+    var open = s.open;
+    var body = { schema_version: 1, user_id: QM.state.user, conversation: open.conversation, limit: PAGE };
+    body[direction === "earlier" ? "before" : "cursor"] = direction === "earlier" ? open.prev : open.next;
+    open.paging = direction;
+    render();
+    api("messages", body).then(function (data) {
+      if (s.open !== open || !under(data.view_mark)) { return; }
+      open.paging = null;
+      memoryMap(open.memories, data.memories);
+      if (direction === "earlier") {
+        open.messages = (data.messages || []).concat(open.messages);
+        open.prev = data.prev_cursor;
+      } else {
+        open.messages = open.messages.concat(data.messages || []);
+        open.next = data.next_cursor;
+      }
+      open.total = data.total;
+      render();
+    }, function (error) { open.paging = null; QM.errorToast(error); render(); });
+  }
+
+  function scrollToFocus() {
+    var node = dom.body.querySelector(".src-msg.is-focus");
+    if (node) {
+      node.scrollIntoView({ block: "center" });
+      var mark = node.querySelector("mark.is-focus") || node;
+      if (mark.focus) { mark.setAttribute("tabindex", "-1"); mark.focus({ preventScroll: true }); }
+    }
+  }
+
+  /* Rendering -------------------------------------------------------------------- */
+  function render() {
+    if (!dom.body) { return; }
+    var open = s.open;
+    dom.back.hidden = !open;
+    QM.clear(dom.body);
+    dom.count.textContent = "";
+    if (!QM.state.user) {
+      dom.body.appendChild(QM.emptyState("quote", t("source.no_user"), null));
+      return;
+    }
+    if (s.settling !== null && s.settling === s.gen) {
+      dom.back.hidden = true;
+      dom.body.appendChild(QM.skeletonLines(6));
+      return;
+    }
+    if (open) { renderConversation(open); return; }
+    if (s.error) {
+      dom.body.appendChild(el("div.note.note-danger", icon("alert"), el("span", { text: QM.describeError(s.error) })));
+      return;
+    }
+    if (s.loading && !s.sessions.length) { dom.body.appendChild(QM.skeletonLines(6)); return; }
+    /* While a forget is pending the service withholds every message: say so, never "no
+       conversations yet". */
+    var pending = s.pending ? el("div.note.src-pending", icon("info"), el("span", { text: t("source.forget_pending") })) : null;
+    if (!s.sessions.length) {
+      dom.body.appendChild(pending || (s.query ? el("div.note", icon("info"), el("span", { text: t("source.no_conversation_match") }))
+        : QM.emptyState("quote", t("source.empty"), t("source.empty_line"))));
+      return;
+    }
+    if (pending) { dom.body.appendChild(pending); }
+    /* The service matched the filter (s.query) against the shown text; the rows are its. */
+    dom.count.textContent = tn("source.conversations", s.sessions.length);
+    var list = el("div.src-sessions", { role: "list" });
+    s.sessions.forEach(function (entry) { list.appendChild(sessionRow(entry)); });
+    dom.body.appendChild(list);
+    if (s.next) {
+      dom.body.appendChild(el("div.src-more", el("button.btn.btn-secondary", { type: "button", on: { click: function (e) {
+        e.currentTarget.disabled = true; more();
+      } } }, el("span", { text: t("source.more_conversations") }))));
+    }
+  }
+
+  function sessionRow(entry) {
+    var tools = (entry.tools || []).map(function (tool) {
+      return el("span.src-tool", QM.avatar ? QM.avatar(tool, "xs") : null, el("span", { text: QM.agentName ? QM.agentName(tool) : tool }));
+    });
+    var row = el("button.src-session", { type: "button", on: { click: function () {
+      openTarget({ conversation: entry.conversation });
+    } } },
+      el("div.src-session-main",
+        preview(entry.preview),
+        el("div.src-session-when", stamp(entry.last_at_ms, QM.shortDate(entry.first_at_ms) === QM.shortDate(entry.last_at_ms)
+          ? QM.absTime(entry.last_at_ms) : QM.shortDate(entry.first_at_ms) + " – " + QM.absTime(entry.last_at_ms)))),
+      el("div.src-session-facts",
+        el("span.src-fact", icon("ask", "icon-sm"), el("span", { text: tn("source.messages", entry.messages) })),
+        el("span.src-fact", icon("memories", "icon-sm"), el("span", { text: tn("source.memories", entry.memories) })),
+        tools.length ? el("span.src-tools", tools) : el("span.src-tools.muted", { text: t("source.tool_unknown") })),
+      icon("chevron", "icon-sm"));
+    return el("div", { role: "listitem" }, row);
+  }
+
+  /* A conversation's first words as the service rendered them (its first shown user message):
+     each withheld run one marker; nothing when no message shows text. */
+  function preview(pieces) {
+    if (!Array.isArray(pieces) || !pieces.length) { return null; }
+    var line = el("div.src-session-preview");
+    var q = s.query.toLowerCase();
+    pieces.forEach(function (piece) {
+      line.appendChild(piece.withheld ? withheldMark() : highlight(piece.text, q));
+    });
+    return line;
+  }
+
+  /* A time, as text, with its full form on hover. */
+  function stamp(ms, text) {
+    var node = el("time", { text: text, title: QM.absTime(ms) });
+    try { node.setAttribute("datetime", new Date(ms).toISOString()); } catch (e) { /* out of range */ }
+    return node;
+  }
+
+  function messageText(message) {
+    return (message.pieces || []).map(function (piece) { return piece.text || ""; }).join("");
+  }
+
+  function renderConversation(open) {
+    var head = el("div.src-conv-head",
+      el("div.src-conv-title", icon("quote"), el("span", { text: t("source.conversation") })),
+      typeof open.total === "number" ? el("span.muted", { text: tn("source.messages", open.total) }) : null);
+    dom.body.appendChild(head);
+    if (open.error) {
+      dom.body.appendChild(el("div.note.note-danger", icon("alert"), el("span", { text: QM.describeError(open.error) })));
+      return;
+    }
+    if (open.loading) { dom.body.appendChild(QM.skeletonLines(8)); return; }
+    var q = s.filter.trim().toLowerCase();
+    if (open.prev) {
+      dom.body.appendChild(el("div.src-more", el("button.btn.btn-secondary", { type: "button", disabled: !!open.paging,
+        on: { click: function () { page("earlier"); } } }, el("span", { text: t("source.earlier") }))));
+    }
+    var list = el("ol.src-messages");
+    var matched = 0;
+    open.messages.forEach(function (message) {
+      if (q && messageText(message).toLowerCase().indexOf(q) < 0) { return; }
+      matched += 1;
+      list.appendChild(messageItem(message, open, q));
+    });
+    if (q) { dom.count.textContent = tn("source.matches", matched); }
+    dom.body.appendChild(list);
+    if (q && !matched) { dom.body.appendChild(el("div.note", icon("info"), el("span", { text: t("source.no_match") }))); }
+    if (open.next) {
+      dom.body.appendChild(el("div.src-more", el("button.btn.btn-secondary", { type: "button", disabled: !!open.paging,
+        on: { click: function () { page("later"); } } }, el("span", { text: t("source.later") }))));
+    }
+  }
+
+  function who(message) {
+    if (message.speaker) { return message.speaker; }
+    if (message.role) { return QM.i18n.has("role." + message.role) ? t("role." + message.role) : message.role; }
+    return null;
+  }
+
+  function withheldMark() {
+    return el("span.src-withheld", { title: t("source.withheld_title"), text: t("source.withheld") });
+  }
+
+  /* One message: who and when, its pieces (quoted ones highlighted), the memories it made. */
+  function messageItem(message, open, q) {
+    var focus = open.focus && open.focus.position === message.position;
+    var item = el("li.src-msg.src-" + (message.role || "none") + (focus ? ".is-focus" : "") + ".is-" + message.state,
+      { "data-position": String(message.position) });
+    var name = who(message);
+    item.appendChild(el("div.src-msg-meta",
+      name ? el("span.src-who", { text: name }) : null,
+      message.state === "withheld" ? el("span.muted", { text: t("source.withheld_message") }) : null,
+      message.said_at_ms !== null && message.said_at_ms !== undefined ? stamp(message.said_at_ms, QM.absTime(message.said_at_ms))
+        : message.received_at_ms ? el("span.muted", stamp(message.received_at_ms, QM.absTime(message.received_at_ms))) : null,
+      el("span.src-pos.muted", { text: "#" + (message.position + 1) })));
+    var text = el("div.src-msg-text");
+    if (message.state === "processing") {
+      text.appendChild(el("span.src-processing", icon("refresh", "icon-sm"), el("span", { text: t("source.processing") })));
+    } else if (message.state === "withheld") {
+      text.appendChild(withheldMark());
+    } else {
+      (message.pieces || []).forEach(function (piece) {
+        if (piece.withheld) { text.appendChild(withheldMark()); return; }
+        var ids = piece.memory_ids || [];
+        if (!ids.length) { text.appendChild(highlight(piece.text, q)); return; }
+        var focused = focus && open.focus.memory_id && ids.indexOf(open.focus.memory_id) >= 0;
+        var mark = el("mark.src-quote" + (focused ? ".is-focus" : ""), {
+          title: ids.map(function (id) { var m = open.memories[id]; return m ? m.statement : id; }).join("\n"),
+          role: "button", tabindex: "0",
+          on: { click: function () { openMemory(ids[0], open); },
+                keydown: function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openMemory(ids[0], open); } } } },
+          highlight(piece.text, q));
+        text.appendChild(mark);
+      });
+    }
+    item.appendChild(text);
+    if ((message.memory_ids || []).length) {
+      var chips = el("div.src-chips", el("span.src-chips-label.muted", { text: t("source.made") }));
+      message.memory_ids.forEach(function (id) {
+        var m = open.memories[id] || { memory_id: id };
+        chips.appendChild(el("button.src-chip", { type: "button", title: m.statement || id,
+          on: { click: function () { openMemory(id, open); } } },
+          QM.statusChip ? QM.statusChip(m.status) : null,
+          el("span.src-chip-text", { text: m.statement || id })));
+      });
+      item.appendChild(chips);
+    }
+    return item;
+  }
+
+  /* The filter's matches inside one text: marked, the text itself unchanged. */
+  function highlight(text, q) {
+    text = String(text || "");
+    if (!q) { return document.createTextNode(text); }
+    var span = el("span");
+    var lower = text.toLowerCase();
+    var at = 0;
+    for (;;) {
+      var found = lower.indexOf(q, at);
+      if (found < 0 || !q.length) { break; }
+      if (found > at) { span.appendChild(document.createTextNode(text.slice(at, found))); }
+      span.appendChild(el("span.src-hit", { text: text.slice(found, found + q.length) }));
+      at = found + q.length;
+    }
+    if (at < text.length) { span.appendChild(document.createTextNode(text.slice(at))); }
+    return span;
+  }
+
+  function openMemory(id, open) {
+    var m = open.memories[id];
+    var cached = QM.state.memoryCache && QM.state.memoryCache[id];
+    QM.openMemory(id, cached || (m ? { statement: m.statement, status: m.status } : null));
+  }
+
+  /* The memory drawer's link to its original words: one of the drawer's hooks
+     (QM.memoryDrawerHooks in views-memories.js). */
+  QM.memoryDrawerHooks = QM.memoryDrawerHooks || [];
+  QM.memoryDrawerHooks.push(function (drawer) {
+    return el("button.link-btn.drawer-source-link", { type: "button", on: { click: function () {
+      drawer.close(); QM.openSource({ memory_id: drawer.memoryId });
+    } } }, icon("quote", "icon-sm"), el("span", { text: t("source.open") }));
+  });
+})();

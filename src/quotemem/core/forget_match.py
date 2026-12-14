@@ -353,7 +353,10 @@ _ORDER: Final = {"younger": "younger", "little": "younger", "baby": "younger",
 """Words that say which sibling a description means ("my younger brother" is the
 younger-brother tie of "brother")."""
 
-_GIVEN = r"(?P<given>[A-Z][\w'’-]*(?: [A-Z][\w'’-]*)?)"
+HONORIFIC: Final = r"(?:(?:Mrs|Mr|Ms|Dr|Prof)\. )?"
+"""An optional honorific before a name ("Mrs. Halvorsen", "Dr. Lee"): the name forms here
+and the tie statements of ``forget_reword`` read it from this one source."""
+_GIVEN = rf"(?P<given>{HONORIFIC}[A-Z][\w'’-]*(?: [A-Z][\w'’-]*)?)"
 _END = (r"(?:,?\s*(?:please|too|as well|for me|now|thanks|thank you))?"
         r"\s*[.!?。！？]*\s*$")
 _LINK = r"(?:[a-z]+(?:-[a-z]+)?\s+){0,2}?(?!name\b)[a-z]+(?:-[a-z]+)?"
@@ -423,7 +426,7 @@ _FORM = (r"[（(](?:[A-Z][A-Za-z'\u2019.-]*(?: [A-Z][A-Za-z'\u2019.-]*){0,3}"
 ("（Lin Xiaoyu）") or a Han form ("(李伟)"); never "(my cat)"."""
 PARENTHESIZED_FORM: Final = re.compile(rf"\s?{_FORM}")
 """`_FORM` right after a name in a text, with at most one space before it."""
-_NAME = (r"(?P<name>(?:(?:(?:Mrs|Mr|Ms|Dr|Prof)\. )?(?:[A-Z][\w'\u2019-]*|[a-z]+)"
+_NAME = (rf"(?P<name>(?:{HONORIFIC}(?:[A-Z][\w'\u2019-]*|[a-z]+)"
          r"(?: [A-Z][\w'\u2019-]*){0,2}|[\u3400-\u4dbf\u4e00-\u9fff]{1,8})"
          rf"(?:\s?{_FORM})?)")
 """A name: one to three words, each capitalized but a lone lowercase one ("bob"), after an
@@ -469,7 +472,7 @@ three words, each capitalized but a lone lowercase one ("bob"), or a Han run: "M
 grey" or "The tall man" is no name."""
 _NOT_NAMES: Final = frozenset({"the", "a", "an", "this", "that", "my", "his", "her", "their",
                                "our", "its", "someone", "somebody", "nobody"})
-_TOLD_NAME = (r"(?P<name>(?:(?:(?:Mrs|Mr|Ms|Dr|Prof)\. )?[A-Z][\w'’-]*"
+_TOLD_NAME = (rf"(?P<name>(?:{HONORIFIC}[A-Z][\w'’-]*"
               r"(?: [A-Z][\w'’-]*){0,2}|[㐀-䶿一-鿿]{1,8})"
               rf"(?:\s?{_FORM})?)")
 """A name told after "is" alone: one to three capitalized words, after an optional honorific,
@@ -724,7 +727,7 @@ def tied_name(statement: str) -> tuple[str, str] | None:
     return None
 
 
-def told_tie(statement: str) -> tuple[str, str] | None:
+def told_tie(statement: str, *, any_tie: bool = False) -> tuple[str, str] | None:
     """The description and the name of a statement saying who someone of the user's is by a
     name alone: ("wife", "Sofia") of "The user's wife is Sofia.", ("brother's girlfriend",
     "Chloe") of "The user's brother's girlfriend is Chloe.". Only a description naming a
@@ -733,14 +736,16 @@ def told_tie(statement: str) -> tuple[str, str] | None:
     "American" (``_NOT_GIVEN``); None for any other statement. The word may still be no
     name ("The user's dog is Labrador."), so only a rewording's tie (`forget_reword`) and
     a confirmation's check of what a forget left (``service/forget_statement``) read this
-    shape, never what a forget takes or what an Add keeps (`tied_name`)."""
+    shape, never what a forget takes or what an Add keeps (`tied_name`). With ``any_tie``,
+    a description no tie word names counts too ("trainer" of "The user's trainer is
+    Dario.")."""
     match = _TOLD_TIE.fullmatch(statement.strip())
     if match is None:
         return None
     description, name = match["description"], match["name"].strip()
     first = name.split()[0]
-    if (not chain_ties(description) or first.casefold() in _NOT_NAMES or first in _NOT_GIVEN
-            or name in TIES or name in _ZH_ROLES):
+    if (not (any_tie or chain_ties(description)) or first.casefold() in _NOT_NAMES
+            or first in _NOT_GIVEN or name in TIES or name in _ZH_ROLES):
         return None
     return description, name
 
@@ -761,10 +766,12 @@ def naming_tie(statement: str) -> tuple[frozenset[str], str] | None:
 
 _NOT_TIE_WORDS = r"(?:is|was|called|named|and|or|with|to|told|tell|met|saw|asked|about|of)\b"
 _QUOTED_TIE: Final = re.compile(
-    rf"\b(?:(?i:my|our)|(?i:the user)['\u2019]s)\s+"
-    rf"(?P<tie>(?:(?!{_NOT_TIE_WORDS})[a-z][a-z-]*(?:['\u2019]s)?\s+){{0,2}}"
-    rf"(?!{_NOT_TIE_WORDS})[a-z][a-z-]*)(?:['\u2019]s\s+(?:nick)?name)?,?"
-    r"(?:\s+(?:is|was))?(?:\s+also)?(?:\s+(?:called|named))?,?\s+$")
+    rf"\b(?:(?P<singular_owner>(?i:my))|(?i:our)|(?i:the user)['\u2019]s)\s+"
+    rf"(?P<tie>(?:(?!{_NOT_TIE_WORDS})(?P<link>[a-z][a-z-]*)(?P<possessive>['\u2019]s)?\s+){{0,2}}"
+    rf"(?!{_NOT_TIE_WORDS})(?P<head>[a-z][a-z-]*))"
+    r"(?:['\u2019]s\s+(?P<name_field>(?:nick)?name))?,?"
+    r"(?:\s+(?:(?P<present_copula>is)|was))?(?:\s+(?P<additional_name>also))?"
+    r"(?:\s+(?P<naming_verb>called|named))?,?\s+$")
 """The words a quote ties a name after to someone of the user's, read up to the name: "My
 coworker" of "My coworker Max", "cat" of "My cat's name is Max", "coworker" of "My coworker
 is also called Max" and of a statement's "The user's coworker Max"; no verb or preposition
@@ -773,6 +780,39 @@ _QUOTED_HAN_TIE: Final = re.compile(
     rf"我们?的?(?P<chain>(?:{_HAN_TIE})(?:的?(?:{_HAN_TIE})){{0,2}})"
     r"(?:的?(?:名字|小名|昵称))?(?:叫做|名叫|叫|是)?$")
 """The same in a Chinese quote: "同事" of "我的同事Max", "猫" of "我的猫叫Max"."""
+
+
+def direct_user_tie(prefix: str) -> frozenset[str] | None:
+    """A single, unqualified user tie immediately before a name in a source quote.
+
+    An empty set means a bare name. None refuses a qualified or unknown owner.
+    A modifier or a second possessive could identify a different bearer.
+    """
+    if not prefix.strip():
+        return frozenset()
+    match = _QUOTED_TIE.fullmatch(prefix.lstrip())
+    if match is not None and match["singular_owner"] and match["tie"] == match["head"]:
+        return chain_ties(match["head"]) or None
+    han = _QUOTED_HAN_TIE.fullmatch(prefix.strip())
+    if han is not None:
+        return _zh_chain(han["chain"]) or None
+    return None
+
+
+def quoted_user_naming_description(prefix: str) -> str | None:
+    """Read an explicit current name from an attributed user's quote prefix before its name."""
+    match = _QUOTED_TIE.fullmatch(prefix.lstrip())
+    if (match is None or match["singular_owner"] is None or match["present_copula"] is None
+            or match["additional_name"] is not None or match["name_field"] is not None
+            or "," in prefix):
+        return None
+    if match["naming_verb"] is not None:
+        return match["tie"]
+    # The greedy conflict matcher includes the noun in a possessive naming clause.
+    if (match["head"] == "name" and match["possessive"] is not None
+            and match.start("link") == match.start("tie")):
+        return match["link"]
+    return None
 
 
 def quote_tie_conflict(quotes: Sequence[str], name: str, description: str) -> bool:

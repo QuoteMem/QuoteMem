@@ -30,8 +30,7 @@ const SERVER = path.resolve(CORE, '..', 'dsh', 'server.mjs');
 
 const root = tempDir('qm-auto-');
 const windows = process.platform === 'win32';
-// On Windows a start waits for PowerShell (spawnDetached), so a call that
-// starts the service returns within this, and the stub runs this much later.
+// On Windows a start waits for PowerShell (spawnDetached).
 const AT_ONCE_MS = windows ? 6000 : 1500;
 const LAUNCH_MS = windows ? 10_000 : 3000;
 // What the tests started themselves, stopped through their handles; and,
@@ -81,7 +80,7 @@ const path = require('node:path');
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.STUB_RECORD, JSON.stringify({ pid: process.pid, args, noProxy: process.env.NO_PROXY ?? null }) + '\\n');
 const port = args.includes('--port') ? Number(args[args.indexOf('--port') + 1]) : 28765;
-setTimeout(() => {
+function serve() {
   if (process.env.STUB_MODE === 'hang') { setInterval(() => {}, 1000); return; }
   const dataDir = process.env.QUOTEMEM_DATA_DIR;
   fs.mkdirSync(dataDir, { recursive: true });
@@ -110,8 +109,20 @@ setTimeout(() => {
       }
       res.writeHead(202, { 'content-type': 'application/json' }); res.end('{}');
     });
-  }).listen(port, '127.0.0.1');
-}, Number(process.env.STUB_DELAY_MS || 0));
+  }).listen(port, '127.0.0.1', () => {
+    const suffix = process.env.STUB_MODE === 'old' ? '.old-listening' : '.listening';
+    fs.writeFileSync(process.env.STUB_RECORD + suffix, String(port));
+  });
+}
+if (process.env.STUB_HOLD === '1') {
+  const gate = setInterval(() => {
+    if (!fs.existsSync(process.env.STUB_RECORD + '.release')) return;
+    clearInterval(gate);
+    serve();
+  }, 20);
+} else {
+  setTimeout(serve, Number(process.env.STUB_DELAY_MS || 0));
+}
 `;
 
 // Windows: QuoteMem runs uvx.exe only (a .cmd needs a shell), so the stub
@@ -219,6 +230,16 @@ function starts(box) {
   }
 }
 
+async function releaseStub(box, port) {
+  const listening = `${box.record}.listening`;
+  assert.equal(fs.existsSync(listening), false, 'the caller returned while the stub was held');
+  fs.writeFileSync(`${box.record}.release`, '');
+  await waitFor(() => {
+    if (!fs.existsSync(listening)) return false;
+    return fs.readFileSync(listening, 'utf8') === String(port);
+  }, 60_000, 'the stub listening file');
+}
+
 async function freePort() {
   const server = net.createServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -258,28 +279,32 @@ try {
 function caller(env) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['--input-type=module', '-e', CALLER, pathToFileURL(CORE).href, JSON.stringify(env)], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
+    let out = '', stderr = '';
     child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
     child.on('error', reject);
-    child.on('exit', () => {
-      try { resolve(JSON.parse(out.trim().split('\n').at(-1))); } catch { resolve({ raw: out }); }
+    child.on('close', (code) => {
+      try {
+        if (code === 0) return resolve(JSON.parse(out.trim().split('\n').at(-1)));
+      } catch {
+        // Keep the child output for the caller's assertion.
+      }
+      resolve({ code, raw: out, stderr });
     });
   });
 }
 
 test('a refused call starts the service once, even with 5 callers at the same time; later calls work', async () => {
-  const box = sandbox({ serviceEnv: { STUB_DELAY_MS: 1500 } });
+  const box = sandbox({ serviceEnv: { STUB_HOLD: 1 } });
   const port = await freePort();
   const env = envOf(box, port);
   const results = await Promise.all(Array.from({ length: 5 }, () => caller(env)));
   for (const r of results) {
     assert.equal(r.error, 'ECONNREFUSED', JSON.stringify(r));
     assert.ok(['started', 'starting'].includes(r.autostart), JSON.stringify(r));
-    assert.ok(r.ms < AT_ONCE_MS, `a caller waited ${r.ms} ms`);
   }
   assert.equal(results.filter((r) => r.autostart === 'started').length, 1, JSON.stringify(results));
-  if (windows) await waitFor(() => starts(box).length > 0, LAUNCH_MS, 'the stub to start');
-  await sleep(300);
+  await releaseStub(box, port);
   const recorded = starts(box);
   assert.equal(recorded.length, 1, 'exactly one start');
   assert.deepEqual(recorded[0].args, ['--from', `quotemem==${auto.SERVICE_RELEASE}`, 'quotemem', 'serve', '--port', String(port)]);
@@ -294,7 +319,8 @@ test('a refused call starts the service once, even with 5 callers at the same ti
   assert.match(log, /first start downloads the service/);
   assert.doesNotMatch(log, /sk-never-printed/);
   // Once it answers, a new call (no token configured) reads the service's token.
-  await waitFor(async () => (await caller(env)).status === 200, 8000, 'the service to answer');
+  const answer = await caller(env);
+  assert.equal(answer.status, 200, JSON.stringify(answer));
   assert.equal(starts(box).length, 1, 'still one start');
   const status = spawnSync(process.execPath, [CLI, 'status'], { env, encoding: 'utf8' });
   assert.equal(status.status, 0, status.stdout + status.stderr);
@@ -331,6 +357,27 @@ test('a stale lock (its process is gone) is replaced; a start that just died is 
   await sleep(200);
   assert.equal(starts(box).length, 1);
   await auto.stopService({ HOME: box.home, USERPROFILE: box.home });
+});
+
+test('an explicit start can reopen after a recent crash while automatic starts still back off', async () => {
+  const box = sandbox();
+  const port = await freePort();
+  const env = envOf(box, port);
+  const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
+  const pid = Number(dead.stdout.trim());
+  fs.writeFileSync(path.join(box.home, '.quotemem', 'service.lock'),
+    JSON.stringify({ pid, startedAt: Date.now() - 5000, nonce: 'crashed-service' }), { mode: 0o600 });
+
+  auto.resetAutostartMemo();
+  assert.equal(auto.ensureService(resolveSettings({}, env, {}), { env }).state, 'backoff');
+  try {
+    const result = spawnSync(process.execPath, [CLI, 'start'], { env, encoding: 'utf8', timeout: 45_000 });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /memory service is running/);
+    assert.equal(starts(box).length, 1);
+  } finally {
+    await auto.stopService(env);
+  }
 });
 
 test('without service.env nothing starts, and the session gets one note pointing to setup', async () => {
@@ -577,7 +624,7 @@ test('setup checks the settings through uvx with the saved file and sums the che
 });
 
 test('a hook never waits for the start: the prompt returns at once and later prompts find the service', async () => {
-  const box = sandbox({ serviceEnv: { STUB_DELAY_MS: 2500 } });
+  const box = sandbox({ serviceEnv: { STUB_HOLD: 1 } });
   const port = await freePort();
   const env = envOf(box, port);
   const saved = { PATH: process.env.PATH, HOME: process.env.HOME };
@@ -586,20 +633,14 @@ test('a hook never waits for the start: the prompt returns at once and later pro
     const settings = resolveSettings({}, env, {});
     const memory = new HookMemory({ settings, log: memoryLog([]), host: 'test' });
     auto.resetAutostartMemo();
-    const t0 = Date.now();
     const first = await memory.prompt({ session: 's1', turn: 't1', text: 'Where do I live?' });
-    const took = Date.now() - t0;
-    assert.ok(took < AT_ONCE_MS, `the prompt waited ${took} ms`);
     assert.equal(first.kind, 'unavailable');
     assert.ok(!first.context.includes(SETUP_HEADER), 'no setup note while it starts');
-    await waitFor(() => starts(box).length === 1, LAUNCH_MS, 'the start');
+    await releaseStub(box, port);
     // The breaker did not open for a start in progress: the next question searches.
-    let later = null;
-    await waitFor(async () => {
-      auto.resetAutostartMemo();
-      later = await memory.prompt({ session: 's1', turn: `t${Date.now()}`, text: 'Where do I live now?' });
-      return later.kind === 'recall';
-    }, 10_000, 'a recall once the service answers');
+    auto.resetAutostartMemo();
+    const later = await memory.prompt({ session: 's1', turn: 't2', text: 'Where do I live now?' });
+    assert.equal(later.kind, 'recall', JSON.stringify(later));
     assert.match(later.context, /Lisbon/);
     assert.equal(starts(box).length, 1);
   } finally {
@@ -661,6 +702,8 @@ test('a tool with another QUOTEMEM_URL port is told so once, and never waits for
   assert.ok(lines.some((l) => l.includes(`127.0.0.1:${portA}`) && /same QUOTEMEM_URL/.test(l)), lines.join('\n'));
   assert.match(auto.setupNote('other-url'), /the same QuoteMem service address/);
   for (const state of ['no-setup', 'no-uvx', 'other-url']) assert.doesNotMatch(auto.setupNote(state), NOISE, state);
+  assert.match(auto.setupNote('no-setup'), /Open QuoteMem Settings/);
+  assert.match(auto.setupNote('no-uvx'), /Open the QuoteMem desktop app/);
   // The same address (localhost names 127.0.0.1) is the running instance: starting.
   auto.resetAutostartMemo();
   const same = resolveSettings({}, envOf(box, portA, { QUOTEMEM_URL: `http://localhost:${portA}` }), {});
@@ -782,7 +825,7 @@ function killTree(child) {
 
 test('after an upgrade, an older service the plugins started is replaced once; it gets no token and no content meanwhile', async () => {
   const seen = path.join(root, `seen-up-${Date.now()}.jsonl`);
-  const box = sandbox({ serviceEnv: { STUB_SEEN: seen } });
+  const box = sandbox({ serviceEnv: { STUB_SEEN: seen, STUB_HOLD: 1 } });
   const port = await freePort();
   const env = envOf(box, port);
   const old = await olderService(box, port, seen, '0.3.1');
@@ -790,13 +833,12 @@ test('after an upgrade, an older service the plugins started is replaced once; i
   const first = await caller(env);
   assert.equal(first.error, 'ELISTENER', JSON.stringify(first));
   assert.equal(first.autostart, 'restarting');
-  assert.ok(first.ms < AT_ONCE_MS, `a caller waited ${first.ms} ms`);
   const again = await caller(env);
   assert.ok(again.error, `no request goes before the current service answers: ${JSON.stringify(again)}`);
-  // Within seconds the current release answers, proves itself, and gets the call.
-  let answer = null;
-  await waitFor(async () => { answer = await caller(env); return answer.status === 200; }, 30_000, 'the current service to answer');
-  assert.ok(ended(old), 'the older service was stopped');
+  await releaseStub(box, port);
+  const answer = await caller(env);
+  assert.equal(answer.status, 200, JSON.stringify(answer));
+  await waitFor(() => ended(old), LAUNCH_MS, 'the older service to stop');
   const toOld = seenBy(seen, 'old');
   assert.ok(toOld.length >= 1 && toOld.every((r) => ['/agent/listener', '/health'].includes(r.url) && !r.auth && r.body === 0), JSON.stringify(toOld));
   const recorded = starts(box);
@@ -1307,7 +1349,10 @@ test('setup: a key Model Studio refuses for the default or fast preset names the
     failing(box, code);
     const run = setup(box, ['--preset', preset, '--review', 'standard'], { DASHSCOPE_API_KEY: 'sk-refused-dash-UUUU' });
     assert.equal(run.status, 1, run.stdout + run.stderr);
-    assert.ok(run.stdout.endsWith(`...\nCheck failed: embedding model, HTTP ${code.slice(5)}.\n${modelStudio}`), run.stdout);
+    const hint = code === 'http_403'
+      ? 'Check that the model is activated and your account or API key is allowed to use it.\n'
+      : modelStudio;
+    assert.ok(run.stdout.endsWith(`...\nCheck failed: embedding model, HTTP ${code.slice(5)}.\n${hint}`), run.stdout);
     assert.doesNotMatch(run.stdout, /"code"/, 'the report is summed up, not shown');
     assert.doesNotMatch(run.stdout + run.stderr, /sk-refused-dash/);
     assert.ok(fs.existsSync(path.join(box.home, '.quotemem', 'service.env')), 'the settings are saved');
@@ -1419,6 +1464,17 @@ function runNode(args, env, timeoutMs = 120_000) {
 
 const APP_PYTHON_ARGS = ['-I', '-X', 'utf8', '-m', 'quotemem'];
 
+test('Windows checks the recorded PID before stopping it within one deadline', () => {
+  const since = Date.parse('2026-01-01T00:00:00.000Z');
+  const run = (_program, args, options) => {
+    assert.equal(options.timeout, 1200);
+    assert.equal(options.env.QUOTEMEM_STOP_SINCE, '2026-01-01T00:00:00.000Z');
+    assert.match(args.at(-1), /CreationDate -gt \$since/);
+    return 'other\n';
+  };
+  assert.equal(auto.stopServiceTree(250, since, { run, timeoutMs: 1200 }), 'other');
+});
+
 test('what runs the service: the app the package runs from, else the app runtime.json records for this release, else uvx', () => {
   const box = sandbox();
   const bundle = fakeBundle('process.exit(0);');
@@ -1496,7 +1552,13 @@ test('in the desktop app a plugin starts the service with the app\'s Python, iso
   let answer = null;
   await waitFor(async () => { answer = await caller(env); return answer.status === 200; }, 30_000, 'the service to answer');
   assert.equal(auto.serviceState({ HOME: box.home, USERPROFILE: box.home }).ours, true, 'its command line is the service\'s');
-  const stop = await auto.stopService({ HOME: box.home, USERPROFILE: box.home });
+  const other = fakeBundle(STUB);
+  const kept = await auto.stopService(env, { runtime: other.python });
+  assert.equal(kept.kept, bundle.python);
+  assert.equal(auto.serviceState(env).running, true);
+  const wrongPort = await auto.stopService({ ...env, QUOTEMEM_URL: 'http://127.0.0.1:9' }, { runtime: bundle.python });
+  assert.equal(wrongPort.stopped, false);
+  const stop = await auto.stopService(env, { runtime: bundle.python });
   assert.equal(stop.stopped, true, stop.message);
   const gone = () => { try { process.kill(started.pid, 0); return false; } catch (error) { return error?.code === 'ESRCH'; } };
   await waitFor(gone, 10_000, 'the service the app\'s Python ran to end');

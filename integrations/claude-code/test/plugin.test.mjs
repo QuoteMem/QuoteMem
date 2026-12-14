@@ -225,7 +225,8 @@ test('forget: silent; earlier turns are stored first, the model gets one note na
   const note = context(forget);
   assert.ok(note.startsWith(FORGET_HEADER), note);
   assert.match(note, /Done: 1 stored memory was forgotten/);
-  assert.match(note, /my sister is called Ana/);
+  assert.ok(note.endsWith("Start a new chat so that this tool's own history doesn't bring it back."));
+  assert.doesNotMatch(note, /Ana/);
   assert.doesNotMatch(note, /quotemem_|01JX|request_id/, 'no tool names or ids');
   assert.deepEqual(order.slice(0, 3), ['add:4', 'prepare', 'confirm'], 'the pending turns were stored before the forget');
   const prepare = server.of('/memory/forget/prepare')[0].body;
@@ -241,6 +242,10 @@ test('forget: silent; earlier turns are stored first, the model gets one note na
   await sleep(300);
   assert.equal(server.of('/memory/forget/confirm').length, 1);
   await cc.stop('sess-f', 'prompt-3', 'Done, I forgot that.');
+  const next = await cc.prompt('sess-f', 'prompt-4', 'Continue.');
+  assert.match(JSON.parse(next.out).systemMessage, /\/clear in Claude Code/);
+  assert.doesNotMatch(next.out, /Ana/);
+  assert.equal((await cc.prompt('sess-f', 'prompt-5', 'Continue again.')).out, '');
 });
 
 test('forget: nothing matched is never reported as done; Chinese requests work', async () => {
@@ -254,6 +259,7 @@ test('forget: nothing matched is never reported as done; Chinese requests work',
   assert.match(note, /so nothing was forgotten/);
   assert.doesNotMatch(note, /Done/);
   assert.match(server.of('/memory/forget/prepare')[0].body.statement, /里斯本/);
+  assert.equal((await cc.prompt('sess-zh', 'p2', 'Continue.')).out, '');
 });
 
 test('session end: the rest is handed to a detached flusher; the hook returns at once', async () => {

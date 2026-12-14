@@ -80,7 +80,9 @@ ROW_KINDS: Final[Mapping[RowKind, Entry]] = {
     RowKind.CONTROL: Entry(Tier.SHADOW, Surface.CONTROL),  # per family, below
     RowKind.RUN: Entry(Tier.SHADOW, Surface.RUN),
     RowKind.ARTIFACT: Entry(Tier.SHADOW, Surface.ARTIFACT),  # per kind, below
-    RowKind.RECALL: Entry(Tier.ENFORCED, Surface.RECALL_ROW),  # stored Search queries
+    # Stored Search queries: no read shows one, and every forget queues the scrub that takes
+    # their words out (``store.records_scrub.queue_queries``).
+    RowKind.RECALL: Entry(Tier.SHADOW, Surface.RECALL_ROW),
 }
 
 
@@ -159,6 +161,7 @@ class ControlFamily(StrEnum):
     FORGET_KEPT = auto()
     FORGET_PLAN_KEPT = auto()
     FORGET_ARMED = auto()
+    FORGET_VALUES = auto()
     FORGOTTEN_BASE = auto()
     SCRUB_PENDING = "scrub:pending"
     SCRUB_QUEUE = "scrub:queue"
@@ -169,7 +172,9 @@ class ControlFamily(StrEnum):
     FORGET_PLAN = auto()
     FORGET_PLAN_ITEM = auto()
     FORGET_CHECK = auto()
+    FORGET_REQUEST_PLAN = auto()
     FORGET_HIDDEN = auto()
+    FORGET_TURN_REQUESTS = auto()
 
 
 _ID_CONTROL_KINDS: Final = frozenset({
@@ -182,9 +187,12 @@ _ID_CONTROL_KINDS: Final = frozenset({
     ControlFamily.FINALIZED, ControlFamily.REQUEST_COMPLETION, ControlFamily.FINALIZE_BUDGET,
     ControlFamily.FINALIZE_BUDGET_V4, ControlFamily.SOURCE_LABELS_BUDGET,
     ControlFamily.EXTRACTION_BUDGET, ControlFamily.FORGET_PLAN, ControlFamily.FORGET_PLAN_ITEM,
-    ControlFamily.FORGET_CHECK, ControlFamily.FORGET_HIDDEN, ControlFamily.FORGOTTEN_BASE,
+    ControlFamily.FORGET_CHECK, ControlFamily.FORGET_REQUEST_PLAN,
+    ControlFamily.FORGET_HIDDEN, ControlFamily.FORGOTTEN_BASE,
+    ControlFamily.FORGET_TURN_REQUESTS,
 })
 _SEALED_CONTROL_KINDS: Final = frozenset({ControlFamily.FORGET_NEEDLES, ControlFamily.FORGET_ARMED,
+                                          ControlFamily.FORGET_VALUES,
                                           ControlFamily.REFERENCE_SET})
 CONTROL_FAMILIES: Final[Mapping[ControlFamily, Entry]] = {
     family: Entry(Tier.SEALED, None) if family in _SEALED_CONTROL_KINDS
@@ -199,15 +207,25 @@ PLUGIN_FILES: Final[tuple[str, ...]] = (
     "sessions/<id>.json", "folders/<id>.json", "results/<id>.json", "queue/<job>.json",
     "config.json", "direct-start.json", "forgets.json.lock", "hooks.json", "hooks.v1.json",
     "secrets.json", "service.json", "service.lock", "runtime.json", "bundle.json",
+    "capture-loss.json", "capture-retention.lock", "lifecycle.json", "lifecycle.lock",
 )
-"""Plugin state files; the plugin's local check reads them (tier ``local``). The desktop app's
-runtime record and its folder's ``bundle.json`` hold paths and versions only."""
+"""Local plugin state. The desktop runtime and bundle records hold paths and versions.
+
+Even a whole-user forget leaves the capture loss notice's pause ID and the installation's
+lifecycle controls alone. Neither holds a message. Desktop uninstall keeps that ID and
+writes a paused, uninstalled lifecycle record so old hooks cannot restart the service.
+Only the queue trimmer and lifecycle gate release their respective locks. Neither forget
+nor uninstall may remove another worker's lock.
+"""
+
+PLUGIN_STATIC_FILES: Final = ("capture-notices.json",)
+"""Shipped translations read beside the hook module, outside the user's state folder."""
 
 ENFORCED: Final[frozenset[Surface]] = frozenset({
     Surface.MEMORY_HEAD, Surface.REVISION, Surface.EVIDENCE, Surface.ENTITY_NAME,
-    Surface.CANDIDATE, Surface.EARLY_PART, Surface.SEARCH_STATE, Surface.RECALL_ROW,
+    Surface.CANDIDATE, Surface.EARLY_PART, Surface.SEARCH_STATE,
 })
-"""The surfaces whose hits decide the verdict (1-7 and 13)."""
+"""The surfaces whose hits decide the verdict (1-7)."""
 
 
 # --- rows --------------------------------------------------------------------------------
@@ -223,6 +241,9 @@ class Row:
     row_seq: int
     text: str
     parts: tuple[tuple[int, str], ...] = field(default=())
+    kept: tuple[tuple[int, int], ...] = field(default=())
+    """The character ranges a memory the prepare's judge kept reads (its statement, the words
+    it quotes, the name of a person it is about): readable on purpose."""
 
     def ref_at(self, offset: int) -> str:
         """The row holding character ``offset``."""
@@ -279,8 +300,11 @@ def withheld_text(text: str, part_start: int, ranges: Iterable[tuple[int, int]])
     return raw.decode(_UTF8, errors=_REPLACE)
 
 
-def message_rows(parts: Iterable[Mapping[str, Any]]) -> Iterator[Row]:
-    """One row per Evidence message, its readable parts joined in order."""
+def message_rows(parts: Iterable[Mapping[str, Any]],
+                 kept: Mapping[str, Sequence[tuple[int, int]]] | None = None) -> Iterator[Row]:
+    """One row per Evidence message, its readable parts joined in order, with the character
+    ranges of ``kept`` (by part: the byte ranges, in message coordinates, that a kept memory
+    quotes)."""
     messages: dict[tuple[str, str, int], list[Mapping[str, Any]]] = {}
     for part in parts:
         if part.get("state") not in _READABLE_STATES or not part.get("text"):
@@ -291,29 +315,39 @@ def message_rows(parts: Iterable[Mapping[str, Any]]) -> Iterator[Row]:
         group.sort(key=lambda part: int(part["part_no"]))
         pieces: list[str] = []
         offsets: list[tuple[int, str]] = []
+        quoted: list[tuple[int, int]] = []
         length = 0
         for part in group:
             spans = cast("list[Mapping[str, Any]]", part.get("withheld_spans") or [])
             ranges = [(int(span["byte_start"]), int(span["byte_end"])) for span in spans]
             text = withheld_text(str(part["text"]), int(part["byte_start"]), ranges)
+            raw = str(part["text"]).encode(_UTF8)
+            for start, end in (kept or {}).get(str(part["object_id"]), ()):
+                low = max(start - int(part["byte_start"]), 0)
+                high = min(end - int(part["byte_start"]), len(raw))
+                if low < high:
+                    quoted.append((length + len(raw[:low].decode(_UTF8, errors="ignore")),
+                                   length + len(raw[:high].decode(_UTF8, errors="ignore"))))
             offsets.append((length, str(part["object_id"])))
             pieces.append(text)
             length += len(text)
         first = group[0]
         yield Row(Surface.EVIDENCE, str(first["object_id"]),
                   max(int(part.get("ingested_commit_seq") or 0) for part in group),
-                  "".join(pieces), tuple(offsets))
+                  "".join(pieces), tuple(offsets), tuple(quoted))
 
 
 # --- the store's readers ------------------------------------------------------------------
 
 
-class _EvidenceState(StrEnum):
+class ReadableEvidenceState(StrEnum):
+    """Evidence states whose readable bytes the kernel can check."""
+
     ACTIVE = auto()
     INVALIDATED = auto()
 
 
-_READABLE_STATES: Final = frozenset(_EvidenceState)
+_READABLE_STATES: Final = frozenset(ReadableEvidenceState)
 
 
 class KernelStore(Protocol):
@@ -398,6 +432,17 @@ TextSource = Callable[[str], Iterable[tuple[str, str]]]
 """An in-process source of readable texts of one scope: ``(row ref, text)`` pairs."""
 
 
+@dataclass(frozen=True, slots=True)
+class _KeptReads:
+    ids: frozenset[str]
+    quotes: Mapping[str, Sequence[tuple[int, int]]]
+    entities: frozenset[str]
+
+
+def _whole(text: str, kept: bool) -> tuple[tuple[int, int], ...]:
+    return ((0, len(text)),) if kept else ()
+
+
 @dataclass
 class StoreSurfaces:
     """The enforced surfaces of one store, read for one scope.
@@ -411,9 +456,39 @@ class StoreSurfaces:
     search_probe: Callable[[str, Sequence[str]], Iterable[tuple[str, str]]] | None = None
     skip_missing: bool = False
     """Leave a surface out, instead of marking it unchecked, when its source is not given."""
+    kept: Sequence[str] = ()
+    """The memories the plan's judge kept: what they read is marked on their rows (`Row.kept`)."""
+    referents: Sequence[str] = ()
+    """The forget's referent entities: their names are never marked kept."""
     unchecked: set[Surface] = field(default_factory=lambda: set[Surface]())
+    kept_values: tuple[tuple[str, int, int], ...] = ()
     _evidence: dict[str, _Evidence | None] = field(
         default_factory=lambda: dict[str, _Evidence | None](), init=False, repr=False)
+    _kept_reads: _KeptReads | None = field(default=None, init=False, repr=False)
+
+    def kept_reads(self) -> _KeptReads:
+        """What the kept memories read: their quoted byte ranges by part and the entities
+        they are about (not the referents), from their current versions."""
+        if self._kept_reads is None:
+            quotes: dict[str, list[tuple[int, int]]] = {}
+            for ref, start, end in self.kept_values:
+                quotes.setdefault(ref, []).append((start, end))
+            entities: set[str] = set()
+            items = self.store.get_rows(RowKind.ITEM, sorted(set(self.kept))) if self.kept else []
+            heads = self.store.get_rows(RowKind.REVISION, sorted(
+                str(item["current_revision_id"]) for item in items if item is not None))
+            for head in heads:
+                snapshot = _snapshot_map(head)
+                for span in cast("list[Mapping[str, Any]]", snapshot.get("quote_spans", [])):
+                    quotes.setdefault(str(span["evidence_id"]), []).append(
+                        (int(span["byte_start"]), int(span["byte_end"])))
+                entities.update(str(entity) for entity in (
+                    snapshot.get("entity_id"), *cast("list[object]",
+                                                     snapshot.get("about_entity_ids", [])))
+                    if entity)
+            self._kept_reads = _KeptReads(frozenset(self.kept), quotes,
+                                          frozenset(entities - set(self.referents)))
+        return self._kept_reads
 
     def _headers(self, ids: Sequence[str]) -> None:
         """Read the Evidence headers of ``ids`` by their readability fields alone
@@ -475,8 +550,9 @@ class StoreSurfaces:
             if head is None or not readable(head):
                 continue
             item = current[str(head["object_id"])]
+            text = _snapshot_of(head)
             yield Row(Surface.MEMORY_HEAD, str(item["object_id"]), int(item["commit_seq"]),
-                      _snapshot_of(head))
+                      text, kept=_whole(text, str(item["object_id"]) in self.kept_reads().ids))
         # Only a memory whose head is a later version has earlier versions to read.
         later = sorted(str(head["memory_id"]) for head in heads
                        if head is not None and int(head["version"]) > 1)
@@ -491,7 +567,8 @@ class StoreSurfaces:
                 text = _snapshot_of(revision)
                 if text:
                     yield Row(Surface.REVISION, str(revision["object_id"]),
-                              int(revision["commit_seq"]), text)
+                              int(revision["commit_seq"]), text,
+                              kept=_whole(text, memory_id in self.kept_reads().ids))
 
     def evidence(self, scope_kind: str, scope_id: str) -> Iterator[Row]:
         """Every message, parts joined: the parts are paged with their text fields only
@@ -511,7 +588,7 @@ class StoreSurfaces:
                     return
                 after = str(page[-1]["object_id"])
 
-        yield from message_rows(parts())
+        yield from message_rows(parts(), self.kept_reads().quotes)
 
     def names(self, scope_kind: str, scope_id: str) -> Iterator[Row]:
         """Every entity name row."""
@@ -519,8 +596,10 @@ class StoreSurfaces:
 
         for row in self._pages(EntityNameRows.model_validate(
                 {"scope_kind": scope_kind, "scope_id": scope_id})):
-            yield Row(Surface.ENTITY_NAME, str(row["object_id"]), int(row["commit_seq"]),
-                      str(row["name"]))
+            name = str(row["name"])
+            yield Row(Surface.ENTITY_NAME, str(row["object_id"]), int(row["commit_seq"]), name,
+                      kept=_whole(name, str(row.get("entity_id", "")) in (
+                          self.kept_reads().entities)))
 
     def candidates(self, scope_kind: str, scope_id: str) -> Iterator[Row]:
         """Every pending candidate's proposal text."""
@@ -532,14 +611,6 @@ class StoreSurfaces:
             dumped = body.model_dump(mode=_JSON) if isinstance(body, BaseModel) else body
             yield Row(Surface.CANDIDATE, str(row["object_id"]), int(row["commit_seq"]),
                       _joined(*strings_of(dumped)))
-
-    def recall_rows(self, scope_id: str) -> Iterator[Row]:
-        """Stored Search queries of the scope."""
-        for row in self.store.iter_rows(RowKind.RECALL):
-            if row.get("scope_id") != scope_id or not row.get("query_bundle"):
-                continue
-            yield Row(Surface.RECALL_ROW, str(row["object_id"]), 0,
-                      _joined(*strings_of(row["query_bundle"])))
 
     def early(self, scope_id: str) -> Iterator[Row]:
         """Searchable parts not yet stored."""
@@ -581,7 +652,6 @@ class StoreSurfaces:
         yield from self.candidates(scope_kind, scope_id)
         yield from self.early(scope_id)
         yield from self.search(scope_id, probes)
-        yield from self.recall_rows(scope_id)
 
 
 def _digest_of(row: Mapping[str, Any]) -> str:

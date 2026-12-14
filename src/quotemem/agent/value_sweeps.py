@@ -1,4 +1,4 @@
-"""Forgets of kept values, carried out as persisted sweeps (``QUOTEMEM_KEEP_SECRETS``).
+"""Forgets of kept values, carried out as persisted sweeps (``QUOTEMEM_PRIVACY_DATA``).
 
 A forget that takes a memory holding a kept value (a confirmed forget, or a forget the user
 asks for in chat) removes that value wherever the user said it before the forget. Each such
@@ -58,7 +58,7 @@ import threading
 import time
 import unicodedata
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -193,6 +193,8 @@ class ValueSweeps:
         self._hidden: dict[str | None, tuple[int, int, SecretMatcher | None]] = {}
         self._watching: dict[str, float] = {}
         """The planned sweeps whose forget runs now, and since when (monotonic)."""
+        self._unplanned: dict[tuple[str, str, str], float] = {}
+        """The Adds whose in-chat forget did not run, its sweep unplanned (`chat_watch`)."""
 
     # Values ---------------------------------------------------------------------------
     def _registry(self) -> SecretRegistry | None:
@@ -320,10 +322,15 @@ class ValueSweeps:
         target its apply leaves readable, with its memory id). Marked when a target it read
         has ended, as at a start (`_resolve_route`), else abandoned. Whether it is marked."""
         self._watching.pop(sweep_id, None)
-        row = self._row(sweep_id)
-        if row is not None and row.state == "planned":
-            self._resolve_route(row)
+        try:
             row = self._row(sweep_id)
+            if row is not None and row.state == "planned":
+                self._resolve_route(row)
+                row = self._row(sweep_id)
+        except Exception as error:  # noqa: BLE001 - the sweeper resolves it again
+            # The row stays planned; the forget is answered as it was.
+            self.log({"event": "secret_sweep_unresolved", "error": type(error).__name__})
+            return False
         return row is not None and row.state not in {"planned", "abandoned"}
 
     def mark(self, sweep_id: str, taken: Iterable[str] | None = None) -> bool:
@@ -364,11 +371,14 @@ class ValueSweeps:
 
     # Chat ------------------------------------------------------------------------------
     @contextmanager
-    def chat_watch(self, user_id: str, session_id: str, request_id: str) -> Iterator[None]:
+    def chat_watch(self, user_id: str, session_id: str, request_id: str) -> Iterator[bool]:
         """Around one in-chat forget run of a user with kept values: before it, the kept
         values each current memory of the user holds and where the user's forgets of
-        sentences stand (a ``planned`` sweep); after it, ended or not, what it took is
-        marked (`_resolve_chat`). Never fails the forget; never logs a value."""
+        sentences stand (a ``planned`` sweep, which hides those values from every answer);
+        after it, ended or not, what it took is marked (`_resolve_chat`). Yields whether the
+        forget may run: False when that reading or plan fails, so no answer can see the
+        forget commit before its values are hidden; the forget does not run then, and its
+        Add answers the request ``not_done`` (`unplanned`). Never logs a value."""
         sweep_id: str | None = None
         find = None
         try:
@@ -384,11 +394,14 @@ class ValueSweeps:
                         "sentences": self.store.sentences_read(user_id)}
                     sweep_id = self.plan(user_id, "chat", {
                         "session_id": session_id, "request_id": request_id}, [], preread)
-        except Exception as error:  # noqa: BLE001 - the forget runs without the sweep
+        except Exception as error:  # noqa: BLE001 - the forget does not run
             self.log({"event": "secret_values_unread", "error": type(error).__name__})
-            sweep_id = None
+            with self._lock:
+                self._unplanned[(user_id, session_id, request_id)] = time.monotonic()
+            yield False
+            return
         try:
-            yield
+            yield True
         finally:
             if sweep_id is not None and find is not None:
                 try:
@@ -399,6 +412,16 @@ class ValueSweeps:
                 finally:
                     self._watching.pop(sweep_id, None)
                     self.wake.set()
+
+    def unplanned(self, user_id: str, session_id: str, request_id: str) -> bool:
+        """Whether the in-chat forget of this Add did not run because its sweep could not
+        be planned (`chat_watch`); read once. Entries older than `STALE_WATCH_SECONDS` go."""
+        now = time.monotonic()
+        with self._lock:
+            for key, since in list(self._unplanned.items()):
+                if now - since > STALE_WATCH_SECONDS:
+                    del self._unplanned[key]
+            return self._unplanned.pop((user_id, session_id, request_id), None) is not None
 
     def _resolve_chat(self, sweep_id: str, find: KeptValues | None = None) -> None:
         """Mark what a chat sweep's forget took: the values that stand in the sentences it
@@ -648,9 +671,11 @@ class ValueSweeps:
     def hidden_values(self, user_id: str | None) -> SecretMatcher | None:
         """A matcher of every value whose sweep has not finished, and of every long value a
         forget marked in the last days, that reads hide while the switch is on (None
-        without any; ``user_id`` None: of every user). A short value is hidden only while
-        its sweep runs: ordinary words hold it too. Cached until the registry changes, at
-        most a minute."""
+        without any; ``user_id`` None: of every user). A ``planned`` sweep's values count
+        from the moment it is written, before its forget runs: between the forget's commit
+        and its mark a read already hides what the forget takes (`_planned_digests`). A
+        short value is hidden only while its sweep runs: ordinary words hold it too. Cached
+        until the registry changes, at most a minute."""
         registry = self._registry()
         if registry is None:
             return None
@@ -666,16 +691,21 @@ class ValueSweeps:
     def _hidden_matcher(self, registry: SecretRegistry, user_id: str | None,
                         ) -> SecretMatcher | None:
         marks = registry.marks(user_id)
-        if not marks:
+        open_rows = registry.sweeps(states=OPEN_STATES, user_id=user_id)
+        planned: dict[str, set[str]] = {}
+        for row in open_rows:
+            if row.state == "planned":
+                planned.setdefault(row.user_id, set()).update(_planned_digests(row))
+        if not marks and not planned:
             return None
-        running = {(row.user_id, digest) for row in registry.sweeps(
-            states=OPEN_STATES, user_id=user_id) for digest in row.digests}
+        running = {(row.user_id, digest) for row in open_rows for digest in row.digests} | {
+            (user, digest) for user, found in planned.items() for digest in found}
         exact: list[str] = []
         digests: dict[str, bool] = {}
-        for user, marked in marks.items():
+        for user in sorted({*marks, *planned}):
             known = registry.user_values(user)
             by_digest = {kept.digest: (value, kept) for value, kept in known.values.items()}
-            for digest in marked:
+            for digest in sorted({*marks.get(user, {}), *planned.get(user, ())}):
                 if digest in by_digest:
                     value, kept = by_digest[digest]
                     if not kept.short:
@@ -687,6 +717,21 @@ class ValueSweeps:
         if not exact and not digests:
             return None
         return SecretMatcher(registry.key, digests, ExactValues.of(exact) or None, detect=False)
+
+
+def _planned_digests(row: SweepRow) -> set[str]:
+    """The digests of the values a ``planned`` sweep's forget may take: those it read of its
+    targets (``digests``) and, for a forget asked in chat, those of every memory it read
+    before it ran (``preread``)."""
+    found = set(row.digests)
+    memories = (row.preread or {}).get("memories", {})
+    if isinstance(memories, dict):
+        for entry in cast(dict[str, object], memories).values():
+            if isinstance(entry, list | tuple) and len(cast(Sequence[object], entry)) == 2:
+                values = cast(Sequence[object], entry)[1]
+                if isinstance(values, list | tuple):
+                    found.update(str(digest) for digest in cast(Sequence[object], values))
+    return found
 
 
 def _hidden(text: str, marks: ScopeMarks, matcher: SecretMatcher) -> str:

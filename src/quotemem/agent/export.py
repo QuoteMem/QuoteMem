@@ -10,7 +10,11 @@ what a rebuild across releases needs:
   request, message position, text, withheld ranges, timestamps and UTC offsets;
 - Control ``scope:<id>`` rows: the user id each scope was created for;
 - Tombstones: the statement of every memory a forget retired, with its time; a statement a
-  forget stored sealed is opened with the store's key file (``workspace/tenant.key``);
+  forget stored sealed is opened with the store's key file (``workspace/tenant.key``); and
+  its vector, the vector's embedding space and the value vectors the forget kept in Control
+  ``forget_values:{scope}:{tombstone}`` (``store.forget_values``), opened with the same key,
+  which the journal seals with the statement so a rebuild in the same space never embeds
+  the statement or its values again;
 - Memories, their head revisions and ``supersedes`` links: the quoted ranges of each
   memory that ended without a surviving successor (its successor was forgotten or
   erased), and when it ended, which the journal names as ``retired`` so a rebuild
@@ -20,16 +24,24 @@ what a rebuild across releases needs:
   which the journal names as ``held`` so a rebuild's safety pass keeps what the store
   kept.
 
-A folder that kept secrets (``QUOTEMEM_KEEP_SECRETS``) is exported with them as stored,
-and its header says ``kept_secrets``. Its forgotten statements are exported with every
-value either detector finds and every value its registry holds, forgotten ones too,
-replaced by ``[redacted credential]`` (`hidden_forgets`): a forget's tombstone keeps the
-words of what it forgot, which a rebuild would send to the providers and store again.
+The privacy-data setting (``QUOTEMEM_PRIVACY_DATA`` in the export's environment, else the
+folder's saved one) decides what the export shows, as it decides what every answer of the
+service shows (``agent.privacy_projection``). With it off, each message is exported with its
+email addresses and phone numbers and, in a folder that kept privacy data, its kept secret
+values replaced by their redactions, as the projection shows stored text; the quoted ranges the
+journal names keep their place before the first redaction of a message and after its last, and
+one between them is left out (`_redacted`). With it keep, a folder that kept secrets is exported
+with them as stored. The header of a folder that kept secrets says ``kept_secrets``. Its
+forgotten statements are exported with every value either detector finds and every value
+its registry holds, forgotten ones too, replaced by ``[redacted credential]``, and with the
+setting off with their email addresses and phone numbers redacted (`hidden_forgets`): a
+forget's tombstone keeps the words of what it forgot, which a rebuild would send to the
+providers and store again.
 
 The forgotten statements are sealed in the journal (``quotemem.agent.journal_key``):
 under ``<data dir>/journal.key``, made by the first export, or under a key derived
-from a passphrase. Writing that key file is the export's only write to the data
-directory, and it never touches the store.
+from a passphrase. An export containing pictures leaves an empty marker beside the
+album for future forget notices. Neither write touches the store.
 
 Nothing is opened through the HeavenBase runtime, no provider is called and no
 byte of the store changes: a cleanly closed store is opened ``immutable``; one with
@@ -41,6 +53,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import struct
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
@@ -55,6 +68,7 @@ from quotemem.agent.exact_values import ExactValues
 from quotemem.agent.journal import (
     WITHHELD_MARKER,
     Forget,
+    ForgottenVectors,
     JournalAddRefV1,
     JournalAddV1,
     JournalEndV1,
@@ -70,12 +84,21 @@ from quotemem.agent.journal import (
     write_journal,
 )
 from quotemem.agent.journal_key import JournalKey, data_dir_key
-from quotemem.agent.secret_registry import marked_values, recorded_matchers
-from quotemem.agent.secrets import KEEP_SECRETS_FILE
-from quotemem.core.entities import is_sealed_statement
+from quotemem.agent.photo_copies import EXPORTED
+from quotemem.agent.photo_transfer import change_seq, photo_marks, sidecar_path, write_sidecar
+from quotemem.agent.photos import PHOTOS_FILE, PhotoError, SubjectPhotos
+from quotemem.agent.pii import mask_pii
+from quotemem.agent.privacy_projection import Disclosure, PrivacySnapshot
+from quotemem.agent.secret_registry import marked_values, recorded_matchers, store_key
+from quotemem.agent.secrets import KEEP_SECRETS_FILE, resolve_setting
+from quotemem.core.entities import SourceRole, is_sealed_statement
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import OWNER_LOCK_NAME, exclusive_owner, open_private_file
+from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
+from quotemem.forget.hidden import ForgetRequestHiddenV2
+from quotemem.forget.recall_hide import HiddenIndex
 from quotemem.providers.keyring import LocalKeyring
+from quotemem.store.forget_values import opened_values, values_key
 from quotemem.store.withheld_bytes import WithheldSeal
 
 EVIDENCE_TABLE: Final = "agent_memory_evidence"
@@ -94,15 +117,16 @@ _EVIDENCE_COLUMNS: Final = (
 _EVIDENCE_OPTIONAL: Final = ("role", "speaker_entity", "source_participant", "source_descriptor")
 _TOMBSTONE_COLUMNS: Final = (
     "object_id", "scope_kind", "scope_id", "statement", "forget_run_id", "tombstone_seq",
-    "created_at",
+    "created_at", "embedding", "embedding_space",
 )
 _TOMBSTONE_OPTIONAL: Final = ("statement_digest",)
 _ENDED: Final[Mapping[str, Literal["update", "correct", "retract"]]] = {
     "superseded": "update", "corrected": "correct", "retracted": "retract",
 }
 """An ended memory's lifecycle and the relation that ended it."""
-_ROLES: Final[Mapping[str, Literal["user", "assistant", "system"]]] = {
+_ROLES: Final[Mapping[str, SourceRole]] = {
     "user_message": "user", "assistant_message": "assistant", "system_message": "system",
+    "tool_result": MESSAGE_ROLE_TOOL,
 }
 
 
@@ -150,7 +174,7 @@ def _rows(
 
 @dataclass
 class _Message:
-    role: Literal["user", "assistant", "system"]
+    role: SourceRole
     timestamp: int | None
     utc_offset_minutes: int | None
     speaker: str | None
@@ -255,6 +279,35 @@ def _render(message: _Message) -> tuple[str, _Located]:
         return None
 
     return rendered, located
+
+
+def _redacted(content: str, located: _Located, mask: Callable[[str], str]) -> tuple[str, _Located]:
+    """``content`` as ``mask`` shows it, and where a range of the original message's bytes lies
+    in the new text: a range in the unchanged bytes before the first change keeps its place,
+    one in the unchanged bytes after the last change moves with the change in length, and one
+    that reaches a changed byte has none."""
+    shown = mask(content)
+    if shown == content:
+        return content, located
+    old, new = content.encode("utf-8"), shown.encode("utf-8")
+    limit = min(len(old), len(new))
+    head = 0
+    while head < limit and old[head] == new[head]:
+        head += 1
+    tail = 0
+    while tail < limit - head and old[len(old) - 1 - tail] == new[len(new) - 1 - tail]:
+        tail += 1
+    shift = len(new) - len(old)
+
+    def placed(byte_start: int, byte_end: int) -> tuple[int, int] | None:
+        place = located(byte_start, byte_end)
+        if place is None or place[1] <= head:
+            return place
+        if place[0] >= len(old) - tail:
+            return place[0] + shift, place[1] + shift
+        return None
+
+    return shown, placed
 
 
 @dataclass
@@ -460,6 +513,10 @@ def _unmarked(_: str) -> ExactValues | None:
     return None
 
 
+def _public(_: str) -> Callable[[str], str] | None:
+    return None
+
+
 def _hide_marked(request: _Request, exact: ExactValues) -> None:
     """Withhold, in what an export writes of one request, each occurrence of a value a
     forget marked whose sweep may not have removed it yet (``secret_registry.marked_values``):
@@ -482,6 +539,7 @@ def _requests(
     connection: sqlite3.Connection, users: Mapping[str, str], skips: ExportSkips,
     retired: _Retired, held: _Held,
     marked: Callable[[str], ExactValues | None] = _unmarked,
+    private: Callable[[str], Callable[[str], str] | None] = _public,
 ) -> list[JournalAddV1]:
     requests: dict[tuple[str, str, str], _Request] = {}
     for row in _rows(
@@ -550,6 +608,7 @@ def _requests(
         exact = marked(users[request.scope_id])
         if exact is not None:
             _hide_marked(request, exact)
+        shown = private(users[request.scope_id])
         messages: list[JournalMessageV1] = []
         holding: set[JournalHeldV1] = set()
         for ordinal, message in sorted(request.messages.items()):
@@ -557,6 +616,8 @@ def _requests(
                 skips.erased_messages += 1
                 continue
             content, located = _render(message)
+            if shown is not None:
+                content, located = _redacted(content, located, shown)
             if not content.strip():
                 continue
             for span in retired.get(
@@ -605,10 +666,41 @@ def _requests(
     return entries
 
 
+def _vector(raw: object) -> tuple[float, ...]:
+    """A stored tombstone vector: HeavenBase keeps it as little-endian 64-bit floats."""
+    if isinstance(raw, bytes) and raw and not len(raw) % 8:
+        return struct.unpack(f"<{len(raw) // 8}d", raw)
+    decoded = _json(raw)
+    if isinstance(decoded, list) and decoded and all(
+            isinstance(value, int | float) for value in cast(list[object], decoded)):
+        return tuple(float(value) for value in cast(list[float], decoded))
+    raise QuoteMemError("schema_mismatch", "A stored tombstone vector is malformed")
+
+
+def _tombstone_vectors(
+    connection: sqlite3.Connection, row: Mapping[str, Any], seal: Callable[[], WithheldSeal],
+) -> ForgottenVectors:
+    """What a tombstone row kept besides its statement: its vector and space, and the value
+    vectors of its Control (``store.forget_values``), opened with the store's key."""
+    scope, tombstone = cast(str, row["scope_id"]), cast(str, row["object_id"])
+    stored = connection.execute(
+        f'SELECT "value" FROM "{CONTROL_TABLE}" WHERE "key" = ?',
+        (values_key(scope, tombstone),)).fetchone()
+    space, values = "", ()
+    if stored is not None:
+        decoded = _json(stored[0])
+        if not isinstance(decoded, dict):
+            raise QuoteMemError("schema_mismatch", "A tombstone's stored values are malformed")
+        space, opened = opened_values(seal(), scope, tombstone, cast(dict[str, Any], decoded))
+        values = tuple(tuple(value) for value in opened)
+    return ForgottenVectors(_vector(row["embedding"]), cast(str, row["embedding_space"]),
+                            values, space)
+
+
 def _forgets(
     connection: sqlite3.Connection, users: Mapping[str, str], seal: Callable[[], WithheldSeal],
 ) -> list[Forget]:
-    operations: dict[tuple[str, str], tuple[int, list[str]]] = {}
+    operations: dict[tuple[str, str], tuple[int, dict[str, ForgottenVectors]]] = {}
     for row in _rows(
         connection, TOMBSTONE_TABLE, _TOMBSTONE_COLUMNS, _TOMBSTONE_OPTIONAL,
         '"created_at", "tombstone_seq", "object_id"',
@@ -616,15 +708,15 @@ def _forgets(
         if row["scope_kind"] != "user" or row["scope_id"] not in users:
             continue
         key = (cast(str, row["scope_id"]), cast(str, row["forget_run_id"]))
-        at, statements = operations.setdefault(key, (int(row["created_at"]), []))
+        at, statements = operations.setdefault(key, (int(row["created_at"]), {}))
         statement = cast(str, row["statement"])
         if is_sealed_statement(statement, cast(str, row.get("statement_digest", ""))):
             statement = seal().open_statement(key[0], cast(str, row["object_id"]), statement)
         if statement and statement not in statements:
-            statements.append(statement)
+            statements[statement] = _tombstone_vectors(connection, row, seal)
         operations[key] = (min(at, int(row["created_at"])), statements)
     return [
-        Forget(users[scope], at, tuple(statements))
+        Forget(users[scope], at, tuple(statements), tuple(statements.values()))
         for (scope, _), (at, statements) in sorted(
             operations.items(), key=lambda item: item[1][0],
         )
@@ -632,17 +724,23 @@ def _forgets(
     ]
 
 
-def hidden_forgets(entries: Sequence[ReplayEntry], data_dir: Path) -> list[ReplayEntry]:
-    """``entries`` with each forgotten statement's kept values hidden: every value either
-    detector finds and every value the folder's registry holds for its user, forgotten
-    ones too (`recorded_matchers`)."""
-    matchers = recorded_matchers(data_dir, data_dir / "workspace")
+def hidden_forgets(entries: Sequence[ReplayEntry], data_dir: Path, *, secrets: bool = True,
+                   pii: bool = False) -> list[ReplayEntry]:
+    """``entries`` with each forgotten statement's privacy data hidden: with ``secrets``, its
+    kept values, every value either detector finds and every value the folder's registry
+    holds for its user, forgotten ones too (`recorded_matchers`); with ``pii``, each email
+    address and phone number."""
+    matchers = recorded_matchers(data_dir, data_dir / "workspace") if secrets else None
     hidden: list[ReplayEntry] = []
     for entry in entries:
         if isinstance(entry, Forget):
-            matcher = matchers(entry.user_id)
-            entry = Forget(entry.user_id, entry.at_ms, tuple(dict.fromkeys(
-                matcher.mask(statement) for statement in entry.statements)))
+            matcher = None if matchers is None else matchers(entry.user_id)
+            masked: dict[str, ForgottenVectors | None] = {}
+            for statement, vectors in zip(entry.statements, entry.carried(), strict=True):
+                shown = statement if matcher is None else matcher.mask(statement)
+                masked.setdefault(mask_pii(shown) if pii else shown, vectors)
+            entry = Forget(entry.user_id, entry.at_ms, tuple(masked), tuple(masked.values())
+                           if any(vectors is not None for vectors in masked.values()) else ())
         hidden.append(entry)
     return hidden
 
@@ -682,38 +780,55 @@ class ExportResult:
         skips: Rows left out, by reason.
         key_id: The sealing key's fingerprint.
         key_file: The data directory key's file; None for a passphrase or given key.
+        photos: The portraits and attachments written beside the journal (``agent.photo_transfer``).
+        models: The 3D models among them.
+        photos_left_out: Hidden photos and photos not checked
+            against the store's latest change before it stopped (`SubjectPhotos.left_out`).
     """
 
     end: JournalEndV1
     skips: ExportSkips
     key_id: str
     key_file: Path | None
+    photos: int = 0
+    models: int = 0
+    photos_left_out: int = 0
 
 
 @dataclass(frozen=True)
 class StoreContent:
-    """A store's journal records, in clear, and the rows left out."""
+    """A store's journal records, in clear, the rows left out, each user's forget mark and the
+    store's change count
+    (``agent.photo_transfer.photo_marks``, ``change_seq``)."""
 
     store: JournalStoreV1
     entries: list[ReplayEntry]
     skips: ExportSkips
+    marks: dict[str, str | None] = field(default_factory=dict[str, str | None])
+    change_seq: int | None = None
+    redacted: bool = False
+    """Whether the messages were exported as a read shows them: the privacy-data setting off."""
 
 
-def read_store(data_dir: Path) -> StoreContent:
+def read_store(data_dir: Path, environment: Mapping[str, str] | None = None) -> StoreContent:
     """Read an agent store's journal entries without changing the store.
 
     Args:
         data_dir: The agent data directory (``workspace/`` inside it).
+        environment: Where ``QUOTEMEM_PRIVACY_DATA`` is read, as a start of the service
+            reads it; None reads only the folder's saved setting. With the setting off, each
+            message is exported as an answer shows it (``privacy_projection``).
 
     Raises:
         QuoteMemError: ``reference_missing`` when it holds no store,
             ``workspace_locked`` while a service owns it, ``schema_mismatch`` for
-            tables an export cannot read.
+            tables an export cannot read; the setting file's refusals (``resolve_setting``).
     """
     workspace = data_dir.expanduser() / "workspace"
     database = workspace / "memory.db"
     if not database.is_file():
         raise QuoteMemError("reference_missing", "No QuoteMem store is in this data directory")
+    setting = resolve_setting(None, environment or {}, data_dir.expanduser(), write=False)
     with exclusive_owner(workspace):
         if not (workspace / OWNER_LOCK_NAME).is_file():
             raise QuoteMemError("reference_missing", "The store has no owner lock")
@@ -725,34 +840,69 @@ def read_store(data_dir: Path) -> StoreContent:
             connection.execute("PRAGMA query_only = ON")
             skips = ExportSkips()
             users = _users(connection)
+            # A replay journal carries whole messages and their coordinates. Wait for
+            # the decision rather than emit a partial journal that cannot rebuild them.
+            rows = connection.execute(
+                f'SELECT "value" FROM "{CONTROL_TABLE}" WHERE "key" >= ? AND "key" < ?',
+                ("forget_hidden:", "forget_hidden;"))
+            pending = HiddenIndex((ForgetRequestHiddenV2.model_validate(_json(row[0]))
+                                   for row in rows), now=time.time_ns() // 1_000_000)
+            if any(pending.hidden(scope) for scope in users):
+                raise QuoteMemError("index_rebuilding", "A forget request is pending")
+            marks = photo_marks(connection, CONTROL_TABLE, users)
+            seq = change_seq(connection, CONTROL_TABLE)
             kept = (data_dir.expanduser() / KEEP_SECRETS_FILE).exists()
             marked: Callable[[str], ExactValues | None] = (
                 marked_values(data_dir.expanduser(), workspace) if kept else _unmarked)
+            private: Callable[[str], Callable[[str], str] | None] = _public
+            if not setting.keep:
+                # As every answer of the service shows it (``privacy_projection``, stored
+                # text): email addresses and phone numbers and, in a folder that kept privacy
+                # data, its kept secret values hidden.
+                matchers = (recorded_matchers(data_dir.expanduser(), workspace)
+                            if setting.hidden else None)
+                view = PrivacySnapshot(
+                    keep=False, hidden=setting.hidden, withheld=lambda _user: None, pii=True,
+                    stored=lambda user: None if matchers is None or user is None
+                    else matchers(user))
+
+                def private_of(user_id: str) -> Callable[[str], str] | None:
+                    masks = view.masks(Disclosure.STORED, user_id)
+                    return None if masks is None else masks[0]
+
+                private = private_of
             entries: list[ReplayEntry] = [
                 *_requests(connection, users, skips, *_memory_ranges(connection, users, skips),
-                           marked),
+                           marked, private),
                 *_forgets(connection, users, cache(lambda: WithheldSeal(
                     LocalKeyring.load(workspace / "tenant.key").digest))),
             ]
-    return StoreContent(_store_binding(data_dir.expanduser()), entries, skips)
+    return StoreContent(_store_binding(data_dir.expanduser()), entries, skips, marks, seq,
+                        redacted=not setting.keep)
 
 
 def export_store(
     data_dir: Path, out: Path, *, passphrase: str | None = None, key: JournalKey | None = None,
+    environment: Mapping[str, str] | None = None, temporary: bool = False,
 ) -> ExportResult:
-    """Export ``data_dir``'s store to a new journal file ``out`` (mode 0600).
+    """Export ``data_dir``'s store to a new journal file ``out`` (mode 0600), and its subject
+    photos to ``<out>.photos`` (`export_photos`), with the privacy-data setting
+    ``environment`` and the folder decide (`read_store`).
 
     The forgotten statements are sealed under ``key`` when given, else under a key
     derived from ``passphrase`` (a new salt), else under ``<data_dir>/journal.key``,
     which is created once the store has been read.
 
     Raises:
-        QuoteMemError: As ``read_store``; ``operation_conflict`` when ``out`` exists;
-            ``schema_invalid`` for a short passphrase or an unreadable key file.
+        QuoteMemError: As ``read_store``; ``operation_conflict`` when ``out`` or its photos
+            file exists; ``schema_invalid`` for a short passphrase or an unreadable key file.
     """
-    if out.exists() or out.is_symlink():
-        raise QuoteMemError("operation_conflict", "The journal file already exists; name a new one")
-    content = read_store(data_dir)
+    photos_file = sidecar_path(out)
+    for path in (out, photos_file):
+        if path.exists() or path.is_symlink():
+            raise QuoteMemError("operation_conflict",
+                                f"{path.name} already exists; name a new journal file")
+    content = read_store(data_dir, environment)
     key_file: Path | None = None
     if key is None:
         if passphrase is not None:
@@ -760,7 +910,8 @@ def export_store(
         else:
             key, key_file = data_dir_key(data_dir.expanduser())
     kept = (data_dir.expanduser() / KEEP_SECRETS_FILE).exists()
-    entries = list(hidden_forgets(content.entries, data_dir.expanduser()) if kept
+    entries = list(hidden_forgets(content.entries, data_dir.expanduser(), secrets=kept,
+                                  pii=content.redacted) if kept or content.redacted
                    else content.entries)
     header = JournalHeaderV1(
         exported_at_ms=time.time_ns() // 1_000_000, aml_version=_aml_version(),
@@ -768,4 +919,29 @@ def export_store(
         version=journal_version(entries),
     )
     end = write_journal(out, header, entries, key)
-    return ExportResult(end, content.skips, key.key_id, key_file)
+    photos, models, left_out = export_photos(data_dir.expanduser(), out, end.sha256, content,
+                                             key, temporary=temporary)
+    return ExportResult(end, content.skips, key.key_id, key_file, photos, models, left_out)
+
+
+def export_photos(data_dir: Path, journal: Path, journal_sha256: str, content: StoreContent,
+                  key: JournalKey, *, temporary: bool = False) -> tuple[int, int, int]:
+    """Write the data folder's photos beside ``journal`` (``agent.photo_transfer``),
+    bound to the journal's digest, only of users settled at the store's current forget mark
+    and change count; ``(photos, models, photos left out)``."""
+    path = data_dir / PHOTOS_FILE
+    if not path.is_file():
+        return 0, 0, 0
+    workspace = data_dir / "workspace"
+    photos = SubjectPhotos(path, lambda: store_key(workspace), read_only=True)
+    try:
+        total, _ = photos.counts()
+        written, models = write_sidecar(sidecar_path(journal), photos.records(
+            content.marks, content.change_seq), key, journal_sha256)
+        if written and not temporary:
+            os.close(open_private_file(data_dir / EXPORTED, os.O_CREAT | os.O_WRONLY))
+        return written, models, total - written
+    except (sqlite3.DatabaseError, PhotoError):
+        return 0, 0, 0  # A damaged photos file, or one under another key, is no part of it.
+    finally:
+        photos.close()

@@ -68,7 +68,7 @@ from quotemem.core.request_budget import DEFAULT_REQUEST_TIMEOUT_SECONDS
 USER_ROUTES: Final = (
     "/add", "/search", "/memory/history", "/memory/why", "/memory/add-items",
     "/memory/forget/prepare", "/memory/forget", "/memory/forget/statement/prepare",
-    "/memory/forget/statement",
+    "/memory/forget/statement", "/memory/forget/statement/read",
 )
 """Every route whose body names the one ``user_id`` it reads or writes."""
 

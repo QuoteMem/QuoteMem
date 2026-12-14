@@ -28,7 +28,7 @@ from pydantic import Field, model_validator
 
 from quotemem.core.extraction_output import EXTRACT_V12_SCHEMA_ID, EXTRACTION_TEMPLATES
 from quotemem.core.extraction_supplement import SupplementRule
-from quotemem.core.extraction_template_agent import WORKFLOW_TEMPLATE_AGENT_V1_DIGEST
+from quotemem.core.extraction_template_agent import WORKFLOW_TEMPLATE_AGENT_V2_DIGEST
 from quotemem.core.extraction_template_v50 import WORKFLOW_TEMPLATE_V50_DIGEST
 from quotemem.core.identity import IntegrityDigest, integrity_digest
 from quotemem.core.inference import ReasoningEffort
@@ -111,9 +111,9 @@ AddMode = Literal["full", "lean-local", "agent"]
     (``explicit-request-v2``): nothing that states the forgotten fact stays readable.
   - It never grounds a factual statement about the user on a quote that is only a question
     (``no-question-support-v1``, ``QUOTE_GROUNDING``).
-  - It extracts with template agent-v1 (``EXTRACTION_TEMPLATE_DIGESTS``): a value corrected
-    within one batch gives only the latest value, each fact states one claim, and a question
-    gives no fact.
+  - It extracts with template agent-v2 (``EXTRACTION_TEMPLATE_DIGESTS``): a value corrected
+    within one batch gives only the latest value, each fact states one claim, a question
+    gives no fact, and only a specific thing the user may refer to again becomes an entity.
 """
 
 JUDGE_MODES: Final[Mapping[str, JudgeMode]] = MappingProxyType({
@@ -317,11 +317,11 @@ supplement also states implied health conditions. ``agent`` sends neither (``Add
 
 EXTRACTION_TEMPLATE_DIGESTS: Final[Mapping[str, IntegrityDigest]] = MappingProxyType({
     "full": WORKFLOW_TEMPLATE_V50_DIGEST, "lean-local": WORKFLOW_TEMPLATE_V50_DIGEST,
-    "agent": WORKFLOW_TEMPLATE_AGENT_V1_DIGEST,
+    "agent": WORKFLOW_TEMPLATE_AGENT_V2_DIGEST,
 })
 """The extraction template each Add mode's policy names. The benchmark modes keep v50; the
-``agent`` mode names agent-v1, v50 with its latest-value, atomic-statement and question rules
-(``core/extraction_template_agent.py``)."""
+``agent`` mode names agent-v2, v50 with its latest-value, atomic-statement, question and
+entity rules (``core/extraction_template_agent.py``)."""
 
 Digest = Annotated[IntegrityDigest, OpaqueIdSpec("digest")]
 LocalId = Annotated[ShortText, OpaqueIdSpec("local")]
@@ -364,17 +364,19 @@ EXTRACTION_PIPELINES: Final[Mapping[str, ExtractionPipeline]] = MappingProxyType
 
 
 def agent_release(policy: ExtractionPolicyConfigV2) -> bool:
-    """Whether a frozen policy is an ``agent`` release with template agent-v1.
+    """Whether a frozen policy is an ``agent`` release with template agent-v2.
 
     Such an owner also admits a correction as a plain fact, without ``corrects_text``
     (``ingestion/extraction_admission.admit``'s ``plain_corrections``), resolves a state and an
     event of one Add as two memories (``core/resolution.resolve``'s ``kinds``), bounds its
     judge replies to the agent completion bound (``ingestion/judge_batch.AGENT_OUTPUT_TOKENS``)
-    and logs every fact admission refuses (``ingestion/extract.log_refusals``). An ``agent``
-    workspace released before agent-v1 keeps v50 and the earlier rules, so its replay is
-    unchanged.
+    and logs every fact admission refuses (``ingestion/extract.log_refusals``), and admission
+    masks a nameless new entity whose descriptor is no label (``admit``'s ``names_rules``)
+    and the commit gives one its descriptor as a descriptive name (``review_round.mints``).
+    An ``agent`` workspace released before the agent template keeps v50 and the earlier
+    rules, so its replay is unchanged.
     """
-    return policy.parameters.prompt_template_digest == WORKFLOW_TEMPLATE_AGENT_V1_DIGEST
+    return policy.parameters.prompt_template_digest == WORKFLOW_TEMPLATE_AGENT_V2_DIGEST
 
 
 def extraction_pipeline(pipeline_version: str) -> ExtractionPipeline:

@@ -24,9 +24,9 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Annotated, Final, Literal, Self, cast
+from typing import Annotated, Final, Literal, Self, cast, get_args
 
 from pydantic import (
     BeforeValidator,
@@ -107,6 +107,9 @@ LinkType = Literal["supersedes", "contradicts", "about_entity", "corrects_histor
 SupersedeRelation = Literal["update", "correct", "retract"]
 EffectiveBasis = Literal["valid_from", "source_observed_at"]
 CandidateStatus = Literal["pending", "published", "unchanged", "rejected", "expired"]
+CandidateExpiryReason = Literal["evidence_invalidated", "identity_wait_exhausted"]
+"""Why a pending candidate's re-entry ended without publication."""
+
 ReasonCode = Literal[
     "created", "created_with_contradiction", "external_correction",
     "updated", "corrected", "retracted",
@@ -118,7 +121,7 @@ ReasonCode = Literal[
     "unsupported_by_source", "not_atomic", "source_fidelity_incomplete",
     "unsupported_sensitive_inference",
     "secret_rejected", "extraction_item_invalid",
-    "evidence_invalidated",
+    CandidateExpiryReason,
     "semantic_evidence_insufficient", "source_fidelity_uncertain",
     "identity_unresolved",
     "relation_unclear", "correction_target_unresolved", "operation_incomplete",
@@ -128,10 +131,27 @@ ReasonCode = Literal[
     "support_budget_exceeded",
     "extraction_capacity_exceeded",
 ]
-"""The 36 disposition codes of the outcome table, in table order."""
+"""The disposition codes of the outcome table, in table order."""
 Rejudge = Literal["no", "yes", "explicit"]
 EntityState = Literal["active", "erased"]
 NameKind = Literal["name", "alias", "former"]
+"""The kinds of name an extraction or a review gives an entity."""
+StoredNameKind = Literal["name", "alias", "former", "descriptive"]
+"""The kinds of a stored name: a given one (`NameKind`), or ``descriptive``, the phrase the
+statements of an entity declared without a name use for it ("the user's neighbor"), which the
+commit gives it (``store/component_commit``). A descriptive name labels the entity (the
+console's graph sends it) and lies in the statements of its memories, where Search and forgets
+find it. It is no proper name: no name view, name check, holding apart or binding by name reads
+it (``core/recall_snapshot``, ``core/recall_corpora``, ``ingestion/catalog``).
+"""
+DESCRIPTIVE: Final = "descriptive"
+"""The ``descriptive`` kind of `StoredNameKind`."""
+GIVEN_KINDS: Final = frozenset({"name", "alias"})
+"""The kinds of a current proper name: never ``former``, never ``descriptive``."""
+NAME: Final[NameKind] = get_args(NameKind)[0]
+"""The ``name`` kind of `NameKind`, a current name."""
+FORMER: Final[NameKind] = get_args(NameKind)[2]
+"""The ``former`` kind of `NameKind`, a name had before."""
 WithheldReason = Literal["forgotten", "restated_forgotten", "forgotten_value"]
 EntityChoiceKind = Literal["user", "participant", "existing", "new", "unresolved"]
 SensitivityBasis = Literal["explicit_source", "policy_classification"]
@@ -299,6 +319,11 @@ class WithheldSpanV1(StrictModel):
     byte_end: _Offset
     reason: WithheldReason
     run_id: Annotated[ULID, RefSpec("run", ref_mode="historical_locator", fulfillment="none")]
+    echoes: Annotated[
+        list[Annotated[ULID, OpaqueIdSpec("local")]],
+        Field(max_length=8, exclude_if=lambda value: not value),
+    ] = []
+    """Tombstones this reply sentence repeated. Only a later user review can lift them."""
     remainder: ForgetRemainderV1 | None = Field(
         default=None, exclude_if=lambda value: value is None)
     sealed: SealedBytesV1 | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -337,7 +362,7 @@ class NamingAnnotationV1(StrictModel):
     model_config = ConfigDict(frozen=True)
     entity_id: Annotated[EntityRef, OpaqueIdSpec("local")]
     name: str
-    name_kind: NameKind
+    name_kind: StoredNameKind
 
     @field_validator("name")
     @classmethod
@@ -346,6 +371,13 @@ class NamingAnnotationV1(StrictModel):
         if not is_name(value):
             raise ValueError(_NAME_RULE)
         return value
+
+
+def given_naming(naming: Sequence[NamingAnnotationV1]) -> list[NamingAnnotationV1]:
+    """A snapshot's naming annotations without its ``descriptive`` names (`StoredNameKind`):
+    what a forget reads as the names a memory gives, so a label never makes a memory a naming
+    memory or a name a forget takes."""
+    return [entry for entry in naming if entry.name_kind != DESCRIPTIVE]
 
 
 class UserChoiceV1(StrictModel):
@@ -374,7 +406,13 @@ class ExistingChoiceV1(StrictModel):
 
 
 class NewEntityChoiceV1(StrictModel):
-    """An entity a reply declares as new; minted on ``mint_key`` when committed."""
+    """An entity a reply declares as new; minted on ``mint_key`` when committed.
+
+    ``distinct_from`` holds the ones the reply says it is not though they share its name (an
+    ``agent`` reply's ``distinct_from``): a stored entity by id, or another declaration of the
+    reply by its local key. The two are never joined, and the declaration is never offered
+    that stored entity.
+    """
 
     model_config = ConfigDict(frozen=True)
     kind: Literal["new"]
@@ -382,6 +420,18 @@ class NewEntityChoiceV1(StrictModel):
     name: str | None
     descriptor: Annotated[str, Field(min_length=1, max_length=MAX_DESCRIPTOR_CHARS)]
     entity_type: str
+    distinct_from: list[str] = Field(default_factory=list[str])
+
+    @model_serializer(mode="wrap")
+    def _omit_undistinguished(self, handler: SerializerFunctionWrapHandler) -> object:
+        """Leave an empty ``distinct_from`` out of a dump, so every proposal without one keeps
+        the bytes and digests it had before it existed."""
+        dumped: object = handler(self)
+        if not self.distinct_from and isinstance(dumped, dict):
+            body = cast(dict[str, object], dumped)
+            body.pop("distinct_from", None)
+            return body
+        return dumped
 
     @field_validator("name")
     @classmethod
@@ -503,15 +553,25 @@ class MemorySnapshotV2(StrictModel):
     pipeline_version: Annotated[str, Field(min_length=1, max_length=1024)]
     verdict_ref: Annotated[ArtifactId, VERDICT_REF] | None
     structure: MemoryStructureV1 | None = None
+    told_again: Annotated[
+        list[Annotated[ULID, OpaqueIdSpec("local")]], Field(max_length=8),
+    ] = Field(default_factory=list[str])
+    """The tombstones whose forgotten fact the admitting review found the user told again
+    after the forget (the judge's ``told_again``, the ``agent`` mode only), by id: what lets a
+    later forget's relearn check and the forget shadow leave this version readable."""
 
     @model_serializer(mode="wrap")
     def _omit_absent_structure(self, handler: SerializerFunctionWrapHandler) -> object:
-        """Leave ``structure`` out of every dump when it is absent, so a snapshot without it
-        keeps the bytes, digests and ``content_hash`` it had before the field existed."""
+        """Leave ``structure`` and an empty ``told_again`` out of every dump, so a snapshot
+        without them keeps the bytes, digests and ``content_hash`` it had before the fields
+        existed."""
         dumped: object = handler(self)
-        if self.structure is None and isinstance(dumped, dict):
+        if isinstance(dumped, dict):
             body = cast(dict[str, object], dumped)
-            body.pop("structure", None)
+            if self.structure is None:
+                body.pop("structure", None)
+            if not self.told_again:
+                body.pop("told_again", None)
             return body
         return dumped
 
@@ -540,6 +600,7 @@ class MemorySnapshotV2(StrictModel):
         """
         kept = self.model_dump(mode="json")
         kept.pop("structure", None)
+        kept.pop("told_again", None)
         return MemorySnapshotV2.model_validate({
             **kept,
             **_ERASED_VALUES,

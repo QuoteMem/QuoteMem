@@ -495,6 +495,7 @@ class RecoveryStore(Protocol):
 
     def commit_provider_resume(
         self, scope: ScopeV1, selection: ProviderFailureV1, joined: RetiredOwnerJoined,
+        *, request: CompletionResumeRequestV3 | None = None,
     ) -> None:
         """Resume the paused owner on its next attempt in one Writer transaction."""
         ...
@@ -545,6 +546,16 @@ class ExplicitRecovery:
         # Outside the Writer mutex, as the scheduler's own resume submits.
         self._scheduling.resume(joined)
         return ResumeResponseV1(selection=selected)
+
+    def resume_provider_paused(self, scope: ScopeV1, request: CompletionResumeRequestV3) -> None:
+        """Join the paused owner before committing the observed V3 repair."""
+        with self._store.exclusive():
+            selected = self._store.paused_failure(scope)
+            if selected is None or selected.owner_run_id != request.owner_run_id:
+                raise QuoteMemError("operation_conflict", "The observed provider pause changed")
+            joined = self._join(BenchWork(scope.scope_id, selected.owner_run_id, "finalize"))
+            self._store.commit_provider_resume(scope, selected, joined, request=request)
+        self._scheduling.resume(joined)
 
     def resume_refused(self, scope: ScopeV1, request: CompletionResumeRequestV3) -> None:
         """Resume the observed refused budget on the same owner and frozen prefix.

@@ -39,6 +39,7 @@ from typing import Annotated, Final, Protocol
 
 from pydantic import StringConstraints
 
+from quotemem.core import privacy_epoch
 from quotemem.core.identity import canonical_json
 
 # Statement bounds. The extract-v12 and judge-v8 wire schemas, admission, the Writer
@@ -178,13 +179,16 @@ def _mark_class() -> str:
 COMBINING_MARKS: Final = _mark_class()
 """Regex class body of every combining mark outside the CJK ranges."""
 _MARKS = COMBINING_MARKS
-_WORD = f"[^\\W{_CJK}{_SEA}]"
+SPACED_WORD: Final = f"[^\\W{_CJK}{_SEA}]"
+"""Regex of one word character of a script that writes spaces between its words. Beside a
+word of such a script it continues that word; a Chinese, kana, Hangul or Thai character
+does not, as none of them writes a space there."""
 # No mark is ASCII: the lookahead skips the large mark class after an ASCII character,
 # which keeps English text within a fifth of the tokenizing time.
 _TOKEN = re.compile(
     f"[{_CJK}]"
     f"|[{_SEA}](?<=\\w)[{_MARKS}]*"
-    f"|{_WORD}+(?:(?=[^\\x00-\\x7f])[{_MARKS}]+{_WORD}*)*"
+    f"|{SPACED_WORD}+(?:(?=[^\\x00-\\x7f])[{_MARKS}]+{SPACED_WORD}*)*"
 )
 _OWN = re.compile(f"[{_CJK}{_SEA}]")
 _OWN_SEA = re.compile(f"[{_SEA}]")
@@ -474,7 +478,7 @@ def canonical_entity_type(text: str) -> str:
     return stored
 
 
-@functools.lru_cache(maxsize=1 << 16)
+@privacy_epoch.memo(maxsize=1 << 16)
 def participant_key(namespace: str, conversation_id: str, participant_id: str) -> str:
     """Return the key that identifies one participant within a scope.
 

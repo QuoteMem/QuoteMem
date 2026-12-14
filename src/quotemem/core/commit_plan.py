@@ -68,6 +68,8 @@ def key_positions(txn: CommitTxn, positions: Sequence[PositionKey]) -> tuple[Pos
         ValueError: If there are no positions, or a component lists one twice.
     """
     if not positions:
+        if txn == "withholding":
+            return ()  # The chunk of the unquoted cut (`CommitJournalV1.unquoted`).
         raise ValueError("A transaction journal covers at least one position")
     if txn == "component":
         if len(set(positions)) != len(positions):
@@ -139,6 +141,9 @@ class CommitJournalV1(StrictModel):
         members: Every position the transaction wrote, in canonical order.
         written: Every row it wrote, sorted by kind and id.
         deleted: Every row it deleted, sorted by kind and id.
+        unquoted: A withholding chunk's spans of the unquoted cut
+            (``DigestSettlementSetV1.unquoted_cut``), sorted and unique; such a chunk names
+            no position, and only such a chunk holds them (`store.memory_commit`).
     """
 
     journal_key: Annotated[ContentBindingDigest, _Digest]
@@ -146,9 +151,10 @@ class CommitJournalV1(StrictModel):
     round: RoundNo
     txn: CommitTxn
     commit_seq: _Count
-    members: Annotated[list[JournalMemberV1], Field(min_length=1)]
+    members: list[JournalMemberV1]
     written: list[JournalRowV1]
     deleted: list[JournalRowV1]
+    unquoted: list[QuoteSpanV1] = Field(default_factory=list[QuoteSpanV1])
 
     @model_validator(mode="after")
     def complete(self) -> Self:
@@ -156,6 +162,9 @@ class CommitJournalV1(StrictModel):
         keys = [member.position_key for member in self.members]
         if len(set(keys)) != len(keys):
             raise ValueError("A journal names each position once")
+        spans = [(span.evidence_id, span.byte_start, span.byte_end) for span in self.unquoted]
+        if bool(keys) == bool(spans) or spans != sorted(set(spans)):
+            raise ValueError("A journal names positions or an unquoted cut, sorted and unique")
         if not _sorted_rows(self.written) or not _sorted_rows(self.deleted):
             raise ValueError("Journal rows are sorted by kind and id and unique")
         if self.txn in ("withholding", "settlement") and self.round != 1:

@@ -12,6 +12,7 @@ forget report) finds the result stored under one of them (`admitted_request_ids`
 from __future__ import annotations
 
 import hashlib
+from string import hexdigits
 from typing import Final
 
 MAX_READMISSIONS: Final = 3
@@ -19,10 +20,24 @@ MAX_READMISSIONS: Final = 3
 READMITTED_PREFIX: Final = "readmitted-"
 
 
+def _stem(admission: int) -> str:
+    return f"{READMITTED_PREFIX}{admission}-"
+
+
+def is_readmission(request_id: str) -> bool:
+    """Recognise the derived ids of Adds overtaken by a forget, including after a restart."""
+    for admission in range(1, MAX_READMISSIONS + 1):
+        stem = _stem(admission)
+        if request_id.startswith(stem):
+            digest = request_id[len(stem):]
+            return len(digest) == 64 and all(c in hexdigits for c in digest)
+    return False
+
+
 def readmitted_request_id(request_id: str, admission: int) -> str:
     """The request id of an Add's ``admission``-th re-admission (1 through the maximum)."""
     original = hashlib.sha256(request_id.encode("utf-8", "surrogatepass")).hexdigest()
-    return f"{READMITTED_PREFIX}{admission}-{original}"
+    return _stem(admission) + original
 
 
 def admitted_request_ids(request_id: str) -> tuple[str, ...]:

@@ -11,12 +11,14 @@
   view.mount = function (root) {
     dom.root = root;
     dom.banner = el("div");
+    dom.photos = el("p.media-warning");
     dom.tiles = el("div.tiles");
     dom.spark = el("div");
     dom.newest = el("div");
     dom.providers = el("div");
     dom.health = el("div");
     root.appendChild(dom.banner);
+    root.appendChild(dom.photos);
     root.appendChild(dom.tiles);
     root.appendChild(el("div.grid.grid-main",
       el("div.stack-lg", dom.spark, dom.newest),
@@ -33,10 +35,12 @@
     if (QM.importCard) { QM.importCard("overview"); }
     render();
     renderSpark();
+    if (QM.memoryPhotos && mem.user === QM.state.user) { QM.memoryPhotos.overview(dom.photos); }
     if (mem.user !== QM.state.user) { loadMemories(); } else { renderNewest(); }
   };
 
   function loadMemories() {
+    if (QM.memoryPhotos) { QM.memoryPhotos.overview(dom.photos); }
     var user = QM.state.user;
     if (!user) { mem.user = null; renderNewest(); return; }
     mem.loading = true;

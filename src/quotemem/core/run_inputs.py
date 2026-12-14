@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal, Self, cast
+from typing import Annotated, Any, Final, Literal, Self, cast
 
 from pydantic import (
     AfterValidator,
@@ -112,6 +112,11 @@ class SourceRequestLocatorV1(SessionBusinessKeyV1):
     """Retain external source locators without creating QuoteMem references."""
 
 
+MESSAGE_ROLE_USER: Final = "user"
+MESSAGE_ROLE_ASSISTANT: Final = "assistant"
+MESSAGE_ROLE_TOOL: Final = "tool"
+
+
 class InputMessageV1(StrictModel):
     """Preserve canonical request message bytes, optional historical time, and speaker.
 
@@ -125,6 +130,8 @@ class InputMessageV1(StrictModel):
     entity. Only the SDK supplies them; reception checks that each entity is
     active in the scope and splits them across the message's parts.
 
+    ``forget_turn_key`` lets a user message refer to an independently bound read.
+
     ``utc_offset_minutes`` is the sender's UTC offset when ``timestamp`` was
     taken (480 for UTC+8). Relative dates in the message are read on the
     sender's clock (`quotemem.core.time_zone`). It needs a ``timestamp``; 0 is
@@ -133,10 +140,14 @@ class InputMessageV1(StrictModel):
 
     role: Literal["system", "user", "assistant", "tool"]
     timestamp: HistoricalTimestamp | None = None
+    undated_import: bool = Field(default=False, exclude_if=lambda value: not value)
     utc_offset_minutes: UtcOffsetMinutes | None = None
     content: Annotated[str, Field(min_length=1)]
     speaker: Annotated[str, Field(min_length=1, max_length=1024)] | None = None
     source_participant: SourceParticipantV1 | None = None
+    forget_turn_key: ExternalId | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None,
+    )
     entity_bindings: Annotated[
         list[EntityBindingV1], Field(min_length=1, max_length=128),
     ] | None = None
@@ -159,6 +170,13 @@ class InputMessageV1(StrictModel):
             raise ValueError("Source participant metadata requires the original named speaker")
         if self.utc_offset_minutes is not None and self.timestamp is None:
             raise ValueError("A UTC offset requires the message timestamp")
+        if self.forget_turn_key is not None:
+            if self.role != MESSAGE_ROLE_USER:
+                raise ValueError("A forget turn key requires a user message")
+            try:
+                self.forget_turn_key.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("A forget turn key must contain valid Unicode") from None
         raw = self.content.encode("utf-8")
         seen: set[EntityBindingV1] = set()
         for binding in self.entity_bindings or ():

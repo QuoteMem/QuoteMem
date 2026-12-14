@@ -4,19 +4,98 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-14
+
+**0.6.0 starts with an empty folder. Import your conversations.**
+
+Keep the old folder separate. QuoteMem cannot open data from earlier
+versions. After setup, run `quotemem import claude-code`,
+`quotemem import codex` or `quotemem import cursor`. Check the preview
+before importing the conversations your tool saved.
+
+### Corrections and forgetting
+
+- Give a new value and ask QuoteMem to forget the old one in the same
+  message. QuoteMem keeps the new value and the words that support it.
+  If several old values fit, it can ask which one you mean.
+- Forgetting a name can leave a namesake's facts intact. Ordinary words
+  shared with a forgotten passage stay readable in unrelated memories.
+  You can also correct a person's name without losing their other facts.
+- QuoteMem checks what is still readable before saying it has forgotten
+  something. It can point out another spelling, name other memories
+  affected by the request or tell you what still needs attention.
+- You can forget a memory by ID without model calls using `local_only`.
+  In a scripted test with 18,000 memories, a standard forget by ID took
+  about 3½ minutes, down from 17½.
+- QuoteMem filters recognised forgotten details from old imports and late
+  messages before sending the text to a model or saving it. You can still
+  teach it a fact again in a new message.
+- **Privacy data** starts off. Use Settings or `--privacy-data` in place
+  of `--keep-secrets`. QuoteMem masks recognised private values in its own
+  model requests. With **Keep** on, recall can pass them to your agent and
+  its model. An encrypted cloud copy includes stored values.
+
+### Photos, diaries and the memory web
+
+- Attach photos to memories, tag people and give a person or pet a
+  portrait. Check the preview before forgetting someone. QuoteMem removes
+  the whole photo if they are tagged, including group pictures.
+- In **Add**, choose **Save as a diary entry** and set the date. Follow
+  quotes back to your words in **Original text** or ask the assistant
+  about a selected memory.
+- In Parallel City, Cloud Isles and Pixel, open the **You** card and use
+  the **Figure** arrows to choose your own figure. You can also choose a
+  figure on someone else's card. That choice stays with your memories
+  until you change it or forget the person. In Parallel City, different
+  clothes help you tell similar figures apart.
+- Open **Place** in Parallel City to switch from the waterfront to Lyon's
+  Place Bellecour. The optional map takes 50 MB to download and 94 MB
+  on disk. Map data from Métropole de Lyon, 2018 to 2023.
+
+### Conversations and connected tools
+
+- Add can separate several people's activities in one message. Search
+  can join adjacent parts of a quote and label saved tool output as
+  untrusted.
+- With the right hooks and a working local check, OpenCode, DSH, Gemini
+  CLI and OpenClaw can mask forgotten text when you resume a chat.
+- Resending the same completed Add after a restart reuses its result
+  without another model call. If a provider refuses extraction, rebuild
+  pauses at that Add. Manual repair can resume a paused Add with the
+  original input and saved replies. Thanks to shao-zhijie for
+  [#8](https://github.com/QuoteMem/QuoteMem/pull/8).
+- If you see “memory is stopped”, run `quotemem start`. The Windows
+  uninstaller waits for background senders and names programs still open.
+
+### Known issues
+
+- Forgetting one detail can take nearby facts too. Check what was removed.
+- If you give the old and new numbers in one sentence, the new number can
+  still appear only in the original text.
+- For several hundred memories, choose **Continue** if prompted and review
+  the next plan.
+- A forgotten fact can come back in other words, especially in another
+  language. Check after importing old chats.
+- MCP-only tools keep their own history. Start a new chat to leave it behind.
+
 ## 0.5.5 - 2026-12-09
 
 ### Fixed
 
-- Deleting a user no longer reads the whole store again for every memory: the user's waiting
-  forgets are closed first and each memory goes by the store's forget alone, so a deletion of a
-  large store takes a fraction of the time.
-- A forget sent while another forget of the same user runs waits for it instead of being refused,
-  so the plugin no longer gives it up after a few tries.
-- Forget confirmations and the Adds after them are faster on large stores: the check of what a
-  forget left readable reads only what it needs of each message.
-- Adds sent while a forget runs no longer slow it down or end in HTTP 500, and an Add whose
-  messages repeat the same text no longer fails with 429 and stores nothing.
+- Forgetting an earlier address keeps the current address even when you
+  mentioned the old one twice. A replacement code or name you give with
+  the request stays readable when its own words support it. Add reports
+  how many other memories went with the requested fact.
+- Deleting a user no longer reads the whole store again for every memory: the
+  user's waiting forgets are closed first and each memory goes by the store's
+  forget alone, so a deletion of a large store takes a fraction of the time.
+- A forget sent while another forget of the same user runs waits for it instead
+  of being refused, so the plugin no longer gives it up after a few tries.
+- Forget confirmations and the Adds after them are faster on large stores: the
+  check of what a forget left readable reads only what it needs of each message.
+- Adds sent while a forget runs no longer slow it down or end in HTTP 500, and
+  an Add whose messages repeat the same text no longer fails with 429 and stores
+  nothing.
 - Connecting an app with `quotemem install <tool> --write` no longer ends
   with a crash after writing the entries: a file the history-import offer
   needs was missing from the npm package and the desktop app.
@@ -32,11 +111,13 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   minutes for the new store to finish its upkeep.
 - A chat turn queued while an earlier background flusher was killed at the
   wrong moment is now sent at once, instead of waiting for the next message.
-- A forget that withholds many quoted spans no longer fails at its very end and needs repair when
-  one message's spans fall on both sides of a batch: that message was counted twice.
-- A forget asked again after one that answered incomplete reads every memory again, so
-  it finds what the first one left readable. Before, it read only what had changed since
-  and could answer that nothing matched while the forgotten value was still readable.
+- A forget that withholds many quoted spans no longer fails at its very end and
+  needs repair when one message's spans fall on both sides of a batch: that
+  message was counted twice.
+- A forget asked again after one that answered incomplete reads every memory
+  again, so it finds what the first one left readable. Before, it read only what
+  had changed since and could answer that nothing matched while the forgotten
+  value was still readable.
 
 ## 0.5.4 - 2026-12-09
 
@@ -72,34 +153,36 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ### Added
 
-- **Import past conversations.** `quotemem import <tool>` brings the conversations a
-  tool kept on this computer before QuoteMem into memory: Claude Code, Codex and
-  Cursor. It shows a preview first (sessions, turns, estimated model calls, cost
-  and time) and sends nothing until you confirm. The default range is the last
-  month; `--range 90d|all|new` or `--since`/`--until` dates choose another. The
-  service runs the import in the background through the normal write path, with
-  the original dates, and your live chats go first. It survives a restart, can be
-  paused, and never stores a turn twice. A forgotten fact is not learned again
-  from old conversations. See
+- **Import past conversations.** `quotemem import <tool>` brings the
+  conversations a tool kept on this computer before QuoteMem into memory: Claude
+  Code, Codex and Cursor. It shows a preview first (sessions, turns, estimated
+  model calls, cost and time) and sends nothing until you confirm. The default
+  range is the last month; `--range 90d|all|new` or `--since`/`--until` dates
+  choose another. The service runs the import in the background through the
+  normal write path, with the original dates, and your live chats go first. It
+  survives a restart, can be paused, and never stores a turn twice. A forgotten
+  fact is not learned again from old conversations. See
   [Import past conversations](docs/service.md#import-past-conversations).
-- **How much history, when a tool is connected.** `quotemem install <tool> --write`
-  asks once how much past history to import: the last month (the default), 3
-  months, a date range, everything or none. `--yes` imports only with
-  `--import-history[=1m|3m|all|FROM..TO]`.
+- **How much history, when a tool is connected.**
+  `quotemem install <tool> --write` asks once how much past history to import:
+  the last month (the default), 3 months, a date range, everything or none.
+  `--yes` imports only with `--import-history[=1m|3m|all|FROM..TO]`.
 - **Import in the console.** The Overview and Settings show each tool found on
   this computer with its own range, the preview, the import's progress, pause,
   resume and cancel, and its report.
 
 ### Changed
 
-- **One user per person.** `quotemem serve` keeps one main user, and every request uses
-  it, whatever `user_id` it names (`default`, an OS account name, a name an app made up);
-  each answer names it in `x-quotemem-user`. `quotemem setup` asks for the name (Enter
-  keeps your OS user name) and saves it for the service and every agent. Multi-user mode
-  (`QUOTEMEM_MULTI_USER=1`, `--multi-user`) keeps every `user_id` its own user, as before;
-  OpenClaw's per-sender mode needs it, and a one-user service refuses those requests with
-  403 `multi_user_required`. The console shows the main user and lists users that hold
-  memories under other names apart. See [Which user](docs/service.md#which-user).
+- **One user per person.** `quotemem serve` keeps one main user, and every
+  request uses it, whatever `user_id` it names (`default`, an OS account name, a
+  name an app made up); each answer names it in `x-quotemem-user`.
+  `quotemem setup` asks for the name (Enter keeps your OS user name) and saves
+  it for the service and every agent. Multi-user mode (`QUOTEMEM_MULTI_USER=1`,
+  `--multi-user`) keeps every `user_id` its own user, as before; OpenClaw's
+  per-sender mode needs it, and a one-user service refuses those requests with
+  403 `multi_user_required`. The console shows the main user and lists users
+  that hold memories under other names apart. See
+  [Which user](docs/service.md#which-user).
 
 ## 0.5.2 - 2026-12-09
 
@@ -188,31 +271,35 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   each model. Another embedding model is refused: the store holds its
   vectors. `quotemem check` and `quotemem doctor` name the configured models.
 
-- **Forget verification.** A forget returns `verified` when the checks for the request
-  and the scan for readable copies both pass. An `incomplete` result with `remains` is
-  final. A forget by memory ID can return this result in a schema version 3 response.
-- **Forget plans.** Each plan has its own record. Any number can wait for confirmation.
-  A statement confirmation checks messages and memory changes saved between prepare
-  and the start of confirmation.
-  Sending the same confirmation again gives the same verdict.
-- **Names and related facts.** QuoteMem uses identity records to follow links to facts
-  saved under a separate spelling. It protects your own name unless you ask to forget it.
-  If a memory must go whole with other facts, the result reports it as `bundled`.
-- **Forget requests.** QuoteMem uses a model to read sentences that look like requests
-  to forget. See [Forgetting](docs/forgetting.md).
+- **Forget verification.** A forget returns `verified` when the checks for the
+  request and the scan for readable copies both pass. An `incomplete` result
+  with `remains` is final. A forget by memory ID can return this result in a
+  schema version 3 response.
+- **Forget plans.** Each plan has its own record. Any number can wait for
+  confirmation. A statement confirmation checks messages and memory changes
+  saved between prepare and the start of confirmation. Sending the same
+  confirmation again gives the same verdict.
+- **Names and related facts.** QuoteMem uses identity records to follow links to
+  facts saved under a separate spelling. It protects your own name unless you
+  ask to forget it. If a memory must go whole with other facts, the result
+  reports it as `bundled`.
+- **Forget requests.** QuoteMem uses a model to read sentences that look like
+  requests to forget. See [Forgetting](docs/forgetting.md).
 
 ### Privacy
 
-- **Secrets in Search and forget requests.** QuoteMem masks recognized secrets in Search
-  query text and forget statements before provider calls. It stores Search queries with
-  those values hidden. See [Secrets](docs/configuration.md#secrets).
-- **Repeated values.** A forget keeps recognized secrets and qualifying identifiers
-  masked in provider requests and withheld when repeated. Names and whole sentences
-  follow the fact checks. See [Forgetting](docs/forgetting.md).
-- **Forgetting kept secrets.** A forget in chat or through the API can sweep the kept
-  values it took from the user's other memories and earlier messages. It checks whole
-  messages and recognizes combined encodings. Short values require a matching label.
-  The sweep can resume after a restart. See [Kept secrets](docs/forgetting.md#kept-secrets).
+- **Secrets in Search and forget requests.** QuoteMem masks recognized secrets
+  in Search query text and forget statements before provider calls. It stores
+  Search queries with those values hidden. See
+  [Secrets](docs/configuration.md#secrets).
+- **Repeated values.** A forget keeps recognized secrets and qualifying
+  identifiers masked in provider requests and withheld when repeated. Names and
+  whole sentences follow the fact checks. See [Forgetting](docs/forgetting.md).
+- **Forgetting kept secrets.** A forget in chat or through the API can sweep the
+  kept values it took from the user's other memories and earlier messages. It
+  checks whole messages and recognizes combined encodings. Short values require
+  a matching label. The sweep can resume after a restart. See
+  [Kept secrets](docs/forgetting.md#kept-secrets).
 
 ## 0.5.0 - 2026-12-08
 
@@ -571,16 +658,14 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   that says it was a person, a place or a value of the user's life ("forget
   Oriel, she is not my therapist any more", "forget 7731, my door code is
   2208 now"). Only the name or value is forgotten. "I moved, so forget my
-  old address" and "Delete everything you know about Marisol Vega." can start a forget.
-  QuoteMem also reads such requests in Chinese. A name or
-  a value alone ("Forget Greta Olsen.", "Forget Dr. Pepper.", "Forget
-  A100."), a name after a change told before it ("I broke up with
-  Severin. Forget Severin.", "I heard Messi left Barcelona. Forget
-  Barcelona.", "We broke up. Forget Romeo."),
-  words that only mention forgetting
-  ("forget Python, use Rust", "forget it", "I forgot my keys", "Delete
-  everything you know about Roman emperors and quiz me.")
-  and a word dropped from the talk ("Actually, forget Redux.", "Forget
+  old address" and "Delete everything you know about Marisol Vega." can start a
+  forget. QuoteMem also reads such requests in Chinese. A name or a value alone
+  ("Forget Greta Olsen.", "Forget Dr. Pepper.", "Forget A100."), a name after a
+  change told before it ("I broke up with Severin. Forget Severin.", "I heard
+  Messi left Barcelona. Forget Barcelona.", "We broke up. Forget Romeo."), words
+  that only mention forgetting ("forget Python, use Rust", "forget it", "I
+  forgot my keys", "Delete everything you know about Roman emperors and quiz
+  me.") and a word dropped from the talk ("Actually, forget Redux.", "Forget
   Tokyo.", "Forget all about Paris.") start none.
 - **A forget of a name alone takes the whole person.** A statement that is
   only a name ("Marbury", "Prof. Ingersoll") forgets every memory
@@ -673,7 +758,8 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 - **On a terminal, setup shows a `*` for each key character and says plainly
   whether the key works.** Its menus and notes are one short line each. The
   check ends with `Key works.`, or with the model that failed, the provider's
-  error code and a hint. `quotemem check` reports that code too (`provider_code`).
+  error code and a hint. `quotemem check` reports that code too
+  (`provider_code`).
 - **Windows paths stay as they are in hook commands.** On Windows the Codex
   installer now writes each path of a hook command in quotes with single
   backslashes, as `quotemem install` does, and so do the install commands
@@ -732,9 +818,10 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   after "no longer" or "previous", is reworded, forgotten or withheld. The
   prepare lists what changes.
 - **A forget of an old value can keep the current one.** A memory that names the
-  old value beside the current one (", not 14 Oak Street", "rather than Arkwright
-  Media") is reworded without it, or forgotten with it; the prepare lists which.
-  A memory marked sensitive (credentials, health) is forgotten whole, with every quote.
+  old value beside the current one (", not 14 Oak Street", "rather than
+  Arkwright Media") is reworded without it, or forgotten with it; the prepare
+  lists which. A memory marked sensitive (credentials, health) is forgotten
+  whole, with every quote.
 - **A confirmation says what it left.** When its checks find a forgotten name,
   value, number or code still readable, a forget by statement answers
   `incomplete` with a last outcome `left_readable`, and the plugins report it
@@ -901,7 +988,8 @@ Version 0.2.0 was not released.
 - **Agent Add mode.** The new Add mode `agent`, the default of
   `quotemem serve`, sends a new memory to a judge model only when it may
   repeat, update or correct a stored one, and reviews the rest with local rules.
-  `quotemem bench serve` keeps `lean-local` as its default and still accepts `full`.
+  `quotemem bench serve` keeps `lean-local` as its default and still accepts
+  `full`.
 - **Review choice.** `QUOTEMEM_REVIEW` (or `--review`) sets how a new `agent`
   store reviews: `fast` (local rules, no judge model call), `standard` (the
   default, as above) or `full` (the judge model for every new memory). The
@@ -940,8 +1028,8 @@ Version 0.2.0 was not released.
 - **Forgetting a name.** In the `agent` Add mode, "forget my brother's name",
   "forget my friend Alice's name"
   takes the memories that give that name, and rewords the other memories about
-  that person that show it, or takes those that cannot be reworded, listed in the
-  prepare's `affected`. A nickname request is handled like any other forget.
+  that person that show it, or takes those that cannot be reworded, listed in
+  the prepare's `affected`. A nickname request is handled like any other forget.
 - **Relearning after a forget.** In the `agent` Add mode, a forgotten fact is
   learned again only from the user's own later statement of it: a user
   message received and dated after the forget, which is no question or forget
@@ -974,22 +1062,23 @@ Version 0.2.0 was not released.
 
 ### Agent plugins (npm package `quotemem`)
 
-- **DSH plugin.** A DeepSeek Harness (DSH) plugin bundle with an MCP server and a
-  skill, then automatic capture and recall of memories in the background. The
+- **DSH plugin.** A DeepSeek Harness (DSH) plugin bundle with an MCP server and
+  a skill, then automatic capture and recall of memories in the background. The
   supported DSH range starts at 0.1.2-rc.1, with no upper bound.
 - **Seamless memory for more agents.** One shared, zero-dependency core
-  (`integrations/core`) is used by adapters for Claude Code, Codex CLI, OpenCode,
-  Gemini CLI, Cline, goose, Devin, OpenClaw, Cursor and Continue. Where the agent's
-  hooks allow it, the conversation is captured silently, relevant quoted memories
-  are recalled as hidden context, and "forget …" requests are carried out and
-  confirmed through one note to the model.
+  (`integrations/core`) is used by adapters for Claude Code, Codex CLI,
+  OpenCode, Gemini CLI, Cline, goose, Devin, OpenClaw, Cursor and Continue.
+  Where the agent's hooks allow it, the conversation is captured silently,
+  relevant quoted memories are recalled as hidden context, and "forget …"
+  requests are carried out and confirmed through one note to the model.
 - **One npm package for every agent.** `quotemem` ships the bins `quotemem`,
   `quotemem-mcp` and `quotemem-hook`, and the subpath exports `quotemem/dsh`,
   `quotemem/core`, `quotemem/opencode` and `quotemem/openclaw`.
   `quotemem install <tool>` prints what it would change and writes only with
   `--write`; `quotemem doctor` checks the settings, the token and the service.
   `QUOTEMEM_AUTO=1` tells the MCP server that an adapter saves the conversation,
-  which hides its `quotemem_add` tool; every adapter shares one default memory owner, and a guard stops Cursor and Devin from saving a turn twice.
+  which hides its `quotemem_add` tool; every adapter shares one default memory
+  owner, and a guard stops Cursor and Devin from saving a turn twice.
 - **Safer silent forget and capture.** The plugins recognize more everyday
   forget requests in English and Chinese, including names without "my", shared
   facts like "forget our wedding anniversary date", "from now on …",
@@ -998,13 +1087,12 @@ Version 0.2.0 was not released.
   The plugins skip recall questions, corrections, generic requests to start
   over, and coding instructions such as "forget my implementation".
   When a request ends with a clear replacement, such as a new street address,
-  the plugin asks to forget the old detail and saves the new value with the chat.
-  Notes about a forget say what was removed, and an outcome that
-  arrives late is reported in any session. Turns are not sent twice, sessions
-  can be resumed, and the plugins stay quiet when the service is down, apart
-  from one outage note.
-  The OpenClaw memory is readable only by its owner, and the installer writes
-  files safely, keeping a backup of each file it changes.
+  the plugin asks to forget the old detail and saves the new value with the
+  chat. Notes about a forget say what was removed, and an outcome that arrives
+  late is reported in any session. Turns are not sent twice, sessions can be
+  resumed, and the plugins stay quiet when the service is down, apart from one
+  outage note. The OpenClaw memory is readable only by its owner, and the
+  installer writes files safely, keeping a backup of each file it changes.
 - **The forget note counts what went with it.** The note after a forget also
   counts the other memories that went with it, including those that stay
   stored but can no longer be recalled, without quoting them, and asks the
@@ -1017,8 +1105,8 @@ Version 0.2.0 was not released.
 - **OpenCode.** One exit watch is shared per process and a stop signal is raised
   again, so `opencode serve` still stops.
 - **Asynchronous capture and status-aware recall.** The background flusher sends
-  Add requests asynchronously. Recall reads each memory's status and tells a past
-  memory in the past tense, never as how things are now. `memory_not_found`
+  Add requests asynchronously. Recall reads each memory's status and tells a
+  past memory in the past tense, never as how things are now. `memory_not_found`
   answers show the service's message, and the recall search asks for at most 20
   hits. Right after a forget, recall waits briefly while the index rebuilds, so
   a new chat can still find your other memories instead of reporting that memory
@@ -1082,7 +1170,8 @@ Initial public release of the source on GitHub; no package was published.
   downloads public benchmark files from their publishers, replays them over
   HTTP and computes local diagnostic scores. `benchmarks/` lists each source
   by URL, pinned revision, SHA-256 and licence; no benchmark data is included.
-- **Dependencies.** HeavenBase 0.1.2.3 stores the data; no HeavenBase code is bundled.
+- **Dependencies.** HeavenBase 0.1.2.3 stores the data; no HeavenBase code is
+  bundled.
 - **Not included.** Tests, a `uv.lock` file and container files.
 - **Licence.** MIT. Third-party components and benchmark licences are listed in
   `NOTICE`.

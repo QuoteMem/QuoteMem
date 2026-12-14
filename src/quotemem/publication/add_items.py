@@ -4,8 +4,10 @@ An Add's ``/add`` receipt counts six categories and never lists its items.
 This read returns the items behind those counts from the request's completion
 record, in ``(owner_run_id, unit, position)`` order: one per attributed
 position, plus re-entered positions whose formal effect counted toward the
-request. Their categories sum to the receipt's ``outcome``. Nothing is
-recomputed from the mutable candidate rows; the code, category and rejudge of
+request. Their categories sum to the receipt's ``outcome``, except that an item a
+forget or an erasure took is left out as if it never existed (`item_withheld`): no
+reference, id or code of it is answered, while ``outcome`` stays the receipt's.
+Nothing is recomputed from the mutable candidate rows; the code, category and rejudge of
 an item come from its frozen code and the table.
 
 A request without a completed record in the caller's scope (never received,
@@ -29,6 +31,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ULID
 from quotemem.core.outcome_table import OutcomeCategory, outcome_rule
 from quotemem.core.query import ScopeV1
+from quotemem.core.readability import Readability
 from quotemem.core.request_budget import MAX_OWNER_RESUMES
 from quotemem.core.technical_types import ExternalId
 from quotemem.publication.history import MemoryReads, MemoryRows, WireValue, cite, json_tuple
@@ -198,6 +201,45 @@ def frozen_item(items: Sequence[FrozenAddItem], reference: str) -> FrozenAddItem
     return next((item for item in items if item.key == wanted), None)
 
 
+def cite_item(rows: MemoryRows, item: FrozenAddItem) -> None:
+    """Record what `item_withheld` reads of ``item`` before `MemoryRows.finish`: the Evidence
+    of its quote spans, the version it wrote and its memory, and the memories it names."""
+    for evidence_id in sorted({span.evidence_id for span in item.quote_spans}):
+        rows.evidence(evidence_id)
+    if item.revision_id is not None:
+        revision = rows.revision(item.revision_id)
+        if revision is not None:
+            rows.memory(revision.memory_id)
+    for memory_id in item.memory_ids:
+        rows.memory(memory_id)
+
+
+def item_withheld(rows: MemoryRows, read: Readability, item: FrozenAddItem) -> bool:
+    """Whether a forget or an erasure took ``item``, so no read names it (`cite_item` first).
+
+    An item that wrote a version is taken when that version or its memory is gone or an
+    accepted forget withholds the memory (`MemoryRows.withheld`). Any other item is taken
+    when a forget denied it (``denied_by_forget``), when its code is a formal one (it wrote a
+    version) and none of the memories it names is still there (a forget or an erasure took
+    the memory it wrote, and its candidate, so `frozen_item` names no revision), or when a
+    read no longer shows one of its cited spans (``p_span``: withheld by a forget, pending
+    or finished, or erased). Why refuses such an item like one that does not exist
+    (`quotemem.publication.why`), and add-items leaves it out, so neither its reference
+    (whose owner run id encodes the Add's time) nor anything else of it is answered.
+    """
+    if item.revision_id is not None:
+        revision = rows.revision(item.revision_id)
+        memory = None if revision is None else rows.memory(revision.memory_id)
+        return memory is None or rows.withheld(memory)
+    if item.reason_code == "denied_by_forget":
+        return True
+    if outcome_rule(item.reason_code).formal and not any(
+            (memory := rows.memory(memory_id)) is not None and not rows.withheld(memory)
+            for memory_id in item.memory_ids):
+        return True
+    return not all(read.p_span(span) for span in item.quote_spans)
+
+
 class AddCompletions(Protocol):
     """The frozen completion records of Add requests (the completion writer's reader)."""
 
@@ -295,17 +337,23 @@ def read_add_items(
         return not_completed(session_id, request_id)
     after = None if after_item_ref is None else item_key(after_item_ref)
     remaining = [item for item in record.items if after is None or item.key > after]
-    page = remaining[:limit]
+    # Every remaining item is read, not only a page: one a forget or an erasure took
+    # (`item_withheld`) is left out as if it never existed, so a page and its continuation
+    # are cut from the items still listed.
+    for item in remaining:
+        cite_item(rows, item)
     kept = [
         (
             item, readable_memories(rows, item.memory_ids),
             readable_memories(rows, item.target_memory_ids),
             active_entities(rows, item.entity_ids),
         )
-        for item in page
+        for item in remaining
     ]
     rows.finish()
     now = rows.clock()
+    read = rows.readability(now)
+    listed = [entry for entry in kept if not item_withheld(rows, read, entry[0])]
     items = tuple(
         AddItemV1(
             item_ref=item.ref, owner_run_id=item.owner_run_id, unit=item.unit,
@@ -317,13 +365,13 @@ def read_add_items(
             ),
             entity_ids=entities,
         )
-        for item, memories, targets, entities in kept
+        for item, memories, targets, entities in listed[:limit]
     )
     return AddItemsV1(
         request_id=request_id, session_id=session_id, state="completed",
         completed_by_run_id=record.completed_by_run_id, recovery_count=record.recovery_count,
         outcome=record.outcome, items=items,
-        next_item_ref=items[-1].item_ref if len(remaining) > limit else None,
+        next_item_ref=items[-1].item_ref if len(listed) > limit else None,
     )
 
 

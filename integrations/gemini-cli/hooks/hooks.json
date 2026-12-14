@@ -1,5 +1,18 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "quotemem-status",
+            "description": "QuoteMem: show stopped memory status",
+            "command": "node \"${extensionPath}${/}quotemem-hook.mjs\" gemini SessionStart",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
     "BeforeAgent": [
       {
         "hooks": [
@@ -34,6 +47,19 @@
             "name": "quotemem-flush",
             "description": "QuoteMem: save the rest of the session",
             "command": "node \"${extensionPath}${/}quotemem-hook.mjs\" gemini SessionEnd",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "BeforeModel": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "quotemem-history",
+            "description": "QuoteMem: filter previous chat text before the model call",
+            "command": "node \"${extensionPath}${/}quotemem-hook.mjs\" gemini BeforeModel",
             "timeout": 5000
           }
         ]

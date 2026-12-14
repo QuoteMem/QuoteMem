@@ -1,15 +1,18 @@
 """Which judge verdicts need confirmation, and which verdict stands after the votes.
 
 One sampled verdict can change memory on its own: a ``restates`` tombstone verdict denies its
-member, and an ``update``, ``correct`` or ``retract`` ends a current memory the
-member was issued. A verdict that does either is *consequential*. Its member input is judged
+member, an ``update``, ``correct`` or ``retract`` ends a current memory the
+member was issued, and a ``told_again`` tombstone verdict lets the user's own later words
+bring a forgotten fact back. A verdict that does any of these is *consequential*. Its member
+input is judged
 again, alone, by fresh votes until two of at most ``CONFIRMATION_VOTES`` verdicts share a
 consequence, and the earliest of those verdicts that supports the member stands (else the
 earliest): a verdict that only fails to support the member also ends nothing, and must not
 reject a member another verdict of that consequence supports. Without a majority memory
 stays as it is: a denial stands, and a member whose verdicts disagree on which heads it
 ends, or how, is resolved by its first verdict with each head it ends read ``unclear``, so
-it settles ``relation_unclear`` and ends nothing.
+it settles ``relation_unclear`` and ends nothing, and each ``told_again`` read ``restates``,
+so a forget no majority found told again keeps the member out.
 
 The standing verdict's relation to a same-Add sibling is one more sample the votes did not
 compare: ``same`` or ``supplement`` folds the member and its sibling into one write, and
@@ -40,6 +43,9 @@ ENDING_RELATIONS: Final = frozenset({"update", "correct", "retract"})
 """Relations that end the issued head they name (the head is no longer current)."""
 DENIED: Final = "denied"
 """The consequence of a verdict that denies its member."""
+TOLD_AGAIN: Final = ("", "told_again")
+"""The part of a consequence that lets a forgotten fact the user told again back in: one
+marker for every ``told_again`` of the ballot, whichever tombstones they name."""
 SIBLING_FOLDS: Final = frozenset({"same", "supplement", "update", "correct", "retract"})
 """Relations that fold a same-Add sibling into the member's write or supersede it."""
 
@@ -83,15 +89,20 @@ def consequence(verdict: JudgeV8, heads: Collection[str]) -> Consequence:
 
     Returns:
         Consequence: ``DENIED`` when it denies the member; else, for a supported member,
-            the (head, relation) pairs it ends; else the empty set, since an unsupported
-            member writes nothing.
+            the (head, relation) pairs it ends, with `TOLD_AGAIN` when it finds a forgotten
+            fact told again; else the empty set, since an unsupported member writes nothing.
+            Which of the member's tombstones each ballot finds told again is not compared:
+            ballots that agree the member tells a forgotten fact again, and restates none,
+            agree on letting it in, and the standing ballot's own tombstone verdicts stand.
     """
     if denies(verdict):
         return DENIED
     if verdict.support != "supported":
         return frozenset()
+    told = {TOLD_AGAIN} if any(entry.verdict == "told_again"
+                               for entry in verdict.tombstones) else set[tuple[str, str]]()
     return frozenset((item.target, item.relation) for item in verdict.relations
-                     if item.relation in ENDING_RELATIONS and item.target in heads)
+                     if item.relation in ENDING_RELATIONS and item.target in heads) | told
 
 
 def consequential(found: Consequence) -> bool:
@@ -146,12 +157,16 @@ def unclear_endings(verdict: JudgeV8, heads: Collection[str]) -> JudgeV8:
     Returns:
         JudgeV8: The verdict with each relation that ends an issued head read ``unclear``
             ("you cannot decide"), so resolution settles ``relation_unclear``
-            and no head ends; every other field is the verdict's own.
+            and no head ends, and each ``told_again`` read ``restates``, so the forget
+            stands; every other field is the verdict's own.
     """
     return verdict.model_copy(update={"relations": [
         item.model_copy(update={"relation": "unclear"})
         if item.relation in ENDING_RELATIONS and item.target in heads else item
         for item in verdict.relations
+    ], "tombstones": [
+        entry.model_copy(update={"verdict": "restates"}) if entry.verdict == "told_again"
+        else entry for entry in verdict.tombstones
     ]})
 
 

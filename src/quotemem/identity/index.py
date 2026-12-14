@@ -1,17 +1,19 @@
-"""A read API over the identity records of one scope's entity and name rows.
+"""Read a scope's identity rows and its revisions' confirmed name occurrences.
 
-It is built from the rows alone (and, for ``history``, the names earlier versions of naming
-memories gave an entity, which the caller reads from the revisions). Nothing is derived from
-text: a held-apart entity is one whose record says so.
+The row index reads held-apart edges from the entity records and earlier names from
+the revision history supplied by the caller.
 """
 
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol, cast
 
+from quotemem.core.entities import DESCRIPTIVE, MemorySnapshotV2, QuoteSpanV1, given_naming
+from quotemem.core.readability import WITHHELD_MARKER
+from quotemem.core.statement import is_name, name_norm
 from quotemem.identity.records import (
     COMPLETE,
     UNKNOWN,
@@ -19,6 +21,8 @@ from quotemem.identity.records import (
     IdentityState,
     NameIdentityV1,
 )
+from quotemem.structure.read import StructureAbsent, confirmed, resolve_hits, structure_of
+from quotemem.structure.records import ADMITTED_BASIS, NAMED_BASIS
 
 _ERASED: Final = "erased"
 _ACTIVE: Final = "active"
@@ -72,6 +76,10 @@ class IdentityIndex:
         self._names: dict[str, list[NameEntryV1]] = {}
         self._by_norm: dict[str, set[str]] = {}
         for row in names:
+            if row["name_kind"] == DESCRIPTIVE:
+                # No proper name (core/entities.StoredNameKind): a forget never withholds its
+                # spelling elsewhere or finds another bearer by it.
+                continue
             entry = NameEntryV1(
                 name=str(row["name"]), name_norm=str(row["name_norm"]),
                 name_kind=str(row["name_kind"]),
@@ -87,10 +95,14 @@ class IdentityIndex:
         self._history = {entity: tuple(dict.fromkeys(found))
                          for entity, found in (history or {}).items()}
         self._apart: dict[str, set[str]] = {}
+        self._same: dict[str, set[str]] = {}
         for entity, record in self._records.items():
             if record is None:
                 continue
-            for other in record.held_apart_from:
+            for other in record.confirmed_links():
+                self._same.setdefault(entity, set()).add(other)
+                self._same.setdefault(other, set()).add(entity)
+            for other in record.possible_links():
                 self._apart.setdefault(entity, set()).add(other)
                 self._apart.setdefault(other, set()).add(entity)
 
@@ -128,8 +140,12 @@ class IdentityIndex:
         """An entity's current names, by naming revision and annotation."""
         return tuple(self._names.get(entity_id, ()))
 
+    def confirmed_links(self, entity_id: str) -> frozenset[str]:
+        """Only settled joins, in both directions, for the forget closure."""
+        return frozenset(self._same.get(entity_id, ()))
+
     def held_apart(self, entity_id: str) -> frozenset[str]:
-        """The entities held apart from this one, or this one from, in either direction."""
+        """The possible matches of this one, in either direction."""
         return frozenset(self._apart.get(entity_id, ()))
 
     def held_apart_closure(self, entities: Iterable[str]) -> frozenset[str]:
@@ -155,6 +171,50 @@ class IdentityIndex:
         return frozenset(self._by_norm.get(name_norm, ()))
 
 
+def confirmed_name_occurrences(
+    snapshot: MemorySnapshotV2,
+    *,
+    quote: Callable[[QuoteSpanV1], str | None],
+) -> tuple[tuple[str, str, QuoteSpanV1], ...]:
+    """Return confirmed bearer IDs, source spellings and their exact Evidence spans.
+
+    The caller's quote reader checks live scope and support-group readability.
+    The optional planner can confirm either side of a mention by name. Its source
+    words must match the located statement words or a naming annotation for the bearer.
+    """
+    structure = structure_of(snapshot)
+    if isinstance(structure, StructureAbsent):
+        return ()
+    anchors = set(snapshot.anchors)
+    names = {(entry.entity_id, name_norm(entry.name)) for entry in given_naming(snapshot.naming)}
+    occurrences: dict[tuple[str, str, int, int], tuple[str, str, QuoteSpanV1]] = {}
+    for mention in structure.mentions:
+        bearer = mention.entity_id
+        if (
+            bearer not in anchors or not confirmed(mention)
+            or mention.basis not in (ADMITTED_BASIS, NAMED_BASIS)
+        ):
+            continue
+        for span in resolve_hits(snapshot, mention.quotes):
+            text = quote(span)
+            if (
+                text is None or WITHHELD_MARKER in text or not is_name(text)
+                or len(text.encode("utf-8")) != span.byte_end - span.byte_start
+            ):
+                continue
+            if mention.basis == NAMED_BASIS:
+                norm = name_norm(text)
+                if (bearer, norm) not in names and not any(
+                    end <= len(snapshot.statement)
+                    and name_norm(snapshot.statement[start:end]) == norm
+                    for start, end in mention.statement
+                ):
+                    continue
+            key = (bearer, span.evidence_id, span.byte_start, span.byte_end)
+            occurrences.setdefault(key, (bearer, text, span))
+    return tuple(occurrences.values())
+
+
 class TieStore(Protocol):
     """What the tie index reads of a store: its rows by kind and by id."""
 
@@ -174,14 +234,14 @@ class _Contribution:
 
 
 def _contribution(snapshot: Mapping[str, Any]) -> _Contribution:
-    from quotemem.structure.records import MemoryStructureV1
+    from quotemem.structure.records import ADMISSION_SOURCE, MemoryStructureV1
 
     raw = snapshot.get("structure")
     if raw is None:
         return _Contribution(frozenset(), False)
     found = MemoryStructureV1.model_validate(raw)
     pairs = frozenset((str(item.entity_id), str(item.tie)) for item in found.ties)
-    return _Contribution(pairs, found.complete)
+    return _Contribution(pairs, found.complete and found.source != ADMISSION_SOURCE)
 
 
 @dataclass

@@ -22,13 +22,14 @@ from quotemem.core.controls import (
     ForgetKeptEntryV1,
     ForgetKeptPlanV1,
     ForgetKeptV1,
+    ForgetNameProtectionV1,
     ForgetPlanWordsV1,
     ForgetRewordPlanV1,
     ForgetShadowV1,
     HandledInChat,
     HandledStatement,
 )
-from quotemem.core.entities import USER, QuoteSpanV1
+from quotemem.core.entities import USER, QuoteSpanV1, given_naming
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_match import probe
 from quotemem.core.forget_reword import MAX_REWORDINGS
@@ -37,8 +38,10 @@ from quotemem.core.query import ScopeV1
 from quotemem.core.recall_agent import SHADOW_PURPOSE
 from quotemem.core.recall_corpora import sparse_terms
 from quotemem.core.statement import MAX_KEYWORDS, token_seq
+from quotemem.core.technical_types import ContentDigest
 from quotemem.ingestion.forget_requests import requested
 from quotemem.service.forget_base import StatementForgetBase
+from quotemem.service.forget_evidence import original_evidence
 from quotemem.store.entity_ops import TxnRows
 from quotemem.store.forget_ledger import WriterControls, kept_key, open_statement_plan
 from quotemem.store.indexed import RevisionRows
@@ -124,14 +127,16 @@ class StatementKept(StatementForgetBase):
         in_chat: HandledInChat | None = None, asked: _Asked | None = None,
         forgotten: int = 0,
         withheld: int = 0,
+        request_key: ContentDigest | None = None, open_plan: bool = True,
     ) -> None:
         """Record what a path did for one request (complete forgets only): a prepare's or a
         confirmation's result and the commit it read, an in-chat forget's forgets. A prepare
-        opens its plan in the ledger at the commit it read, in every workspace
-        (``store.forget_ledger``)."""
-        if statement == "prepared" and asked is not None and statement_seq is not None:
+        opens its plan at the commit it read unless it already reserved the plan
+        (``open_plan=False``)."""
+        if (open_plan and statement == "prepared" and asked is not None
+                and statement_seq is not None):
             open_statement_plan(self._writer, scope.scope_id, asked[2], statement_seq,
-                                self._clock)
+                                self._clock, request_key=request_key)
         if not self._complete():
             return
         writer = self._writer
@@ -211,13 +216,19 @@ class StatementKept(StatementForgetBase):
         judged: Sequence[_Judged], *, listed: Set[str] = frozenset(),
         past: Set[str] = frozenset(), allowed: Set[str] = frozenset(), nickname: bool = False,
         residue: Set[str] = frozenset(), modifier: bool = False, name_or_all: bool = False,
+        whole: bool = False,
         rewordings: Sequence[ForgetRewordPlanV1] = (),
         asked: Set[ContentBindingDigest] = frozenset(), name_asked: bool = False,
         named: Set[ContentBindingDigest] = frozenset(),
         told: Set[ContentBindingDigest] = frozenset(), read_seq: int | None = None,
-        stones: Set[ContentBindingDigest] = frozenset(), held_due: Set[str] = frozenset(),
-        words: ForgetPlanWordsV1 | None = None,
-    ) -> None:
+        stones: Set[ContentBindingDigest] = frozenset(), bound_people: Set[str] = frozenset(),
+        held_due: Set[str] = frozenset(),
+        words: ForgetPlanWordsV1 | None = None, cut: bool = False,
+        name_protection: ForgetNameProtectionV1 | None = None,
+        unchecked_sentences: int = 0,
+        part_marked: Set[str] = frozenset(),
+        write: bool = True,
+    ) -> ForgetKeptPlanV1:
         """Keep what a complete prepare judged and did not take until its plan is confirmed
         (``forget_kept:{s}``'s ``plans``): its confirmation records it (`_record_kept`), takes
         no memory outside ``listed`` (`_cascade`, ``ForgetOwner.prepare``), beyond the base
@@ -227,38 +238,46 @@ class StatementKept(StatementForgetBase):
         did (``modifier``, `_modifier`), lets only a target in ``past`` be past
         (`_check_unchanged`), rewords the ``rewordings``' memories (keeping the user's
         ``asked`` values out of the shadow) and checks that no read shows a value its words
-        name (``named``) or the fact they state (``told``, `_left_named`). A forget by memory
-        id also keeps the commit its prepare read before it read the scope (``read_seq``) and
-        the keyed digests of the facts it tombstones (``stones``), by which its confirmation
-        checks what was stored after that read (`memory_swept`); a forget by statement, the
-        user's words sealed with their vector (``words``, `_plan_words`). Every plan is kept,
-        empty or not, so its confirmation knows a record is gone (``confirm_report``).
+        name (``named``) or the fact they state (``told``, `_left_named`). The plan keeps the
+        commit the prepare read before it read the scope (``read_seq``). A forget by memory
+        id keeps the keyed digests of the facts it tombstones (``stones``) for checking later
+        writes (`memory_swept`). A forget by statement keeps its resolved entities
+        (``bound_people``), the entities taken by held-apart links (``held_due``), and the
+        user's sealed words with their vector (``words``, `_plan_words`). A plan that reached
+        its bound (``cut``) answers incomplete (`StatementConfirm._confirm_report`). Every
+        plan has a record, even if empty (``confirm_report``). With ``write=False``, return the
+        staged row for the statement reservation.
 
         Raises:
             QuoteMemError: ``budget_exceeded`` when the plan names more than
-                ``MAX_FORGET_KEPT_HITS`` memories, which the record would cut.
+                ``MAX_FORGET_KEPT_HITS`` memories or people in a set.
         """
         spans = sorted({(entry.span.evidence_id, entry.span.byte_start, entry.span.byte_end):
                         entry.span for entry in judged
                         if entry.role is not None and not entry.target}.items())
-        if max(len(listed), len(past), len(allowed), len(residue),
-               len(held_due)) > MAX_FORGET_KEPT_HITS:
+        if max(len(listed), len(past), len(allowed), len(residue), len(part_marked),
+               len(bound_people), len(held_due)) > MAX_FORGET_KEPT_HITS:
             # Cut, the record would let the confirmation take less than the plan names.
-            raise QuoteMemError("budget_exceeded", "The forget plan names too many memories")
+            raise QuoteMemError(
+                "budget_exceeded", "The forget plan names too many memories or people")
         entry = ForgetKeptPlanV1(
             plan=plan, expires_at=expires_at,
+            part_marked=sorted(part_marked),
             memories=sorted(memories)[:MAX_FORGET_KEPT_HITS],
             spans=[span for _, span in spans][:MAX_FORGET_KEPT_HITS],
             listed=sorted(listed)[:MAX_FORGET_KEPT_HITS],
             past=sorted(past)[:MAX_FORGET_KEPT_HITS],
             allowed=sorted(allowed)[:MAX_FORGET_KEPT_HITS], nickname=nickname,
             residue=sorted(residue)[:MAX_FORGET_KEPT_HITS], modifier=modifier,
-            name_or_all=name_or_all, rewordings=list(rewordings)[:MAX_REWORDINGS],
+            name_or_all=name_or_all, whole=whole, rewordings=list(rewordings)[:MAX_REWORDINGS],
             asked=sorted(asked)[:MAX_KEYWORDS], name_asked=name_asked,
             named=sorted(named)[:MAX_KEYWORDS], told=sorted(told)[:MAX_KEYWORDS],
             read_seq=read_seq, stones=sorted(stones)[:MAX_FORGET_KEPT_HITS],
-            held_due=sorted(held_due), words=words)
-        self._keep_plan(scope, entry)
+            bound_people=sorted(bound_people), held_due=sorted(held_due), words=words, cut=cut,
+            unchecked_sentences=unchecked_sentences, name_protection=name_protection)
+        if write:
+            self._keep_plan(scope, entry)
+        return entry
 
     def _keep_plan(self, scope: ScopeV1, entry: ForgetKeptPlanV1) -> None:
         """Store a plan's kept record in its own ledger row (``forget_plan_kept:{s}:{plan}``):
@@ -287,6 +306,7 @@ class StatementKept(StatementForgetBase):
                            bool(rows), any(row.nickname for row in rows),
                            frozenset(memory_id for row in rows for memory_id in row.residue),
                            any(row.modifier for row in rows), any(row.name_or_all for row in rows),
+                           any(row.whole for row in rows),
                            tuple(plan for row in rows for plan in row.rewordings),
                            frozenset(digest for row in rows for digest in row.asked),
                            any(row.name_asked for row in rows),
@@ -295,8 +315,12 @@ class StatementKept(StatementForgetBase):
                            min((row.read_seq for row in rows if row.read_seq is not None),
                                default=None),
                            frozenset(digest for row in rows for digest in row.stones),
+                           frozenset(entity for row in rows for entity in row.bound_people),
                            frozenset(entity for row in rows for entity in row.held_due),
-                           next((row.words for row in rows if row.words is not None), None))
+                           next((row.words for row in rows if row.words is not None), None),
+                           any(row.cut for row in rows),
+                           max((row.unchecked_sentences for row in rows), default=0),
+                           frozenset(memory_id for row in rows for memory_id in row.part_marked))
 
     def _record_kept(
         self, scope: ScopeV1, start: int, *, plan: ContentBindingDigest | None = None,
@@ -378,7 +402,7 @@ class StatementKept(StatementForgetBase):
                 if within(span, spans):
                     return True
                 with writer.write_scope():
-                    part = _evidence(writer, span.evidence_id)
+                    part = original_evidence(writer, span.evidence_id)
                 if part is not None and not any(
                         span.byte_start < high and low < span.byte_end
                         for low, high in (*planned.get(span.evidence_id, ()), *(
@@ -407,7 +431,7 @@ class StatementKept(StatementForgetBase):
             with writer.write_scope():
                 parts = {evidence_id: row for evidence_id in sorted(
                     {span.evidence_id for span in spans})
-                    if (row := _evidence(writer, evidence_id)) is not None
+                    if (row := original_evidence(writer, evidence_id)) is not None
                     and (row["scope_kind"], row["scope_id"]) == (
                         scope.scope_kind, scope.scope_id) and row["state"] == "active"}
             kept_parts = [evidence_id for evidence_id, row in parts.items() if all(
@@ -419,13 +443,13 @@ class StatementKept(StatementForgetBase):
             # own names are those of the entities it is about.
             entity_names: dict[str, set[str]] = {}
             for snapshot in self._heads(scope, [row.memory_id for row in current]).values():
-                for entry in snapshot.naming:
+                for entry in given_naming(snapshot.naming):
                     entity_names.setdefault(entry.entity_id, set()).add(entry.name)
             heads = self._heads(scope, [row.memory_id for row in rows])
             for row in rows:
                 snapshot = heads.get(row.memory_id)
                 names_ = set[str]() if snapshot is None else {
-                    *(entry.name for entry in snapshot.naming),
+                    *(entry.name for entry in given_naming(snapshot.naming)),
                     *((tie[1],) if (tie := _head_tie(snapshot)) else ()),
                     *(name for entity in {snapshot.entity_id, *snapshot.about_entity_ids}
                       - {USER} for name in entity_names.get(entity, ()))}
@@ -519,7 +543,6 @@ from quotemem.service.forget_statement import (
     MemoryPlan,
     MemorySentences,
     _Asked,
-    _evidence,
     _head_tie,
     _Judged,
     _PlanRecord,

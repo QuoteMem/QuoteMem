@@ -29,6 +29,7 @@ from quotemem.core.entities import (
 from quotemem.core.extraction_policy import DurabilityV1
 from quotemem.core.extraction_records import snapshot_locator
 from quotemem.core.identity import ULID, ArtifactId
+from quotemem.core.name_check import Current, Verdict
 from quotemem.core.semantic import (
     AnchorV1,
     HistoricalTimestamp,
@@ -101,11 +102,20 @@ def importance_inputs(kind: MemoryKind, *, naming: bool,
 
 
 class ProposalNamingV1(StrictModel):
-    """A naming annotation kept by admission: the anchor it names (by slot) and the name."""
+    """An admitted name and its anchor slot, with a verdict if the annotation passed a check."""
 
     anchor_index: Annotated[int, Field(ge=0, lt=MAX_ANCHORS)]
     name: str
     name_kind: NameKind
+    check: Verdict | None = Field(default=None, exclude_if=lambda value: value is None)
+    check_current: Current | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def check_verdict(self) -> Self:
+        """Require the accepted verdict and current name together."""
+        if (self.check is None) != (self.check_current is None):
+            raise ValueError("A name check's verdict comes with its current name")
+        return self
 
     @field_validator("name")
     @classmethod

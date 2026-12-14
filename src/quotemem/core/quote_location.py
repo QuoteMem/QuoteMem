@@ -50,7 +50,7 @@ def _independent(left: str, right: str) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
-class _NormalText:
+class NormalizedText:
     """NFC text with the rendered position of every NFC position it can map back.
 
     The rendered text is cut into the shortest pieces that NFC normalizes
@@ -65,9 +65,9 @@ class _NormalText:
     origin: tuple[int | None, ...]
 
     @staticmethod
-    def of(rendered: str) -> _NormalText:
+    def of(rendered: str) -> NormalizedText:
         if unicodedata.is_normalized("NFC", rendered):
-            return _NormalText(rendered, tuple(range(len(rendered) + 1)))
+            return NormalizedText(rendered, tuple(range(len(rendered) + 1)))
         cuts = [0]
         for index in range(1, len(rendered)):
             if unicodedata.combining(rendered[index]) == 0 and _independent(
@@ -82,7 +82,7 @@ class _NormalText:
             text.append(piece)
             origin.extend([start, *([None] * (len(piece) - 1))])
         origin.append(len(rendered))
-        return _NormalText("".join(text), tuple(origin))
+        return NormalizedText("".join(text), tuple(origin))
 
 
 def _collapsed(text: str) -> tuple[str, tuple[int, ...]]:
@@ -142,7 +142,7 @@ def locate_quote(quote: str, source: MaskedText) -> LocatedQuote | QuoteFault:
     needle = unicodedata.normalize("NFC", quote).strip()
     if not needle:
         raise ValueError("A quote to locate must contain a character other than whitespace")
-    normal = _NormalText.of(source.text)
+    normal = NormalizedText.of(source.text)
     found = False
     collapsed_text, collapsed_origin = _collapsed(normal.text)
 

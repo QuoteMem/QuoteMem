@@ -20,7 +20,7 @@ bundling the fact with an unrelated one is named in ``bundled``, with the user's
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, Protocol, Self, runtime_checkable
+from typing import Annotated, Final, Literal, Protocol, Self, runtime_checkable
 
 from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -46,6 +46,7 @@ from quotemem.core.technical_types import (
     NonNegativeInt,
     Timestamp,
 )
+from quotemem.forget.parse_reply import RequestAnswer
 from quotemem.service.lifecycle import ServiceLifetime, ServiceUnavailable
 from quotemem.service.request_key import (
     MAX_REMAINS,
@@ -65,6 +66,8 @@ class MemoryForgetPrepareRequestV1(StrictModel):
     request_id: Annotated[ExternalId, Field(repr=False)]
     memory_id: ULID
     expected_revision_id: ULID
+    local_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """Local uses stored vectors and text only. Full may also ask the judge."""
 
     @field_validator("user_id", "client_session_id", "request_id")
     @classmethod
@@ -144,6 +147,16 @@ class MemoryForgetResponseV2(StrictModel):
     scope_state: Literal["ready", "maintenance_pending"]
 
 
+class MatchReplyV1(StrictModel):
+    """An explicit answer to one possible match on an incomplete forget."""
+
+    model_config = ConfigDict(frozen=True)
+    plan_binding: ContentDigest
+    memory_id: ULID
+    match_key: ContentDigest
+    same: bool
+
+
 class MemoryForgetStatementPrepareRequestV1(StrictModel):
     """Name one statement to forget in the authenticated user scope."""
 
@@ -154,6 +167,11 @@ class MemoryForgetStatementPrepareRequestV1(StrictModel):
     request_id: Annotated[ExternalId, Field(repr=False)]
     statement: Annotated[str, Field(min_length=1, max_length=MAX_FORGET_STATEMENT_CHARS,
                                     repr=False)]
+    request_key: ContentDigest | None = Field(default=None, exclude_if=lambda value: value is None)
+    match_reply: Annotated[MatchReplyV1 | None,
+                           Field(exclude_if=lambda value: value is None)] = None
+    """The key of the request this statement serves, as ``POST /memory/forget/read`` minted
+    it; None for a statement sent without a read."""
 
     @field_validator("user_id", "client_session_id", "request_id", "statement")
     @classmethod
@@ -329,17 +347,20 @@ class ForgetStatementEarlierV1(StrictModel):
     at: Timestamp
 
 
-class MemoryForgetStatementPreparedV1(StrictModel):
-    """The statement plan to confirm, or ``nothing_matched`` with what was read.
+_COMPLETED_PREPARE: Final = "completed"
 
-    ``confirmation`` is the complete body to send back; it is null exactly when
-    nothing matched. ``decision`` is null when the Search found no current memory,
-    so no judge call was made.
+
+class MemoryForgetStatementPreparedV1(StrictModel):
+    """The prepared plan, a keyed operation's terminal receipt, or no match.
+
+    For ``which_one``, ask the user to identify one match before making a new request.
+    Send an available confirmation back unchanged. A terminal operation answers with
+    its receipt instead. A caller may verify the echoed key before consuming either.
     """
 
     model_config = ConfigDict(frozen=True)
     schema_version: Literal[1] = 1
-    status: Literal["confirmation_required", "nothing_matched"]
+    status: Literal["confirmation_required", "nothing_matched", "which_one", "completed"]
     confirmation: MemoryForgetStatementRequestV1 | None
     expires_at: Timestamp | None
     retention_notice: Literal["forget_keeps_unreadable_tombstone_v1"] = (
@@ -347,6 +368,10 @@ class MemoryForgetStatementPreparedV1(StrictModel):
     )
     candidates: list[ForgetStatementCandidateV1]
     decision: ForgetStatementDecisionV1 | None
+    request_key: Annotated[ContentDigest | None,
+                           Field(exclude_if=lambda value: value is None)] = None
+    receipt: Annotated[MemoryForgetStatementResponseV1 | None,
+                       Field(exclude_if=lambda value: value is None)] = None
     spans: Annotated[list[ForgetStatementSpanV1], Field(exclude_if=lambda value: not value)] = []
     """The sentences judged (``agent`` mode); those with ``target`` are the plan's."""
     calls: Annotated[ForgetStatementCallsV1 | None,
@@ -363,10 +388,21 @@ class MemoryForgetStatementPreparedV1(StrictModel):
 
     @model_validator(mode="after")
     def plan_fields(self) -> Self:
-        if (self.status == "nothing_matched") != (self.confirmation is None) or (
-                (self.confirmation is None) != (self.expires_at is None)):
+        ready = self.status == "confirmation_required"
+        if ready != (self.confirmation is not None) or ready != (self.expires_at is not None):
             raise ValueError("Only a plan to confirm carries a confirmation and expiry")
+        if (self.status == _COMPLETED_PREPARE) != (self.receipt is not None) or (
+            self.receipt is not None and (
+                self.request_key is None or self.receipt.request_key != self.request_key
+            )
+        ):
+            raise ValueError("A completed prepare carries the receipt of its request key")
         return self
+
+
+SPELLING_HELP: Final = (
+    "If this is the same person, ask to forget their name using the spelling shown here."
+)
 
 
 class ForgetStatementOutcomeV1(StrictModel):
@@ -389,6 +425,11 @@ class ForgetStatementOutcomeV1(StrictModel):
     memory_id: ULID | None
     withheld_spans: Annotated[NonNegativeInt | None,
                               Field(exclude_if=lambda value: value is None)] = None
+    match_key: Annotated[ContentDigest | None,
+                         Field(exclude_if=lambda value: value is None)] = None
+    possible_matches: Annotated[list[str], Field(exclude_if=lambda value: not value)] = []
+    """Readable spellings to decide separately, never copied into the receipt."""
+    message: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
     outcome: Literal["verified", "forgotten_earlier", "changed", "left_readable"]
     controller_run_id: ULID | None = None
     receipt_ref: ArtifactId | None = None
@@ -403,6 +444,8 @@ class MemoryForgetStatementResponseV1(StrictModel):
     schema_version: Literal[1] = 1
     status: Literal["verified", "incomplete"]
     request_digest: IntegrityDigest
+    request_key: Annotated[ContentDigest | None,
+                           Field(exclude_if=lambda value: value is None)] = None
     outcomes: list[ForgetStatementOutcomeV1]
     scope_state: Literal["ready", "maintenance_pending"]
     earlier: Annotated[ForgetStatementEarlierV1 | None,
@@ -417,11 +460,13 @@ class MemoryForgetStatementResponseV1(StrictModel):
     of ``affected``."""
     withheld_spans: Annotated[NonNegativeInt | None,
                               Field(exclude_if=lambda value: value is None)] = None
-    """Sentences this confirmation withheld besides its forgotten memories' own quotes
-    (``agent`` mode): the plan's sentences restating the fact, and those saved after the plan
-    was prepared that restate it. 0 when it withheld only the
-    targets' quotes; each target's ``receipt.counts.evidence_spans_withheld`` counts every
-    span that memory's forget withheld, its own quotes included."""
+    """Sentences this confirmation withheld (``agent`` mode), each counted once: the targets'
+    quotes and the plan's sentences restating the fact that no forget had withheld before it
+    and that it withheld, and those saved after the plan was prepared that restate it. Spans of
+    one message that overlap are one sentence. Each outcome's count is its own target's
+    (``receipt.counts.evidence_spans_withheld``, a forget of the sentences alone's
+    ``withheld_spans``), so outcomes may count one sentence twice (two targets quoting it);
+    this count does not."""
     affected: Annotated[list[ForgetStatementAffectedV1],
                         Field(exclude_if=lambda value: not value)] = []
     """Memories the plan kept that this confirmation changed all the same (``agent`` mode)."""
@@ -429,6 +474,71 @@ class MemoryForgetStatementResponseV1(StrictModel):
                                                    exclude_if=lambda value: not value)] = []
     """What a hook that stopped the forget said remains (``incomplete``): surfaces, rows, kinds
     and counts, never text."""
+
+
+MAX_READ_TEXT_CHARS = 4000
+"""The longest user message a forget read takes (a plugin sends at most this)."""
+MAX_READ_REQUESTS = 16
+
+
+class MemoryForgetReadRequestV1(StrictModel):
+    """One user message of a turn whose forget requests the service reads (a plugin's route).
+
+    ``turn_key`` is the client's id of the turn, which names each request's key
+    (``service/request_key.mint``); ``previous`` is the user's message before it, which a
+    request may refer back to. An empty ``text`` asks nothing and is read without any call.
+    """
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+    schema_version: Literal[1]
+    user_id: Annotated[ExternalId, Field(repr=False)]
+    client_session_id: Annotated[ExternalId, Field(repr=False)]
+    turn_key: Annotated[ExternalId, Field(repr=False)]
+    text: Annotated[str, Field(max_length=MAX_READ_TEXT_CHARS, repr=False)]
+    previous: Annotated[str, Field(max_length=MAX_READ_TEXT_CHARS, repr=False)] = ""
+
+
+class ForgetReadSentenceV1(StrictModel):
+    """A sentence's UTF-8 byte range in the text the service received."""
+
+    model_config = ConfigDict(frozen=True)
+    start: NonNegativeInt
+    end: NonNegativeInt
+
+
+class ForgetReadRequestV1(StrictModel):
+    """One forget request of a read message.
+
+    ``statement`` is what it asks to forget, as the request parse settled it (the sentence
+    itself when it did not settle), which a forget by statement takes with ``request_key``.
+    ``kind`` is the parse's kind of request (``forget/parse.Kind``), None when it did not
+    settle it; ``refers_back`` says it asks to forget
+    earlier words, ``keeps_rest`` that its sentence also tells a new value.
+    """
+
+    model_config = ConfigDict(frozen=True)
+    statement: Annotated[str, Field(min_length=1, max_length=MAX_FORGET_STATEMENT_CHARS)]
+    request_key: ContentDigest
+    kind: Annotated[str, Field(min_length=1, max_length=16)] | None
+    sentence: ForgetReadSentenceV1
+    refers_back: bool
+    keeps_rest: bool
+
+
+class MemoryForgetReadResponseV1(StrictModel):
+    """What a user message asks to forget.
+
+    ``status`` is the request parse's own answer for the message: ``yes`` when it settled at
+    least one request, ``unsure`` when a sentence may be one and it did not settle it (its
+    facts stay out of recall until ``hide_until``, UTC ISO 8601), and ``no`` when it asks
+    nothing.
+    """
+
+    model_config = ConfigDict(frozen=True)
+    schema_version: Literal[1] = 1
+    status: RequestAnswer
+    requests: Annotated[list[ForgetReadRequestV1], Field(max_length=MAX_READ_REQUESTS)]
+    hide_until: str | None
 
 
 class MemoryForgetOperations(Protocol):
@@ -456,8 +566,17 @@ class StatementForgetOperations(Protocol):
     ) -> MemoryForgetStatementResponseV1: ...
 
 
+@runtime_checkable
+class ForgetReadOperations(Protocol):
+    """The owner's read of one user message's forget requests."""
+
+    def read_forget_requests(
+        self, request: MemoryForgetReadRequestV1,
+    ) -> MemoryForgetReadResponseV1: ...
+
+
 type ForgetRequest = (MemoryForgetPrepareRequestV1 | MemoryForgetStatementPrepareRequestV1
-                      | MemoryForgetStatementRequestV1)
+                      | MemoryForgetStatementRequestV1 | MemoryForgetReadRequestV1)
 
 
 def parse_memory_forget_request[RequestT: ForgetRequest](
@@ -527,6 +646,20 @@ class StatementForgetService:
             with self._lifetime.admission():
                 return self._operations.forget_statement(
                     parse_memory_forget_request(request, MemoryForgetStatementRequestV1),
+                )
+        except ServiceUnavailable:
+            raise QuoteMemError("service_unhealthy", "Memory forget is unavailable") from None
+
+    def read_forget_requests(
+        self, request: MemoryForgetReadRequestV1,
+    ) -> MemoryForgetReadResponseV1:
+        operations = self._operations
+        if not isinstance(operations, ForgetReadOperations):
+            raise QuoteMemError("invalid_request", "Forget requests are not read here")
+        try:
+            with self._lifetime.admission():
+                return operations.read_forget_requests(
+                    parse_memory_forget_request(request, MemoryForgetReadRequestV1),
                 )
         except ServiceUnavailable:
             raise QuoteMemError("service_unhealthy", "Memory forget is unavailable") from None

@@ -87,6 +87,7 @@ class CompletionResumeRequestV3(CompletionRecoveryRequestV3):
     It resumes an exhausted allowance or a refused budget (the
     whole-output fault on one unit); the refused unit runs again on
     the same owner and frozen prefix, never re-freezing a recorded unit. It also
+    resumes a provider pause after exhaustion or at the automatic limit, and
     repairs a quarantined scope (failure cause ``integrity``) by resuming the
     owner its receipt names, which lifts the quarantine. Each
     grants a fresh allowance (``work_budget_ms``, or the scope's own when

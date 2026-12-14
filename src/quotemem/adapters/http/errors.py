@@ -50,6 +50,8 @@ _POLICY: dict[HTTPErrorCode, tuple[int, bool]] = {
 _INTERNAL: dict[str, HTTPErrorCode] = {
     # A quarantined scope, or a completed owner that lacks this request's
     # result, can change only through explicit repair, never by resending.
+    # The console has its own photo code. Agent requests can retry after recovery.
+    "photos_settling": "service_unhealthy",
     "scope_quarantined": "repair_required",
     "incomplete_coverage": "repair_required",
     # A terminal request identity requires a new request ID.

@@ -67,6 +67,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import ssl
 import stat
 import time
@@ -276,8 +277,8 @@ def service_answers(
 ) -> bool:
     """Whether anything answers HTTP at the service URL (``GET /health``, no token)."""
     try:
-        with httpx.Client(base_url=url, timeout=timeout_seconds, trust_env=False,
-                          transport=transport) as client:
+        with httpx.Client(base_url=_pinned_service_url(url), timeout=timeout_seconds,
+                          trust_env=False, transport=transport) as client:
             client.get("/health")
     except (httpx.ConnectError, httpx.ConnectTimeout):
         return False
@@ -295,8 +296,8 @@ def service_serving(
     else that answers there.
     """
     try:
-        with httpx.Client(base_url=url, timeout=timeout_seconds, trust_env=False,
-                          transport=transport) as client:
+        with httpx.Client(base_url=_pinned_service_url(url), timeout=timeout_seconds,
+                          trust_env=False, transport=transport) as client:
             response = client.get("/agent/ready")
         return response.status_code == 200 and response.json().get("ready") is True
     except (httpx.HTTPError, ValueError, AttributeError):
@@ -419,21 +420,56 @@ class ListenerClient(httpx.Client):
 
 
 def on_this_computer(url: str) -> bool:
-    """Whether an http(s) URL's host reaches this computer: ``localhost`` (also ``localhost.``
-    and a name under it, such as ``app.localhost``), an IPv4 loopback address (127.x.y.z,
-    also IPv4-mapped), ``::1``, or the unspecified ``0.0.0.0`` and ``::``, the hosts the plugins
-    check too."""
+    """Whether an HTTP(S) URL names a loopback or an address or name of this computer."""
     parts = urlsplit(url)
     host = plain_address(parts.hostname or "")
     if parts.scheme not in ("http", "https") or not host:
         return False
-    if _LOCALHOST_NAME.fullmatch(host):
+    if _loopback_alias(host) is not None:
         return True
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return address.is_loopback or address.is_unspecified
+    if address.is_loopback or address.is_unspecified:
+        return True
+    family = socket.AF_INET if address.version == 4 else socket.AF_INET6
+    try:
+        # A datagram bind determines whether the OS owns this address without sending traffic.
+        with socket.socket(family, socket.SOCK_DGRAM) as candidate:
+            candidate.bind((str(address), 0))
+    except OSError:
+        return False
+    return True
+
+
+def _loopback_alias(host: str) -> str | None:
+    if _LOCALHOST_NAME.fullmatch(host):
+        return "127.0.0.1"
+    name = host.removesuffix(".")
+    if name in {"ip6-localhost", "ip6-loopback"}:
+        return "::1"
+    own = socket.gethostname().lower().removesuffix(".")
+    short = own.split(".")[0]
+    if name == "localhost.localdomain" or (short and name in {own, short, f"{short}.local"}):
+        return "127.0.0.1"
+    return None
+
+
+def _pinned_service_url(url: str) -> str:
+    parts = urlsplit(url)
+    original = (parts.hostname or "").lower()
+    address = plain_address(original)
+    if address == "::":
+        address = "::1"
+    elif address == "0.0.0.0":
+        address = "127.0.0.1"
+    else:
+        address = _loopback_alias(address) or address
+    if address == original:
+        return url
+    host = f"[{address}]" if ":" in address else address
+    return parts._replace(netloc=f"{host}:{parts.port}" if parts.port else host).geturl()
 
 
 def verify_listener(
@@ -465,14 +501,10 @@ def verify_listener(
     """
     if not on_this_computer(url):
         return url
+    url = _pinned_service_url(url)
     parts = urlsplit(url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
     address = plain_address(parts.hostname or "")
-    if _LOCALHOST_NAME.fullmatch(address) or address in ("0.0.0.0", "::"):
-        address = "::1" if address == "::" else "127.0.0.1"
-    if address != (parts.hostname or "").lower():
-        host = f"[{address}]" if ":" in address else address
-        url = parts._replace(netloc=f"{host}:{port}" if parts.port else host).geturl()
 
     def refusal(why: str) -> QuoteMemError:
         return QuoteMemError("authentication_failed", "No token and no memory data were sent "

@@ -22,6 +22,7 @@
 // prints the host's "carry on" answer and the turn goes on without memory.
 // Warnings go to <state dir>/quotemem.log, never to stdout, and never carry
 // the token or message text.
+import { requestHistory } from './core/history.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -471,6 +472,12 @@ export async function runHook({ host, event = '', input, env }) {
     client: label,
     version: SERVICE_RELEASE,
   });
+  if (host === 'gemini' && action.action === 'model') {
+    const request = input?.llm_request;
+    const messages = await requestHistory(settings, request?.messages);
+    if (messages === request?.messages) return '{}';
+    return JSON.stringify({ suppressOutput: true, hookSpecificOutput: { hookEventName: 'BeforeModel', llm_request: { messages } } });
+  }
   const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
   for (const note of notes) log.warnOnce(note, note);
   markNative(full, label);
@@ -501,7 +508,8 @@ export async function runHook({ host, event = '', input, env }) {
   if (action.action === 'prompt') forgetWait = forgetWaitMs(host, turnSettings, configuredTimeoutMs(host, event, env, input));
   const digestTime = action.action === 'start' && digestOn ? digestTimes(configuredTimeoutMs(host, event, env, input) ?? hookTimeoutMs(host, event), settings) : null;
   if (digestTime) forgetWait = digestTime.wait;
-  const memory = new HookMemory({ settings: turnSettings, log, host: label, label: `QuoteMem ${HOSTS[host].name} hook`, env: full, overlap: host === 'cursor', reliableEnd: HOSTS[host].reliableEnd !== false, forgetWaitMs: forgetWait, idleWait: true, listFolder: true });
+  const memory = new HookMemory({ settings: turnSettings, log, host: label, label: `QuoteMem ${HOSTS[host].name} hook`, env: full, overlap: host === 'cursor', reliableEnd: HOSTS[host].reliableEnd !== false, forgetWaitMs: forgetWait, idleWait: true, listFolder: true, keepsTranscript: host === 'cursor' });
+  const nativeNote = () => host === 'gemini' ? memory.captureNotice(action.session, { direct: true }) : null;
   idleArm = () => memory.armIdle();
   switch (action.action) {
     case 'prompt': {
@@ -509,7 +517,7 @@ export async function runHook({ host, event = '', input, env }) {
         // Read before the turn runs: whether sessionStart had finished.
         const digest = promptContext && digestOn ? lateDigest(settings, action.session) : null;
         try { await completeHeld(settings, action, memory); } catch { /* the prompt saves that turn as it is */ }
-        const result = await memory.prompt({ session: action.session, turn: action.turn, text: action.text, time: action.time });
+        const result = await memory.prompt({ session: action.session, turn: action.turn, text: action.text, time: action.time, notice: promptContext });
         if (!promptContext) return render(host, action, null);
         if (result.kind) log.debug(`${label}: ${result.kind}`);
         // A turn held back by a running forget gets no digest either.
@@ -558,7 +566,7 @@ export async function runHook({ host, event = '', input, env }) {
       }
       if (host === 'goose') writeMoim(settings, full, log, null);
       await memory.reply({ session: action.session, turn, text, time, completed: action.completed });
-      return render(host, action, null);
+      return render(host, action, null, await nativeNote());
     }
     case 'end':
       if (host === 'goose') writeMoim(settings, full, log, null);
@@ -601,7 +609,8 @@ export async function runHook({ host, event = '', input, env }) {
       }
       // Kept for a first prompt that went before this hook finished.
       if (digest && promptContext) saveDigest(settings, action.session, digest);
-      return render(host, action, digest);
+      const note = host === 'cursor' ? await memory.captureNotice(action.session) : null;
+      return render(host, action, [note, digest].filter(Boolean).join('\n\n') || null, await nativeNote());
     }
     default:
       return render(host, action, null);

@@ -27,13 +27,14 @@ _EVIDENCE_ID: TypeAdapter[str] = TypeAdapter(ULID)
 
 
 class _RecallQueryBinding(StrictModel):
-    """The five validated Search semantic fields in the flat HMAC envelope."""
+    """The validated Search semantic fields in the flat HMAC envelope."""
 
     query: Annotated[str, Field(min_length=1)]
     options: Annotated[dict[str, JsonValue] | list[str], OpaquePayloadSpec(max_bytes=16384)]
     requested_scope: ScopeV1
     as_of: AsOfV1 | None
     top_k: Annotated[int, Field(ge=1, le=1000)]
+    exclude_untrusted: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class _IntentRunFamilyBinding(StrictModel):

@@ -1,0 +1,32 @@
+{
+  "de": {
+    "stopped": "Die QuoteMem-Erinnerung ist angehalten. Gesprächsbeiträge bleiben auf diesem Computer. Mit `quotemem start` geht es weiter.",
+    "disabled": "Die QuoteMem-Erinnerung ist angehalten. Die Aufzeichnung von Gesprächsbeiträgen ist deaktiviert. Mit `quotemem start` geht es weiter.",
+    "loss": "Die QuoteMem-Warteschlange hat ihr Speicherlimit erreicht und ältere Gesprächsbeiträge verworfen."
+  },
+  "es": {
+    "stopped": "La memoria de QuoteMem está detenida. Los turnos se guardan en este equipo. Ejecuta `quotemem start` para reanudarla.",
+    "disabled": "La memoria de QuoteMem está detenida. La captura de turnos está desactivada. Ejecuta `quotemem start` para reanudar la memoria.",
+    "loss": "La cola de QuoteMem alcanzó su límite de retención y descartó turnos anteriores."
+  },
+  "fr": {
+    "stopped": "La mémoire de QuoteMem est arrêtée. Les échanges sont conservés sur cet ordinateur. Lancez `quotemem start` pour la reprendre.",
+    "disabled": "La mémoire de QuoteMem est arrêtée. L’enregistrement des échanges est désactivé. Lancez `quotemem start` pour reprendre la mémoire.",
+    "loss": "La file d’attente de QuoteMem a atteint sa limite de rétention et a écarté des échanges plus anciens."
+  },
+  "ja": {
+    "stopped": "QuoteMem のメモリは停止中です。会話はこのコンピューターに保存されます。再開するには `quotemem start` を実行してください。",
+    "disabled": "QuoteMem のメモリは停止中です。会話の記録は無効です。メモリを再開するには `quotemem start` を実行してください。",
+    "loss": "QuoteMem の待機キューが保存上限に達したため、古い会話の一部が破棄されました。"
+  },
+  "ko": {
+    "stopped": "QuoteMem 메모리가 중지되었습니다. 대화는 이 컴퓨터에 저장됩니다. 다시 시작하려면 `quotemem start`를 실행하세요.",
+    "disabled": "QuoteMem 메모리가 중지되었습니다. 대화 기록이 꺼져 있습니다. 메모리를 다시 시작하려면 `quotemem start`를 실행하세요.",
+    "loss": "QuoteMem 대기열이 보관 한도에 도달해 이전 대화 일부가 삭제되었습니다."
+  },
+  "zh": {
+    "stopped": "QuoteMem 记忆已停止。对话会保存在这台电脑上。运行 `quotemem start` 恢复。",
+    "disabled": "QuoteMem 记忆已停止。对话记录已关闭。运行 `quotemem start` 恢复记忆。",
+    "loss": "QuoteMem 等待队列已达到保留上限，因此丢弃了较早的对话批次。"
+  }
+}

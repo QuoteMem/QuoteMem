@@ -25,7 +25,7 @@ PositionKey = tuple[str, int, int]
 """One admitted position: ``(owner_run_id, unit_no, position)``."""
 
 OUTCOME_CODES: tuple[ReasonCode, ...] = get_args(ReasonCode)
-"""The 36 reason codes, in table order: the closed ``candidate.reason_code`` enum."""
+"""The reason codes, in table order: the closed ``candidate.reason_code`` enum."""
 OUTCOME_CATEGORIES: tuple[OutcomeCategory, ...] = get_args(OutcomeCategory)
 FORMAL_CATEGORIES: frozenset[OutcomeCategory] = frozenset({"added", "corrected", "supplemented"})
 """Categories whose position wrote a revision: a formal effect."""
@@ -80,8 +80,7 @@ _ROWS: dict[ReasonCode, OutcomeRule] = {
     **_rows(("duplicate_in_add",), "unchanged", _UNCHANGED, "no",
             "pre-review settlement", "in-Add relations"),
     **_rows(("superseded_in_add",), "unchanged", _UNCHANGED, "no", "in-Add relations"),
-    **_rows(("restates_retired_version",), "unchanged", _UNCHANGED, "no",
-            "direction check"),
+    **_rows(("restates_retired_version",), "unchanged", _UNCHANGED, "no", "direction check"),
     **_rows(("denied_by_forget",), "rejected", _REJECTED, "no",
             "pre-review settlement", "forget gate", "commit fence"),
     **_rows(("unsupported_by_source",), "rejected", _REJECTED, "no",
@@ -94,6 +93,7 @@ _ROWS: dict[ReasonCode, OutcomeRule] = {
             "extraction admission", refused=True),
     **_rows(("evidence_invalidated",), "rejected", ("rejected", "expired"), "no",
             "commit fence", "re-entry", "forget", "privacy erase"),
+    **_rows(("identity_wait_exhausted",), "rejected", ("expired",), "no", "re-entry"),
     **_rows(("semantic_evidence_insufficient", "source_fidelity_uncertain"), "unresolved",
             _PENDING, "yes", "source support gate"),
     **_rows(("identity_unresolved",), "unresolved", _PENDING, "yes",

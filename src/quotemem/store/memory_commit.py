@@ -26,7 +26,7 @@ Writer path; candidate rows carry identities, codes and digests only.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -41,12 +41,22 @@ from quotemem.core.commit_plan import (
     SettledPositionV1,
     journal_key,
 )
-from quotemem.core.entities import PositionKey, QuoteSpanV1, ReasonCode, WithheldReason
+from quotemem.core.entities import (
+    CandidateExpiryReason,
+    PositionKey,
+    QuoteSpanV1,
+    ReasonCode,
+    WithheldReason,
+)
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget_remainder import stored_remainder
+from quotemem.core.forget_state import ReplyEchoV1
 from quotemem.core.identity import ArtifactId, IntegrityDigest, integrity_digest, new_ulid
 from quotemem.core.outcome_table import outcome_rule
+from quotemem.core.privacy import support_words
 from quotemem.core.readability import Readability
 from quotemem.core.review_rounds import RoundNo
+from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL
 from quotemem.core.semantic import ScopeKind
 from quotemem.core.statement import MAX_MEMORY_SPANS, MAX_WITHHELD_SPANS
 from quotemem.ingestion.reentry import ReentryTouchV1
@@ -310,6 +320,7 @@ def _bounded(spans: list[Row], part: tuple[int, int]) -> list[Row]:
     for span in spans:
         if merged and span["byte_start"] <= merged[-1]["byte_end"]:
             last = merged[-1]
+            last.pop("echoes", None)
             last["byte_end"] = max(last["byte_end"], span["byte_end"])
             last["reason"] = _stronger(last["reason"], span["reason"])
             last["run_id"] = min(last["run_id"], span["run_id"])
@@ -326,6 +337,7 @@ def _bounded(spans: list[Row], part: tuple[int, int]) -> list[Row]:
 
 def withhold_spans(
     txn: TxnRows, spans: Iterable[QuoteSpanV1], *, reason: WithheldReason, run_id: str,
+    echoes: Sequence[ReplyEchoV1] = (),
 ) -> set[str]:
     """Withhold located spans in their Evidence rows.
 
@@ -343,6 +355,7 @@ def withhold_spans(
             (``core.forgotten_values``); the first and the last are filled and sealed at
             once.
         run_id: The Run that withholds them.
+        echoes: Reply sentences matched by this review, each with its tombstone.
 
     Returns:
         The Evidence ids whose withheld ranges grew.
@@ -360,6 +373,29 @@ def withhold_spans(
         written = withheld_row(row, ranges, reason=reason, run_id=run_id,
                                seal=txn.writer.withheld_seal)
         if written is not None:
+            if echoes and row["role"] in {MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL}:
+                for held in written["withheld_spans"]:
+                    if held["run_id"] != run_id:
+                        continue
+                    matches = sorted({echo.tombstone for echo in echoes
+                                      if echo.span.evidence_id == evidence_id
+                                      and echo.span.byte_start == held["byte_start"]
+                                      and echo.span.byte_end == held["byte_end"]})
+                    if matches:
+                        held["echoes"] = matches
+                # The initial vector of a projected Add already excludes its
+                # value blanks. Bind those blanks to the review only when we
+                # still have that exact remainder. A later withholding has no
+                # such binding, so it continues to block the release.
+                prior = row["withheld_spans"]
+                if (prior and all(span["reason"] == "forgotten_value" for span in prior)
+                        and stored_remainder(row) == row["embedding"]):
+                    stones = sorted({key for span in written["withheld_spans"]
+                                     for key in span.get("echoes", ())})
+                    if stones and len(stones) <= 8:
+                        for held in written["withheld_spans"]:
+                            if held["reason"] == "forgotten_value":
+                                held["echoes"] = stones
             txn.put("evidence", written)
             changed.add(evidence_id)
     return changed
@@ -394,6 +430,7 @@ def withheld_row(
 def expire_unusable(
     txn: TxnRows, evidence_ids: set[str], *, groups_of: GroupsOf,
     after: str | None = None, limit: int | None = None,
+    forgotten: Set[str] = frozenset(), statement_of: Callable[[str], str] | None = None,
 ) -> list[str]:
     """Expire the pending candidates newly withheld spans leave without a usable group.
 
@@ -403,6 +440,15 @@ def expire_unusable(
     transaction writes is rejected. Its other fields and its re-entry
     state are kept. Candidates are examined in id order, so a forget expires
     them in bounded batches.
+
+    A forget also expires, wherever it cites, a pending candidate whose own statement
+    (``statement_of`` its ``proposal_ref``) shows a word of what it withholds (``forgotten``,
+    the ``support_words`` of its spans) that none of its own readable quotes shows, as its
+    trim keeps no dependent whose statement shows one: its quotes may stay readable ("He's a
+    colleague of mine"), but a later Add would re-enter it and send that statement ("The
+    user's cat Max is a colleague of the user.") to the review judge after the forget
+    answered. A word its readable quotes say themselves ("router" of "The user has a router in
+    the hall") is no word it took from what the forget withholds.
 
     Args:
         txn: The transaction, after its withholding.
@@ -424,10 +470,14 @@ def expire_unusable(
     for row in pending:
         if after is not None and row["object_id"] <= after:
             continue
-        if evidence_ids.isdisjoint(row["evidence_ids"]):
+        shows = statement_of is not None and bool(forgotten) and bool(
+            forgotten & support_words(statement_of(row["proposal_ref"])) - {
+                word for group in groups_of(row["proposal_ref"]) for span in group
+                if read.p_span(span) for word in support_words(_span_text(txn, span))})
+        if not shows and evidence_ids.isdisjoint(row["evidence_ids"]):
             continue
-        if any(group and all(read.p_span(span) for span in group)
-               for group in groups_of(row["proposal_ref"])):
+        if not shows and any(group and all(read.p_span(span) for span in group)
+                             for group in groups_of(row["proposal_ref"])):
             continue
         stored = txn.writer.get_row("candidate", row["object_id"])
         status = "expired" if stored is not None and stored["status"] == "pending" else "rejected"
@@ -439,6 +489,15 @@ def expire_unusable(
         if len(expired) == limit:
             break
     return sorted(expired)
+
+
+def _span_text(txn: TxnRows, span: QuoteSpanV1) -> str:
+    """The text of a readable quote span, from its Evidence row as the transaction has it."""
+    row = txn.get("evidence", span.evidence_id)
+    if row is None:
+        return ""
+    start, end = span.byte_start - row["byte_start"], span.byte_end - row["byte_start"]
+    return str(row["text"]).encode("utf-8")[start:end].decode("utf-8", "replace")
 
 
 # Chunked transactions ----------------------------------------------------
@@ -510,6 +569,7 @@ def _journaled_state(
 def _journal(
     writer: Writer, txn: TxnRows, *, owner_run_id: str, round_no: RoundNo,
     kind: CommitTxn, entries: Sequence[tuple[PositionKey, IntegrityDigest]],
+    unquoted: Sequence[QuoteSpanV1] = (),
 ) -> CommitJournalV1:
     positions = [position for position, _digest in entries]
     return CommitJournalV1(
@@ -519,7 +579,19 @@ def _journal(
         members=[JournalMemberV1(position_key=position, resolution_digest=digest)
                  for position, digest in entries],
         written=_journal_rows(txn.written), deleted=_journal_rows(txn.deleted),
+        unquoted=list(unquoted),
     )
+
+
+def journaled_unquoted(writer: Writer, run_id: str, *,
+                       owner_run_id: str) -> set[tuple[str, int, int]]:
+    """The spans of the unquoted cut (``CommitJournalV1.unquoted``) an owner's withholding
+    transaction wrote, as ``(evidence_id, byte_start, byte_end)``: only its chunk of them holds
+    any (`_commit_unquoted`)."""
+    return {(span.evidence_id, span.byte_start, span.byte_end)
+            for _reference, body in writer.find_logical_candidates(run_id, "write_set")
+            if isinstance(body, CommitJournalV1) and body.owner_run_id == owner_run_id
+            for span in body.unquoted}
 
 
 def _journal_rows(keys: Iterable[tuple[str, str]]) -> list[JournalRowV1]:
@@ -802,16 +874,52 @@ def _cut_entry(position: CutPositionV1, *, owner_run_id: str) -> ChunkEntryV1:
                         withholds=True)
 
 
+def _commit_unquoted(
+    writer: Writer, ticket: WriteTicket, *, owner_run_id: str, spans: Sequence[QuoteSpanV1],
+    updated_at: int, publish: Publish, groups_of: GroupsOf, clock: Clock,
+) -> list[CommittedRows]:
+    """The withholding transaction's chunk of the unquoted cut: the spans no journal holds
+    yet (`journaled_unquoted`), with the expiries they cause, journaled with no position."""
+    from quotemem.store.writer import MAX_TX_ROWS
+
+    if ticket.scope_kind is None or ticket.scope_id is None or ticket.run_id is None:
+        raise QuoteMemError("scope_denied", "An owner's chunks need a scoped owner Run")
+    done = journaled_unquoted(writer, ticket.run_id, owner_run_id=owner_run_id)
+    left = sorted((span for span in spans
+                   if (span.evidence_id, span.byte_start, span.byte_end) not in done),
+                  key=lambda span: (span.evidence_id, span.byte_start, span.byte_end))
+    if not left:
+        return []
+    owner_budget(writer, owner_run_id, clock)
+    rows = TxnRows(writer, cast(ScopeKind, ticket.scope_kind), ticket.scope_id,
+                   writer.get_counter("commit_seq") + 1, updated_at, ticket.run_id)
+    expire_unusable(rows, withhold_spans(rows, left, reason="restated_forgotten",
+                                         run_id=owner_run_id), groups_of=groups_of)
+    if len(rows.written) + len(rows.deleted) + _OVERHEAD > MAX_TX_ROWS:
+        raise QuoteMemError("budget_exceeded", "The unquoted cut exceeds a transaction")
+    with writer.mutex:
+        rows.stamp()
+        journal = _journal(writer, rows, owner_run_id=owner_run_id, round_no=1,
+                           kind="withholding", entries=(), unquoted=left)
+        result = writer.commit_rows_within(
+            ticket, rows.row_writes(), deletes=rows.row_deletes(), journal=journal,
+            updated_at=updated_at, publish=publish,
+            before_write=lambda: owner_budget(writer, owner_run_id, clock), limit=None)
+    return [] if result is None or isinstance(result, int) else [result]
+
+
 def commit_settlement(
     writer: Writer, ticket: WriteTicket, *, owner_run_id: str,
     positions: Sequence[SettledPositionV1], updated_at: int, publish: Publish, clock: Clock,
     groups_of: GroupsOf | None = None, cuts: Sequence[CutPositionV1] = (),
+    unquoted_cuts: Sequence[QuoteSpanV1] = (),
 ) -> list[CommittedRows]:
     """Commit the settlement transaction of one owner, chunked, after its withholding.
 
-    First the withholding transaction: the forgotten names settlement cut positions
-    around (``cuts``) are withheld, with the expiries they cause, before any of those
-    positions is settled or reviewed. A reviewed position may then be refused, left pending
+    First the withholding transaction: a forgotten name in a sentence no position quotes
+    (``unquoted_cuts``) is withheld in a chunk of its own, then the forgotten names
+    settlement cut positions around (``cuts``), with the expiries they cause, before any of
+    those positions is settled or reviewed. A reviewed position may then be refused, left pending
     or never reviewed; none of that leaves such a name readable, and the review reads the
     message as it will stay. Then every settled position gets its candidate row; a
     ``denied_by_forget`` position's located spans are withheld in the same chunk, with the
@@ -830,6 +938,7 @@ def commit_settlement(
         groups_of: Reads a pending candidate's support groups; by default from
             its stored ``ProposalV2``.
         cuts: The withholding positions in canonical order (``agent`` mode only).
+        unquoted_cuts: The unquoted cut (``Settlement.unquoted_cut``; ``agent`` mode only).
 
     Returns:
         The chunks committed now.
@@ -839,7 +948,11 @@ def commit_settlement(
             `commit_chunked`.
     """
     read = groups_of or proposal_groups(writer)
-    committed = commit_chunked(
+    committed = _commit_unquoted(
+        writer, ticket, owner_run_id=owner_run_id, spans=unquoted_cuts, updated_at=updated_at,
+        publish=publish, groups_of=read, clock=clock,
+    ) if unquoted_cuts else []
+    committed += commit_chunked(
         writer, ticket, owner_run_id=owner_run_id, round_no=1, txn="withholding",
         entries=[_cut_entry(position, owner_run_id=owner_run_id) for position in cuts],
         updated_at=updated_at, publish=publish, groups_of=read, clock=clock,
@@ -906,8 +1019,8 @@ def write_disposition(
     )
 
 
-def expire_row(txn: TxnRows, position: PositionV1) -> Row:
-    """Expire a re-entered pending row whose rebuild left no usable group.
+def expire_row(txn: TxnRows, position: PositionV1, reason: CandidateExpiryReason) -> Row:
+    """Expire a pending row because its source is unusable or its identity wait ended.
 
     The expiry is the selection's one durable write: no touch, and the wake key
     of an earlier rebuild is nulled in the same write.
@@ -918,7 +1031,7 @@ def expire_row(txn: TxnRows, position: PositionV1) -> Row:
     if stored is None or stored["status"] != "pending":
         raise QuoteMemError("binding_mismatch", "A rebuild expires its own pending row")
     return txn.put("candidate", {
-        **stored, "status": "expired", "reason_code": "evidence_invalidated",
+        **stored, "status": "expired", "reason_code": reason,
         "hold_evidence": False, "last_wake_digest": None, "commit_seq": txn.commit_seq,
         "terminal_at": txn.now,
     })
@@ -942,7 +1055,7 @@ class FollowerV1:
 class RejectionEntryV1:
     """One position of a round's rejection transaction.
 
-    Exactly one of ``disposition`` and ``expire`` is set, or neither for a touch
+    Exactly one of ``disposition`` and ``expiry_reason`` is set, or neither for a touch
     only: a quiet re-entered member keeps its disposition and row, and a
     re-entered member whose disposition a component writes is touched here.
 
@@ -953,8 +1066,7 @@ class RejectionEntryV1:
         withheld: Spans its ``denied_by_forget`` withholds as ``restated_forgotten``.
         touch: Its re-entry touch at this owner and round: every selected
             member in round 1, and a round-2 review's rewrite in round 2.
-        expire: Its rebuild left no usable group: the stored pending row expires
-            ``evidence_invalidated`` with a null wake key.
+        expiry_reason: The pending row expires with this reason and a null wake key.
         followers: Duplicates that joined it; their rows mirror its
             disposition in the same chunk.
     """
@@ -964,8 +1076,13 @@ class RejectionEntryV1:
     disposition: DispositionV1 | None = None
     withheld: tuple[QuoteSpanV1, ...] = ()
     touch: ReentryTouchV1 | None = None
-    expire: bool = False
+    expiry_reason: CandidateExpiryReason | None = None
     followers: tuple[FollowerV1, ...] = ()
+
+    @property
+    def expire(self) -> bool:
+        """Whether this entry only expires its candidate."""
+        return self.expiry_reason is not None
 
     def __post_init__(self) -> None:
         """Check that the entry writes what its kind allows, and only that."""
@@ -1003,6 +1120,8 @@ class RejectionEntryV1:
                 self.touch.last_input_digest,
             ],
             "expire": self.expire,
+            **({"expiry_reason": self.expiry_reason}
+               if self.expiry_reason == "identity_wait_exhausted" else {}),
         })
 
 
@@ -1011,8 +1130,8 @@ def _rejection_entry(entry: RejectionEntryV1, *, run_id: str) -> ChunkEntryV1:
     mirror = None if disposition is None else mirrored(disposition)
 
     def build(txn: TxnRows) -> set[str]:
-        if entry.expire:
-            expire_row(txn, entry.position)
+        if entry.expiry_reason is not None:
+            expire_row(txn, entry.position, entry.expiry_reason)
             return set()
         if disposition is None:
             assert entry.touch is not None

@@ -9,8 +9,8 @@ identical normalized request and keeps Add idempotent:
   ``default``;
 - a missing ``request_id`` is derived from the user, session and normalized
   messages (``agent-`` and 40 hex digits);
-- ``tool`` and ``function`` messages are dropped: tool output is not the user's
-  conversation;
+- ``function`` messages are dropped. ``tool`` messages are kept as external evidence
+  only when the caller sets ``include_tool_output``;
 - in a store with the ``user-role-v1`` self-identity rule (the ``agent`` Add mode) a
   ``user`` message is the user's own words, so its ``speaker`` and
   ``source_participant`` are dropped (`USER_SPEAKER_FIELDS`): that mode remembers one
@@ -21,12 +21,15 @@ identical normalized request and keeps Add idempotent:
 - text-part arrays are joined, and credential spans that the code-owned detector
   recognizes are replaced by ``[redacted credential]`` instead of storing them (the
   bench profile stores them verbatim, the product profile rejects the whole Add). A
-  service that keeps secrets (``QUOTEMEM_KEEP_SECRETS``, `AddSecrets`) stores them as
-  sent and registers their values (``quotemem.agent.secret_registry``), and a service that
-  does not keep secrets hides every secret either detector finds in a request whose client
-  declares it unredacted. Words said before a forget of a kept value and saved after it are
-  hidden by the store when it orders them, not here, so normalization stays a function of
-  the body;
+  service that keeps privacy data (``QUOTEMEM_PRIVACY_DATA=keep``, `AddSecrets`) stores them
+  as sent and registers their values (``quotemem.agent.secret_registry``), and a service that
+  does not keep them hides every secret either detector finds, and every value it registered
+  earlier, in every Add, whatever its client declared (an unlabelled card or ID number
+  included; ``AgentGateway._add_secrets``). With the privacy-data setting off, each email
+  address and phone number of a message is replaced by its redaction
+  (``agent.pii.redact_pii``) too. Words said before a forget of a kept value and saved after
+  it are hidden by the store when it orders them, not here, so normalization stays a
+  function of the body;
 - timestamps in seconds become milliseconds, and ISO 8601 strings become Unix
   milliseconds (UTC when they carry no offset). A nonzero offset of whole minutes
   that an ISO 8601 string carries (a trailing ``+08:00``) becomes the message's
@@ -39,20 +42,22 @@ Search gets the default user and ``top_k`` when they are absent. Malformed bodie
 (a duplicate field, bytes that are not UTF-8, a query part that is not text) are forwarded
 untouched, so the strict contract reports them as before. A Search's query (a string, or
 text parts read as the contract reads them, joined in order) and answer choices, and a
-forget's statement, are hidden by one function (`SearchQueries`): with the switch off,
-before the Search ranks them or anything is sent to a model provider; in either position
-of the switch, in the ``recall`` row the Search writes.
+forget's statement, are hidden by one function (`SearchQueries`): with the setting off,
+before the Search ranks them or anything is sent to a model provider (their email
+addresses and phone numbers too); in either position of the setting, in the ``recall`` row
+the Search writes.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Final, cast
 
+from quotemem.agent.pii import redact_pii
 from quotemem.agent.secrets import (
     Registered,
     SecretMatcher,
@@ -61,11 +66,12 @@ from quotemem.agent.secrets import (
 )
 from quotemem.core.extraction_policy import SelfIdentityRule
 from quotemem.core.ingestion_limits import MAX_ADD_UTF8_BYTES
+from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
 from quotemem.core.time_zone import valid_utc_offset
-from quotemem.ingestion.boundary import recognized_credential_spans
+from quotemem.ingestion.boundary import recognized_credential_value_spans
 
 REDACTION: Final = "[redacted credential]"
-DROPPED_ROLES: Final = frozenset({"tool", "function"})
+DROPPED_ROLES: Final = frozenset({MESSAGE_ROLE_TOOL, "function"})
 USER_SPEAKER_FIELDS: Final = ("speaker", "source_participant")
 """Speaker metadata a ``user`` message does not carry under the ``user-role-v1`` rule:
 the service would read it as another person's turn, not the authenticated user's."""
@@ -82,6 +88,8 @@ class IngestNotes:
     """What normalization changed in one request; counts only, no content."""
 
     redacted_spans: int = 0
+    redacted_pii: int = 0
+    """Email addresses and phone numbers redacted (the privacy-data setting off)."""
     dropped_messages: int = 0
     dropped_user_speakers: int = 0
     """User messages whose speaker metadata was dropped (`USER_SPEAKER_FIELDS`)."""
@@ -92,13 +100,16 @@ class IngestNotes:
 
 
 def redact_credentials(text: str) -> tuple[str, int]:
-    """Replace each recognized credential span; overlapping spans merge.
+    """Replace each recognized credential's value; overlapping spans merge. A labeled form
+    ("password: x", "my password is x") keeps its label and separator, so what the message
+    says of the credential ("old password: [redacted credential] no longer works") still
+    reads.
 
     Returns:
         The text and the number of merged spans replaced.
     """
     data = text.encode("utf-8", errors="surrogatepass")
-    spans = sorted((start, end) for _, start, end in recognized_credential_spans(data))
+    spans = sorted((start, end) for _, start, end in recognized_credential_value_spans(data))
     if not spans:
         return text, 0
     merged: list[list[int]] = []
@@ -119,10 +130,10 @@ def redact_credentials(text: str) -> tuple[str, int]:
 @dataclass(frozen=True)
 class SearchQueries:
     """How a Search hides the values in its query and answer choices
-    (``QUOTEMEM_KEEP_SECRETS``), as an Add hides them in its messages.
+    (``QUOTEMEM_PRIVACY_DATA``), as an Add hides them in its messages.
 
     Attributes:
-        keep: The service keeps secrets: a Search ranks with its query as sent, so it finds
+        keep: The service keeps privacy data: a Search ranks with its query as sent, so it finds
             a kept value by its characters, and the provider routes put a placeholder in
             place of each recognized or registered value (``agent.routing``).
         matcher: The registered values of a store that keeps or kept secrets, of one user,
@@ -133,22 +144,89 @@ class SearchQueries:
     matcher: Callable[[str | None], SecretMatcher] | None = None
 
     def searched(self, text: str, user_id: str | None) -> str:
-        """What a Search ranks with and sends to the embedding provider, and what a forget
-        by statement reads.
+        """What a Search ranks with and sends to the embedding provider.
 
-        With the switch on, ``text`` as sent. With it off, ``text`` as its ``recall`` row
+        With the setting keep, ``text`` as sent. With it off, ``text`` as its ``recall`` row
         keeps it (`recorded`), from every client: the wire copy never shows more than the
-        stored one.
+        stored one, and a Search by a hidden value finds nothing.
         """
         if self.keep:
             return text
         return self.recorded(text, user_id)
 
+    def stated(self, text: str, user_id: str | None) -> str:
+        """What a forget by statement reads: as `searched`, but with the switch off in a store
+        that kept secrets, a value the store registered (``matcher`` without the detector)
+        stays as said, every other value hidden. The forget must find that value in the
+        memories still holding it, and every provider route of such a store puts a
+        placeholder in its place (``agent.routing``), so no provider receives it. Each email
+        address and phone number is redacted, as an Add's are: the statement is stored with
+        the forget, and a forget by meaning still finds what said one."""
+        if self.keep:
+            return text
+        if self.matcher is None:
+            return self._hidden(text, user_id, (), pii=True)
+        registered = replace(self.matcher(user_id), detect=False).spans(text)
+        return self._hidden(text, user_id, [(start, end) for _, start, end in registered],
+                            pii=True)
+
     def recorded(self, text: str, user_id: str | None) -> str:
-        """What a Search's ``recall`` row keeps, in either position of the switch: ``text``
-        with every value either detector finds, every registered value and every credential
-        the service's own detector recognizes hidden."""
-        return redact_credentials(self._matcher(user_id).mask(text))[0]
+        """What a Search's ``recall`` row keeps: ``text`` with every value either detector
+        finds, every registered value and every credential the service's own detector
+        recognizes hidden, in either position of the setting, and with it off each email
+        address and phone number redacted (``agent.pii.redact_pii``) after them.
+
+        Both detectors read ``text`` as sent and their spans are hidden together, once: a
+        placeholder is never read again as a value. A span reaching into a placeholder the
+        text already holds (`REDACTION`, a client's redaction) is left as it is, so a
+        recorded text is recorded unchanged."""
+        return self._hidden(text, user_id, (), pii=not self.keep)
+
+    def _hidden(self, text: str, user_id: str | None,
+                kept: Sequence[tuple[int, int]], *, pii: bool = False) -> str:
+        """``text`` with every value either detector finds hidden once (`recorded`), but the
+        ``kept`` character ranges, which stay as said as a placeholder does; with ``pii``,
+        then each email address and phone number redacted."""
+        spans = [(start, end) for _, start, end in self._matcher(user_id).spans(text)]
+        data = text.encode("utf-8", errors="surrogatepass")
+
+        def at(offset: int) -> int:
+            return len(data[:offset].decode("utf-8", errors="surrogatepass"))
+
+        spans.extend((at(start), at(end))
+                     for _, start, end in recognized_credential_value_spans(data))
+        # A span holding a kept value stays whole.
+        spans = [(start, end) for start, end in spans
+                 if not any(start < high and low < end for low, high in kept)]
+        held: list[tuple[int, int]] = []
+        found = text.find(REDACTION)
+        while found >= 0:
+            held.append((found, found + len(REDACTION)))
+            found = text.find(REDACTION, found + len(REDACTION))
+        pieces_of: list[tuple[int, int]] = []
+        for start, end in spans:
+            # A span less the placeholders it reaches into: a placeholder is no value.
+            for low, high in held:
+                if start < high and low < end:
+                    if start < low and text[start:low].strip():
+                        pieces_of.append((start, low))
+                    start = max(start, high)
+            if start < end and text[start:end].strip():
+                pieces_of.append((start, end))
+        hidden: list[list[int]] = []
+        for start, end in sorted(pieces_of):
+            if hidden and start <= hidden[-1][1]:
+                hidden[-1][1] = max(hidden[-1][1], end)
+            else:
+                hidden.append([start, end])
+        pieces: list[str] = []
+        cursor = 0
+        for start, end in hidden:
+            pieces.extend((text[cursor:start], REDACTION))
+            cursor = end
+        pieces.append(text[cursor:])
+        joined = "".join(pieces)
+        return redact_pii(joined)[0] if pii else joined
 
     def _matcher(self, user_id: str | None) -> SecretMatcher:
         return SecretMatcher() if self.matcher is None else self.matcher(user_id)
@@ -156,7 +234,7 @@ class SearchQueries:
 
 @dataclass(frozen=True)
 class AddSecrets:
-    """How one Add treats secrets (``QUOTEMEM_KEEP_SECRETS``).
+    """How one Add treats secrets (``QUOTEMEM_PRIVACY_DATA``).
 
     Attributes:
         keep: Store them as sent; their values are returned for registration.
@@ -167,6 +245,15 @@ class AddSecrets:
 
     keep: bool = False
     mask: SecretMatcher | None = None
+
+
+def _redact_field(fields: dict[str, Any], name: str) -> int:
+    """Redact the email addresses and phone numbers of one text field (`redact_pii`); how many."""
+    text = fields.get(name)
+    if not isinstance(text, str):
+        return 0
+    fields[name], count = redact_pii(text)
+    return count
 
 
 def _utf8_size(texts: Iterable[str]) -> int:
@@ -237,10 +324,13 @@ def _timestamp(value: object, notes: IngestNotes) -> tuple[object, int | None]:
         stated = moment.utcoffset()
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=UTC)
-        notes.parsed_timestamps += 1
         minutes, rest = divmod(0 if stated is None else int(stated.total_seconds()), 60)
-        offset = minutes if not rest and minutes and valid_utc_offset(minutes) else None
-        return round(moment.timestamp() * 1000), offset
+        if rest or not valid_utc_offset(minutes):
+            # An offset in seconds or beyond 18 hours ("+19:00", "+08:00:30") is no offset
+            # a sender's clock has: the timestamp stays as written, so the Add refuses it.
+            return value, None
+        notes.parsed_timestamps += 1
+        return round(moment.timestamp() * 1000), minutes or None
     return value, None
 
 
@@ -272,6 +362,7 @@ def derive_request_id(user_id: object, session_id: object, messages: object) -> 
 def normalize_add(
     body: bytes, *, default_user_id: str, self_identity: SelfIdentityRule | None = None,
     secrets: AddSecrets | None = None, registered: list[Registered] | None = None,
+    pii: bool = False, imported: bool = False,
 ) -> tuple[bytes, IngestNotes]:
     """Normalize one Add body.
 
@@ -286,6 +377,9 @@ def normalize_add(
         registered: Filled with what each secret found registers when ``secrets.keep``
             (``secrets.Registered``: its value and long cuts, and a short value's places by
             message ordinal; never logged).
+        imported: Preserve the provenance of undated history across queue retries.
+        pii: Redact each email address and phone number of every message's text and speaker
+            name (``agent.pii``, `redact_pii`): the privacy-data setting is off.
 
     Returns:
         The body to forward and what changed; the original bytes when it is not a
@@ -312,7 +406,9 @@ def normalize_add(
             messages.append(message)
             continue
         fields = dict(cast(dict[str, Any], message))
-        if fields.get("role") in DROPPED_ROLES:
+        if fields.get("role") in DROPPED_ROLES and not (
+            fields["role"] == MESSAGE_ROLE_TOOL and request.get("include_tool_output") is True
+        ):
             notes.dropped_messages += 1
             continue
         if "content" in fields:
@@ -321,6 +417,8 @@ def normalize_add(
                 content, count = redact_credentials(content)
                 notes.redacted_spans += count
             fields["content"] = content
+        if imported and fields.get("timestamp") is None:
+            fields["undated_import"] = True
         if "timestamp" in fields:
             fields["timestamp"], offset = _timestamp(fields["timestamp"], notes)
             if offset is not None and fields.get("utc_offset_minutes") is None:
@@ -333,6 +431,15 @@ def normalize_add(
         messages.append(fields)
     if secrets is not None:
         _secret_contents(messages, secrets, notes, registered if secrets.keep else None)
+    if pii:
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            fields = cast(dict[str, Any], message)
+            # The words and the name a message is said under are stored; its participant
+            # identity is an opaque id, not personal data.
+            notes.redacted_pii += _redact_field(fields, "content")
+            notes.redacted_pii += _redact_field(fields, "speaker")
     request["messages"] = messages
     if request.get("request_id") in (None, ""):
         request["request_id"] = derive_request_id(
@@ -407,14 +514,34 @@ def normalize_search(body: bytes, *, default_user_id: str, default_top_k: int,
 
 
 def normalize_statement(body: bytes, *, queries: SearchQueries) -> bytes:
-    """A forget by statement's body with the values in its ``statement`` hidden as a Search
-    query's are (`SearchQueries.searched`, for the body's ``user_id``). A body nothing changes
+    """A forget by statement's body with the values in its ``statement`` hidden as a forget
+    reads them (`SearchQueries.stated`, for the body's ``user_id``). A body nothing changes
     keeps its bytes; malformed bodies are unchanged."""
     request = _object(body)
     if request is None or not isinstance(statement := request.get("statement"), str):
         return body
     user = request.get("user_id")
-    hidden = queries.searched(statement, user if isinstance(user, str) else None)
+    hidden = queries.stated(statement, user if isinstance(user, str) else None)
     if hidden == statement:
         return body
     return json.dumps({**request, "statement": hidden}).encode("ascii")
+
+
+def normalize_read(body: bytes, *, queries: SearchQueries) -> bytes:
+    """A forget read's body with the values in its ``text`` and ``previous`` hidden as a Search
+    query's are (`SearchQueries.searched`, for the body's ``user_id``). A body nothing changes
+    keeps its bytes; malformed bodies are unchanged."""
+    request = _object(body)
+    if request is None:
+        return body
+    user = request.get("user_id")
+    owner = user if isinstance(user, str) else None
+    text, previous = request.get("text"), request.get("previous")
+    hidden = {**request}
+    if isinstance(text, str):
+        hidden["text"] = queries.searched(text, owner)
+    if isinstance(previous, str):
+        hidden["previous"] = queries.searched(previous, owner)
+    if hidden == request:
+        return body
+    return json.dumps(hidden).encode("ascii")

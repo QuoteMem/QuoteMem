@@ -48,7 +48,7 @@ def provider_sender(provider: StructuredInferenceProvider, binding: InferenceBin
                 "schema": request.schema_id, "prompt": request.prompt_digest}),
             messages=[Message(role="system", content=request.system),
                       Message(role="user", content=request.user)],
-            timeout_ms=request.timeout_ms,
+            timeout_ms=request.timeout_ms, max_output_tokens=request.max_tokens,
             retry_policy=binding.retry_policy.model_copy(update={"max_read_timeouts": 1}),
             reasoning_effort=binding.reasoning_effort,
             thinking=_DISABLED if thinking and binding.provider == _OPENAI else None)

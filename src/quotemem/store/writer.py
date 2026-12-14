@@ -21,7 +21,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext, supp
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast
 from weakref import WeakKeyDictionary, WeakValueDictionary
 from weakref import ref as weak_ref
 
@@ -67,7 +67,8 @@ from quotemem.core.identity import (
     scope_id as canonical_scope_id,
 )
 from quotemem.core.references import ReferenceProjectionV1
-from quotemem.core.semantic import SystemTimestamp
+from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
+from quotemem.core.semantic import UNTRUSTED, SystemTimestamp
 from quotemem.providers.canary import CANARY_TEXT_VERSION
 from quotemem.providers.config import (
     DEFAULT_ADD_MODE,
@@ -104,10 +105,12 @@ from quotemem.store.domain import (
     Nonnegative,
     ReplayableRecallRowV1,
     SourceDescriptorV1,
+    TombstoneRowV1,
 )
 from quotemem.store.entities import register_schemas
 from quotemem.store.failures import constraint_violation
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
+from quotemem.store.forget_values import values_key
 from quotemem.store.hb_runtime import HBRuntime
 from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows
 from quotemem.store.metadata import StrictModel
@@ -188,6 +191,7 @@ if TYPE_CHECKING:
     from quotemem.core.artifacts import RequestLedgerV1
     from quotemem.core.inference import StoredInferenceOutput
     from quotemem.core.privacy_persistence import PrivacyEraseInputV1, ResidualKind
+    from quotemem.core.privacy_scan import ArtifactScans
     from quotemem.core.query import ScopeV1
     from quotemem.core.run_inputs import (
         MessagesRequestPayloadV1,
@@ -217,6 +221,8 @@ if TYPE_CHECKING:
         StoreReadModel,
     )
     from quotemem.store.scope_evidence import ScopeEvidenceIndex
+    from quotemem.store.scope_ledgers import ScopeLedgerIndex
+    from quotemem.store.scope_runs import ScopeRunIndex
     from quotemem.store.source_labels import LabelOwner, SourceLabelsPreparation
 
 MAX_BODY_CHARS = 262144
@@ -274,6 +280,22 @@ class WriteTicket:
     scope_id: str | None
     erase_epoch: int | None
     consent_epoch: int | None
+
+
+FORGET_STATE_FAMILIES: Final = ("forget_shadow", "forget_marks", "forget_kept",
+                                 "forget_withdrawn", "forget_add", "forget_handled")
+"""The scope's forget read state, one Control each (``{family}:{s}``): the shadow terms and
+marked sentences reads hide, what complete forgets judged and kept, the withdrawn overviews,
+the Adds whose in-chat forget matched nothing, and the handled forget requests."""
+FORGET_PLAN_FAMILIES: Final = ("forget_armed", "forget_needles", "forget_hidden")
+"""The scope's per-plan forget state (``{family}:{s}:{plan digest}``): the armed values
+withheld from later commits (``store.forgotten_needles``) and the sealed needle sets of the
+plans' checks (``forget_kernel.engine``), and unsettled visibility holds."""
+
+
+CLEAN_ROWS: Final = 2_000_000
+"""Rows a residual scan remembers as clean (`Writer.scan_privacy_residuals`); past it the
+record starts over."""
 
 
 @dataclass(frozen=True)
@@ -447,6 +469,19 @@ class _ReceiptStamp(StrictModel):
 
     ingested_at: SystemTimestamp
     ingested_commit_seq: Nonnegative
+
+
+def _clock_ahead(rows: list[EvidenceRowV1], received: int) -> list[EvidenceRowV1]:
+    """An Add's parts, each told how far the Add's latest date ran ahead of ``received``,
+    the server's receipt (``SourceDescriptorV1.clock_ahead_ms``); unchanged when no date is
+    ahead of it, so an Add from a clock that is not fast is stored as before."""
+    ahead = max((row.source_observed_at - received for row in rows
+                 if row.source_observed_at is not None), default=0)
+    if ahead <= 0:
+        return rows
+    return [row.model_copy(update={"source_descriptor": (
+        row.source_descriptor or SourceDescriptorV1()).model_copy(
+            update={"clock_ahead_ms": ahead})}) for row in rows]
 
 
 @dataclass(frozen=True)
@@ -1550,6 +1585,10 @@ class Writer:
                 ),
             ]
             deleting = () if reconstructed is None else reconstructed.deleting
+            # A deleted tombstone's sealed value vectors go with it (``store.forget_values``).
+            dropped = [("control", row) for delete in deleting
+                       if (row := self.get_control(values_key(scope[1], delete.object_id)))
+                       is not None]
             pending_records = pending_record_candidates(self, scope, dependents.records)
             expiring_ids = {write.row.model_dump()["object_id"] for write in planned
                            if write.kind == "candidate"}
@@ -1557,7 +1596,7 @@ class Writer:
                                 for entry in planned_batch.entries
                                 if entry.entity_kind == "candidate")
             # Run, progress Control and at most four scope counters.
-            room = MAX_TX_ROWS - len(planned) - len(deleting) - 8
+            room = MAX_TX_ROWS - len(planned) - len(deleting) - len(dropped) - 8
             while True:
                 compensation = compensate_erased(
                     self,
@@ -1681,6 +1720,8 @@ class Writer:
                     # The judge records depending on erased
                     # Evidence leave with it, whole groups at a time.
                     self.plan_deletes(prepared[2], records)
+                if prepared is not None and dropped:
+                    self.plan_deletes(prepared[2], dropped)
                 if prepared is not None and (
                     len(prepared[2].entity_ops["main"]) <= MAX_TX_ROWS
                     or taken <= 1 and batch is None
@@ -1971,15 +2012,32 @@ class Writer:
 
         scanner = PrivacyResidualScanner(
             recognizes=contains_recognized_credential,
-            report=None if scope is None else report,
+            report=None if scope is None else report, known=self.artifact_scans(),
         )
+        # A row an earlier scan found clean and no mutation named since is the same row: a
+        # deletion's erase batches each end with a scan of the whole store, and only the rows
+        # a batch wrote are new to the next one (the Artifacts by identity, `ArtifactScans`).
+        cache = self._rows_cache()
+        clean = cast(dict[tuple[str, str], int], self.__dict__.setdefault("_clean_rows", {}))
+        if len(clean) > CLEAN_ROWS:
+            clean.clear()
+        token = cache.token
         for kind in self.entities:
             for row in self.iter_rows(kind):
                 counted[0] = scope is not None and scope_of(kind, row) in (scope[1], None)
                 if kind == "artifact":
                     scanner.inspect_artifact(row, load_logical=self.read_logical)
+                    continue
+                key = (kind, str(row.get("object_id")))
+                seen = clean.get(key)
+                if seen is not None and not cache.changed_since((key,), seen):
+                    continue
+                reports = scanner.reports
+                scanner.inspect_value(self.parse_row(kind, row), kind=kind)
+                if scanner.reports == reports and row.get("object_id") is not None:
+                    clean[key] = token
                 else:
-                    scanner.inspect_value(self.parse_row(kind, row), kind=kind)
+                    clean.pop(key, None)
         scanner.finish()
         return dict(sorted(found.items()))
 
@@ -2087,6 +2145,9 @@ class Writer:
         """
         if len(parts) != len(evidence):
             raise QuoteMemError("binding_mismatch", "Evidence does not cover the complete request")
+        from quotemem.ingestion.boundary import source_descriptors
+
+        descriptors = source_descriptors(request, self.bind_content)
         # One batched identity read for the whole request instead of one storage
         # read per part: under normal benchmark load the per-part reads were the
         # single largest storage read site (9,145 reads in six
@@ -2110,18 +2171,12 @@ class Writer:
                 or row.byte_end != part.byte_end
                 or row.role != part.role
                 or row.source_observed_at != part.source_observed_at
-                or row.source_descriptor != (
-                    None if (offset := request.messages[part.ordinal].utc_offset_minutes) is None
-                    else SourceDescriptorV1(utc_offset_minutes=offset)
-                )
+                or row.source_descriptor != descriptors[part.ordinal]
                 or row.state != "active"
                 or row.embedding_space != embedding_space
                 or row.route_state != ("indexed" if profile == "bench" else "pending")
                 or row.security_level != expected_security
-                or row.trust_tier
-                != {"user": "reported", "assistant": "inferred", "system": "untrusted"}.get(
-                    part.role
-                )
+                or row.trust_tier != part.trust_tier
                 or present is not None
             ):
                 raise QuoteMemError("binding_mismatch",
@@ -2604,9 +2659,9 @@ class Writer:
                                     "Evidence indexing lost its received source")
             reception = receptions[0]
             stamp = _ReceiptStamp(ingested_at=now, ingested_commit_seq=generation).model_dump()
-            source_rows = [
+            source_rows = _clock_ahead([
                 cast(EvidenceRowV1, item.row).model_copy(update=stamp) for item in validated
-            ]
+            ], now)
             port = self._forgotten_values_port()
             if port is not None and port.active(cast(str, ticket.scope_id)):
                 received = (reception.received_at if reception.received_at is not None
@@ -2921,6 +2976,24 @@ class Writer:
                 config = context.config
                 with config.scoped(f"{config.base_scope}.{self._ws.id}"):
                     yield
+
+    def prefetch_evidence(self, object_ids: Iterable[str]) -> None:
+        """Warm physical rows in batches before checking each source's readability.
+
+        The ordinary single-row reads still restore and validate each Evidence image.
+        """
+        missing = (identity for identity in dict.fromkeys(object_ids)
+                   if not self.keeps_evidence_image(identity))
+        for batch in itertools.batched(missing, 128):
+            self._get_physical_rows("evidence", batch)
+
+    def head_token(self) -> object | None:
+        """The current forget's item and revision view, if one is open."""
+        return self._rows_cache().head_token()
+
+    def reading_revisions(self) -> AbstractContextManager[None]:
+        """Reuse unchanged physical revisions within one forget operation."""
+        return self._rows_cache().reading_revisions()
 
     def get_row(self, kind: str, object_id: str) -> dict[str, Any] | None:
         """Read the historical V1 image from its actual physical authorities.
@@ -3437,6 +3510,17 @@ class Writer:
             memo = self.__dict__.setdefault("_scan_memo", ScanMemo(self._rows_cache()))
         return cast(ScanMemo, memo)
 
+    def artifact_scans(self) -> ArtifactScans:
+        """Return the process-local record of clean Artifacts residual scans inspected
+        (``core.privacy_scan.ArtifactScans``): each later scan of a deletion's erase
+        batches loads only the Artifacts new since."""
+        from quotemem.core.privacy_scan import ArtifactScans
+
+        known = self.__dict__.get("_artifact_scans")
+        if known is None:
+            known = self.__dict__.setdefault("_artifact_scans", ArtifactScans())
+        return cast("ArtifactScans", known)
+
     def binding_memo(self) -> ScanMemo:
         """Return the process-local memo of per-row derived values.
 
@@ -3452,6 +3536,29 @@ class Writer:
                 "_binding_memo", ScanMemo(self._rows_cache(), budget=row_binding_bytes()),
             )
         return cast(ScanMemo, memo)
+
+    def scope_runs(self) -> ScopeRunIndex:
+        """Return the process-local per-scope ``session_ingestion`` Run index
+        (``quotemem.store.scope_runs``), kept current by this Writer's retirement ledger as
+        the Evidence header index is. It grants no lease, guard or write authority."""
+        from quotemem.store.scope_runs import ScopeRunIndex
+
+        index = self.__dict__.get("_scope_runs")
+        if index is None:
+            index = self.__dict__.setdefault("_scope_runs", ScopeRunIndex(self._rows_cache()))
+        return cast(ScopeRunIndex, index)
+
+    def scope_ledgers(self) -> ScopeLedgerIndex:
+        """Return the process-local per-scope request-ledger index
+        (``quotemem.store.scope_ledgers``), kept current by this Writer's retirement ledger
+        as the Run index is. It grants no lease, guard or write authority."""
+        from quotemem.store.scope_ledgers import ScopeLedgerIndex
+
+        index = self.__dict__.get("_scope_ledgers")
+        if index is None:
+            index = self.__dict__.setdefault("_scope_ledgers",
+                                             ScopeLedgerIndex(self._rows_cache()))
+        return cast(ScopeLedgerIndex, index)
 
     def scope_evidence(self) -> ScopeEvidenceIndex:
         """Return the process-local per-scope Evidence header index
@@ -3926,6 +4033,30 @@ class Writer:
         families = {*CONTROL_FAMILIES, KEPT_FAMILY}
         if any(key.split(":", 1)[0] not in families for key in keys):
             raise QuoteMemError("invalid_write_mode", "Only the plan ledger's rows are removed")
+        return self._delete_controls(keys)
+
+    def drop_forget_state(self, scope_id: str) -> int:
+        """Remove a deleted user's forget state (`FORGET_STATE_FAMILIES`,
+        `FORGET_PLAN_FAMILIES`): what their forgets hid from reads, withheld from later commits
+        of their text and kept sealed for their plans' checks. The user's memories, sources
+        and tombstones are gone (``agent.admin`` delete_user), so the user starts fresh: a
+        text they tell again is stored and shown like any new one. How many rows were
+        removed."""
+        keys = [f"{family}:{scope_id}" for family in FORGET_STATE_FAMILIES]
+        reader = self.indexed_reader()
+        for family in FORGET_PLAN_FAMILIES:
+            after: str | None = None
+            while True:
+                page = reader.scope_family_controls(family, scope_id, after=after,
+                                                    limit=MAX_PAGE_SIZE)
+                keys += [str(row["key"]) for row in page]
+                if len(page) < MAX_PAGE_SIZE:
+                    break
+                after = str(page[-1]["key"])
+        return sum(self._delete_controls(keys[start:start + MAX_PAGE_SIZE])
+                   for start in range(0, len(keys), MAX_PAGE_SIZE))
+
+    def _delete_controls(self, keys: Sequence[str]) -> int:
         with self.write_scope():
             removed = [("control", row) for key in dict.fromkeys(keys)
                        if (row := self.get_control(key)) is not None]
@@ -5700,6 +5831,16 @@ class Writer:
         self._add_boot_recovery_open = False
         return remaining
 
+    def _prefetch_run_inputs(
+        self, candidates: Iterable[dict[str, Any]],
+    ) -> Iterator[dict[str, Any]]:
+        """Read receipt candidates and their input envelopes in bounded batches."""
+        for page in itertools.batched(candidates, 128):
+            # Warm the physical row memo. Binding, digest and manifest checks still
+            # go through read_bound_input, including on a memo eviction.
+            self._get_physical_rows("artifact", [run["input_ref"] for run in page])
+            yield from page
+
     def _restore_ordered_add_reservations(self) -> None:
         """Restore the one unowned serving receipt in each scope during bootstrap.
 
@@ -5713,18 +5854,18 @@ class Writer:
             HeldFinalizeLeaseV1,
             PreparingFinalizeLeaseV1,
         )
-        from quotemem.core.run_inputs import SessionDurableRunInputV1
+        from quotemem.core.run_inputs import SessionDurableRunInputV1, parse_run_input
 
         scopes: dict[str, tuple[tuple[int, int], int] | None] = {}
         restored: set[str] = set()
-        for raw in self.iter_rows("run"):
-            if (
-                raw["run_kind"] != "session_ingestion" or raw["commit_mode"] != "orchestrator"
-                or raw["scope_kind"] != "user" or raw["target_kind"] != "session"
-                or raw["status"] != "succeeded" or raw["input_ref"] is None
-                or raw["object_id"] in self._reserved_privacy_parents
-            ):
-                continue
+        candidates = (
+            row for row in self.iter_rows("run")
+            if row["run_kind"] == "session_ingestion" and row["commit_mode"] == "orchestrator"
+            and row["scope_kind"] == "user" and row["target_kind"] == "session"
+            and row["status"] == "succeeded" and row["input_ref"] is not None
+            and row["object_id"] not in self._reserved_privacy_parents
+        )
+        for raw in self._prefetch_run_inputs(candidates):
             run = self.parse_row("run", raw).model_dump(mode="json")
             scope_id = run["scope_id"]
             if scope_id not in scopes:
@@ -5753,7 +5894,8 @@ class Writer:
                 run["admitted_erase_epoch"], run["admitted_consent_epoch"]
             ) != state[0]:
                 continue
-            witness = self.read_run_input(run["object_id"])
+            with self.mutex:
+                witness = parse_run_input(self.read_bound_input(run))
             if not isinstance(witness, SessionDurableRunInputV1):
                 continue
             if witness.visibility_commit_seq <= state[1] or witness.work_deadline_at is None:
@@ -6733,6 +6875,8 @@ class Writer:
             before: set[tuple[Any, ...]] = set() if old is None else {
                 (span["byte_start"], span["byte_end"], span["reason"], span["run_id"])
                 for span in old["withheld_spans"]}
+            # A forget's own run (its forgotten_value spans) is queued too though it holds no
+            # records: one empty check, kept on purpose as the safe side.
             found.update(
                 span["run_id"] for span in row["withheld_spans"]
                 if span["reason"] in {"restated_forgotten", "forgotten_value"} and (
@@ -7862,7 +8006,8 @@ class Writer:
         ``progress`` carries the owning erasure worker's fence Control:
         the fence advances in the transaction whose effects it records;
         and the ``evidence_hold:{s}`` Control that keeps a cancelled cohort's holds
-        past its deleted rows.
+        past its deleted rows; and the sealed value vectors of a tombstone the transaction
+        writes (``store.forget_values``).
 
         Returns:
             The parsed post-images, the deleted rows' pre-images, the main plan
@@ -7876,17 +8021,22 @@ class Writer:
             item.kind not in _DELETE_KINDS for item in deletes
         ) or any(item.kind not in {"run", "control"} for item in owner_rows):
             raise QuoteMemError("invalid_write_mode", "An NL transaction writes only its row kinds")
+        # A tombstone the transaction writes keeps its sealed value vectors beside it.
+        valued = {values_key(ticket.scope_id, cast(str, item.row.model_dump()["object_id"]))
+                  for item in rows if isinstance(item.row, TombstoneRowV1)}
         if any(
             item.kind != "control"
             or not (
                 cast(str, item.row.model_dump()["key"]).startswith(f"erasure:{ticket.scope_id}:")
                 or item.row.model_dump()["key"] == f"evidence_hold:{ticket.scope_id}"
+                or item.row.model_dump()["key"] in valued
             )
             for item in progress
         ):
             raise QuoteMemError(
                 "invalid_write_mode",
-                "Only the erasure fence and its outliving holds record transaction progress",
+                "Only the erasure fence, its outliving holds and its tombstones' values record "
+                "transaction progress",
             )
         if HOOKS.commit_fields or HOOKS.commit_filters:
             rows = _hooked_rows(self, ticket.scope_id, rows, ticket.run_id)
@@ -7946,7 +8096,11 @@ class Writer:
             if item.kind == "tombstone" and data["tombstone_seq"] != tombstone_seq:
                 raise QuoteMemError("parity_mismatch", "A tombstone names another tombstone_seq")
         journal_rows: tuple[ArtifactRowV1, ...] = ()
-        owner: list[RowWrite] = [*owner_rows, *progress]
+        # The coverage and the new revisions share the main-backend transaction.
+        from quotemem.forget.recall_hide import cover_revisions
+
+        owner = [*owner_rows, *progress,
+                 *cover_revisions(self, ticket, rows, now=updated_at)]
         if typed is not None:
             if typed.model_dump(mode="json").get("commit_seq", sequence) != sequence:
                 raise QuoteMemError("parity_mismatch", "A journal names another commit_seq")
@@ -9707,9 +9861,16 @@ def _hooked_rows(writer: Writer, scope_id: str, rows: Sequence[RowWrite],
                 raise QuoteMemError("invalid_request",
                                     "A commit of user text withholds only under its Add's run")
             refs = [_row_ref(out[i]) for i in index]
-            found = commit_filtered(_filter_input(
-                writer, scope_id, [cast(EvidenceRowV1, out[i].row) for i in index], refs,
-                run_id, received_at))
+            evidence = [cast(EvidenceRowV1, out[i].row) for i in index]
+            request = _filter_input(writer, scope_id, evidence, refs, run_id, received_at)
+            found = commit_filtered(request)
+            if received_at is not None and any(
+                row.role == MESSAGE_ROLE_TOOL and row.trust_tier == UNTRUSTED for row in evidence
+            ):
+                from quotemem.store.forgotten_needles import tool_repetitions
+
+                tools = [msg for msg in request.messages if msg.role == MESSAGE_ROLE_TOOL]
+                found.update(tool_repetitions(writer, scope_id, tools))
             for i, ref in zip(index, refs, strict=True):
                 if ref in found:
                     out[i] = RowWrite(out[i].kind,
