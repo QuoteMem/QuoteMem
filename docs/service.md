@@ -446,7 +446,11 @@ If your desktop host runs an OpenAI-compatible chat gateway, have it start
 - If the service inherits a proxy, include the loopback address in
   `NO_PROXY` (or `no_proxy`).
 
-Set the embedding endpoint separately if the chat gateway serves only chat.
+If the chat gateway serves only chat, choose [local embeddings](configuration.md#local-embeddings)
+in setup or set `QUOTEMEM_EMBED_PROVIDER=local`. QuoteMem downloads the Rust
+engine and selected model from Haidass_rs on first use. The chat token stays
+with the chat gateway.
+
 For a host that exposes local embeddings over an OpenAI-compatible API, set
 `QUOTEMEM_EMBED_PROVIDER=custom`, `QUOTEMEM_EMBED_BASE_URL`,
 `QUOTEMEM_EMBED_MODEL` and `QUOTEMEM_EMBED_API_KEY` for that endpoint. Use its

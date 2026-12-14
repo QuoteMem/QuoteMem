@@ -21,7 +21,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final, Literal, cast, get_args
 
@@ -150,6 +150,27 @@ class EmbeddingEndpoint:
     api_key: str = field(repr=False)
     send_dimensions: bool = True
     model_pattern: re.Pattern[str] | None = None
+    local: bool = False
+
+    def activate(self, dimensions: int) -> EmbeddingEndpoint:
+        """Resolve a loopback address only after validating the store binding."""
+        if not self.local:
+            return self
+        from quotemem.agent.local_embeddings import start
+
+        if self.model == "Youtu-Embedding-2B" and dimensions != 2048:
+            raise QuoteMemError("schema_invalid", "Youtu requires --embedding-dimensions 2048")
+        engine = start(self.model)
+        return replace(self, base_url=engine.url, api_key=engine.token,
+                       send_dimensions=self.model.startswith("Qwen3")
+                       and not (self.model == "Qwen3-Embedding-0.6B" and dimensions > 1024))
+
+    def store_dimensions(
+        self, requested: Literal[1024, 2048] | None,
+    ) -> Literal[1024, 2048] | None:
+        if self.local and self.model == "Youtu-Embedding-2B" and requested is None:
+            return 2048
+        return requested
 
 
 class RoutedEnvironment(Mapping[str, str]):
@@ -269,6 +290,8 @@ def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, Emb
     """
     chat = _chat_endpoint(environment, resolve_role(environment, "chat"))
     embed = resolve_role(environment, "embed")
+    if embed.provider == "local":
+        return chat, EmbeddingEndpoint("", embed.model, "", local=True)
     send = environment.get("QUOTEMEM_EMBED_SEND_DIMENSIONS", "").strip().lower()
     if send not in {"", "true", "false", "1", "0"}:
         raise QuoteMemError("schema_invalid", "QUOTEMEM_EMBED_SEND_DIMENSIONS is true or false")

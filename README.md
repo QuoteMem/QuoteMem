@@ -47,7 +47,9 @@ computer. QuoteMem sends text to the model providers you choose.
    region of Alibaba Cloud Model Studio. Enter your key when prompted. Setup
    checks it with a call to each model. You can also choose
    [your own models](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#models-and-providers)
-   for chat, review and embeddings.
+   for chat, review and embeddings. Choose
+   [local embeddings](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#local-embeddings)
+   to download a Rust engine and one model without an embedding API key.
 2. **Connect an agent.** For Cursor, run `quotemem install cursor --write`.
    Copy the rule it prints into each project and restart Cursor. If you
    import past chats, review the estimated time and cost before confirming.

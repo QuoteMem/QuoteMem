@@ -146,13 +146,20 @@ def probe_embedding(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult
     ):
         return _mismatch("embedding", routes, raw.get("model"))
     values = cast(list[object], vector)
-    if len(values) < routes.dimensions:
+    # The normal routing path zero-pads these fixed-width local replies. Check the
+    # unpadded size here so a broken or wrong checkpoint still fails the probe.
+    expected = routes.dimensions
+    if routes.embedding.local and not routes.embedding.send_dimensions:
+        from quotemem.agent.local_embeddings import catalog
+
+        expected = catalog().models[routes.embedding.model].dimensions
+    if len(values) < expected:
         return ProbeResult(False, "embedding", "dimension_mismatch",
-                           f"The model returns fewer than {routes.dimensions} dimensions; "
+                           f"The model returns fewer than {expected} dimensions; "
                            "choose a model that can return the configured dimensions")
-    if len(values) > routes.dimensions:
+    if len(values) > expected:
         return ProbeResult(False, "embedding", "dimension_mismatch",
-                           f"The model returns more than {routes.dimensions} dimensions; set "
+                           f"The model returns more than {expected} dimensions; set "
                            "QUOTEMEM_EMBED_SEND_DIMENSIONS=true if it accepts a dimensions "
                            "parameter, or choose a smaller model")
     try:

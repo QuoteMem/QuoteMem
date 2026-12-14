@@ -594,3 +594,18 @@ test('the page\'s confirmation names the apps the server will move to the Trash'
   assert.match(confirmation(alone, 'en'), /moves QuoteMem to the Trash\..* QuoteMem Settings was not beside QuoteMem/);
   assert.match(confirmation(alone, 'zh'), /并把 QuoteMem 移到废纸篓。.*QuoteMem Settings 不在 QuoteMem 旁边/);
 });
+
+test('local setup keeps chat independent and never reuses an embedding key or URL', () => {
+  for (const preset of ['fast', 'default', 'custom']) {
+    const result = formValues({
+      preset, key: KEY, chatKey: KEY, chatUrl: 'https://example.org/v1', chatModel: 'chat',
+      localModel: 'bge-small-zh-v1.5', embedKey: 'ignored', embedUrl: 'bad value',
+    }, { QUOTEMEM_EMBED_API_KEY: 'old' });
+    assert.equal(result.values.QUOTEMEM_CHAT_API_KEY, KEY);
+    assert.equal(result.values.QUOTEMEM_EMBED_PROVIDER, 'local');
+    assert.equal(result.values.QUOTEMEM_EMBED_MODEL, 'bge-small-zh-v1.5');
+    assert.equal(result.values.QUOTEMEM_EMBED_API_KEY, undefined);
+    assert.equal(result.values.QUOTEMEM_EMBED_BASE_URL, undefined);
+  }
+  assert.equal(formValues({ preset: 'fast', key: KEY, localModel: '../path' }, {}).problems[0].field, 'localModel');
+});

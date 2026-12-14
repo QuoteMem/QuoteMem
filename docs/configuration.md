@@ -58,10 +58,10 @@ Each role reads five variables, `QUOTEMEM_CHAT_*`, `QUOTEMEM_JUDGE_*` or
 
 | Variable | Meaning |
 |---|---|
-| `..._PROVIDER` | `dashscope` (Alibaba Cloud Model Studio, the default) or `custom` (any OpenAI-compatible service; it needs a base URL and a model) |
+| `..._PROVIDER` | `dashscope` (Alibaba Cloud Model Studio, the default) or `custom` (any OpenAI-compatible service; it needs a base URL and a model). Embeddings also accept [`local`](#local-embeddings) |
 | `..._MODEL` | A model QuoteMem knows (`deepseek-v4.1-flash`, `qwen3.7-flash`, `qwen3.7-plus`, `qwen3.7-text-embedding`, or an alias such as `ds-flash`), or the provider's own model name |
 | `..._BASE_URL` | The service root, `https`, or `http` on loopback; `DASHSCOPE_BASE_URL` moves the Model Studio provider |
-| `..._API_KEY` | The key; else the provider's own (`DASHSCOPE_API_KEY`), else the chat key |
+| `..._API_KEY` | The key; else the provider's own (`DASHSCOPE_API_KEY`), else the chat key. Local embeddings use none of these |
 | `..._MODEL_PATTERN` | A regular expression that the model id of every reply must fully match; by default the model's own names (for `deepseek-v4.1-flash` also the gateway's dated snapshots), else the model, optionally with a date suffix |
 
 Nothing is guessed for `custom`. A judge or embedding role that names no
@@ -74,6 +74,61 @@ settings (keys only as set or not set) and changes them. A change is checked
 with one call to each model. If you set up the service with `quotemem setup`, changes
 are saved to `~/.quotemem/service.env` (mode 600). Without a settings file, they apply
 while the service runs.
+
+### Local embeddings
+
+Choose **local** in `quotemem setup` or pick a local model on the
+`quotemem setup --ui` page. The default is still remote. Selecting a local
+model starts a download from the pinned
+[Haidass_rs release](https://github.com/Haidass/Haidass_rs/releases/tag/embedding-v1.0.1).
+It fetches one Rust executable for this machine and the selected INT8 model.
+Supported systems are macOS on Apple Silicon, Linux x64 and Windows x64.
+
+| `QUOTEMEM_EMBED_MODEL` | Download | Native dimensions |
+|---|---:|---:|
+| `Qwen3-Embedding-0.6B` (local default) | 636 MB | 1024 |
+| `bge-small-zh-v1.5` | 26 MB | 512 |
+| `Youtu-Embedding-2B` | 2.56 GB | 2048 |
+| `Qwen3-Embedding-4B` | 4.26 GB | 2560 |
+
+Reserve space for both the archive and its extracted files. Each bundle
+includes the original license. Read [Tencent's terms](https://huggingface.co/tencent/Youtu-Embedding/blob/main/LICENSE)
+before choosing Youtu. It is not intended for use in the EU.
+
+For an unattended install, put the chat key in the environment and run:
+
+```sh
+quotemem setup --yes --preset fast --embed-provider local --embed-model bge-small-zh-v1.5
+```
+
+For the service, keep your chat and review settings. Replace the embedding
+settings in `~/.quotemem/service.env` with the following two lines, or export
+them in the environment of the Python service:
+
+```dotenv
+QUOTEMEM_EMBED_PROVIDER=local
+QUOTEMEM_EMBED_MODEL=Qwen3-Embedding-0.6B
+```
+
+No embedding URL or key is required. The engine only accepts authenticated
+requests on loopback and stays loaded until the service exits. Chat and
+review may still send text to their configured providers. Local inference
+truncates long inputs at 2048 tokens (512 for BGE). BGE vectors are padded
+with zeros to the store width. Qwen supports reduced dimensions, and Youtu
+uses a 2048-dimensional store.
+
+With a configuration file or environment variables, the first check or
+start installs the files. QuoteMem verifies the executable, parts, joined ZIP
+and extracted files against packaged SHA-256 hashes. A verified cache under
+`~/.quotemem/embeddings/` works offline for embeddings. Retry setup after an
+interrupted transfer. Installation failure never switches to remote embeddings.
+
+To return to remote embeddings, choose the remote option in setup or run
+`quotemem setup --embed-provider remote` and enter the endpoint settings.
+The console can switch providers for the **same model**. To change models,
+stop the service, set the new model and provider for the rebuild process,
+run `quotemem rebuild --from OLD --to NEW` into an empty directory, then
+point the service at NEW. Keep OLD until you verify the rebuilt store.
 
 ### Other settings
 

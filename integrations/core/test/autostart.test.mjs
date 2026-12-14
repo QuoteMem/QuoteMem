@@ -1320,7 +1320,8 @@ test('setup: each numbered question takes the option name, in any case, as well 
   const other = sandbox({ setup: false });
   const retried = setup(other, 'turbo\n0\n2\nthorough\n9\nstandard\nsk-retried-RRRR\n');
   assert.equal(retried.status, 0, retried.stdout + retried.stderr);
-  assert.equal((retried.stdout.match(/ {2}type a number from 1 to 3 or its name\n/g) ?? []).length, 4, retried.stdout);
+  assert.equal((retried.stdout.match(/ {2}type a number from 1 to 4 or its name\n/g) ?? []).length, 2, retried.stdout);
+  assert.equal((retried.stdout.match(/ {2}type a number from 1 to 3 or its name\n/g) ?? []).length, 2, retried.stdout);
   assert.deepEqual(saved(other), { ...PRESETS.fast.values, ...keys('sk-retried-RRRR'), QUOTEMEM_REVIEW: 'standard' });
 });
 
@@ -1624,4 +1625,33 @@ test('quotemem start in the desktop app: not set up yet exits 3; then it records
   const stopped = await runNode([bundle.cli, 'stop'], env);
   assert.equal(stopped.code, 0, stopped.err);
   assert.match(stopped.out, /^stopped the memory service \(pid \d+\)/);
+});
+
+test('local setup installs the selected model before saving, even with --no-check', () => {
+  const box = sandbox({ setup: false });
+  const env = {
+    HOME: box.home, USERPROFILE: box.home, PATH: box.bin + path.delimiter + process.env.PATH,
+    QUOTEMEM_CHAT_API_KEY: 'fixture', QUOTEMEM_EMBED_API_KEY: 'must-not-persist',
+  };
+  const config = path.join(box.home, '.quotemem', 'service.env');
+  const seen = path.join(box.home, 'args.json');
+  const args = [CLI, 'setup', '--yes', '--preset', 'fast', '--no-check', '--embed-provider', 'local'];
+  const run = (...extra) => spawnSync(process.execPath, [...args, ...extra], { env, encoding: 'utf8' });
+  writeUvx(box.bin, `require('node:fs').writeFileSync(${JSON.stringify(seen)}, JSON.stringify(process.argv.slice(-2)));`);
+  const saved = run('--embed-model', 'bge-small-zh-v1.5');
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(seen, 'utf8')), ['prepare-embeddings', 'bge-small-zh-v1.5']);
+  const before = fs.readFileSync(config, 'utf8');
+  assert.match(before, /^QUOTEMEM_EMBED_PROVIDER=local$/m);
+  assert.doesNotMatch(before, /QUOTEMEM_EMBED_(API_KEY|BASE_URL)|must-not-persist/);
+  writeUvx(box.bin, 'process.exit(1);');
+  assert.equal(run('--embed-model', 'Qwen3-Embedding-4B').status, 1);
+  assert.equal(fs.readFileSync(config, 'utf8'), before);
+
+  const interactive = spawnSync(process.execPath, [CLI, 'setup', '--no-check'], {
+    env, input: 'local\nfast\n2\n', encoding: 'utf8',
+  });
+  assert.equal(interactive.status, 1, interactive.stdout + interactive.stderr);
+  assert.match(interactive.stderr, /installation failed/);
+  assert.equal(fs.readFileSync(config, 'utf8'), before);
 });

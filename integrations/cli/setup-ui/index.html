@@ -22,6 +22,13 @@
     <label class="choice"><input type="radio" name="preset" value="default"> <span data-t="presetDefault"></span></label>
     <label class="choice"><input type="radio" name="preset" value="custom"> <span data-t="presetCustom"></span></label>
 
+    <label for="localModel" data-t="embeddingSource"></label>
+    <select id="localModel">
+      <option value="" data-t="remoteEmbedding"></option>
+    </select>
+    <p class="hint" data-t="localInfo"></p>
+    <p id="localStatus" role="status" aria-live="polite"></p>
+
     <div id="presetKey">
       <label for="key" data-t="key"></label>
       <input id="key" type="password" autocomplete="off" spellcheck="false">
@@ -46,12 +53,14 @@
         <option value="off" data-t="reasoningOff"></option>
         <option value="high" data-t="reasoningHigh"></option>
       </select>
+      <div id="remoteFields">
       <label for="embedUrl" data-t="embedUrl"></label>
       <input id="embedUrl" type="url" spellcheck="false">
       <label for="embedModel" data-t="embedModel"></label>
       <input id="embedModel" type="text" spellcheck="false">
       <label for="embedKey" data-t="embedKey"></label>
       <input id="embedKey" type="password" autocomplete="off" spellcheck="false">
+      </div>
     </div>
 
     <label for="review" data-t="review"></label>

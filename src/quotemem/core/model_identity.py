@@ -41,7 +41,9 @@ from urllib.parse import urlsplit
 from quotemem.core.errors import QuoteMemError
 
 type Role = Literal["chat", "judge", "embed"]
-type ProviderName = Literal["dashscope", "custom"]
+type ProviderName = Literal["dashscope", "custom", "local"]
+LOCAL_MODELS: Final = ("Qwen3-Embedding-0.6B", "bge-small-zh-v1.5",
+                       "Youtu-Embedding-2B", "Qwen3-Embedding-4B")
 type ChatRole = Literal["chat", "judge"]
 
 ROLES: Final[tuple[Role, ...]] = ("chat", "judge", "embed")
@@ -310,7 +312,9 @@ class ResolvedRole:
         """A JSON-ready view with the key redacted."""
         return {
             "provider": self.provider, "model": self.model, "catalog_model": self.catalog,
-            "base_url": self.base_url, "api_key": "set" if self.api_key else "missing",
+            "base_url": self.base_url,
+            "api_key": ("local" if self.provider == "local"
+                        else "set" if self.api_key else "missing"),
             "model_pattern": None if self.pattern is None else self.pattern.pattern,
             "sources": dict(self.sources),
         }
@@ -369,6 +373,18 @@ def resolve_role(environment: Mapping[str, str], role: Role) -> ResolvedRole:
     else:
         provider_name = chosen[1].lower()
         sources["provider"] = chosen[0]
+    if provider_name == "local" and role == "embed":
+        named = own["MODEL"]
+        local = named[1] if named else LOCAL_MODELS[0]
+        if local not in LOCAL_MODELS:
+            raise QuoteMemError("schema_invalid", "QUOTEMEM_EMBED_MODEL must be one of "
+                                + ", ".join(LOCAL_MODELS))
+        # No inherited chat key, provider key, pattern or URL can reach the child.
+        return ResolvedRole(
+            role=role, provider="local", model=local, base_url="", api_key=None,
+            pattern=None, catalog=local, sources={**sources, "base_url": "local",
+                                                 "model": named[0] if named else "default"},
+        )
     if provider_name not in PROVIDERS:
         raise QuoteMemError("schema_invalid",
                             f"{variable(role, 'PROVIDER')} is one of {', '.join(PROVIDERS)}")

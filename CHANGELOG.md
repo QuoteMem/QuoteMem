@@ -4,6 +4,10 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+- Choose local embeddings in setup, the memory console or service settings.
+  QuoteMem downloads and verifies the selected Haidass_rs engine and weights
+  on demand. Existing remote configurations remain the default.
+
 ## 0.6.0 - 2026-12-14
 
 **0.6.0 starts with an empty folder. Import your conversations.**

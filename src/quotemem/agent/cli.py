@@ -65,6 +65,9 @@ def add_agent_commands(
                 f"recorded in <data-dir>/service.json, else http://127.0.0.1:{DEFAULT_PORT})")
 
     operations = commands
+    prepare = operations.add_parser("prepare-embeddings", help="Cache a local embedding bundle")
+    prepare.add_argument("model")
+    prepare.set_defaults(agent_command="prepare-embeddings")
     serve = operations.add_parser(
         "serve", help="Serve one agent memory store (provider keys only from the environment)",
     )
@@ -94,7 +97,7 @@ def add_agent_commands(
         command.add_argument("--request-timeout-seconds", type=float,
                              default=DEFAULT_REQUEST_TIMEOUT)
         command.add_argument("--embedding-dimensions", type=int, choices=(1024, 2048),
-                             default=None, help="Vector dimension of a new store (1024)")
+                             default=None, help="Vector width (1024, or 2048 for local Youtu)")
         command.add_argument("--add-mode", choices=get_args(AddMode), default=None,
                              help="Add mode of a new store (default: agent)")
         command.add_argument(
@@ -147,7 +150,7 @@ def add_agent_commands(
     rebuild.add_argument("--to", dest="target", type=Path, required=True,
                          help="A new, empty data directory, or this rebuild's unfinished one")
     rebuild.add_argument("--embedding-dimensions", type=int, choices=(1024, 2048),
-                         default=None, help="Vector dimension (default: the old store's)")
+                         default=None, help="Vector width (local model default or old store)")
     rebuild.add_argument("--add-mode", choices=get_args(AddMode), default=None,
                          help="Add mode of the new store (default: agent)")
     rebuild.add_argument("--review", choices=get_args(ReviewMode), default=None,
@@ -468,6 +471,12 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
     from quotemem.agent.serve import AgentServeOptions, notice, run_agent
 
     try:
+        if options.agent_command == "prepare-embeddings":
+            from quotemem.agent.local_embeddings import install
+
+            install(options.model)
+            notice({"status": "ready", "model": options.model})
+            return 0
         if options.agent_command == PLACE_COMMAND:
             return _place(options)
         if options.agent_command == "export":

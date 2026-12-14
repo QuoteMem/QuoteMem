@@ -10,6 +10,14 @@ const TEXT = {
     title: 'setup',
     intro: 'QuoteMem gives your AI apps a long-term memory that stays on this computer. Choose the models, connect your apps, and save.',
     models: 'Models',
+    embeddingSource: 'Embeddings for memory search',
+    remoteEmbedding: 'Use the provider configured above',
+    localInfo: 'Selecting a local model downloads the engine and weights from Haidass_rs on GitHub. Chat still uses your provider. Youtu is not intended for use within the EU.',
+    downloading: 'Downloading and verifying {model}…',
+    readyLocal: 'Ready for local search. Future starts use the cached files.',
+    downloadFailed: 'Download failed. Check GitHub access, runtime and disk space, then retry.',
+    rebuild: 'This store uses another model. Run quotemem rebuild into a new directory first.',
+    presetLocal: 'Fast (recommended) · DeepSeek V4.1 Flash with thinking off and local embeddings',
     presetFast: 'Fast (recommended): DeepSeek V4.1 Flash with thinking off, Qwen3.7 embeddings. Saves memories in seconds.',
     presetDefault: 'Careful: the same models with thinking on. Slower and costs more.',
     presetCustom: 'Custom: your own OpenAI-compatible endpoints',
@@ -85,6 +93,14 @@ const TEXT = {
     title: '设置',
     intro: 'QuoteMem 为你的 AI 应用提供长期记忆，记忆只保存在这台电脑上。选好模型、连接应用，然后保存。',
     models: '模型',
+    embeddingSource: '记忆检索向量模型',
+    remoteEmbedding: '使用上方配置的远程服务',
+    localInfo: '选择本地模型后会从 GitHub 的 Haidass_rs 下载并校验引擎和权重。对话仍使用原服务。腾讯声明 Youtu 不面向欧盟境内使用。',
+    downloading: '正在下载并校验 {model}…',
+    readyLocal: '已就绪，后续启动将复用本地缓存。',
+    downloadFailed: '下载失败，请检查 GitHub 连接、运行环境和磁盘空间后重试。',
+    rebuild: '当前记忆库绑定了其他模型。请先用 quotemem rebuild 重建到新目录。',
+    presetLocal: '快速（推荐）· DeepSeek V4.1 Flash（不思考）搭配本地向量模型',
     presetFast: '快速（推荐）：DeepSeek V4.1 Flash（不思考）+ Qwen3.7 向量模型，几秒内存好记忆。',
     presetDefault: '细致：同样的模型，打开思考。更慢，费用更高。',
     presetCustom: '自定义：你自己的 OpenAI 兼容接口',
@@ -186,6 +202,7 @@ function translate() {
   for (const node of document.querySelectorAll('[data-t]')) node.textContent = t(node.dataset.t);
   $('lang').textContent = lang === 'zh' ? 'English' : '中文';
   if (state) {
+    showPreset();
     $('key').placeholder = state.saved.hasKey ? t('keySaved') : '';
     $('chatKey').placeholder = state.saved.hasKey ? t('keySaved') : '';
     $('embedKey').placeholder = state.saved.hasEmbedKey ? t('keySaved') : '';
@@ -216,7 +233,8 @@ function form() {
     preset: preset(), key: value('key'), review: value('review'),
     chatUrl: value('chatUrl'), chatModel: value('chatModel'), chatKey: value('chatKey'),
     structured: value('structured'), reasoning: value('reasoning'),
-    embedUrl: value('embedUrl'), embedModel: value('embedModel'), embedKey: value('embedKey'),
+    localModel: value('localModel'),
+    ...(!value('localModel') && { embedUrl: value('embedUrl'), embedModel: value('embedModel'), embedKey: value('embedKey') }),
   };
 }
 
@@ -224,6 +242,33 @@ function showPreset() {
   const custom = preset() === 'custom';
   $('custom').hidden = !custom;
   $('presetKey').hidden = custom;
+  const local = Boolean($('localModel').value);
+  $('remoteFields').hidden = local;
+  document.querySelector('[data-t="presetFast"]').textContent = t(local ? 'presetLocal' : 'presetFast');
+}
+
+async function selectEmbedding() {
+  showPreset();
+  const model = $('localModel').value;
+  const status = $('localStatus');
+  status.textContent = '';
+  if (!model) return;
+  status.className = '';
+  status.textContent = t('downloading', { model });
+  const buttons = [$('localModel'), $('save'), $('check')];
+  const disabled = buttons.map((button) => button.disabled);
+  buttons.forEach((button) => { button.disabled = true; });
+  try {
+    const result = await api('/api/prepare-embeddings', { model });
+    if (!result.ok) throw new Error();
+    status.className = 'good';
+    status.textContent = t('readyLocal');
+  } catch {
+    status.className = 'bad';
+    status.textContent = t('downloadFailed');
+  } finally {
+    buttons.forEach((button, i) => { button.disabled = disabled[i]; });
+  }
 }
 
 function markProblems(problems) {
@@ -475,6 +520,11 @@ async function load() {
     $('save').disabled = true;
   }
   const saved = state.saved;
+  for (const [model, size] of state.localModels) {
+    $('localModel').append(el('option', { value: model, text: model + ' · ' + size }));
+  }
+  $('localModel').value = saved.localModel || '';
+  $('localModel').addEventListener('change', selectEmbedding);
   const start = saved.preset ?? 'fast';
   const radio = document.querySelector(`input[name="preset"][value="${start}"]`);
   if (radio) radio.checked = true;
@@ -486,13 +536,12 @@ async function load() {
     $('structured').value = saved.structured;
     $('reasoning').value = saved.reasoning;
     $('embedUrl').value = saved.embedUrl === saved.chatUrl ? '' : saved.embedUrl;
-    $('embedModel').value = saved.embedModel;
+    $('embedModel').value = saved.localModel ? '' : saved.embedModel;
   }
   $('review').value = saved.review;
   $('review').disabled = saved.reviewFixed;
   $('reviewFixed').hidden = !saved.reviewFixed;
   loadAutostart();
-  showPreset();
   translate();
 }
 

@@ -31,6 +31,7 @@ import { desktopEntry, detectApps, install } from './install.mjs';
 import { appWindowCommand, canShowWindow, cmdOpen, cmdStart, launchDetached, openerCommand } from './open.mjs';
 import {
   CHAT_REASONING, DASHSCOPE_URL, DEFAULT_REVIEW, MANAGED, MODEL_STUDIO_CONSOLE, PRESETS, REVIEWS,
+  LOCAL_MODELS, incompatibleStore, prepareLocal, useLocal,
   checkFailure, lastReport, presetOf, reviewOf, serialize, validUrl, writeServiceEnv,
 } from './service.mjs';
 
@@ -109,6 +110,8 @@ export function formValues(form, previous, { storeReview = null } = {}) {
   const problems = [];
   const bad = (field, code) => problems.push({ field, code });
   const preset = text(form?.preset);
+  const local = text(form?.localModel);
+  if (local && !LOCAL_MODELS.some(([name]) => name === local)) bad('localModel', 'invalid');
   let values;
   if (PRESETS[preset]) {
     values = { ...PRESETS[preset].values };
@@ -139,9 +142,11 @@ export function formValues(form, previous, { storeReview = null } = {}) {
     const reasoning = text(form.reasoning) || 'default';
     if (!Object.hasOwn(REASONING, reasoning)) bad('reasoning', 'invalid');
     else values.QUOTEMEM_CHAT_REASONING = REASONING[reasoning];
-    if (text(form.embedUrl)) url('embedUrl', 'QUOTEMEM_EMBED_BASE_URL');
-    else if (values.QUOTEMEM_CHAT_BASE_URL) values.QUOTEMEM_EMBED_BASE_URL = values.QUOTEMEM_CHAT_BASE_URL;
-    name('embedModel', 'QUOTEMEM_EMBED_MODEL');
+    if (!local) {
+      if (text(form.embedUrl)) url('embedUrl', 'QUOTEMEM_EMBED_BASE_URL');
+      else if (values.QUOTEMEM_CHAT_BASE_URL) values.QUOTEMEM_EMBED_BASE_URL = values.QUOTEMEM_CHAT_BASE_URL;
+      name('embedModel', 'QUOTEMEM_EMBED_MODEL');
+    }
     // A saved pattern of reported model ids is kept for the same model at the same URL.
     if (previous.QUOTEMEM_CHAT_MODEL_PATTERN && previous.QUOTEMEM_CHAT_MODEL === values.QUOTEMEM_CHAT_MODEL && previous.QUOTEMEM_CHAT_BASE_URL === values.QUOTEMEM_CHAT_BASE_URL) {
       values.QUOTEMEM_CHAT_MODEL_PATTERN = previous.QUOTEMEM_CHAT_MODEL_PATTERN;
@@ -150,6 +155,7 @@ export function formValues(form, previous, { storeReview = null } = {}) {
     const embedKey = text(form.embedKey) || savedKey(previous, values, 'QUOTEMEM_EMBED_API_KEY')
       || (!text(form.embedUrl) || sameHost(embedUrlOf(values), values.QUOTEMEM_CHAT_BASE_URL) ? chatKey : '');
     for (const [field, key, variable] of [['chatKey', chatKey, 'QUOTEMEM_CHAT_API_KEY'], ['embedKey', embedKey, 'QUOTEMEM_EMBED_API_KEY']]) {
+      if (local && field === 'embedKey') continue;
       if (!key) bad(field, 'missing');
       else if (!printable(key) || /\s/.test(key)) bad(field, 'invalid');
       else values[variable] = key;
@@ -158,6 +164,7 @@ export function formValues(form, previous, { storeReview = null } = {}) {
     bad('preset', 'invalid');
     return { problems };
   }
+  if (local) useLocal(values, local);
   const review = text(form.review).toLowerCase() || reviewOf(previous).value || DEFAULT_REVIEW;
   if (!Object.hasOwn(REVIEWS, review)) bad('review', 'invalid');
   else if (storeReview && review !== storeReview) bad('review', 'fixed');
@@ -190,6 +197,7 @@ export function pageState(env, { release, node = process.execPath, autostart = {
   return {
     version: release,
     platform: process.platform,
+    localModels: LOCAL_MODELS,
     envFile: paths.envFile,
     configured: auto.serviceConfigured(previous),
     saved: {
@@ -202,6 +210,7 @@ export function pageState(env, { release, node = process.execPath, autostart = {
       chatModel: previous.QUOTEMEM_CHAT_MODEL ?? '',
       structured: previous.QUOTEMEM_CHAT_STRUCTURED_OUTPUT ?? 'json_schema',
       reasoning,
+      localModel: previous.QUOTEMEM_EMBED_PROVIDER === 'local' ? previous.QUOTEMEM_EMBED_MODEL : '',
       embedUrl: previous.QUOTEMEM_EMBED_BASE_URL ?? '',
       embedModel: previous.QUOTEMEM_EMBED_MODEL ?? '',
     },
@@ -264,7 +273,8 @@ export function checkOutcome(report, code, preset) {
  */
 export function runCheck(values, { env = process.env, release, timeoutMs = CHECK_MS, launcherOptions = {} } = {}) {
   const previous = auto.readServiceEnv(env) ?? {};
-  const runEnv = auto.serviceEnvironment(env, { ...previous, ...values });
+  const retained = Object.fromEntries(Object.entries(previous).filter(([name]) => !MANAGED.includes(name)));
+  const runEnv = auto.serviceEnvironment(env, { ...retained, ...values });
   delete runEnv.QUOTEMEM_FLUSHER_SETTINGS;
   const launcher = auto.serviceLauncher(runEnv, { release, ...launcherOptions });
   const preset = presetOf(nonKeys(values));
@@ -319,6 +329,14 @@ export async function saveSetup(body, { env = process.env, release, node = proce
   const store = storeExists(env, previous, paths);
   const result = formValues(body?.form ?? {}, previous, { storeReview: store ? reviewOf(previous).value : null });
   if (result.problems) return { ok: false, problems: result.problems };
+  const dataDir = auto.dataDirOf(auto.serviceEnvironment(env, previous), paths.dir);
+  if (incompatibleStore(dataDir, result.values, previous)) {
+    return { ok: false, problems: [{ field: 'localModel', code: 'rebuild' }] };
+  }
+  if (result.values.QUOTEMEM_EMBED_PROVIDER === 'local' &&
+      !await prepareLocal(result.values.QUOTEMEM_EMBED_MODEL, { env, release })) {
+    return { ok: false, problems: [{ field: 'localModel', code: 'downloadFailed' }] };
+  }
   const before = (() => {
     try { return fs.readFileSync(paths.envFile, 'utf8'); } catch { return null; }
   })();
@@ -406,7 +424,7 @@ export async function startSetupServer({
   };
   const touch = () => {
     clearTimeout(idle);
-    idle = setTimeout(close, idleMs);
+    idle = setTimeout(() => busy ? touch() : close(), idleMs);
     idle.unref?.();
   };
 
@@ -465,6 +483,10 @@ export async function startSetupServer({
       busy = true;
       try {
         const body = await readBody(req);
+        if (url.pathname === '/api/prepare-embeddings') {
+          const ok = await prepareLocal(body?.model, { env, release });
+          return send(res, 200, { ok });
+        }
         if (url.pathname === '/api/check') {
           const previous = auto.readServiceEnv(env) ?? {};
           const result = formValues(body?.form ?? {}, previous);
@@ -513,6 +535,7 @@ export async function startSetupServer({
         return send(res, 404, { error: 'not found' });
       } finally {
         busy = false;
+        touch();
       }
     } catch (error) {
       return send(res, error?.status ?? 500, { error: error?.status ? error.message : 'internal' });

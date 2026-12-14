@@ -129,7 +129,7 @@ Run \`quotemem install --help\` for the tools.
 `;
 
 /** `quotemem setup` options that take a value (never a key). */
-const SETUP_OPTIONS = ['--preset', '--chat-url', '--chat-model', '--chat-structured-output', '--chat-reasoning', '--chat-model-pattern', '--embed-url', '--embed-model', '--review', '--user'];
+const SETUP_OPTIONS = ['--preset', '--chat-url', '--chat-model', '--chat-structured-output', '--chat-reasoning', '--chat-model-pattern', '--embed-url', '--embed-model', '--embed-provider', '--review', '--user'];
 
 function parseArgs(argv) {
   const flags = {};

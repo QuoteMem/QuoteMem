@@ -302,7 +302,12 @@ class ProviderRoutes:
             for endpoint in (self.chat, self.embedding, self.judge) if endpoint is not None
         ):
             options["trust_env"] = False
-        return provider_options(options, asynchronous=asynchronous)
+        resolved = provider_options(options, asynchronous=asynchronous)
+        # A client may switch to the local engine from the console. Keep its
+        # bearer and inputs off HTTP_PROXY even when chat uses a remote gateway.
+        if resolved.get("transport") is None and resolved.get("mounts") is None:
+            resolved["mounts"] = {"http://127.0.0.1": None}
+        return resolved
 
     def use_endpoints(self, chat: ChatEndpoint, embedding: EmbeddingEndpoint,
                       judge: ChatEndpoint | None = None) -> None:

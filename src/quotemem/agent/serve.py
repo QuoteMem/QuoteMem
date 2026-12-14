@@ -248,7 +248,7 @@ def notice(value: dict[str, object], *, error: bool = False) -> None:
 
 
 def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> AgentService:
-    """Resolve and bind everything the service needs, without network access.
+    """Resolve and bind the service, preparing a local engine only when selected.
 
     Raises:
         QuoteMemError: For configuration that cannot serve; the message names the fix.
@@ -282,8 +282,14 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
     require_store_free(workspace)
     setting = resolve_setting(options.privacy_data, environment, options.data_dir, write=True)
     config = store_provider_config(
-        workspace, dimensions=options.dimensions, add_mode=options.add_mode, review=review,
+        workspace, dimensions=embedding.store_dimensions(options.dimensions),
+        add_mode=options.add_mode, review=review,
     )
+    if embedding.local:
+        inspect_store(options.data_dir, embedding_model=embedding.model,
+                      dimensions=config.embedding_dimensions, add_mode=options.add_mode,
+                      review=review)
+        embedding = embedding.activate(config.embedding_dimensions)
     binding = bind_store(
         options.data_dir, embedding_model=embedding.model,
         dimensions=config.embedding_dimensions, chat_model=chat.model,
@@ -473,8 +479,8 @@ def check(
 ) -> dict[str, object]:
     """Resolve the service's configuration and probe the providers, read-only.
 
-    Nothing is created or written: no data directory, binding, token or spend
-    ledger. Configuration errors raise exactly as ``compose`` would, and so does a
+    A local provider may populate its model cache. The check creates no data directory,
+    binding, token or spend ledger. Configuration errors raise as ``compose`` would. So does a
     Windows token under which the store's new files would not be owned by the user.
 
     Returns:
@@ -487,9 +493,11 @@ def check(
     policy = repair_policy(environment.get("QUOTEMEM_AUTO_REPAIR", ""))
     own_new_files()
     store, dimensions = inspect_store(
-        options.data_dir, embedding_model=embedding.model, dimensions=options.dimensions,
+        options.data_dir, embedding_model=embedding.model,
+        dimensions=embedding.store_dimensions(options.dimensions),
         add_mode=options.add_mode, review=resolve_review(options.review, environment),
     )
+    embedding = embedding.activate(dimensions)
     store["token_source"] = token_source(options.data_dir, environment)
     routes = ProviderRoutes(chat, embedding, dimensions, scrub=True,
                             judge=resolve_judge(environment))

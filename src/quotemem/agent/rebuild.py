@@ -978,7 +978,9 @@ def run_rebuild(
     try:
         service = compose(AgentServeOptions(
             data_dir=options.target.expanduser(), port=0,
-            dimensions=options.dimensions or store.embedding_dimensions,
+            dimensions=options.dimensions or (
+                None if environment.get("QUOTEMEM_EMBED_PROVIDER", "").strip().lower() == "local"
+                else store.embedding_dimensions),
             add_mode=options.add_mode, review=options.review,
             request_timeout_seconds=options.request_timeout_seconds,
             privacy_data=options.privacy_data,

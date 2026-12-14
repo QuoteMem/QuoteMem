@@ -45,6 +45,9 @@ jobs:
       - name: Lint (ruff)
         run: uv run --no-sync ruff check src .github/ci .github/release
 
+      - name: Local embedding installer tests (offline)
+        run: uv run --no-sync python -m unittest discover -s .github/ci -p test_local_embeddings.py
+
       - name: Release script tests
         run: uv run --no-sync python -m unittest discover -s .github/release
 

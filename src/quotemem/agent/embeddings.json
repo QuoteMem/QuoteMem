@@ -1,0 +1,108 @@
+{
+  "engines": {
+    "linux-x86_64": {
+      "file": "haidass-embed-linux-x86_64",
+      "sha256": "14fed56bc262be6ec29077febb19b0a6bbf53de3bd3acae85303dbf50f464935",
+      "bytes": 4956000
+    },
+    "macos-arm64": {
+      "file": "haidass-embed-macos-arm64",
+      "sha256": "86e784c66962cd6cf28ba8ed1f4a1f622b77fb3b57bfadfb78f873b97f0f6311",
+      "bytes": 3898848
+    },
+    "windows-x86_64": {
+      "file": "haidass-embed-windows-x86_64.exe",
+      "sha256": "d760f0fb35ec4089171237e9c4efb715b3ab5c92fae5ad698b9f7ddd4f303423",
+      "bytes": 3658752
+    }
+  },
+  "models": {
+    "Qwen3-Embedding-0.6B": {
+      "precision": "int8",
+      "dimensions": 1024,
+      "sha256": "166a987bd3f4cc5c15451df5d7abc6a2dfacdb819ed9d2ea66f6d32c77836445",
+      "parts": [
+        {
+          "file": "qwen06-int8.zip",
+          "bytes": 635581119,
+          "sha256": "166a987bd3f4cc5c15451df5d7abc6a2dfacdb819ed9d2ea66f6d32c77836445"
+        }
+      ],
+      "files": {
+        "model.himg": "5518e2684d4fad0fe88a4879641e33f02f7a0ceab9c4d9a0c27c37f5f908ffe7",
+        "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+        "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "NOTICE": "ea4795248339caaecf1da31c22ae55a86385e0cfec7b79563cf71f4dd65b8b75"
+      }
+    },
+    "bge-small-zh-v1.5": {
+      "precision": "int8",
+      "dimensions": 512,
+      "sha256": "f744b36c507b20f486fe5fadfa9dd00aba73fa243b21ce8529028af9d3738998",
+      "parts": [
+        {
+          "file": "bge-int8.zip",
+          "bytes": 25885123,
+          "sha256": "f744b36c507b20f486fe5fadfa9dd00aba73fa243b21ce8529028af9d3738998"
+        }
+      ],
+      "files": {
+        "model.himg": "b711e3ae2bbd2a6335751e189d22e3900aa9fcbb7a8ff7e39c8101b091510e14",
+        "tokenizer.json": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26",
+        "LICENSE": "587a673933425dbc36ec61268d3b954051b2d3ef3c9b322ede357976055ffdd5",
+        "NOTICE": "e4007fb3167cc68f7f9f0754731dcdace75b45fb5df28c15d11136e78c67d8cf"
+      }
+    },
+    "Youtu-Embedding-2B": {
+      "precision": "int8",
+      "dimensions": 2048,
+      "sha256": "ae0837df9c7e953d85d7900c4e4cd9c78cea2ec7081285210d938bb4ca2cbffc",
+      "parts": [
+        {
+          "file": "youtu-int8.zip.part-001",
+          "bytes": 1572864000,
+          "sha256": "51510ad510a5149c269010b869f0e7e48be29757a5a3522f878c465416a98897"
+        },
+        {
+          "file": "youtu-int8.zip.part-002",
+          "bytes": 989826298,
+          "sha256": "d6c06bce486cf1fe6afc5cb8983ee519d718d69a032dae2807a3b77d8a369299"
+        }
+      ],
+      "files": {
+        "model.himg": "4aa23c30ec2859e7525eaa6cfb7cd66fa1b377562d5d0e4e8e61ac0ce7e55f32",
+        "tokenizer.json": "6b9e4e7fb171f92fd137b777cc2714bf87d11576700a1dcd7a399e7bbe39537b",
+        "LICENSE": "4dc44e5bd3906acf3c66a8d521d071e757758a64d0f6e8c83a5033a9a9423b52",
+        "NOTICE": "1d0174f592c37e104b1dc5b0fceda38eef7692cf22998ec745d5c466a96d1375"
+      }
+    },
+    "Qwen3-Embedding-4B": {
+      "precision": "int8",
+      "dimensions": 2560,
+      "sha256": "154d8e60da03918e1fc49cc6c9bc301a6f6b25039f6e5cf0ed8aadf7321a7c67",
+      "parts": [
+        {
+          "file": "qwen4-int8.zip.part-001",
+          "bytes": 1572864000,
+          "sha256": "a598a1dc84c2b0375e4e35323d615c96e6168aa487efba6ddf2f9c35d69829dc"
+        },
+        {
+          "file": "qwen4-int8.zip.part-002",
+          "bytes": 1572864000,
+          "sha256": "8615eb825c35179f6006634f5093cd7d7bbfa375b82475b4dedfe559964603ec"
+        },
+        {
+          "file": "qwen4-int8.zip.part-003",
+          "bytes": 1115811103,
+          "sha256": "9d17a87324f9b2babcff0184eca388d56df36d4a00de82f99225d4779b509b5d"
+        }
+      ],
+      "files": {
+        "model.himg": "ba801a7c09ca43560a69d91e3b94b729b4110e082fa9c1e239853000306c5904",
+        "tokenizer.json": "83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d",
+        "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "NOTICE": "8b092b93f081d267f705e53fed9e813720eaf1ef76f11b70c55ac05a8d631b69"
+      }
+    }
+  }
+}

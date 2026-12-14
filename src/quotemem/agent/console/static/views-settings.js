@@ -119,10 +119,10 @@
   function roleRow(role, info, doc) {
     var follows = role === "judge" && doc.judge_follows_chat;
     var catalog = doc.catalog || {};
-    var key = info.api_key === "set" ? "settings.has_key" : "settings.no_key";
+    var key = info.provider === "local" ? "settings.local_ready" : info.api_key === "set" ? "settings.has_key" : "settings.no_key";
     var value = el("div.set-value", follows ? el("span", { text: t("settings.judge_same") }) : [
       el("span.set-value-main", { text: info.model || "–" }),
-      el("span.set-value-sub" + (info.api_key === "set" ? "" : ".is-missing"), { text: (info.provider ? info.provider + " · " : "") + t(key) })]);
+      el("span.set-value-sub" + (info.api_key === "set" || info.provider === "local" ? "" : ".is-missing"), { text: (info.provider ? info.provider + " · " : "") + t(key) })]);
     var open = editing === role;
     var change = el("button.btn.btn-secondary.btn-sm", { type: "button", "aria-expanded": String(open), "aria-controls": "set-role-" + role,
       "aria-label": t("settings.change_role", { role: t("settings.role_" + role) }),
@@ -147,6 +147,9 @@
     function keep(name) { return role + ":" + name; }
     var provider = el("select.select", { "data-keep": keep("provider"), "aria-label": t("settings.provider") });
     (catalog.providers || []).forEach(function (p) { provider.appendChild(el("option", { value: p.provider, text: p.provider })); });
+    if (role === "embed" && catalog.local_embeddings) {
+      provider.appendChild(el("option", { value: "local", text: t("settings.local") }));
+    }
     provider.value = info.provider || "dashscope";
     inputs.provider = provider;
     inputs.model = el("input.input", { type: "text", "data-keep": keep("model"), autocomplete: "off", spellcheck: "false", list: listId,
@@ -165,13 +168,33 @@
       role === "embed" ? null : el("label.field", el("span.field-label", { text: t("settings.model_pattern") }), inputs.model_pattern),
       role === "chat" && info.resolved_model ? el("p.tiny.muted", { text: t("settings.resolved", { model: info.resolved_model }) }) : null,
       role === "embed" ? el("p.tiny.muted", { text: t("settings.embed_bound") }) : null);
+    var save = el("button.btn.btn-primary.btn-sm", { type: "submit" }, el("span", { text: t("settings.models_save") }));
+    if (role === "embed" && catalog.local_embeddings) {
+      var note = el("p.tiny.muted", { text: t("settings.local_notice") });
+      body.appendChild(note);
+      var options = el("select.select", { "aria-label": t("settings.local") });
+      catalog.local_embeddings.forEach(function (model) {
+        options.appendChild(el("option", { value: model, text: model, disabled: model !== info.model }));
+      });
+      options.value = info.model;
+      body.appendChild(options);
+      function showLocal() {
+        var local = provider.value === "local";
+        note.hidden = options.hidden = !local;
+        inputs.base_url.parentNode.hidden = inputs.api_key.parentNode.hidden = local;
+        inputs.base_url.disabled = inputs.api_key.disabled = local;
+        inputs.model.parentNode.hidden = local && options.selectedIndex >= 0;
+        save.disabled = local && options.selectedIndex < 0;
+      }
+      provider.addEventListener("change", showLocal);
+      showLocal();
+    }
     var same = null;
     if (role === "judge") {
       same = el("input", { type: "checkbox", "data-keep": keep("same"), checked: follows });
       body.hidden = follows;
       same.addEventListener("change", function () { body.hidden = same.checked; });
     }
-    var save = el("button.btn.btn-primary.btn-sm", { type: "submit" }, el("span", { text: t("settings.models_save") }));
     return el("form.set-form", { id: "set-role-" + role, "aria-label": t("settings.role_" + role), on: { submit: function (e) {
       e.preventDefault();
       var change = changeOf(inputs, info, same, follows);

@@ -34,6 +34,7 @@ from quotemem.agent.settings import (
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.model_identity import (
+    LOCAL_MODELS,
     MODELS,
     PRESETS,
     PROVIDERS,
@@ -73,6 +74,7 @@ def provider_environment(environment: Mapping[str, str]) -> dict[str, str]:
 def catalog() -> dict[str, object]:
     """The presets, models and providers a setting may name."""
     return {
+        "local_embeddings": list(LOCAL_MODELS),
         "presets": [{"role": spec.role, "description": spec.description, "model": spec.model,
                      "provider": spec.provider, "follows": spec.follows}
                     for spec in PRESETS.values()],
@@ -237,20 +239,33 @@ class ProviderSettings:
                     "model needs a new store: run `quotemem rebuild --from <this data dir> "
                     "--to <new data dir>` with the new model set, then use the new data dir",
                 )
-            routes = ProviderRoutes(chat, embedding, self._routes.dimensions, judge=judge)
-            with RoutedClient(routes, transport=self._transport) as client:
-                result = probe_providers(client, routes)
-            if not result.ok:
-                raise QuoteMemError("provider_unavailable", _failure(result))
-            path = self._file()
-            if path is not None:
-                save_settings(path, changes)
+            was_local = self._routes.embedding.local
+            embedding = embedding.activate(self._routes.dimensions)
+            try:
+                routes = ProviderRoutes(chat, embedding, self._routes.dimensions, judge=judge)
+                with RoutedClient(routes, transport=self._transport) as client:
+                    result = probe_providers(client, routes)
+                if not result.ok:
+                    raise QuoteMemError("provider_unavailable", _failure(result))
+                path = self._file()
+                if path is not None:
+                    save_settings(path, changes)
+            except Exception:
+                if embedding.local and not was_local:
+                    from quotemem.agent.local_embeddings import stop
+
+                    stop()
+                raise
             self._environment = updated
             self._routes.use_endpoints(chat, embedding, judge)
             for view in self._views:
                 view.use_endpoints(
                     replace(chat, reasoning="off"), embedding,
                     None if judge is None else replace(judge, reasoning="off"))
+            if was_local and not embedding.local:
+                from quotemem.agent.local_embeddings import stop
+
+                stop()
         self._on_change(Applied(chat, embedding, judge))
         return {**self.view(), "saved": path is not None}
 
@@ -282,6 +297,9 @@ def _changes(request: Mapping[str, object]) -> dict[str, str | None]:
             if setting == "api_key" and not text:
                 continue
             changes[variable(role, setting.upper())] = text or None
+    if changes.get("QUOTEMEM_EMBED_PROVIDER") == "local":
+        for name in ("BASE_URL", "API_KEY", "MODEL_PATTERN"):
+            changes["QUOTEMEM_EMBED_" + name] = None
     if not changes:
         raise QuoteMemError("invalid_request", "The body changes no setting")
     key = variable("judge", "API_KEY")
