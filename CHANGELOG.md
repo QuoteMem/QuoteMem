@@ -64,6 +64,7 @@ before importing the conversations your tool saved.
   pauses at that Add. Manual repair can resume a paused Add with the
   original input and saved replies. Thanks to shao-zhijie for
   [#8](https://github.com/QuoteMem/QuoteMem/pull/8).
+- On Windows, a small clock difference no longer blocks `quotemem stop`.
 - If you see “memory is stopped”, run `quotemem start`. The Windows
   uninstaller waits for background senders and names programs still open.
 

@@ -1063,8 +1063,8 @@ export async function cmdStop(env = process.env, argv = []) {
   const recorded = recordedRuntime(full)?.python;
   const pythonDir = recorded ? path.dirname(path.dirname(recorded)) : null;
   const desktop = bundle ?? (pythonDir && (process.platform === 'win32' ? pythonDir : path.dirname(pythonDir)));
-  const result = await shutdownLifecycle(servicePaths(full).dir, { bundle: desktop, source: desktop ?? here, env: full, release: SERVICE_RELEASE }, async (workers, verify) => {
-    const service = await stopService(full, runtime ? { runtime, release: null } : {});
+  const result = await shutdownLifecycle(servicePaths(full).dir, { bundle: desktop, source: desktop ?? here, env: full, release: SERVICE_RELEASE }, async (workers, verify, deadline) => {
+    const service = await stopService(full, runtime ? { runtime, release: null, deadline } : { deadline });
     const error = workers ?? (stopSucceeded(service) ? await verify() : service.message);
     return { error, message: service.message };
   });

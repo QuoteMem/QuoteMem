@@ -57,7 +57,7 @@ import { Worker } from 'node:worker_threads';
 
 import { lifecycleGate, paused, resumeAfterInstall, resumeLifecycle } from './lifecycle.mjs';
 import { lockOwned, readJson, releaseLock, tryLock, writeFileAtomic } from './lock.mjs';
-import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, ownerGone, powershellEnv, powershellPath, processIdentity, recordOutlived, spawnDetached } from './proc.mjs';
+import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, ownerGone, powershellEnv, powershellPath, processIdentity, recordOutlived, spawnDetached, windowsStartLimit } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
 export const SERVICE_RELEASE = '0.6.0';
@@ -788,15 +788,18 @@ const STOP_TREE_SCRIPT = [
 /**
  * Windows: stop the service process `pid` and its tree (STOP_TREE_SCRIPT),
  * only while it is the one started by `since` (ms since the epoch: when it
- * was recorded; null: any start).
+ * was recorded, allowing for WMI clock skew; null: any start). A short
+ * process exit wait must still allow PowerShell to start and check the PID.
+ * The remaining shutdown budget (timeoutMs) always takes precedence.
  * @returns {'stopped'|'gone'|'other'|null} null when it could not be read.
  */
-export function stopServiceTree(pid, since = null, { timeoutMs = 15_000, run = execFileSync } = {}) {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
+export function stopServiceTree(pid, since = null, { waitMs = 15_000, timeoutMs = 15_000, run = execFileSync } = {}) {
+  const timeout = Math.floor(Math.min(timeoutMs, Math.max(10_000, waitMs)));
+  if (!Number.isInteger(pid) || pid <= 0 || !(timeout > 0)) return null;
   try {
-    const by = Number.isFinite(since) ? { QUOTEMEM_STOP_SINCE: new Date(since).toISOString() } : {};
+    const by = Number.isFinite(since) ? { QUOTEMEM_STOP_SINCE: new Date(windowsStartLimit(since)).toISOString() } : {};
     const out = run(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', STOP_TREE_SCRIPT], {
-      env: { ...powershellEnv(), QUOTEMEM_STOP_PID: String(pid), ...by }, encoding: 'utf8', timeout: timeoutMs, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...powershellEnv(), QUOTEMEM_STOP_PID: String(pid), ...by }, encoding: 'utf8', timeout, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
     });
     const word = out.trim().split(/\r?\n/).at(-1);
     return ['stopped', 'gone', 'other'].includes(word) ? word : null;
@@ -1063,7 +1066,7 @@ function groupAlive(pid) {
  * @returns {Promise<{stopped: boolean, message: string}>}
  */
 export async function stopService(env = process.env, {
-  waitMs = 15_000, runtime = bundledRuntime()?.python, release = SERVICE_RELEASE,
+  waitMs = 15_000, runtime = bundledRuntime()?.python, release = SERVICE_RELEASE, deadline,
 } = {}) {
   const paths = servicePaths(env);
   const state = serviceState(env, { checkCommand: false });
@@ -1088,7 +1091,7 @@ export async function stopService(env = process.env, {
       return { stopped: false, message: `the recorded memory service (pid ${pid}) is not running` };
     }
   }
-  const stopped = await stopProcess(pid, waitMs, state.record.since ?? state.record.startedAt);
+  const stopped = await stopProcess(pid, waitMs, state.record.since ?? state.record.startedAt, deadline);
   if (!stopped) return { stopped: false, message: `the memory service (pid ${pid}) did not stop` };
   removeLock(paths.lock, state.record.nonce);
   if (stopped === 'other') return { stopped: false, message: `the recorded memory service (pid ${pid}) is not running (another process has its pid now)` };
@@ -1107,13 +1110,15 @@ function sameRuntime(expected, actual) {
 // known, started by then (stopServiceTree reads it again in the step that
 // stops it). Whether it is gone; `other` (Windows) when another process
 // has the pid now (one started later), which is left running.
-async function stopProcess(pid, waitMs, since = null) {
+async function stopProcess(pid, waitMs, since = null, shutdownDeadline = Infinity) {
   let deadline;
   if (process.platform === 'win32') {
-    deadline = performance.now() + waitMs;
-    const stopped = stopServiceTree(pid, Number.isFinite(since) ? since : null, { timeoutMs: waitMs });
+    const now = performance.now();
+    const end = Math.min(shutdownDeadline, now + Math.max(15_000, waitMs));
+    const stopped = stopServiceTree(pid, since, { waitMs, timeoutMs: end - now });
     if (stopped === 'other') return 'other';
     if (stopped === null) return false;
+    deadline = Math.min(end, performance.now() + waitMs);
   } else {
     const signal = (name) => {
       try { process.kill(-pid, name); } catch { try { process.kill(pid, name); } catch { /* gone */ } }
@@ -1208,7 +1213,7 @@ async function replaceRecorded(lock, nonce, pid, url) {
   if (!record || record.nonce !== nonce || record.pid !== pid) return;
   const line = commandLineOf(pid);
   if (line === null || !isServiceCommand(line)) return;
-  if (!(await stopProcess(pid, 15_000, record.startedAt))) return;
+  if (!(await stopProcess(pid, 15_000, record.since ?? record.startedAt))) return;
   removeLock(lock, nonce);
   const env = process.env;
   const local = localService(env, url);

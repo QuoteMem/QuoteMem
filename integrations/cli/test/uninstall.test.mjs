@@ -115,7 +115,12 @@ test('uninstall identifies a worker that will not stop and succeeds after it clo
   try {
     await waitFor(() => fs.existsSync(ready), 5000, 'registered worker');
     const s = stubs();
-    const report = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...s, waitMs: 250 });
+    let stopDeadline;
+    const report = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...s, waitMs: 250, stop: (_env, { deadline }) => {
+      stopDeadline = deadline;
+      return s.stop();
+    } });
+    assert.ok(stopDeadline <= performance.now(), 'the service stop inherits the deadline spent waiting for the worker');
     assert.equal(report.code, 1);
     assert.match(desktop.uninstallSummary(report), /Codex background worker \(PID \d+\) did not stop.*Close the named program/);
     assert.deepEqual(s.calls.trash, []);
@@ -123,7 +128,8 @@ test('uninstall identifies a worker that will not stop and succeeds after it clo
     assert.equal(ended(child), false, 'uninstall does not force-close the host');
     stopChild(child);
     await waitFor(() => ended(child), 5000, 'the test worker to exit');
-    const retry = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...s, waitMs: 1000 });
+    // A successful retry includes both Windows process scans.
+    const retry = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...s });
     assert.equal(retry.code, 0);
     assert.equal(s.calls.trash.length, 1);
   } finally {

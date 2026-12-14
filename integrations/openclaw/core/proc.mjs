@@ -652,9 +652,13 @@ export function ownerRecord(extra = {}) {
   return { host: hostName(), boot: bootTime(), pid: process.pid, ...processIdentity(), ...extra };
 }
 
-// Windows: when the process with a pid started (ms since the epoch), read by
-// PowerShell through WMI; Infinity when no process has the pid, null when it
-// cannot be told. A PowerShell start costs a few tenths of a second, so only
+// Date.now() records the spawn in whole milliseconds. WMI's separate clock
+// can put CreationDate just after it. Use the same cutoff for locks and stop.
+export const windowsStartLimit = (since) => since + 1000;
+
+// Windows: WMI can prove the recorded owner gone by its start time or
+// because the PID is free. An inconclusive read leaves the owner alone.
+// A PowerShell start costs a few tenths of a second, so only
 // an owner that has not written its file for a while is asked about
 // (ownerGone's `quietMs`), and an answer is kept per owner (its pid and
 // `since`) only when it shows the owner gone. A live owner can exit and
@@ -664,13 +668,13 @@ const START_MEMO_MS = 30_000;
 const OWN_SLACK_MS = 10_000;
 const startMemo = new Map();
 
-function windowsStartedAt(pid, since) {
+export function windowsOwnerGone(pid, since, query = spawnSync) {
   const key = `${pid}@${since}`;
   const known = startMemo.get(key);
-  if (known && Date.now() - known.at < START_MEMO_MS) return known.started;
+  if (known !== undefined && Date.now() - known < START_MEMO_MS) return true;
   let started = null;
   try {
-    const run = spawnSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', START_SCRIPT], {
+    const run = query(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', START_SCRIPT], {
       env: { ...powershellEnv(), QUOTEMEM_START_PID: String(pid) }, encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'],
     });
     const line = String(run.stdout ?? '').trim().split(/\r?\n/).at(-1)?.trim() ?? '';
@@ -680,9 +684,10 @@ function windowsStartedAt(pid, since) {
     started = null;
   }
   const now = Date.now();
-  for (const [other, entry] of startMemo) if (now - entry.at >= START_MEMO_MS) startMemo.delete(other);
-  if (started !== null && started > since) startMemo.set(key, { started, at: now });
-  return started;
+  for (const [other, at] of startMemo) if (now - at >= START_MEMO_MS) startMemo.delete(other);
+  const gone = started !== null && started > windowsStartLimit(since);
+  if (gone) startMemo.set(key, now);
+  return gone;
 }
 
 // Whether the live process with `pid` is a later one than the owner `data`
@@ -701,8 +706,7 @@ function pidReused(data, pid, mtimeMs, quietMs) {
   // lock handed to it was written just after its start, while it loaded).
   if (pid === process.pid) return Number.isFinite(data?.since) && processIdentity().since > data.since + OWN_SLACK_MS;
   if (process.platform === 'win32' && Number.isFinite(data?.since) && Number.isFinite(quietMs) && Date.now() - mtimeMs >= quietMs) {
-    const started = windowsStartedAt(pid, data.since);
-    return started !== null && started > data.since;
+    return windowsOwnerGone(pid, data.since);
   }
   return false;
 }

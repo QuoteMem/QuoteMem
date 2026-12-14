@@ -28,13 +28,14 @@ async function serve(handlers, port) {
 const HOOK = path.join(root, 'hook.mjs');
 fs.writeFileSync(HOOK, `
 import path from 'node:path';
+import { json } from 'node:stream/consumers';
 import { HookMemory, fileSink, makeLog, resolveSettings } from ${JSON.stringify(pathToFileURL(path.join(CORE, 'index.mjs')).href)};
 const settings = resolveSettings({}, process.env);
 const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
 const forgetWaitMs = process.env.TEST_FORGET_WAIT_MS ? Number(process.env.TEST_FORGET_WAIT_MS) : undefined;
 const memory = new HookMemory({ settings, log, host: process.env.TEST_HOST ?? 'test-host', overlap: process.env.TEST_OVERLAP === '1', forgetWaitMs });
-const [method, input] = process.argv.slice(2);
-const out = await memory[method](JSON.parse(input));
+const [method] = process.argv.slice(2);
+const out = await memory[method](await json(process.stdin));
 process.stdout.write(JSON.stringify(out ?? null));
 `);
 
@@ -55,7 +56,11 @@ function setup(server, env = {}) {
   };
   const call = (method, input) => new Promise((resolve, reject) => {
     const started = Date.now();
-    const child = spawn(process.execPath, [HOOK, method, JSON.stringify(input)], { env: base, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Real hooks receive the turn on stdin. A long Windows command line can
+    // spend seconds in spawn before the hook has run a single instruction.
+    const child = spawn(process.execPath, [HOOK, method], { env: base, stdio: 'pipe' });
+    child.stdin.on('error', reject);
+    child.stdin.end(JSON.stringify(input));
     let out = '';
     let err = '';
     // answerMs: when the hook printed its answer, before it exits.

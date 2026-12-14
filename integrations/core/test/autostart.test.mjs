@@ -1464,15 +1464,44 @@ function runNode(args, env, timeoutMs = 120_000) {
 
 const APP_PYTHON_ARGS = ['-I', '-X', 'utf8', '-m', 'quotemem'];
 
-test('Windows checks the recorded PID before stopping it within one deadline', () => {
+test('Windows allows one second between the service record and the WMI clock, then rejects a reused PID', () => {
   const since = Date.parse('2026-01-01T00:00:00.000Z');
-  const run = (_program, args, options) => {
-    assert.equal(options.timeout, 1200);
-    assert.equal(options.env.QUOTEMEM_STOP_SINCE, '2026-01-01T00:00:00.000Z');
-    assert.match(args.at(-1), /CreationDate -gt \$since/);
-    return 'other\n';
+  for (const skew of [0.5, 1000, 1001]) {
+    const run = (_program, args, { env }) => {
+      assert.match(args.at(-1), /CreationDate -gt \$since/);
+      assert.match(args.at(-1), /CommandLine/);
+      return since + skew > Date.parse(env.QUOTEMEM_STOP_SINCE) ? 'other' : 'stopped';
+    };
+    assert.equal(auto.stopServiceTree(250, since, { run }), skew > 1000 ? 'other' : 'stopped', `WMI ahead by ${skew} ms`);
+  }
+});
+
+test('Windows only caches a departed lock owner beyond the same clock margin', async () => {
+  const { windowsOwnerGone } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
+  const since = Date.parse('2026-01-01T00:00:00.000Z');
+  let calls = 0;
+  const check = (skew) => windowsOwnerGone(250, since, () => {
+    calls += 1;
+    return { status: 0, stdout: new Date(since + skew).toISOString() };
+  });
+  assert.equal(check(1), false);
+  assert.equal(check(1000), false);
+  assert.equal(check(1001), true);
+  assert.equal(check(1002), true);
+  assert.equal(calls, 3, 'recheck live owners and cache only the later process');
+});
+
+test('Windows gives PowerShell time to check a PID even with a short exit wait, within the shutdown deadline', () => {
+  let timeout;
+  const run = (_program, _args, options) => {
+    timeout = options.timeout;
+    return 'other';
   };
-  assert.equal(auto.stopServiceTree(250, since, { run, timeoutMs: 1200 }), 'other');
+  assert.equal(auto.stopServiceTree(250, null, { run, waitMs: 500 }), 'other');
+  assert.equal(timeout, 10_000);
+  assert.equal(auto.stopServiceTree(250, null, { run, waitMs: 500, timeoutMs: 1200 }), 'other');
+  assert.equal(timeout, 1200);
+  assert.equal(auto.stopServiceTree(250, null, { run, timeoutMs: 0 }), null, 'an expired deadline must not disable the subprocess timeout');
 });
 
 test('what runs the service: the app the package runs from, else the app runtime.json records for this release, else uvx', () => {

@@ -76,8 +76,8 @@ Here are the biggest changes since 0.5.0.
   Cosmos and Comic, with a choice of the waterfront or Lyon's Place Bellecour
   in Parallel City. Choose your own figure on the **You** card in each new look.
 - **Keep the new value.** Give a new value and ask QuoteMem to forget the old
-  one in the same message. QuoteMem keeps the new value and checks what you
-  can still read before saying it has forgotten the old one.
+  one in the same message. QuoteMem now nearly always keeps the new value, and
+  checks what you can still read before saying it has forgotten the old one.
 - **Tell people apart.** QuoteMem can tell who did what when you mention
   several people in one message. Correct a name without losing the person's
   other facts.

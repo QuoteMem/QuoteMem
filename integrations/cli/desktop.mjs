@@ -444,8 +444,8 @@ export async function uninstallDesktop(target, {
   const ownPython = target.platform === 'win32'
     ? path.join(bundle, 'python', 'python.exe')
     : path.join(bundle, 'Contents', 'Resources', 'python', 'bin', 'python3');
-  const report = await shutdownLifecycle(servicePaths(env).dir, { bundle, env, runtime: ownPython, retire: true, waitMs }, async (workers, verify) => {
-    const service = await stop(env, { runtime: ownPython, release: null });
+  const report = await shutdownLifecycle(servicePaths(env).dir, { bundle, env, runtime: ownPython, retire: true, waitMs }, async (workers, verify, deadline) => {
+    const service = await stop(env, { runtime: ownPython, release: null, deadline });
     if (workers) return { error: workers };
     if (stopSucceeded(service)) {
       const error = await verify();

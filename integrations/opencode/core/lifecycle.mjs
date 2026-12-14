@@ -176,6 +176,7 @@ export function watchWorker(dir, { id, epoch, program, stateDir = dir, env = pro
 // and its launcher ancestors. Read-only: never stop a process by name or PID.
 function bundledWindowsProcesses(bundle, timeout, includeService) {
   if (process.platform !== 'win32' || !bundle) return [];
+  if (timeout < 1) throw new Error('No time left to check the Windows bundle');
   const script = [
     "$ps = @(Get-CimInstance Win32_Process -Filter \"Name='node.exe' OR Name='python.exe' OR Name='pythonw.exe' OR Name='QuoteMem.exe' OR Name='Uninstall QuoteMem.exe'\" -OperationTimeoutSec 4 -ErrorAction Stop)",
     '$skip = @{}; $p = [int]$env:QUOTEMEM_UNINSTALL_PID',
@@ -194,31 +195,35 @@ function bundledWindowsProcesses(bundle, timeout, includeService) {
   return JSON.parse(result.trim());
 }
 
-async function waitForWorkers(dir, env, bundle, limit, includeService = false) {
-  const deadline = Date.now() + limit;
+async function waitForWorkers(dir, env, bundle, deadline, includeService = false) {
   for (;;) {
     const active = stateFolders(dir, env).flatMap((folder) => workerRecords(folder));
     if (!active.length) {
-      try { active.push(...bundledWindowsProcesses(bundle, Math.max(500, Math.min(5000, deadline - Date.now())), includeService)); }
+      const timeout = Math.min(10_000, Math.floor(deadline - performance.now()));
+      try { active.push(...bundledWindowsProcesses(bundle, timeout, includeService)); }
       catch { return 'Could not check which QuoteMem programs are still open. Close QuoteMem and any connected agent windows, then try again.'; }
     }
     if (!active.length) return null;
-    if (Date.now() >= deadline) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
       const names = [...new Set(active.map(({ program, pid }) => pid ? `${program} (PID ${pid})` : `${program} (still starting)`))];
       return `${names.join(', ')} did not stop. Close the named program or end the listed background process, then try again. Unsent turns are kept on disk.`;
     }
-    await sleep(POLL_MS);
+    await sleep(Math.min(POLL_MS, remaining));
   }
 }
 
 // `stop` must remove the recorded listener after the workers have seen the
 // pause. Keep the gate through all removals so an explicit start cannot race.
 export async function shutdownLifecycle(dir, { bundle, source = bundle, runtime, retire = false, waitMs = WAIT_MS, env = process.env, release } = {}, finish) {
-  const deadline = Date.now() + waitMs;
+  // A slow PowerShell lookup, the service stop and the final bundle check
+  // share this budget. No retry can give an uninstall another full wait.
+  const deadline = performance.now() + waitMs;
   let handle;
   while (!(handle = lifecycleGate(dir))) {
-    if (Date.now() >= deadline) return { error: 'QuoteMem is still starting or stopping. Close the other QuoteMem command and try again.' };
-    await sleep(POLL_MS);
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return { error: 'QuoteMem is still starting or stopping. Close the other QuoteMem command and try again.' };
+    await sleep(Math.min(POLL_MS, remaining));
   }
   try {
     const state = control(dir);
@@ -228,8 +233,8 @@ export async function shutdownLifecycle(dir, { bundle, source = bundle, runtime,
       paused: true, epoch: randomUUID(), retired: [...retired], uninstalled: retire,
       ...(retire ? {} : { stop: { at: Date.now(), bundle: source, version: release } }),
     }));
-    const error = await waitForWorkers(dir, env, bundle, waitMs);
-    return await finish(error, () => waitForWorkers(dir, env, bundle, Math.min(waitMs, 3500), true));
+    const error = await waitForWorkers(dir, env, bundle, deadline);
+    return await finish(error, () => waitForWorkers(dir, env, bundle, deadline, true), deadline);
   } catch (error) {
     return { error: `Could not finish stopping QuoteMem (${error?.code ?? 'error'}). Close QuoteMem and try again.` };
   } finally {
