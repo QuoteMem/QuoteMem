@@ -7,6 +7,8 @@
 
 [![Website](https://img.shields.io/badge/website-quotemem.github.io-1f4e5f)](https://quotemem.github.io/QuoteMem/) [![npm](https://img.shields.io/npm/v/quotemem)](https://www.npmjs.com/package/quotemem) [![PyPI](https://img.shields.io/pypi/v/quotemem)](https://pypi.org/project/quotemem/) [![CI](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml) [![QuoteMem MCP server](https://glama.ai/mcp/servers/QuoteMem/QuoteMem/badges/score.svg)](https://glama.ai/mcp/servers/QuoteMem/QuoteMem)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-quotemem-quotemem-4a3f5cdc/badge.svg)](https://www.tensorblock.co/mcp/servers/github-quotemem-quotemem-4a3f5cdc)
+
 **Memory that can quote its source** for Claude Code, Codex, Cursor and other AI tools.
 
 QuoteMem gives your tools one local, long-term memory. It keeps the exact
