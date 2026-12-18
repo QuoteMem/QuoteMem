@@ -297,7 +297,7 @@ a.seg { text-decoration: none; }
 .quote-text::after { content: "\201D"; color: var(--amber); margin-left: 1px; }
 .quote-meta { display: flex; gap: 8px; margin-top: 4px; font-size: 12px; color: var(--muted); }
 .quote-who { font-weight: 600; color: var(--amber-text); opacity: 0.85; }
-.quote.is-future { opacity: 0.4; }
+.quote.is-future, .history li.is-future { opacity: 0.85; }
 
 .strength-row { display: flex; align-items: center; gap: 10px; }
 .meter { flex: 1; height: 6px; border-radius: 999px; background: rgba(127, 182, 196, 0.12); overflow: hidden; }
@@ -322,7 +322,6 @@ a.seg { text-decoration: none; }
   content: ""; position: absolute; left: -16px; top: 10px; width: 7px; height: 7px; border-radius: 50%;
   background: var(--ink); box-shadow: 0 0 8px var(--ink);
 }
-.history li.is-future { opacity: 0.4; }
 .history-date { color: var(--muted); min-width: 92px; font-variant-numeric: tabular-nums; }
 .card-link { margin: 10px 0 0; font-size: 13px; display: flex; flex-direction: column; gap: 2px; }
 .card-link-label { font-size: 11px; color: var(--muted); }
@@ -642,7 +641,10 @@ body.lab { display: block; }
   .card-panel .card-top .card-labels .chip { padding-inline: 5px; }
   .card-grow { display: inline-grid; margin-left: auto; }
   .card-grow + .card-close { margin-left: 0; }
-  /* Both kinds of card have their own Ask button, even at half height. */
+  /* Both kinds of card have their own Ask button, even at half height; an open guide
+     ("How to read it", the transit map's is a fold) is as wide as the screen, so the button
+     would stand on its words. */
+  body.has-legend .u-fab, body[data-view="transit"]:has(.transit-legend-fold[open]) .u-fab { display: none; }
   body.has-card .u-fab, body.has-card .hud-label, body.has-card .hud-leader { display: none; }
   .gesture-hint { bottom: 86px; }
 }
@@ -760,6 +762,11 @@ body.has-legend .u-telemetry, body.has-legend .web-tele { opacity: 0; }
   /* four looks are wider than the room beside the time HUD: their row rises above it */
   .u-look { margin-bottom: 68px; }
 }
+@media (max-width: 359px) { /* the narrowest phones: the five names in one row, with a wide system font too */
+  .u-look { padding: 2px; gap: 0; font-size: 10.5px; letter-spacing: 0; }
+  .u-look .u-mode-opt { padding: 0 3px; min-width: 0; }
+  .moment-switch:not([hidden]) ~ .time-label { font-size: 11px; }
+}
 /* The look (skin.js): Cosmos or Comic, a pill like 2D / 3D at the head of the shown view's controls
    (main.js moves it there); out of sight before a view takes it, and never on the transit map */
 .u-look { cursor: default; }
@@ -839,3 +846,46 @@ body.skin-real:where(:not([data-view="transit"])) .photo-frame {
 }
 body.skin-real:where(:not([data-view="transit"])) .photo-more { background: none; box-shadow: inset 0 0 0 1px var(--panel-line); }
 body.skin-real:where(:not([data-view="transit"])) .photo-frame:empty { background: #f2efe8 content-box linear-gradient(#cfcbc1, #cfcbc1); }
+
+/* "Said together" (together.js): a dotted thread from the selected memory to each other memory its
+   message formed, above the picture and under the card, unlike any link the views draw (those are
+   light in the scene; this is a thread on the glass). It fades in and drifts slowly along itself;
+   under reduced motion it simply stands. Each look gives it its own material. */
+.together { position: absolute; inset: 0; z-index: 4; pointer-events: none; overflow: hidden;
+  --tg: #f1e4ff; --tg-under: rgba(18, 10, 38, 0.55); --tg-glow: rgba(196, 160, 255, 0.75); --tg-w: 1.7px; --tg-dash: 0.1 6; --tg-cap: round; }
+.together[hidden] { display: none; }
+.together-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; filter: drop-shadow(0 0 4px var(--tg-glow)); }
+.together-strand { animation: together-in 700ms ease-out both; }
+.together-under { fill: none; stroke: var(--tg-under); stroke-width: calc(var(--tg-w) + 3px); stroke-linecap: round; }
+.together-line { fill: none; stroke: var(--tg); stroke-width: var(--tg-w); stroke-linecap: var(--tg-cap); stroke-dasharray: var(--tg-dash); animation: together-drift 7s linear infinite; }
+.together-end { fill: none; stroke: var(--tg); stroke-width: 1.5px; }
+.together-tag { position: absolute; left: 0; top: 0; white-space: nowrap; font-size: 11px; line-height: 1; letter-spacing: 0.02em;
+  padding: 4px 8px; border-radius: 999px; color: var(--tg); background: var(--tg-under); animation: together-in 700ms ease-out both; }
+@keyframes together-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes together-drift { to { stroke-dashoffset: -24; } }
+.together.is-reduced .together-strand, .together.is-reduced .together-line, .together.is-reduced .together-tag { animation: none; }
+@media (prefers-reduced-motion: reduce) { .together-strand, .together-line, .together-tag { animation: none; } }
+/* the comic: an ink-outlined yellow thread, the tag a small caption box */
+.together.look-comic { --tg: #ffd84a; --tg-under: #121212; --tg-glow: transparent; --tg-w: 2.4px; --tg-dash: 7 5; --tg-cap: butt; }
+.together.look-comic .together-tag { border-radius: 2px; border: 2px solid #121212; background: #fff8d6; color: #121212; font-weight: 700; text-transform: uppercase; }
+.together.look-comic .together-line { animation-timing-function: steps(14); }
+/* the pixel world: square white dashes on a dark edge, stepping like its scene */
+.together.look-pixel { --tg: #ffffff; --tg-under: #2a2846; --tg-glow: transparent; --tg-w: 2px; --tg-dash: 4 4; --tg-cap: square; }
+.together.look-pixel .together-svg { shape-rendering: crispEdges; }
+.together.look-pixel .together-line { animation-timing-function: steps(12); }
+.together.look-pixel .together-tag { border-radius: 0; font-family: ui-monospace, Menlo, monospace; box-shadow: 0 0 0 2px #ffffff; background: #2a2846; }
+/* the Cloud Isles: a terracotta stitch on the cream chrome's paper edge */
+.together.look-isles { --tg: #b4532f; --tg-under: rgba(255, 249, 236, 0.9); --tg-glow: rgba(120, 70, 30, 0.18); --tg-w: 2.6px; --tg-dash: 0.1 6; }
+.together.look-isles .together-tag { box-shadow: 0 1px 4px rgba(90, 60, 30, 0.25); }
+/* Parallel City: a pale holographic thread between the card decks */
+.together.look-real { --tg: #aef1ff; --tg-under: rgba(4, 24, 40, 0.55); --tg-glow: rgba(120, 220, 255, 0.8); --tg-w: 1.6px; --tg-dash: 0.1 5; }
+/* the transit map: a plain dashed transfer line in the map's own ink */
+.together.look-transit { --tg: #444441; --tg-under: rgba(255, 255, 255, 0.85); --tg-glow: transparent; --tg-w: 1.5px; --tg-dash: 3 4; --tg-cap: butt; }
+body[data-transit-theme="dark"] .together.look-transit { --tg: #d3d1c7; --tg-under: rgba(20, 20, 19, 0.85); }
+.together.look-transit .together-tag { border-radius: 3px; border: 1px solid var(--tg); }
+@media (max-width: 600px) { .together-tag { font-size: 12px; padding: 4px 7px; } }
+
+/* the card's line naming what the same message formed */
+.card-together { margin: 6px 0 2px; }
+.card-together .together-link { font-size: 13px; color: var(--ink); text-decoration: underline dotted; text-underline-offset: 3px; min-height: 24px; }
+.card-together .together-link::before { content: "⋯ "; opacity: 0.7; }

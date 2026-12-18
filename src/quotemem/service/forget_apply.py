@@ -14,6 +14,7 @@ from quotemem.api.memory_forget import (
 )
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget_consent import ConsentV1
 from quotemem.core.forget_state import (
     MAX_FORGET_KEPT_LISTED,
     ForgetRewordV1,
@@ -26,12 +27,16 @@ from quotemem.providers.auth import PrincipalGrant
 from quotemem.service.forget_base import StatementForgetBase
 from quotemem.service.forget_hooks import VerdictInput, running, verdict, verdict_wanted
 from quotemem.service.forget_sequence import WriterStore
+from quotemem.store.consent import REFUSALS
 from quotemem.store.entity_ops import requoted_from
 from quotemem.store.forget_ledger import WriterChanges, ledger_of
 
 
 class StatementApply(StatementForgetBase):
     """The run of a confirmed forget by statement."""
+
+    # A source-limited operation enforces the original command's clock.
+    source_before: int | None = None
 
     def _forget(
         self, scope: ScopeV1, grant: PrincipalGrant, session_id: str,
@@ -41,7 +46,8 @@ class StatementApply(StatementForgetBase):
         support_only: bool = False, modifier: bool = False,
         rewordings: Sequence[ForgetRewordV1] = (),
         asked: Set[ContentBindingDigest] = frozenset(), name_asked: bool = False,
-        naming: ForgetSeedV1 | None = None,
+        naming: ForgetSeedV1 | None = None, consent: ConsentV1 | None = None,
+        companions: Sequence[ForgetStatementTargetV1] = (),
     ) -> ForgetStatementOutcomeV1:
         """One target's forget; ``restating`` sentences join the spans it withholds, a bundled
         target's ``seed`` is its tombstone, and ``enforces`` is the admission time of the forget a
@@ -52,12 +58,15 @@ class StatementApply(StatementForgetBase):
         user asked to forget only a modifier of a thing of theirs (``asks_modifier``,
         `ForgetOwner.prepare`'s ``modifier_only``). It rewords the ``rewordings``' memories it
         settles. ``naming`` is the name its request asked, tombstoned apart
-        (``ForgetIntentV1.naming``)."""
+        (``ForgetIntentV1.naming``); ``consent`` is the closed list the forget is admitted
+        under, and ``companions`` the targets of it that go in this same forget: all or none."""
         state, head, content_hash = self._state(scope, target)
         if state != "pending":
             return ForgetStatementOutcomeV1(
                 memory_id=target.memory_id,
                 outcome="forgotten_earlier" if state == "gone" else "changed")
+        if enforces is None:
+            enforces = self.source_before
         try:
             prepared = self._owner.prepare(
                 scope, grant, session_id=session_id, memory_id=target.memory_id,
@@ -67,13 +76,14 @@ class StatementApply(StatementForgetBase):
                 modifier_only=modifier,
                 rewordings=[wording for wording in rewordings
                             if wording.memory_id != target.memory_id], asked=sorted(asked),
-                name_asked=name_asked, requests=_REQUESTS.get(), naming=naming)
+                name_asked=name_asked, requests=_REQUESTS.get(), naming=naming,
+                consent=consent, companions=[self._state(scope, row)[1] for row in companions])
             done = self._owner.forget(
                 scope, grant, session_id=session_id, memory_id=target.memory_id,
                 expected_revision_id=head, expected_content_hash=content_hash,
                 intent=prepared.intent_key)
         except QuoteMemError as error:
-            if error.code not in ("operation_conflict", "scope_denied"):
+            if error.code not in ("operation_conflict", "scope_denied", *REFUSALS):
                 raise
             state = self._state(scope, target)[0]
             return ForgetStatementOutcomeV1(
@@ -87,7 +97,8 @@ class StatementApply(StatementForgetBase):
         facts = running()
         if verdict_wanted("statement_apply") and not verdict(VerdictInput(
                 "statement_apply", None if facts is None else facts.route, scope.scope_id,
-                None if facts is None else facts.plan_ref, (target.memory_id,), facts,
+                None if facts is None else facts.plan_ref,
+                (target.memory_id, *(row.memory_id for row in companions)), facts,
                 store=WriterStore(self._writer, self._clock)), True).clear:
             # A hook found something of it left: the memory went, the forget is not complete.
             return outcome.model_copy(update={"outcome": "left_readable"})
@@ -134,11 +145,12 @@ class StatementApply(StatementForgetBase):
         and a stale one fails here.
         """
         writer = self._writer
-        # A target a complete prepare read past (a promoted one, ``_promoted``) need not be
-        # current: its own forget checks its head as every target's does. Any other memory
-        # the plan read, and in every other mode every one, must still be current.
-        record = self._planned(scope, request.plan_binding) if self._complete() else None
-        past = record.past if record is not None else frozenset[str]()
+        # A target the prepare read past (a replaced value, or a promoted one, ``_promoted``)
+        # need not be current: its own forget checks its head as every target's does. Any
+        # other memory the plan read must still be current. Every mode's plan keeps which were
+        # past; one without a record has none.
+        planned = self._planned(scope, request.plan_binding)
+        past, record = planned.past, planned if self._complete() else None
         with writer.write_scope():
             epoch = writer.get_counter(f"erase_epoch:{scope.scope_id}")
             moved = epoch != request.erase_epoch

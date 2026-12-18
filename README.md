@@ -11,8 +11,8 @@
 
 QuoteMem gives your tools one local, long-term memory. It keeps the exact
 words behind each memory and saves the old version when a fact changes.
-When you ask it to forget a fact, it withholds the matching words and
-checks what your tools can still recall.
+When you ask it to forget a fact, it takes out what you named, keeps the
+rest and tells you what still mentions it.
 
 ```bash
 npm install -g quotemem
@@ -31,9 +31,9 @@ quotemem setup
 
 ## Quick start
 
-**Upgrading to 0.6.0?** Quit connected tools, stop the old service and
-[set its data folder aside](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh).
-**Start with an empty folder.** QuoteMem cannot open earlier stores or backups.
+**Upgrading from an earlier version?** Quit connected tools, stop the old
+service and [set its data folder aside](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh).
+**Start with an empty folder.** Do not reuse an earlier store or backup.
 After setup, [import saved chats](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#import-past-conversations)
 from Claude Code, Codex or Cursor. Check the preview first. Your old
 forget requests do not carry over.
@@ -47,7 +47,8 @@ computer. QuoteMem sends text to the model providers you choose.
    region of Alibaba Cloud Model Studio. Enter your key when prompted. Setup
    checks it with a call to each model. You can also choose
    [your own models](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#models-and-providers)
-   for chat, review and embeddings.
+   for chat, review and embeddings. **Local** runs the embeddings
+   [on your computer](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#run-qwen3-embeddings-on-this-computer).
 2. **Connect an agent.** For Cursor, run `quotemem install cursor --write`.
    Copy the rule it prints into each project and restart Cursor. If you
    import past chats, review the estimated time and cost before confirming.
@@ -64,8 +65,9 @@ computer. QuoteMem sends text to the model providers you choose.
 
 4. **Try another chat.** Ask “Where do I live?” in a fresh conversation.
    Try it in another connected tool, too. By default, both use the same memory.
-5. **Try forgetting.** Say “Forget my cat's name.” Check the reply and
-   run `quotemem memories` again to see what remains.
+5. **Try forgetting.** Say “Forget my cat's name.” If QuoteMem asks which
+   memory you mean, answer with the number. Check the reply and run
+   `quotemem memories` again to see what remains.
 
 ## Desktop app (Windows and Mac)
 
@@ -74,6 +76,12 @@ connects WorkBuddy, Claude Desktop, Cherry Studio or Cursor without a
 terminal. [Download the app](https://github.com/QuoteMem/QuoteMem/releases/latest)
 as a zip for Windows 10 or 11 (x64) or a disk image for a Mac with Apple
 silicon and macOS 13.5 or later.
+
+**First opening on Mac.** Both apps are signed ad hoc and lack Apple
+notarization. If macOS blocks the first opening, click **Done** or **Cancel**.
+Only if you trust the download, go to **System Settings → Privacy & Security**,
+click **Open Anyway** and confirm **Open**. Repeat for **QuoteMem Settings**
+when you first use it.
 
 On first launch, enter your model key, check it and choose the apps to
 connect. You can have QuoteMem start at sign-in. Choose **Save and start**.
@@ -86,7 +94,9 @@ Pick a memory and ask the assistant a question. Open
 **Original text** to read the passage behind a quote. You can correct a
 name, attach photos or choose **Save as a diary entry** in **Add** and
 pick a date. QuoteMem encrypts photos on disk and leaves them out of
-model requests.
+model requests. To read and ask from your phone on a network you trust,
+[scan the QR code](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#use-quotemem-on-your-phone)
+under **Settings → Phone**.
 
 The **Memory web** shows who shares a memory. The **Memory universe**
 shows how those connections change over time. Choose a figure on the
@@ -98,14 +108,20 @@ shows how those connections change over time. Choose a figure on the
 
 In **Parallel City**, choose **Place** to switch from the waterfront to
 [Lyon's Place Bellecour](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#manage-parallel-city-places)
-(50 MB download, 94 MB on disk). In this example, someone selects Emma and
-Noah and asks about their last visit. The assistant finds two memories
-about a board game night and an apple pie.
+(50 MB download, 97 MB on disk).
+
+Pick a spot on the map and [build your own square](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#build-your-own-place)
+on your computer from open map data. Paste its coordinates under **Place**.
+You can also [turn your own photos of a statue or a facade into a 3D model](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#build-3d-models-of-places-from-your-photos).
+
+In the example below, Emma and Noah meet on Place Bellecour. Asked about
+their last visit, the assistant finds two memories about a board game
+night and an apple pie.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/memory-web-real.webp" width="840" alt="Friends on Place Bellecour. Emma and Noah meet, then the assistant shows the two memories behind its answer.">
   <br>
-  Map data: Métropole de Lyon, 2018 to 2023.
+  Map data: Métropole de Lyon and IGN
 </p>
 
 ## How it works
@@ -127,7 +143,7 @@ Here is what one person's conversations looked like with the default settings.
 | 20 Nov | “I moved from Beijing to Shanghai last month.” | Shanghai is current. The move links back to Beijing. |
 | 21 Nov | “I have a dentist appointment next Tuesday at 3 pm.” | QuoteMem saves an event. |
 | 22 Nov | “Please forget that I have a dentist appointment.” | The appointment disappears from search. |
-| Later | “Forget that I work at Ruijin Hospital.” | The job stays visible. The hospital name is withheld. |
+| Later | “Forget that I work at Ruijin Hospital.” | The workplace goes. The job stays, without the hospital's name. |
 
 [Follow the whole conversation step by step](https://github.com/QuoteMem/QuoteMem/blob/main/docs/how-it-works.md)
 to see how QuoteMem checks a quote, handles later mentions of the hospital,
@@ -135,10 +151,15 @@ ranks search results and stores each version.
 
 ### Forgetting
 
-Check the preview before you confirm. Forgetting one detail can hide
-other facts in the same memory. Forgetting a person deletes **every photo
-they're tagged in** from QuoteMem, including group photos. If the reply
-says `incomplete`, read what still needs attention.
+Ask in chat or choose a memory in the console. QuoteMem takes what you
+asked for and keeps the other facts from the same message. If your request
+is unclear, it asks, usually with numbered choices. Answer with the number
+in your next message. If the reply says `incomplete`, it names what still
+needs your attention. Ask for one thing in each sentence. Rarely, a forget
+takes a fact you did not name.
+[See how to check and what to do](https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md#limits).
+Forgetting a person deletes **every photo they're tagged in** from
+QuoteMem, including group photos.
 
 QuoteMem checks later messages and imports against a record of what you
 forgot. A fact can come back in different words, especially in another

@@ -5,7 +5,9 @@ preview of the last 30 days (``--range 90d|all|new``, or ``--since``/``--until``
 it and asks for confirmation; only a ``y`` (or ``--yes``) starts the import, which the service
 runs as a background job. ``--dry-run`` stops after the preview; ``--follow`` prints the
 progress until the job ends. ``quotemem import status`` lists every source's imports and
-jobs; ``quotemem import pause|resume|cancel <job id>`` controls one. The service and its token
+jobs; ``quotemem import pause|resume|cancel <job id>`` controls one. Use ``import held`` to
+list decisions, ``import confirm REF`` to submit one again, or ``import drop REF ...`` to
+discard one or more. The service and its token
 are found as for ``quotemem memories``; the user is ``--user``, else ``QUOTEMEM_USER_ID``, else
 the OS user name, the memory the plugins write to.
 """
@@ -19,6 +21,7 @@ import sys
 import time
 from collections.abc import Mapping
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, cast
 
@@ -29,6 +32,7 @@ from quotemem.core.errors import QuoteMemError
 
 TOOL_TITLES = {"claude-code": "Claude Code", "codex": "Codex", "cursor": "Cursor"}
 REASONS = {
+    "forgotten_conversation": "from a forgotten conversation",
     "saved_live": "saved live by the plugin", "already_imported": "imported before",
     "command": "commands", "trivial": "acknowledgements", "secret_only": "only secrets",
     "untimed": "without a time", "in_progress": "still in progress",
@@ -37,14 +41,24 @@ REASONS = {
 ACTIONS = ("status", "pause", "resume", "cancel")
 
 
+class _Review(StrEnum):
+    HELD = "held"
+    CONFIRM = "confirm"
+    DROP = "drop"
+
+
 def add_import_command(operations: Any, url_help: str) -> argparse.ArgumentParser:
     """Register ``quotemem import``."""
     command = cast(argparse.ArgumentParser, operations.add_parser(
         "import", help="Import a tool's past conversations into memory (preview first)"))
-    command.add_argument("target", choices=(*HOSTS, *ACTIONS), metavar="host|action",
-                         help=f"{', '.join(HOSTS)}; or {', '.join(ACTIONS)}")
+    command.add_argument("target", choices=(*HOSTS, *ACTIONS, *_Review), metavar="host|action",
+                         help=f"{', '.join(HOSTS)}; or {', '.join(ACTIONS)}; "
+                              "held lists items, confirm REF resubmits one, drop REF ... discards")
     command.add_argument("name", nargs="?", default=None,
-                         help="The job id (pause, resume, cancel) or a host (status)")
+                         help="A job id, host (status) or item reference (confirm, drop)")
+    command.add_argument("more", nargs="*", metavar="REF", help="Additional items to drop")
+    command.add_argument("--limit", type=int, default=50, help="Held items per page (1 to 100)")
+    command.add_argument("--offset", type=int, default=0, help="Held items to skip")
     command.add_argument("--range", dest="span", choices=("30d", "90d", "all", "new"),
                          default=None, help="30d (default), 90d, all, or new: what came after "
                                             "the last import")
@@ -93,7 +107,7 @@ class _Service:
                 target = verify_listener(self.url, self.token, timeout_seconds=self.seconds,
                                          client=client)
                 response = client.request(
-                    method, f"{target}/agent/import/{action}",
+                    method, target + action,
                     headers={"Authorization": f"Bearer {self.token}"},
                     json=None if body is None else dict(body))
         except (httpx.ConnectError, httpx.ConnectTimeout):
@@ -187,14 +201,16 @@ def describe_job(job: Mapping[str, Any]) -> str:
         parts.append(f"waiting: {str(job['wait']).replace('_', ' ')}")
     parts.append(f"{totals.get('adds_done', 0)}/{totals.get('adds', 0)} Adds, "
                  f"{totals.get('turns_stored', 0)} of {totals.get('turns', 0)} turns stored, "
-                 f"{totals.get('memories', 0)} memories created")
+                 f"{totals.get('memories', 0)} memories created, {totals.get('held', 0)} held")
     skipped = cast(dict[str, int], totals.get("skipped") or {})
     if skipped:
-        parts.append("skipped " + ", ".join(f"{count} {reason}"
+        parts.append("skipped " + ", ".join(f"{count} {REASONS.get(reason, reason)}"
                                             for reason, count in skipped.items()))
     if totals.get("failed_adds"):
         parts.append(f"{totals['failed_adds']} Adds failed")
     parts.append(f"{calls.get('chat', 0)} chat and {calls.get('embedding', 0)} embedding calls")
+    if job.get("held_hint"):
+        parts.append(str(job["held_hint"]))
     return "; ".join(parts)
 
 
@@ -216,9 +232,44 @@ def run_import(options: argparse.Namespace) -> int:
     service = _Service(options)
     target = cast(str, options.target)
     as_json = cast(bool, options.json)
+    if options.more and target != _Review.DROP:
+        print("Only drop accepts multiple references.", file=sys.stderr)
+        return 2
+    if target in _Review:
+        review: dict[str, object] = {"user_id": memories_user(options.user, os.environ)}
+        if target == _Review.HELD:
+            if options.name:
+                print("Use --user to select a user.", file=sys.stderr)
+                return 2
+            review.update(limit=options.limit, offset=options.offset)
+            status, document = service.call("POST", "/memory/add-held", review)
+        else:
+            if not options.name:
+                print("Name an item reference from `quotemem import held`.", file=sys.stderr)
+                return 2
+            review["action"] = target
+            if options.more:
+                review["item_refs"] = [options.name, *options.more]
+            else:
+                review["item_ref"] = options.name
+            status, document = service.call("POST", "/memory/add-review", review)
+        if status != 200:
+            return _fail(status, document)
+        if as_json or target != _Review.HELD:
+            print(json.dumps(document, sort_keys=True))
+        else:
+            print(f"{document['total']} held")
+            for row in document["items"]:
+                at = _day(row["said_at_ms"]) if row["said_at_ms"] is not None else "undated"
+                print(f"{row['item_ref']}  {at}  {row['tool']}  "
+                      f"message {row['position'] + 1}  "
+                      f"{row['reason']}")
+            if document["next_offset"] is not None:
+                print(f"Next page with --offset {document['next_offset']}")
+        return 0
     if target in ACTIONS:
         if target == "status":
-            status, document = service.call("GET", "status")
+            status, document = service.call("GET", "/agent/import/status")
             if status != 200:
                 return _fail(status, document)
             sources = cast(list[dict[str, Any]], document.get("sources") or [])
@@ -243,7 +294,7 @@ def run_import(options: argparse.Namespace) -> int:
         if not options.name:
             print("quotemem import: name the job id", file=sys.stderr)
             return 2
-        status, document = service.call("POST", "control",
+        status, document = service.call("POST", "/agent/import/control",
                                         {"job_id": options.name, "action": target})
         if status != 200:
             return _fail(status, document)
@@ -264,7 +315,7 @@ def run_import(options: argparse.Namespace) -> int:
         request["capture_assistant"] = os.environ["QUOTEMEM_CAPTURE_ASSISTANT"]
     if os.environ.get("QUOTEMEM_MAX_MESSAGE_CHARS"):
         request["max_message_chars"] = os.environ["QUOTEMEM_MAX_MESSAGE_CHARS"]
-    status, preview = service.call("POST", "preview", request)
+    status, preview = service.call("POST", "/agent/import/preview", request)
     if status != 200:
         return _fail(status, preview)
     print(json.dumps(preview, sort_keys=True) if as_json else "\n".join(
@@ -283,7 +334,8 @@ def run_import(options: argparse.Namespace) -> int:
                     "answer y. [y/N] "):
             print("Nothing was sent.", file=sys.stderr)
             return 0
-    status, job = service.call("POST", "start", {"preview_id": preview.get("preview_id")})
+    status, job = service.call("POST", "/agent/import/start",
+                               {"preview_id": preview.get("preview_id")})
     if status != 200:
         return _fail(status, job)
     print(json.dumps(job, sort_keys=True) if as_json else
@@ -295,7 +347,7 @@ def run_import(options: argparse.Namespace) -> int:
     try:
         while True:
             time.sleep(2)
-            status, document = service.call("GET", "status")
+            status, document = service.call("GET", "/agent/import/status")
             if status != 200:
                 return _fail(status, document)
             jobs = [entry for source in cast(list[dict[str, Any]], document.get("sources") or [])
@@ -305,7 +357,7 @@ def run_import(options: argparse.Namespace) -> int:
                 return 1
             line = describe_job(jobs[0])
             if line != last:
-                print(line, flush=True)
+                print(json.dumps(jobs[0], sort_keys=True) if as_json else line, flush=True)
                 last = line
             if jobs[0].get("state") in ("done", "cancelled", "failed"):
                 return 0 if jobs[0].get("state") == "done" else 1

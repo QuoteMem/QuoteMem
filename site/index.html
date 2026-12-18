@@ -38,7 +38,7 @@
     "url": "https://quotemem.github.io/QuoteMem/",
     "inLanguage": "en",
     "image": "https://quotemem.github.io/QuoteMem/assets/og-image.png",
-    "softwareVersion": "0.6.0",
+    "softwareVersion": "0.6.1",
     "screenshot": "https://quotemem.github.io/QuoteMem/assets/console-overview.webp",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Windows, macOS, Linux",
@@ -80,7 +80,8 @@
         <h1 id="tagline">Memory that can <em>quote its source.</em></h1>
         <p class="lede">Give your AI agents one local, long-term memory that traces every fact back to your own words.</p>
         <div class="command">
-          <code>npm install -g quotemem &amp;&amp;<wbr> quotemem setup</code>
+          <code>npm install -g quotemem
+quotemem setup</code>
           <button type="button" data-copy data-done="Copied" data-fallback="Command selected. Use your device’s copy command." hidden>Copy</button>
           <span class="sr-only" role="status"></span>
         </div>
@@ -120,10 +121,10 @@
         </figure>
         <figure class="clip">
           <div class="demo">
-            <video src="assets/memory-web-real.mp4" poster="assets/memory-web-real-still.webp" width="900" height="562" muted loop playsinline controls preload="none" loading="lazy" aria-label="Nine friends stand around you on Place Bellecour in Lyon. You pick Emma and Noah. They meet, and the assistant tells you what you did together."></video>
+            <video src="assets/memory-web-real.mp4" poster="assets/memory-web-real-still.webp" width="1120" height="776" muted loop playsinline controls preload="none" loading="lazy" aria-label="You select Emma and Noah on Place Bellecour in Lyon. They meet, and the assistant recalls board games and apple pie on their last visit."></video>
             <img src="assets/memory-web-real-still.webp" alt="Nine friends stand around you on Place Bellecour in Lyon, joined to you by the memories you share." width="900" height="563" loading="lazy" decoding="async">
           </div>
-          <figcaption><strong>Memory web</strong> · Parallel City, in Lyon. Map data: Métropole de Lyon</figcaption>
+          <figcaption><strong>Memory web</strong> · Parallel City, in Lyon. Map data: Métropole de Lyon and IGN</figcaption>
         </figure>
         <figure class="clip">
           <picture>
@@ -164,6 +165,32 @@
       </div>
     </section>
 
+    <section class="section shell places" aria-labelledby="places-title">
+      <div class="section-intro split">
+        <h2 id="places-title">Build your own square in Parallel City</h2>
+        <p>Choose <strong>Place</strong>, paste the coordinates of a square and QuoteMem <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#build-your-own-place">builds it on your computer</a> from open map data. Façades and some mapped landmarks are illustrated.</p>
+      </div>
+      <div class="look-grid">
+        <figure>
+          <a href="assets/place-macao.webp"><img src="assets/place-macao.webp" alt="Friends stand between sunlit pastel buildings and a shaded arcade." width="720" height="400" loading="lazy" decoding="async"></a>
+          <figcaption><strong>Macao</strong>Largo do Senado</figcaption>
+        </figure>
+        <figure>
+          <a href="assets/place-siena.webp"><img src="assets/place-siena.webp" alt="Friends meet in the morning sun in front of three pale arches." width="720" height="400" loading="lazy" decoding="async"></a>
+          <figcaption><strong>Siena</strong>Piazza Indipendenza</figcaption>
+        </figure>
+        <figure>
+          <a href="assets/place-shanghai.webp"><img src="assets/place-shanghai.webp" alt="Friends gather between red shopfronts with upturned eaves." width="720" height="400" loading="lazy" decoding="async"></a>
+          <figcaption><strong>Shanghai</strong>Old City</figcaption>
+        </figure>
+        <figure>
+          <a href="assets/place-trinidad.webp"><img src="assets/place-trinidad.webp" alt="Friends stand on the lawn and paths in front of a yellow church." width="720" height="400" loading="lazy" decoding="async"></a>
+          <figcaption><strong>Trinidad</strong>Plaza Mayor</figcaption>
+        </figure>
+      </div>
+      <p><a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a></p>
+    </section>
+
     <section class="section shell assistant" aria-labelledby="assistant-title">
       <div class="section-intro split">
         <h2 id="assistant-title">Ask your memories</h2>
@@ -188,8 +215,8 @@
             <p>When a fact changes, the old memory stays linked as past. Corrections also keep earlier versions in the history.</p>
           </article>
           <article class="feature">
-            <h3>Choose who to forget</h3>
-            <p>Tell your agent who to forget, by any of their names. If a memory mentions other people, QuoteMem keeps what it knows about them.</p>
+            <h3>Choose what to forget</h3>
+            <p>Tell your agent what to forget, or who. If your request is unclear, QuoteMem shows numbered choices and changes nothing you don’t pick.</p>
           </article>
           <article class="feature">
             <h3>One memory across tools</h3>
@@ -233,7 +260,7 @@
           <p class="story-kind">Forget</p>
           <h3>The dentist appointment</h3>
           <blockquote>“Please forget that I have a dentist appointment.”</blockquote>
-          <p>The appointment disappears from search. If QuoteMem can’t remove something cleanly, it hides it and tells you in the reply.</p>
+          <p>The appointment disappears from search. Other facts from the same message stay. If another memory still mentions it, the reply shows you.</p>
           <a href="assets/quotemem-forgetting.svg">See what forgetting does</a>
         </article>
       </div>
@@ -287,7 +314,7 @@
       <div class="shell quick-grid">
         <div class="quick-intro">
           <h2 id="start-title">Quick start</h2>
-          <p><strong>Upgrading?</strong> 0.6.0 can’t use data from earlier versions. Start with a new, empty data folder. Bring back past Claude Code, Codex and Cursor sessions with <code>quotemem import</code>.</p>
+          <p><strong>Upgrading?</strong> From any earlier version, start with a new, empty data folder. Bring back past Claude Code, Codex and Cursor sessions with <code>quotemem import</code>.</p>
           <p>The npm route below needs Node.js 20.3 or later and <a href="https://docs.astral.sh/uv/">uv</a> on your PATH. The default preset uses a <a href="https://bailian.console.aliyun.com/">DashScope API key</a> for the China region.</p>
           <p>The desktop app needs neither Node.js nor uv. <a href="https://github.com/QuoteMem/QuoteMem/releases/latest">Download it</a> for Windows 10 or 11 (x64, zip) or a Mac with Apple silicon on macOS 13.5 or later (dmg), then read the <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md">desktop app guide</a>. The Windows app uninstalls cleanly.</p>
           <a href="https://github.com/QuoteMem/QuoteMem#quick-start">Read the full quick start</a>
@@ -297,7 +324,8 @@
             <h3>Install and set up</h3>
             <p>Choose a preset and review mode, then enter your model provider key when prompted.</p>
             <div class="command">
-              <code>npm install -g quotemem &amp;&amp;<wbr> quotemem setup</code>
+              <code>npm install -g quotemem
+quotemem setup</code>
               <button type="button" data-copy data-done="Copied" data-fallback="Command selected. Use your device’s copy command." hidden>Copy</button>
               <span class="sr-only" role="status"></span>
             </div>
@@ -330,8 +358,8 @@
           <p>The desktop app starts at sign-in by default. You can turn this off. With npm, the service starts when first needed. Run <code>quotemem stop</code> to stop it.</p>
         </details>
         <details>
-          <summary>How long does a large store take to reopen after a crash?</summary>
-          <p>On a Windows PC, a store with 18,000 memories reopened about 20 seconds after a crash, or 50 if the crash hit a write. It used to take two and a half minutes or more.</p>
+          <summary>Can I use it on my phone?</summary>
+          <p>Yes, on a private network you trust. Open Settings → Phone in the console and scan the QR code. Your computer has to stay awake. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#use-quotemem-on-your-phone">Connect your phone</a>.</p>
         </details>
         <details>
           <summary>How do I forget something?</summary>

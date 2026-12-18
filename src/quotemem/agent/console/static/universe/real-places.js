@@ -1,13 +1,34 @@
 /* Parallel City: one place per scene. The service owns the files and download;
    this browser alone keeps the choice, and only this visit can switch on completion. */
 import { places } from "./data.js";
-import { t, onLang, number } from "./i18n.js";
+import { t, onLang, number, getLang } from "./i18n.js";
 import { reloadLook } from "./skin.js";
+import { placeModels } from "./real-place-models.js";
+import { placeFrame, framePack, sharedFrame } from "./place-frame.js";
 
+const LYON = "lyon-bellecour";
 const HOME = "waterfront";
+const LYON_CENTER = { lat: 45.7578, lon: 4.8327, radius: 120 }; // the gravel of Place Bellecour
+// The waterfront is not a real place: the city view draws it around latitude 0, longitude 0.
+const WATERFRONT_FRAME = { lat: 0, lon: 0, radius: 60 };
 const BUILT_IN = { id: HOME, built_in: true, state: "ready" };
 const KEY = "quotemem.universe.place";
-const NARROW = "(max-width: 759px)";
+const NARROW = "(width < 760px)";
+const PROVIDERS = { geofabrik: "Geofabrik", vk: "VK Maps", coffee: "Private.coffee" };
+const providerOrder = Object.keys(PROVIDERS);
+const mainlandZones = new Set(["Asia/Shanghai", "Asia/Urumqi", "Asia/Chongqing",
+  "Asia/Chungking", "Asia/Harbin", "Asia/Kashgar", "PRC"]);
+// A suggestion only. The next submission still needs a click on Send and build.
+export function nextMapOperator(build, selected) {
+  if (build?.state !== "failed" ||
+      !["unreachable", "network", "busy_service", "timeout"].includes(build.error)) { return; }
+  const current = build.operator || selected;
+  if (!providerOrder.includes(current)) { return; }
+  const failed = new Set((build.failures || []).map(failure => failure.operator));
+  const start = providerOrder.indexOf(current) + 1;
+  return [...providerOrder.slice(start), ...providerOrder.slice(0, start - 1)]
+    .find(key => !failed.has(key));
+}
 const LIGHT = {
   morning: Date.UTC(2026, 6, 5, 7), noon: Date.UTC(2026, 6, 5, 11, 40),
   sunset: Date.UTC(2026, 6, 5, 18, 15), dusk: Date.UTC(2026, 6, 5, 19, 40), now: null,
@@ -18,6 +39,34 @@ const nameOf = (id) => {
   const key = "place." + id;
   return t(key) === key ? id : t(key);
 };
+
+const localId = /^local-[0-9a-f]{32}$/;
+const credit = "© OpenStreetMap contributors · ODbL 1.0";
+const labelOf = (row) => row.local ? row.site?.names[getLang()] || t("place.unavailable") : nameOf(row.id);
+
+// Only an installed row returned by this console can introduce a site. Never
+// interpret a saved preference, query string or pack field as its address.
+export async function localPlace(row) {
+  if (row.local !== true || !localId.test(row.id) || row.state !== "ready") { throw new Error("place"); }
+  const response = await fetch("../__twin/" + row.id + "/pack.json", {
+    cache: "no-store", credentials: "same-origin", redirect: "error",
+  });
+  if (!response.ok) { throw new Error("place"); }
+  const doc = await response.json();
+  const s = doc?.site;
+  const anchor = doc?.frame?.web_anchor;
+  if (doc?.name !== row.id || s?.name !== row.id || s.style !== 2 || doc.version !== row.version ||
+      ![s.lat, s.lon, s.radius, s.bearing, s.maxPlaza, s.haze?.near, s.haze?.far, anchor?.e, anchor?.n].every(Number.isFinite) ||
+      Math.abs(s.lat) > 90 || Math.abs(s.lon) > 180 || s.bearing < 0 || s.bearing >= 360 ||
+      s.radius < 40 || s.radius > 350 || s.maxPlaza <= 0 || s.maxPlaza > s.radius ||
+      Math.max(Math.abs(anchor.e), Math.abs(anchor.n)) >= s.radius ||
+      s.haze.near <= 0 || s.haze.near >= s.haze.far || typeof s.zone !== "string" || !s.zone ||
+      !["en", "zh"].every((key) => typeof s.names?.[key] === "string" && s.names[key].trim() && s.source?.[key] === credit)) {
+    throw new Error("place");
+  }
+  const names = { en: s.names.en.trim(), zh: s.names.zh.trim() };
+  return { ...row, doc, site: { ...s, names, get place() { return names[getLang()]; } } };
+}
 
 function read(key) {
   try { return window.localStorage.getItem(KEY + key); }
@@ -48,17 +97,66 @@ export function problem(row) {
   return t("place." + code);
 }
 
+// Decimal degrees, or whole degrees with minutes and optional seconds.
+function angle(text) {
+  const parts = /^([NSEW])?\s*([+-]?)(\d{1,3}(?:\.\d+)?|\.\d+)\s*(?:°\s*([^NSEW]*))?([NSEW])?$/.exec(text);
+  if (!parts) { return null; }
+  const [, before, sign, degrees, fraction, after] = parts;
+  if (before && after) { return null; }
+  let value = Number(degrees);
+  if (fraction) {
+    const dms = /^(\d{1,2}(?:\.\d+)?)\s*'(?:\s*(\d{1,2}(?:\.\d+)?)\s*")?$/.exec(fraction.trim());
+    if (!dms || degrees.includes(".") || dms[2] && dms[1].includes(".")) { return null; }
+    const minutes = Number(dms[1]), seconds = Number(dms[2] || 0);
+    if (minutes >= 60 || seconds >= 60) { return null; }
+    value += minutes / 60 + seconds / 3600;
+  }
+  const direction = before || after;
+  const negative = direction === "S" || direction === "W";
+  return { direction, conflict: direction && sign && negative !== (sign === "-"),
+    value: negative || sign === "-" ? -value : value };
+}
+
+export function parsePoint(input) {
+  const invalid = { error: "point" };
+  if (input.length > 160) { return invalid; }
+  let text = input.trim().toUpperCase().replace(/，/g, ",").replace(/−/g, "-")
+    .replace(/[′’]/g, "'").replace(/″|”|''/g, '"').replace(/º/g, "°");
+  if (/^\(.*\)$|^\[.*\]$|^（.*）$/s.test(text)) { text = text.slice(1, -1).trim(); }
+  // Try only explicit separators. Never infer a missing sign or silently swap axes.
+  const cuts = text.includes(",") ? /,/g : /\s+|(?<=[NS])(?=[+-]?\d)|(?<=["'°])(?=[EW])/g;
+  let error = "point";
+  for (const cut of text.matchAll(cuts)) {
+    const lat = angle(text.slice(0, cut.index).trim());
+    const lon = angle(text.slice(cut.index + cut[0].length).trim());
+    if (!lat || !lon) { continue; }
+    const latitude = lat.value, longitude = lon.value;
+    if (lat.conflict || lon.conflict) { return { error: "sign" }; }
+    if (/[EW]/.test(lat.direction) || /[NS]/.test(lon.direction) ||
+        Math.abs(latitude) > 90 && Math.abs(longitude) <= 90) {
+      error = "order";
+      continue;
+    }
+    if (Math.abs(latitude) > 85 || Math.abs(longitude) > 179.95) { return { error: "range" }; }
+    return { latitude, longitude };
+  }
+  return { error };
+}
+
 async function catalogue() {
-  const { places: rows } = await places();
+  const { places: rows, build } = await places();
   if (!Array.isArray(rows) || !rows.some((r) => r.id === HOME && r.built_in)) { throw new Error("places"); }
-  return rows.filter((r) => r.id === HOME || (/^[a-z0-9-]+$/.test(r.id) && r.bytes > 0 && r.installed_bytes > 0));
+  return { build, rows: rows.filter((r) => r.id === HOME && r.built_in || (r.bytes > 0 && r.installed_bytes > 0 &&
+    (r.local === true ? localId.test(r.id) : !r.local && r.id === LYON))) };
 }
 
 export async function choosePlace() {
   const choice = {};
   if (typeof window === "undefined") { return choice; }
   const query = new URLSearchParams(window.location.search);
-  if (query.has("twin")) { return { search: window.location.search, override: true }; }
+  if (query.get("twin") === LYON) {
+    return window.matchMedia?.(NARROW).matches ? choice : { search: window.location.search, override: true };
+  }
   try {
     choice.notice = window.sessionStorage.getItem(KEY + ".notice");
     choice.focus = window.sessionStorage.getItem(KEY + ".focus") === "1";
@@ -66,7 +164,7 @@ export async function choosePlace() {
     window.sessionStorage.removeItem(KEY + ".notice");
   } catch (error) { /* optional */ }
   const id = read("");
-  if (!id || id === HOME) { return choice; }
+  if (id !== LYON) { return choice; }
   // Check a saved choice before importing the renderer. A narrow window keeps the desktop preference.
   if (window.matchMedia(NARROW).matches) { return choice; }
   try {
@@ -76,8 +174,9 @@ export async function choosePlace() {
     if (!supported) { return choice; }
   } catch (error) { return choice; }
   try {
-    choice.rows = await catalogue();
-    if (choice.rows.some((row) => row.id === id && row.state === "ready")) {
+    Object.assign(choice, await catalogue());
+    const saved = choice.rows.find((row) => row.id === id);
+    if (saved?.state === "ready") {
       const light = read(".light");
       choice.light = Object.hasOwn(LIGHT, light) ? light : "morning";
       const params = new URLSearchParams({ twin: id });
@@ -86,12 +185,14 @@ export async function choosePlace() {
       return choice;
     }
     keep("", HOME);
+    if (saved?.update) { choice.notice = "updateAvailable"; return choice; }
   } catch (error) { /* keep the preference through a temporary service failure */ }
   choice.notice = "fallback";
   return choice;
 }
 
 function switchPlace(id, notice) {
+  if (id !== HOME && id !== LYON) { return; }
   if (notice !== "narrow") { keep("", id); }
   try {
     if (notice) { window.sessionStorage.setItem(KEY + ".notice", notice); }
@@ -117,10 +218,135 @@ function button(key, text, click) {
   return node;
 }
 
+function squareForm(dialog, draft, send, alternative) {
+  const title = element("h2", "", t("place.build"));
+  title.id = "place-heading";
+  const fields = element("div", "square-fields");
+  function field(key, options) {
+    const label = element("label", "square-" + key, t("square." + key));
+    const input = element(options ? "select" : "input");
+    input.id = "square-" + key;
+    if (options) {
+      for (const [value, text] of options) { input.add(new Option(t("square." + text), value)); }
+    } else {
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.required = true;
+    }
+    label.append(input);
+    fields.append(label);
+    return input;
+  }
+  const name = field("name");
+  name.value = draft?.name || "";
+  const center = field("center");
+  center.dir = "ltr";
+  center.placeholder = "43.3192, 11.3303";
+  center.value = draft?.center || "";
+  const hint = element("div", "square-hint");
+  hint.id = "square-hint";
+  hint.setAttribute("role", "status");
+  center.setAttribute("aria-describedby", hint.id);
+  fields.append(hint);
+  const radius = field("radius", [[60, "small"], [100, "medium"], [160, "large"]]);
+  radius.value = draft?.radius ?? 100;
+  const bearing = field("bearing", [["auto", "auto"],
+    ...["n", "ne", "e", "se", "s", "sw", "w", "nw"].map((k, i) => [45 * i, k])]);
+  bearing.value = draft?.bearing ?? "auto";
+  const zone = field("zone");
+  const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  zone.value = draft?.zone || localZone;
+  const operator = field("operator", providerOrder.map(key => [key, key]));
+  operator.value = alternative || draft?.operator || (mainlandZones.has(localZone) ? "vk" : "geofabrik");
+  const notice = element("p", "square-notice");
+  notice.id = "place-detail";
+  function explain() {
+    notice.textContent = t("square.notice", { operator: t("square." + operator.value) });
+  }
+  operator.addEventListener("change", explain);
+  explain();
+
+  function preview(required = false) {
+    const point = parsePoint(center.value);
+    const { latitude: lat, longitude: lon, error } = point;
+    const empty = !required && !center.value.trim();
+    center.setAttribute("aria-invalid", String(!empty && Boolean(error)));
+    if (error) {
+      hint.textContent = t(empty ? "square.hint" : "square." + error);
+    } else {
+      hint.textContent = t("square.preview", {
+        lat: +lat.toFixed(7), lon: +lon.toFixed(7),
+        ns: t(lat < 0 ? "square.s" : "square.n"), ew: t(lon < 0 ? "square.w" : "square.e"),
+      });
+      // Approximate coverage for a hint only. Never move the pin.
+      if (lat >= 18 && lat <= 54 && lon >= 73 && lon <= 135 &&
+          (lat >= 27 || lon >= 97 && lon <= 120) && (lat >= 40 || lon <= 124) &&
+          (lat <= 43 || lon < 91 || lon > 111)) {
+        hint.append(element("div", "", t("square.china")));
+      }
+    }
+    return point;
+  }
+  center.addEventListener("input", () => preview());
+  preview();
+  const error = element("div", "square-error");
+  error.id = "square-error";
+  error.setAttribute("role", "alert");
+  function report(message, target) {
+    error.textContent = message;
+    if (target) {
+      target.setAttribute("aria-invalid", "true");
+      target.setAttribute("aria-errormessage", error.id);
+      target.focus();
+    }
+  }
+  fields.addEventListener("input", (event) => {
+    error.textContent = "";
+    if (event.target !== center) { event.target.removeAttribute("aria-invalid"); }
+  });
+  const actions = element("div", "place-buttons");
+  const later = button("later", t("place.later"), () => dialog.close());
+  // Only activating this button grants consent. Enter in a text field cannot submit.
+  const yes = button("send", t("square.send"), async () => {
+    const label = name.value.trim(), tz = zone.value.trim();
+    if (!label || [...label].length > 64 || /[\p{C}\p{Zl}\p{Zp}]|\/\/|^[a-z][a-z0-9+.-]*:\S/iu.test(label)) {
+      report(t("square.invalidName"), name); return;
+    }
+    const point = preview(true);
+    if (point.error) { center.focus(); return; }
+    try { new Intl.DateTimeFormat("en", { timeZone: tz }); }
+    catch { report(t("square.invalidZone"), zone); return; }
+    yes.disabled = true;
+    yes.textContent = t("square.sending");
+    later.textContent = t("card.close");
+    fields.inert = true;
+    later.focus();
+    const result = await send({ name: label, ...point, radius: +radius.value,
+      bearing: bearing.value === "auto" ? "auto" : +bearing.value, zone: tz, operator: operator.value, consent: true }, center.value);
+    if (!result || !dialog.contains(yes) || !dialog.open) { return; }
+    yes.disabled = false;
+    yes.textContent = t("square.send");
+    later.textContent = t("place.later");
+    fields.inert = false;
+    const inputs = { name, zone, latitude: center, longitude: center, radius, bearing, operator };
+    const target = Object.hasOwn(inputs, result.field) && inputs[result.field];
+    report(result.message, target);
+    if (!target) { later.focus(); }
+  });
+  yes.classList.add("place-primary");
+  yes.setAttribute("aria-describedby", notice.id);
+  actions.append(later, yes);
+  dialog.classList.add("square-form");
+  dialog.replaceChildren(title, fields, error, notice, actions);
+  if (!dialog.open) { dialog.showModal(); }
+  if (alternative) { later.setAttribute("aria-describedby", notice.id); }
+  (alternative ? later : name).focus();
+}
+
 // A second live town would double up on textures, shadows and render targets.
 // Keep one status node from the first paint through the first drawn ground.
 let opening = null;
-function openingLine(container, id, light = false) {
+function openingLine(container, id, light = false, site = null) {
   const box = element("div", light ? "place-opening is-light" : "place-opening");
   const text = element("span");
   text.setAttribute("aria-live", "polite");
@@ -131,7 +357,7 @@ function openingLine(container, id, light = false) {
   meter.hidden = light;
   box.append(text, meter);
   container.append(box);
-  const label = () => { text.textContent = t("place.opening", { name: nameOf(id) }); };
+  const label = () => { text.textContent = t("place.opening", { name: site?.place || nameOf(id) }); };
   label();
   const off = onLang(label);
   return { meter, remove() { off(); box.remove(); } };
@@ -140,7 +366,7 @@ function openingLine(container, id, light = false) {
 // Before graph, catalogue and scene construction, give the viewer a way back.
 export function beginOpening() {
   const id = read("");
-  if (!id || id === HOME || t("place." + id) === "place." + id || window.matchMedia(NARROW).matches ||
+  if (id !== LYON || window.matchMedia(NARROW).matches ||
       new URLSearchParams(window.location.search).has("twin")) { return false; }
   const view = document.getElementById("view-web");
   const bar = element("div", "u-controls place-early");
@@ -163,10 +389,10 @@ export function beginOpening() {
   return true;
 }
 
-export function placeMenu(controls, gl, twin, current = HOME, choice, firstPicture) {
+export function placeMenu(controls, gl, twin, current = HOME, choice, firstPicture, visit, fallback, unavailable) {
   const view = document.getElementById("view-web");
   opening?.retire();
-  const line = twin ? opening || openingLine(view, current) : null;
+  const line = twin ? opening || openingLine(view, current, false, choice.site) : null;
   if (!twin) { opening?.remove(); }
   opening = null;
   let stopProgress = null, lightTimer = 0, lightLine = null;
@@ -187,13 +413,22 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   }
   function waitForLight() {
     if (disposed || !shown || !twin.lighting) { endLight(); return; }
-    if (!stopProgress && !lightLine) { lightLine = openingLine(view, current, true); }
+    if (!stopProgress && !lightLine) { lightLine = openingLine(view, current, true, choice.site); }
     lightTimer = setTimeout(waitForLight, 100);
   }
   const narrow = window.matchMedia(NARROW);
   const supported = supportsPlace(gl);
   const available = () => !narrow.matches && supported && !choice.override;
   const root = element("div", "place");
+  const lightScheme = window.matchMedia("(prefers-color-scheme: light)");
+  function theme() {
+    let saved;
+    try { saved = window.localStorage.getItem("quotemem.console.theme"); } catch { /* system theme */ }
+    root.classList.toggle("is-light", saved === "light" || saved !== "dark" && lightScheme.matches);
+  }
+  theme();
+  window.addEventListener("storage", theme);
+  lightScheme.addEventListener("change", theme);
   const trigger = button("open", "", () => setOpen(menu.hidden));
   trigger.className = "place-toggle";
   trigger.setAttribute("aria-controls", "place-menu");
@@ -210,12 +445,157 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   dialog.setAttribute("aria-describedby", "place-detail");
   root.append(trigger, menu, note, live, dialog);
   controls.append(root);
+  // The models built from the user's photos, listed under their places (real-place-models.js).
+  const models = placeModels({
+    root, parsePoint, changed: () => render(), back: () => trigger.focus({ preventScroll: true }),
+    labelOf: (id) => labelOf(rows.find((r) => r.id === id) || { id, local: localId.test(id) }),
+    // The frame the city view draws the place with (place-frame.js): the one it shares once the
+    // place is in; before that the waterfront around lat 0, lon 0, or a local square's pack.
+    frameOf: (id) => {
+      const drawn = sharedFrame(id);
+      if (drawn) { return drawn; }
+      if (id === HOME) { return placeFrame({ waterfront: true }); }
+      const row = rows.find((r) => r.id === id);
+      const pack = row?.doc ? framePack(row.doc) : null;
+      return row?.site && pack ? placeFrame({ site: row.site, pack }) : null;
+    },
+    centerOf: (id) => {
+      const site = rows.find((r) => r.id === id)?.site;
+      if (site) { return { lat: site.lat, lon: site.lon, radius: site.radius }; }
+      if (id === HOME) { return WATERFRONT_FRAME; }
+      return id === LYON ? LYON_CENTER : null;
+    },
+  });
 
-  let loaded = Boolean(choice.rows);
-  let rows = choice.rows || [BUILT_IN];
+  let loaded = Boolean(choice.rows) && !choice.rows.some((r) => r.local && !r.site);
+  let rows = loaded ? choice.rows : [BUILT_IN];
   let shown = false, disposed = false, busy = false, reading = false, timer = 0;
   let revision = 0, signature = "";
   let wanted = null, retry = null, notice = choice.notice, last = "";
+  let build = choice.build, draft = null, issue = "", statusKey = "", notify = false;
+  const running = () => build?.state === "running";
+  const resultRow = () => rows.find((row) => row.local && row.id === build?.place && row.state === "ready");
+  function openForm(alternative) {
+    statusKey = "";
+    dialog.classList.remove("square-status");
+    squareForm(dialog, draft, send, alternative);
+  }
+  dialog.addEventListener("close", () => {
+    if (dialog.open) { return; }
+    dialog.classList.remove("square-form", "square-status");
+    dialog.replaceChildren();
+    statusKey = "";
+    if (shown && !menu.hidden && !menu.contains(document.activeElement)) {
+      (menu.querySelector(".place-build button:enabled") || trigger).focus();
+    }
+  });
+
+  function buildLine() {
+    if (issue) { return issue; }
+    if (running()) { return t("square.running"); }
+    if (build?.state === "cancelled") { return t("square.cancelled"); }
+    if (build?.state === "failed") {
+      if (build.error === "all_failed") { return t("square.all_failed"); }
+      if (build.error === "unreachable") {
+        const key = build.operator || draft?.operator;
+        const next = nextMapOperator(build, key);
+        return next ? t("square.unreachable", {
+          operator: PROVIDERS[key], next: PROVIDERS[next],
+        }) : t("square.network");
+      }
+      const known = ["network", "busy_service", "too_dense", "nothing_there", "disk_full", "timeout", "refused"];
+      return t(known.includes(build.error) ? "square." + build.error : "square.unknown");
+    }
+    const row = resultRow();
+    if (!row || current === row.id && !dialog.open) { return ""; }
+    return t("square.ready", { name: labelOf(row) }) + (build.sparse ? " " + t("square.sparse") : "");
+  }
+
+  async function send(values, center) {
+    if (busy || !available() || !shown) { return { message: t("square.busy") }; }
+    busy = true;
+    revision++;
+    issue = "";
+    try {
+      const reply = await places("build", values);
+      if (reply.build?.state !== "running") { throw new Error("build"); }
+      build = reply.build;
+      const { name, radius, bearing, zone, operator } = values;
+      draft = { name, center, radius, bearing, zone, operator };
+      notice = retry = null;
+      if (dialog.open && dialog.classList.contains("square-form")) {
+        dialog.classList.replace("square-form", "square-status");
+      }
+    } catch (error) {
+      const { code, field, retryAfter } = error;
+      const keys = { name: "invalidName", latitude: "range", longitude: "range", zone: "invalidZone" };
+      let key = "unknown";
+      if (code === "invalid_request") { key = Object.hasOwn(keys, field) ? keys[field] : "invalid"; }
+      else if (["busy", "stopping", "unknown_operator", "consent_required", "rate_limited"].includes(code)) { key = code; }
+      else if (error.status === 401) { key = "session"; }
+      const message = t("square." + key, { n: Math.ceil((retryAfter || 10000) / 1000) });
+      if (!dialog.open) { issue = message; }
+      if (key === "busy" || key === "unknown") { setTimeout(refresh, 0); }
+      return { message, field };
+    } finally { busy = false; update(); }
+  }
+
+  async function cancelBuild() {
+    if (busy || !running()) { return; }
+    busy = true;
+    revision++;
+    issue = "";
+    try {
+      const reply = await places("cancel", "build");
+      if (reply.build?.state !== "cancelled") { throw new Error("cancel"); }
+      build = reply.build;
+      draft = null;
+    } catch (error) {
+      if (error.code !== "nothing_running") { issue = t("square.unknown"); }
+    } finally { busy = false; update(); }
+    if (running()) { refresh(); }
+  }
+
+  function buildAction() {
+    if (retry === refresh) { return button("check", t("place.retry"), refresh); }
+    if (running()) { return button("cancel-build", t("square.cancel"), cancelBuild); }
+    const other = nextMapOperator(build, draft?.operator);
+    if (other) {
+      return button("switch", t("square.try", { operator: t("square." + other) }), () => openForm(other));
+    }
+    const row = resultRow();
+    if (row && row.id !== current) {
+      return button("visit", t("square.open"), () => {
+        if (dialog.open) { dialog.close(); }
+        select(row.id);
+      });
+    }
+    return null;
+  }
+
+  function showBuild(line) {
+    const key = [line, getLang(), Boolean(retry), busy].join("|");
+    if (key === statusKey) { return; }
+    statusKey = key;
+    const title = element("h2", "", t("place.build"));
+    title.id = "place-heading";
+    const detail = element("p", "", retry ? t("place.error") : line || t("square.unknown"));
+    detail.id = "place-detail";
+    detail.setAttribute("role", "status");
+    if (running() && !retry) { detail.append(" " + t("square.background")); }
+    const actions = element("div", "place-buttons");
+    const close = button("close", t("card.close"), () => dialog.close());
+    close.setAttribute("aria-describedby", detail.id);
+    actions.append(close);
+    const next = buildAction() || (build?.state === "failed" && button("edit", t("place.retry"), () => openForm()));
+    if (next) {
+      next.disabled = busy;
+      if (!running()) { next.classList.add("place-primary"); }
+      actions.append(next);
+    }
+    dialog.replaceChildren(title, detail, actions);
+    close.focus();
+  }
   // A tab that reopens can report completion, but only the tab that asked switches automatically.
   let following = read(".install");
   function follow(id) {
@@ -223,7 +603,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     keep(".install", id || "");
   }
   const act = (action, row) => async () => {
-    if (busy) { return; }
+    if (busy || (row.local && action !== "remove")) { return; }
     busy = true;
     revision++; // a list requested before this action must not restore the old row
     wanted = action === "install" ? row.id : null;
@@ -234,9 +614,15 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       const next = await places(action, row.id);
       if (disposed) { return; }
       if (next.id !== row.id || !next.state) { throw new Error("place"); }
-      rows = rows.map((r) => r.id === row.id ? next : r);
+      if (row.local === true && next.state !== "absent") { throw new Error("place"); }
+      rows = row.local ? rows.filter((r) => r.id !== row.id) : rows.map((r) => r.id === row.id ? next : r);
       if (action !== "install" && following === row.id) { follow(null); }
-      if (action === "remove" && current === row.id) { waterfront("removed"); return; }
+      if (row.local) { unavailable.delete(row.id); }
+      if (action === "remove") { models.placeRemoved(row.id); }
+      if (action === "remove" && current === row.id) {
+        if (row.local) { fallback(null); } else { waterfront("removed"); }
+        return;
+      }
       if (action === "remove") { notice = "removed"; }
       if (action === "cancel") { notice = "cancelled"; }
       settle();
@@ -244,15 +630,29 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     finally { busy = false; update(); }
   };
 
-  function select(id) {
+  async function select(id) {
+    const row = rows.find((r) => r.id === id);
+    if (!available() || !row || row.state !== "ready" || (busy && row.local)) { return; }
     wanted = null;
     setOpen(false, true);
+    if (row.local) {
+      if (current === id) { return; }
+      busy = true;
+      revision++;
+      try {
+        const open = await visit(row);
+        if (!disposed && shown && available()) { open(); }
+      } catch (error) {
+        if (!disposed && shown) { fallback(id); }
+      } finally { busy = false; }
+      return;
+    }
     if (id !== current) { switchPlace(id); }
     else if (available()) { keep("", id); }
   }
 
   function settle() {
-    const row = rows.find((r) => r.id === following);
+    const row = rows.find((r) => !r.local && r.id === following);
     if (row && active(row)) { return; }
     if (following) { follow(null); }
     if (row?.state === "ready") {
@@ -267,13 +667,31 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     reading = true;
     const start = revision;
     try {
-      const next = await catalogue();
+      const listing = await catalogue();
+      const next = await Promise.all(listing.rows.map(async (row) => {
+        if (!row.local) { return row; }
+        if (running() && listing.build?.state === "running") {
+          const known = rows.find((r) => r.id === row.id && r.version === row.version && r.site);
+          if (known && known.state === row.state) { return known; }
+        }
+        try {
+          const installed = await localPlace(row);
+          return unavailable.has(row.id) ? { ...installed, state: "failed" } : installed;
+        }
+        catch (error) { return { ...row, state: "failed" }; }
+      }));
       if (disposed || start !== revision) { return; }
+      if (running() && menu.hidden) { notify = true; }
+      if (build?.started_at_ms !== listing.build?.started_at_ms) { draft = null; }
+      build = listing.build;
+      if (build?.state !== "failed" && !running()) { draft = null; }
+      issue = "";
       rows = next;
       loaded = true;
       retry = null;
       if (current !== HOME && !rows.some((r) => r.id === current && r.state === "ready")) {
-        waterfront("fallback"); return;
+        if (choice.site) { fallback(current); } else { waterfront("fallback"); }
+        return;
       }
       settle();
     } catch (error) { if (start === revision) { retry = refresh; } }
@@ -284,14 +702,18 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     clearTimeout(timer);
     if (disposed) { return; }
     render();
-    if (shown && available() && !busy && !retry && rows.some(active)) { timer = setTimeout(refresh, 1000); }
+    if (shown && available() && !busy && !retry && (running() || rows.some(active))) {
+      timer = setTimeout(refresh, 1000);
+    }
   }
 
   function ask(row, remove) {
-    const vars = { name: nameOf(row.id), size: size(row.bytes), disk: size(row.installed_bytes) };
+    dialog.classList.remove("square-form", "square-status");
+    const vars = { name: labelOf(row), size: size(row.bytes), disk: size(row.installed_bytes) };
     const title = element("h2", "", t(remove ? "place.removeTitle" : "place.downloadTitle", vars));
     title.id = "place-heading";
-    const detail = element("p", "", t(remove ? "place.removeDetail" : "place.downloadDetail", vars));
+    const removal = row.update ? "place.removePrevious" : "place.removeDetail";
+    const detail = element("p", "", t(remove ? removal : "place.downloadDetail", vars));
     detail.id = "place-detail";
     const actions = element("div", "place-buttons");
     const later = button("later", t("place.later"), () => dialog.close());
@@ -309,21 +731,31 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     const box = element("div", "place-row");
     const ready = row.state === "ready";
     const isCurrent = row.id === current;
-    const name = nameOf(row.id);
+    const name = labelOf(row);
     box.setAttribute("role", "group");
     box.setAttribute("aria-label", name);
-    if (ready || row.state === "absent") {
-      const pick = button(row.id, name, () => ready ? select(row.id) : ask(row, false));
+    if (ready || (!row.local && row.state === "absent")) {
+      const pick = button(row.id, row.local ? "" : name, () => ready ? select(row.id) : ask(row, false));
+      if (row.local) { pick.append(element("bdi", "", name)); }
       pick.className = "place-pick";
       if (isCurrent) { pick.setAttribute("aria-current", "true"); }
-      pick.disabled = busy || Boolean(choice.override);
-      if (!ready) { pick.append(element("span", "", t("place.download") + " · " + size(row.bytes))); }
+      pick.disabled = busy || Boolean(choice.override) || (!ready && running());
+      if (!ready) {
+        const download = size(row.bytes);
+        pick.append(element("span", "", row.update ? t("place.update", { size: download }) : t("place.download") + " · " + download));
+      }
       box.append(pick);
     } else { box.append(element("strong", "", name)); }
-    if (ready && !row.built_in) {
-      const remove = button("remove-" + row.id, t("place.remove") + " · " + size(row.installed_bytes), () => ask(row, true));
+    if ((ready || row.local || row.update) && !row.built_in) {
+      const label = t("place.remove") + (ready || row.local ? " · " + size(row.installed_bytes) : "");
+      const remove = button("remove-" + row.id, label, () => ask(row, true));
+      remove.setAttribute("aria-label", t("place.remove") + " · " + name);
       remove.disabled = busy;
       box.append(remove);
+    }
+    if (ready) {
+      const part = models.rowPart(row);
+      if (part) { box.append(part); }
     }
     if (active(row)) {
       const cancel = button("cancel-" + row.id, t("place.cancel"), act("cancel", row));
@@ -336,7 +768,9 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       meter.setAttribute("aria-label", name);
       box.append(meter, element("span", "place-detail", status(row)));
     }
-    if (row.state === "failed") {
+    if (row.local && !ready) {
+      box.append(element("span", "place-detail", t("place.damaged")));
+    } else if (row.state === "failed") {
       box.append(button("retry-" + row.id, t("place.retry"), act("install", row)), element("span", "place-detail", problem(row)));
       if (row.error === "network") { box.append(element("code", "place-detail", "quotemem place install " + row.id + " --file <zip>")); }
     }
@@ -347,12 +781,12 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     const label = element("label", "place-row", t("place.light"));
     const select = element("select");
     select.dataset.placeAction = "light";
-    for (const key of Object.keys(LIGHT)) { select.add(new Option(t("place." + key), key)); }
+    for (const key of Object.keys(LIGHT)) { select.add(new Option(t(choice.site && key === "now" ? "place.localNow" : "place." + key), key)); }
     select.value = choice.light;
     select.addEventListener("change", () => {
       choice.light = select.value;
-      keep(".light", choice.light);
-      twin.setTime(LIGHT[choice.light]);
+      if (!choice.site) { keep(".light", choice.light); }
+      twin.setTime(choice.site ? choice.time(choice.light) : LIGHT[choice.light]);
       endLight();
       lightTimer = setTimeout(waitForLight, 1000);
     });
@@ -365,16 +799,21 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   }
 
   function render() {
-    const here = nameOf(current);
+    const here = choice.site?.place || nameOf(current);
     if (trigger.textContent !== t("place.label") + here) {
-      trigger.replaceChildren(element("span", "", t("place.label")), document.createTextNode(here));
+      const label = choice.site ? element("bdi", "", here) : document.createTextNode(here);
+      trigger.replaceChildren(element("span", "", t("place.label")), label);
+      trigger.setAttribute("aria-label", t("place.label") + " · " + here);
     }
     menu.setAttribute("aria-label", t("place.label"));
     const pending = rows.find(active);
-    const failed = rows.find((row) => row.state === "failed");
+    const failed = rows.find((row) => !row.local && row.state === "failed");
+    const result = available() ? buildLine() : "";
+    if (dialog.open && dialog.classList.contains("square-status")) { showBuild(result); }
     let line = notice ? t("place." + notice) : "";
     if (failed && notice !== "fallback") { line = problem(failed); }
     if (pending) { line = nameOf(pending.id) + " · " + status(pending); }
+    if (result && (running() || notify || issue)) { line = result; }
     if (retry) { line = t("place.error"); }
     note.textContent = line;
     note.hidden = !line || !menu.hidden;
@@ -382,10 +821,10 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     if (milestone !== last) { live.textContent = line; last = milestone; }
     if (menu.hidden) { signature = ""; return; }
     // Keep focus, pointer targets and an open light picker stable across progress polls.
-    const key = JSON.stringify([t("place.label"), available(), loaded, busy, Boolean(retry), notice,
-      rows.map((r) => [r.id, r.state, r.error, r.bytes, r.installed_bytes, r.bytes_needed])]);
+    const key = JSON.stringify([t("place.label"), available(), loaded, busy, Boolean(retry), notice, result,
+      rows.map((r) => [r.id, r.state, r.error, r.bytes, r.installed_bytes, r.bytes_needed, r.update, r.site?.place]), models.key()]);
     if (key === signature) {
-      menu.querySelectorAll("progress").forEach((meter) => {
+      menu.querySelectorAll("progress[data-id]").forEach((meter) => {
         const row = rows.find((r) => r.id === meter.dataset.id);
         if (row.state === "downloading") {
           meter.value = progress(row);
@@ -400,12 +839,36 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     if (!available()) {
       if (!choice.override) { menu.append(rowPanel(BUILT_IN)); }
       menu.append(element("p", "", t(choice.override ? "place.address" : narrow.matches ? "place.narrow" : "place.graphics")));
+      if (!choice.override) { const footer = models.footer(current); if (footer) { menu.append(footer); } }
     } else {
       for (const row of rows) { menu.append(rowPanel(row)); }
       if (!loaded && !retry) { menu.append(element("p", "place-loading", t("place.loading"))); }
+      const footer = models.footer(current);
+      if (footer) { menu.append(footer); }
       if (twin) { menu.append(lighting()); }
+      if (loaded && !retry) {
+        const hint = element("div", "place-row place-build");
+        if (result) {
+          hint.append(element("span", "square-line", result));
+          const next = buildAction();
+          if (next) { next.disabled = busy; hint.append(next); }
+        }
+        if (!running()) {
+          const create = button("build", t("place.build"), () => openForm());
+          create.disabled = busy;
+          create.setAttribute("aria-haspopup", "dialog");
+          hint.append(create);
+        }
+        const docs = element("a");
+        docs.href = "https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#build-your-own-place";
+        docs.target = "_blank";
+        docs.rel = "noopener noreferrer";
+        docs.append(element("code", "", "quotemem place build"));
+        if (!running()) { hint.append(docs); }
+        menu.append(hint);
+      }
       if (retry) { menu.append(element("p", "", line), button("retry", t("place.retry"), retry)); }
-      else if (!pending && notice && (!failed || notice === "fallback")) { menu.append(element("p", "", line)); }
+      else if (!result && !pending && notice && (!failed || notice === "fallback")) { menu.append(element("p", "", line)); }
     }
     if (focus) {
       const same = Array.from(menu.querySelectorAll("[data-place-action]")).find((node) => node.dataset.placeAction === focus);
@@ -418,11 +881,14 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     trigger.setAttribute("aria-expanded", String(open));
     render();
     if (open) {
+      notify = false;
+      models.opened();
       const chosen = menu.querySelector("button[aria-current]:enabled");
-      (chosen || menu.querySelector("button:enabled"))?.focus({ preventScroll: true });
+      (chosen || menu.querySelector("button:enabled"))?.focus();
       if (!retry) { refresh(); }
     } else {
       if (focus) { trigger.focus({ preventScroll: true }); }
+      models.closed();
       if (shown && notice && !retry) { notice = null; note.hidden = true; }
     }
   }
@@ -431,13 +897,24 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   }
   function resize() {
     if (dialog.open) { dialog.close(); }
-    if (narrow.matches && twin && !choice.override) { waterfront("narrow"); return; }
+    if (narrow.matches && twin) { waterfront("narrow"); return; }
     if (!narrow.matches && notice === "narrow") { notice = null; }
     update();
     refresh();
   }
   root.addEventListener("keydown", (event) => {
-    if (dialog.open) { event.stopPropagation(); return; }
+    if (dialog.open) {
+      event.stopPropagation();
+      if (event.key === "Tab") {
+        const items = dialog.querySelectorAll("button:enabled, :not([inert]) > label > :is(input, select):enabled");
+        const first = items[0], end = items[items.length - 1];
+        if (event.target === (event.shiftKey ? first : end)) {
+          event.preventDefault();
+          (event.shiftKey ? end : first).focus();
+        }
+      }
+      return;
+    }
     if (menu.hidden) { return; }
     event.stopPropagation();
     if (event.key === "Escape") { event.preventDefault(); setOpen(false, true); }
@@ -448,6 +925,10 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       items[(items.indexOf(event.target) + items.length + step) % items.length]?.focus();
     }
   });
+  function visible() {
+    if (choice.site && !document.hidden) { refresh(); }
+  }
+  document.addEventListener("visibilitychange", visible);
   document.addEventListener("pointerdown", outside);
   document.addEventListener("focusin", outside);
   narrow.addEventListener("change", resize);
@@ -460,21 +941,29 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
         choice.focus = false;
         requestAnimationFrame(() => { if (shown && !disposed) { trigger.focus({ preventScroll: true }); } });
       }
-      if (following || rows.some(active) || (twin && !choice.rows)) { refresh(); }
+      // Opening a local square can block the main thread while the first shaders
+      // compile. Start the catalogue timeout after that frame, not during it.
+      if (choice.site && stopProgress) { firstPicture.then(refresh, refresh); }
+      else if (following || running() || rows.some(active) || choice.site || (twin && !loaded)) { refresh(); }
       choice.rows = null;
     },
     hide() {
       endLight();
       shown = false; wanted = null; clearTimeout(timer);
+      models.hide();
       if (dialog.open) { dialog.close(); }
       setOpen(false);
     },
     dispose() {
       finishOpening(); endLight();
       disposed = true; clearTimeout(timer); off();
+      models.dispose();
+      document.removeEventListener("visibilitychange", visible);
       document.removeEventListener("pointerdown", outside);
       document.removeEventListener("focusin", outside);
       narrow.removeEventListener("change", resize);
+      window.removeEventListener("storage", theme);
+      lightScheme.removeEventListener("change", theme);
     },
   };
 }

@@ -93,6 +93,7 @@ from quotemem.core.entities import (
     UnresolvedChoiceV1,
 )
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget_match import tied_name
 from quotemem.core.forgotten_names import (
     ForgottenName,
     forgotten_names,
@@ -177,6 +178,7 @@ from quotemem.store.memory_commit import (
     _journal,  # pyright: ignore[reportPrivateUsage]
     commit_rejection,
     expire_unusable,
+    fresh_part,
     journaled_positions,
     mirrored,
     owner_budget,
@@ -610,6 +612,9 @@ class _Build:
         spans = [span for group in groups for span in group]
         found: list[QuoteSpanV1] = []
         for evidence_id in sorted({span.evidence_id for span in spans}):
+            # Never reopen an earlier Add's sealed text to find new name cuts.
+            if not fresh_part(txn, evidence_id):
+                continue
             row = original_row(lambda: txn.writer, txn.get("evidence", evidence_id))
             if row is None:
                 continue
@@ -825,7 +830,8 @@ def _refuse(build: _Build, member: ComponentMemberV1) -> None:
     if found.tombstoned:
         spans = member.spans or tuple(span for group in write.groups for span in group)
         build.withheld |= withhold_spans(txn, spans, reason="restated_forgotten",
-                                         run_id=build.owner_run_id)
+                                         run_id=build.owner_run_id,
+                                         review=member.position.statement_digest)
         build.refused[key] = DispositionV1("denied_by_forget", primary,
                                            judge_result_ref=member.judge_result_ref,
                                            hold_evidence=member.hold_evidence)
@@ -965,6 +971,70 @@ def _apply_write(build: _Build, member: ComponentMemberV1) -> None:
     _repair_heads(build, member, snapshot)
 
 
+def _joined_naming(
+    build: _Build, member: ComponentMemberV1, base: MemorySnapshotV2,
+    name: str, about: str | None, statement: str,
+) -> list[list[QuoteSpanV1]] | None:
+    """Reconstruct a subject and predicate split across approved heads.
+
+    Use only the introduction this write replaced. The predicate may
+    repeat the subject's name in its quote or start just after it.
+    """
+    if base.sensitivity_classes or len(base.quote_spans) != 1:
+        return None
+    write = cast(WriteV1, member.resolution.write)
+    targets = {ended.memory_id for ended in write.ended}
+    if write.target:
+        targets.add(write.target)
+    if len(targets) != 1:
+        return None
+    target, = targets
+    previous = build.changed.get(target)
+    if previous is None:
+        return None
+    txn = build.txn
+    row = txn.get("revision", previous["current_revision_id"])
+    if row is None:
+        return None
+    prior = MemorySnapshotV2.model_validate(row["snapshot"])
+    read = readability(txn)
+    if (prior.erased or prior.sensitivity_classes or len(prior.quote_spans) != 1
+            or len(prior.naming) != 1
+            or not read.p_ver(prior)
+            or not read.p_ver(base) or (tie := tied_name(prior.statement)) is None):
+        return None
+    # A predicate can already give the role before the name. In either
+    # form the only text changed must be the subject, never the predicate.
+    role = f"the user's {tie[0]}"
+    if (tie[1] != name or (about is not None and name_norm(role) != name_norm(about))
+            or name_norm(statement[:len(role)]) != name_norm(role)
+            or statement[len(role):len(role) + 1] != " "):
+        return None
+    predicate = statement[len(role):]
+    if base.statement not in (name + predicate, statement[:len(role)] + " " + name + predicate):
+        return None
+    entry, = prior.naming
+    if (entry.name_kind != NAME or entry.name != name or entry.entity_id == USER
+            or set(prior.anchors) - {USER} != {entry.entity_id}
+            or set(base.anchors) - {USER} != {entry.entity_id}):
+        return None
+    subject, = prior.quote_spans
+    job, = base.quote_spans
+    if (subject.evidence_id != job.evidence_id or job.byte_end <= subject.byte_end
+            or not subject.byte_start <= job.byte_start <= subject.byte_end):
+        return None
+    span = QuoteSpanV1(evidence_id=subject.evidence_id, byte_start=subject.byte_start,
+                       byte_end=job.byte_end)
+    text = _quoted(txn, span)
+    if text is None or len(occurrences(name, text)) != 1 or not read.p_span(span):
+        return None
+    pieces = unnamed(span, text, span.byte_start, name)
+    if (not pieces or len(pieces) != 2 or pieces[1].byte_start != subject.byte_end
+            or job.byte_start not in (subject.byte_start, pieces[0].byte_end, subject.byte_end)):
+        return None
+    return [pieces]
+
+
 def _repair_heads(build: _Build, member: ComponentMemberV1,
                   correction: MemorySnapshotV2) -> None:
     """Write the member's descriptor rewordings in its own transaction.
@@ -993,7 +1063,9 @@ def _repair_heads(build: _Build, member: ComponentMemberV1,
     A wording that states the renamed entity's possessive description (``description``)
     is written only on such quotes, which show its person or animal word (read from the
     description, not from other tie words of the statement: "The user's older sister gave
-    birth to a daughter."); when no cut holds what it claims, the head is not reworded.
+    birth to a daughter."). An introduction being corrected can also
+    supply the subject immediately before the job in that same message
+    (`_joined_naming`). Without either support the head is not reworded.
     Any other wording without a cut keeps the head's quotes.
     """
     if not member.repairs or member.judge_result_ref is None:
@@ -1034,8 +1106,11 @@ def _repair_heads(build: _Build, member: ComponentMemberV1,
             if repair.replaced is not None:
                 groups = _unnamed_groups(txn, snapshot, repair.replaced, told, given,
                                          about=repair.description)
-                if groups is None and repair.description is not None:
-                    continue
+                if groups is None:
+                    groups = _joined_naming(build, member, base, repair.replaced,
+                                            repair.description, repair.statement)
+                    if groups is None and repair.description is not None:
+                        continue
                 if groups is not None:
                     snapshot = _regrouped(txn, snapshot, groups, [
                         keyword for keyword in snapshot.keywords
@@ -1228,7 +1303,7 @@ def _unnamed_groups(txn: TxnRows, snapshot: MemorySnapshotV2, name: str,
                     given: Sequence[str] = (),
                     about: str | None = None) -> list[list[QuoteSpanV1]] | None:
     """A memory's support groups quoting no form of an old name (`replaced_names.unnamed`),
-    or None when none of its quotes shows the name, a group would be left empty, the
+    or None when no quote changes, a group would be left empty, the
     spans exceed their bound, or the pieces no longer hold what the statement claims
     (`supports`, `supports_cut`). A group whose pieces no longer show whom the statement
     is about ("Kiwi is five years old." cut to "is five years old.") also quotes the
@@ -1258,6 +1333,9 @@ def _unnamed_groups(txn: TxnRows, snapshot: MemorySnapshotV2, name: str,
             text, first = str(row["text"]), int(row["byte_start"])
             phrase = tie_span(subject, text, name)
             if phrase is not None:
+                # A pronoun-only quote can omit the name entirely. Replacing
+                # it in the statement still needs this same-message subject.
+                changed = changed or about is not None
                 pieces.insert(0, QuoteSpanV1(
                     evidence_id=snapshot.quote_spans[group[-1]].evidence_id,
                     byte_start=first + len(text[:phrase[0]].encode("utf-8")),

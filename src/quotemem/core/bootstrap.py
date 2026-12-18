@@ -31,6 +31,7 @@ from quotemem.core.artifacts import (
     EmbeddingCanaryConfigV1,
     EmbeddingCanaryParametersV1,
 )
+from quotemem.core.calibration import REFERENCE, Calibration, bind_profile
 from quotemem.core.controls import ControlRowV1, PolicyTier
 from quotemem.core.embedding import embedding_state_token
 from quotemem.core.errors import QuoteMemError
@@ -68,7 +69,6 @@ from quotemem.core.run_inputs import (
 )
 from quotemem.providers.auth import SingleUserAuth
 from quotemem.providers.canary import (
-    CANARY_TEXT_VERSION,
     CANARY_TEXTS,
     compare_canaries,
     encode_canary_vectors,
@@ -557,7 +557,7 @@ class _Bootstrap:
             policy_kind="embedding_canary",
             config_version=1,
             parameters=EmbeddingCanaryParametersV1(
-                text_version=CANARY_TEXT_VERSION,
+                text_version=self.writer.canary_version,
                 model=current_vectors.resolved_model,
                 dim=current_vectors.dimensions,
                 vectors=encode_canary_vectors(current_vectors),
@@ -639,7 +639,7 @@ class _Bootstrap:
         if (
             parameters.model != EMBEDDING_MODEL
             or parameters.model != current_vectors.resolved_model
-            or parameters.text_version != CANARY_TEXT_VERSION
+            or parameters.text_version != self.writer.canary_version
         ):
             raise QuoteMemError(
                 "binding_mismatch", "Canary model or text version differs from initialization"
@@ -1085,12 +1085,14 @@ def open_initialized_workspace(
         )
         report("writer_epoch")
         # 8. Create the Writer and run initialize_base (writer-epoch CAS).
+        calibration: Calibration = getattr(http, "embedding_calibration", REFERENCE)
         writer = Writer(
             runtime,
             stored.tenant_id,
             config.embedding_dimensions,
             keyring.digest,
             provider_config=config,
+            calibration=calibration,
             bind_content_array=keyring.array_binding,
         )
         now = time.time_ns() // 1_000_000
@@ -1132,13 +1134,15 @@ def open_initialized_workspace(
         if embedding is None or bootstrap.barrier:
             raise QuoteMemError("service_unhealthy", "Bootstrap embedding projection is incomplete")
         bootstrap.check_baseline(embedding, baseline, vectors)
+        bind_profile(embedding["value"]["embedding_space"], calibration)
         report("policies")
         # 12. Load the recall and extraction policies. The extraction policy pins the
         # frozen nomination policy by its digest.
         profile = "bench" if config.profile == "bench" else "product"
         bootstrap.policy("recall", build_recall_policy(profile))
+        nomination = NominationPolicyV1().for_space(embedding["value"]["embedding_space"])
         bootstrap.policy("extraction", build_extraction_policy(
-            profile, nomination_policy_digest=NominationPolicyV1().digest,
+            profile, nomination_policy_digest=nomination.digest,
             call_budget_trial=config.extraction_call_budget,
             judge_mode=config.judge_mode, judge_gate=config.judge_gate,
             chat_forget=config.chat_forget,
@@ -1152,7 +1156,7 @@ def open_initialized_workspace(
         if config.add_tiers is not None:
             fast = config.add_tiers.fast_mode
             bootstrap.policy("extraction", build_extraction_policy(
-                profile, nomination_policy_digest=NominationPolicyV1().digest,
+                profile, nomination_policy_digest=nomination.digest,
                 call_budget_trial=(
                     config.extraction_call_budget_trial or EXTRACTION_CALL_BUDGETS[fast]
                 ),

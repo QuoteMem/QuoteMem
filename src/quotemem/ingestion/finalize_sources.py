@@ -45,6 +45,7 @@ from quotemem.store.row_cache import (
     note_unprovable_read,
     suspended_reads,
 )
+from quotemem.store.scope_evidence import EvidenceBinding
 from quotemem.store.writer import Writer
 
 
@@ -795,11 +796,15 @@ class FinalizeSources:
         """
         memo = self.writer.binding_memo()
         key = ("row-binding", identifier)
+        token = self.writer.storage_epoch
         memoized = memo.lookup(key)
         if memoized is not MISSING:
-            body, digest, start, end = cast(tuple[str, str, int, int], memoized)
-            return BoundSource(body, self.load(identifier), digest, start, end)
-        token = self.writer.storage_epoch
+            body, digest, start, end = cast(EvidenceBinding, memoized)
+            row = self.load(identifier)
+            if body is None:
+                body = canonical_json(row.model_dump(mode="json"))
+                memo.store(key, token, (("evidence", identifier),), (body, digest, start, end))
+            return BoundSource(body, row, digest, start, end)
         row = self.load(identifier)
         dumped = row.model_dump(mode="json")
         value = (

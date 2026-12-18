@@ -4,6 +4,244 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.6.1 - 2026-12-18
+
+**0.6.1 starts with an empty folder. Import your conversations.**
+
+0.6.1 does not open a store from an earlier release, 0.6.0 included. It
+stops with a message and keeps your memories as they are. Stop the old
+service, move its data folder aside and start 0.6.1 with a new, empty
+folder. After setup, bring your chats back with the command for your tool.
+
+```text
+quotemem import claude-code
+quotemem import codex
+quotemem import cursor
+```
+
+Check the preview before you confirm. Previous forget requests do not carry
+over, so ask again after the import. The release that made the old folder
+can still open it. From 0.6.1, `export`, `rebuild` and
+`compact` refuse it too and change nothing in it.
+
+### Forgetting
+
+- **The rest of the message stays.** 0.6.0 often hid other facts told in
+  the same message. 0.6.1 decides about each memory and each sentence by
+  itself. Forget your locker code, and the piano lesson you mentioned next
+  to it is still there. This works the same way in chat, in the console and
+  through a plugin, with the reviews `fast`, `standard` and `full`.
+- **A question when your request is unclear.** You usually see numbered
+  lines. Each one says what would go or what would stay, and one line
+  changes nothing.
+  Answer with the number in your next message, within ten minutes. If you
+  write about something else, the question ends and those memories stay.
+- **Several requests in one message.** Put each request in a sentence of its
+  own, and each gets its own result. The clear ones are done at once.
+  QuoteMem asks about the others.
+- **You hear when a request fails.** If QuoteMem cannot carry out a
+  request it has read, the reply says so, and your message is saved all the
+  same.
+- **The reply names what is left.** If another memory still tells the fact,
+  the reply says `incomplete` and shows that memory. In the console,
+  choose **Forget this too** to remove it.
+- **Say which value you mean ([#10][issue-10]).** Suppose your favorite color
+  changed from turquoise to lavender. Forget turquoise, and lavender stays.
+  Forget lavender, and turquoise stays as a past memory. Name both to
+  remove both.
+- **A memory can outlive its quote.** If two memories quote the same
+  sentence and you forget one, the other stays. If none of its original
+  words can be shown, it says that they were removed at your request.
+- **No question without a person.** An import, or a conversation sent as a
+  whole, cannot answer a question. QuoteMem then decides itself, leaves
+  what stays unclear and names it. For your own scripts, set
+  `QUOTEMEM_UNATTENDED=1` or send `"unattended": true`.
+  `quotemem bench serve` never asks unless you set it to `0`.
+- **Forget up to 100 memories at once.** Select them in **Memories** or
+  repeat `--id` in one `quotemem forget` command. Confirm once and close
+  the window. The work goes on. Removing a memory there also removes its
+  earlier versions.
+- **Forget a whole conversation.** Use **Original text** or
+  `quotemem forget --conversation HANDLE`. A memory that another
+  conversation also supports stays. Importing the same chat file again
+  does not bring the conversation back.
+- **Forget your own name.** Say “Forget that my name is Noor.” Your other
+  facts stay.
+- **Faster in large stores.** In a scripted test with 18,000 memories, where
+  the model answers at once, forgetting one memory by its ID took about 50
+  seconds instead of 200, and a request in your own words about 100 instead
+  of 420. In a small store, a request in chat takes longer than in 0.6.0,
+  because QuoteMem checks more.
+- A chat title that repeats a forgotten detail is hidden in System data,
+  import previews and replies.
+- Search keeps working while QuoteMem removes a saved secret.
+
+[issue-10]: https://github.com/QuoteMem/QuoteMem/issues/10
+
+### Imports and held messages
+
+- A message saved by a plugin and found again by an import is kept once.
+- An old message that says a forgotten fact in a different order, spelling
+  or known translation is held back before any model reads it. You can
+  still read the rest of the message.
+- **Review held items in Memories.** See where each one was said, then save
+  it or leave it out. In the terminal, use `quotemem import held`, then
+  `quotemem import confirm REF` or `quotemem import drop REF`.
+- After a partial save, **Activity** shows why some facts were left out.
+- The end date of an import covers the whole day, also when clocks change.
+
+### Memories and Search
+
+- **Two people with one name.** If your coworker and your cousin are both
+  called Omar and you say so, their facts stay apart.
+- If you tell QuoteMem your name, a search that uses the name finds your
+  memories. If you correct your name, the old one moves to the history.
+- A second pet, or another thing you like, no longer replaces the first.
+- In a chat between two people who call each other by name, QuoteMem can
+  save what each of them said. An app can also name the second person in
+  the `speaker` field.
+- In a coding chat, QuoteMem leaves out requests to run tests, the agent's
+  reports and most remarks about the work. It keeps what you say about
+  yourself and the people you know.
+- When one name fills the first page of results, Search makes room for
+  memories that match your other words.
+- When your question matches the message itself, Search shows that message
+  with the memory. If a quote joins two speakers, each part has its date.
+- Open a memory to see **Nearby memories**: what you said in the same
+  message, what changed and what shares a person or thing with it.
+  **Open the universe here** shows them on the map.
+
+### Connected tools
+
+- When you resume a chat, OpenCode, DSH, Gemini CLI and OpenClaw can also
+  mask a forgotten name in a reworded answer and in a known translation.
+  If the service does not answer, they use the result of the last check.
+- OpenCode and OpenClaw start that check while they prepare your message.
+- Claude Code sends your forget request when a reply ends. The chat no
+  longer has to close first.
+- With an MCP connection, a forget tells the model to disregard the
+  earlier mentions in the chat.
+
+### Local models
+
+- **Embeddings on your computer ([#11][issue-11]).** Choose **Local** in
+  setup for Qwen3. The first start downloads about 665 MB. A broken
+  download goes on where it stopped and can switch between Hugging Face
+  and ModelScope. Chat and review still use the chat model you chose.
+- An app can pass its own local chat gateway to QuoteMem when it starts
+  the service. You can also use a local program such as Haidass for
+  embeddings. See [configuration](docs/configuration.md).
+- QuoteMem now tests how well an embedding model tells facts apart in
+  English and Chinese, and sets its thresholds to fit. `quotemem check`
+  refuses a model that cannot.
+
+[issue-11]: https://github.com/QuoteMem/QuoteMem/issues/11
+
+### Phone and cloud trial
+
+- **Use QuoteMem on your phone.** On a private network you trust, open
+  **Settings → Phone** on the computer and scan the QR code. You can read,
+  search, add, ask and forget. The connection uses HTTPS, and you can
+  remove a phone at any time. The terminal command is `quotemem phone on`.
+- **QuoteMem Cloud trial, by invitation.** Keep an encrypted copy on a
+  server. You can let a browser read a snapshot for up to one hour. You
+  approve that on your computer.
+
+### Parallel City
+
+- **Build your own square.** Paste map coordinates under **Place** or use
+  `quotemem place build`. The map comes from OpenStreetMap. QuoteMem
+  names the map server and asks before it sends the rounded area, and it
+  asks again before it tries another server. The square stays on your
+  computer.
+- **Turn photos into a 3D model.** Take 20 to 200 overlapping photos of a
+  statue or a facade, then choose **Build a model from photos** under
+  **Place**. Photos and model stay on your computer. A Mac also takes
+  HEIC photos and short videos. Windows and Linux download COLMAP and
+  OpenMVS first, after asking you. You can also import a GLB file, or a
+  USDZ file on a Mac. Forget a photo, and the model made from it goes too.
+- Lyon has a new map with the Fourvière basilica and the houses on both
+  river banks. **Place** shows **New version, 50 MB** if you have the old
+  one.
+
+### For developers
+
+- `POST /memory/forget/prepare` can answer with numbered `choices` and a
+  `choose_ref`. Send the user's answer back with it. Send
+  `shows_preview: true` only if your client shows the whole preview before
+  the user confirms. The default is `false`.
+- Replies can carry `still_mentions` and `source_removed`. New routes are
+  `/memory/neighbourhood`, `/memory/add-held` and `/memory/add-review`. See
+  [Forget replies](docs/service.md#forget-replies).
+- A service that is stopping answers new writes with 503
+  `service_stopping` and `Retry-After`. An Add it already accepted
+  finishes after the next start.
+- New settings are `QUOTEMEM_UNATTENDED`, `QUOTEMEM_LOCAL_MODEL_SOURCE`,
+  `QUOTEMEM_EMBED_COMMAND`, `QUOTEMEM_EMBED_WORKERS`,
+  `QUOTEMEM_EMBED_TIMEOUT_SECONDS`, `QUOTEMEM_FORGET_INDEX` and the
+  `QUOTEMEM_HOST_*` group.
+
+### Fixed
+
+- If your chat provider refuses the key, has no quota left or cannot be
+  reached, saved messages wait, also over a restart. QuoteMem goes on when
+  the provider answers again.
+- A memory that introduces more than four people at once can be saved.
+- On Apple silicon with Rosetta, opening QuoteMem from Finder shows the
+  menu bar icon.
+- The desktop and npm versions of `quotemem` know `place` and `compact`.
+- On Windows, QuoteMem opens data folders with long paths. If a start is
+  cut off, `QuoteMem.exe` tries again.
+- `quotemem start` waits for a slow start. If you close its window, run it
+  again and it goes on waiting.
+- With privacy data kept, a password that a long message cuts in two is now
+  masked in both parts before it goes to a model.
+- In a folder that kept privacy data before, turning it off could make a
+  sign-in to the console fail. It no longer does.
+- If a console link has expired, the page can open a new window for you.
+- The assistant button keeps clear of the last rows and of people in the
+  graph views. It stays where you drag it.
+- Setup can be closed while it checks a key.
+- On a phone screen and in Safari, labels, tables and graphs fit.
+
+### Known limits
+
+- QuoteMem often asks back although your request seems clear. A question
+  shows at most four choices.
+- A memory you named can stay, more often than in 0.6.0. The reply then says
+  `incomplete` or that nothing matched. You can remove any memory yourself in
+  **Memories**.
+- The reply often says `incomplete` when all you asked for is gone.
+- Ask for one thing in each sentence. If one sentence names two things, such
+  as “Forget my locker number and my shoe size”, QuoteMem often forgets only
+  one of them, even when the reply says “forgotten”.
+- If you want only a detail gone, such as the color of a bag, QuoteMem may
+  ask for the exact words or offer only the whole memory or nothing.
+- If you say that something is no longer true and ask to forget it, a new
+  memory can stay that says it ended.
+- If no memory holds what you want to forget, nothing is forgotten. The words
+  stay readable in **Original text** and Search, and so does your request.
+- The fact can stay in an earlier message in other words or in another
+  language, and the reply may not name it.
+- Words next to the forgotten ones can be hidden in **Original text** too,
+  also single words in old messages that you import after a forget.
+- Rarely, a forget can take a fact you did not ask about, or say “forgotten”
+  while another memory still tells it. Look in **Memories** after a forget:
+  tell QuoteMem a missing fact again in a new message, or remove a memory
+  that is still there.
+- QuoteMem is made mainly for English. Most everyday requests in Chinese
+  work, but it asks back or leaves a memory in place more often.
+- When you resume or import a chat, an unfamiliar wording of a forgotten fact
+  can still reach a model. Tools connected only through MCP keep their own
+  history, so start a new chat to leave it behind.
+- A remark about your work can become a personal memory, and in a chat
+  without names QuoteMem can miss what the second person said.
+- With more than a thousand memories, saving a message that asks to forget
+  something can take two to four minutes. 0.6.1 uses 10 to 20 percent more
+  memory than 0.6.0, about 2.4 GB with 18,000 memories.
+- A rebuild cannot bring back a memory whose original words were removed.
+  The plan lists such memories first.
+
 ## 0.6.0 - 2026-12-14
 
 **0.6.0 starts with an empty folder. Import your conversations.**

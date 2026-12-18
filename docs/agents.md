@@ -91,10 +91,10 @@ where the agents start. The plugins share one local service and start it
 only for a service URL on this computer (`QUOTEMEM_URL` unset, or
 `localhost`, `127.0.0.1` or `[::1]`).
 
-### Starting 0.6.0 after an earlier release
+### Starting 0.6.1 after an earlier release
 
 Stop the old service, quit connected tools and set the old data folder
-aside. Start 0.6.0 with an empty data folder. Replacing the program leaves
+aside. Start 0.6.1 with an empty data folder. Replacing the program leaves
 existing data in place. See [Start fresh](service.md#start-fresh) before
 opening the new app. After setup, restart the agent so it loads the new
 plugin. Use [import](service.md#import-past-conversations) for saved chats.
@@ -246,8 +246,9 @@ autostart and `uvx`; `quotemem doctor --compact` runs `uvx quotemem compact`,
 which rewrites the stopped store without its free pages
 ([What stays in the store's files](forgetting.md)). The service's own
 commands also run through this
-command: `quotemem serve`, `check`, `memories`, `export`, `rebuild`, `delete-user`,
-`repair` and `bench` are handed to `uvx quotemem` with their arguments and
+command: `quotemem serve`, `check`, `memories`, `import`, `forget`, `place`, `phone`,
+`cloud`, `export`, `rebuild`, `compact`, `delete-user`, `repair` and `bench` are handed
+to `uvx quotemem` with their arguments and
 the settings of `~/.quotemem/service.env`. `memories`, `delete-user` and
 `repair` call the running service as the plugins do: with their
 `QUOTEMEM_URL`, user and token, from the environment or `~/.quotemem/env`.
@@ -294,16 +295,40 @@ parts stay in place. OpenClaw can mask matches in the outgoing request
 when the plugin has model request and conversation access and permission
 to modify the prompt. These checks also apply when you resume a chat.
 
-Other turn hooks
-can give a reminder in the same chat after a successful automatic forget.
-Codex and Claude Code show a message. Some tools pass the reminder to the
-model to relay. Tools connected only over MCP have no next-prompt hook.
-They keep their own history and can send it to their model.
+The local check looks for the passage QuoteMem withheld and for names,
+codes and other distinctive values in it. For example, if the passage
+said “I live in Mossmead”, the check can mask “Mossmead” in an older
+answer that said “Home is Mossmead”, even when the saved memory used
+another name.
 
-The check looks for matching text. A paraphrase, attachment or provider
-cache can still carry the fact. With a remote, unavailable or slow service
-the chat proceeds with its original history. Start a new chat to leave the
-whole transcript behind.
+When the forget saved a translation index, the service can also match
+a translated value and its relation in the same sentence. For example,
+after forgetting “I speak Finnish”, it can mask “芬兰语” in “我会说芬兰语”
+while keeping “我买了芬兰语字典” (I bought a Finnish dictionary). The
+check runs locally without sending the chat to a model. It can miss
+different descriptions of the same fact, such as “I never eat meat”
+and “I’m a vegetarian”. Attachments and provider caches can also
+carry the fact. The translation check skips messages over 8,192
+characters and stops early on long chats to leave time for exact matches.
+
+If the service on this computer does not answer in time, the plugin masks
+what its last check found in messages that have not changed. It keeps keyed
+digests and positions for this, never the text. A message it could not check
+can still reach the model, and with a service on another computer there is
+no check. Start a new chat to leave the whole transcript behind.
+
+Other turn hooks can give a reminder in the same chat after a successful
+automatic forget. Codex and Claude Code can show it directly. Cursor,
+Cline, Devin and goose can pass an instruction to the model on the next
+prompt. QuoteMem sends it once. The model can skip or repeat it.
+
+With MCP alone, a successful confirmation asks the model to disregard the
+forgotten details in earlier messages, recall notes, tool results and the
+preview. Clients that support resources can read the same general advice
+at `quotemem://guidance/forget`. It contains no chat or memory data.
+The server cannot edit those messages, force the model to follow the
+advice or intercept the next prompt. Your client may still send the
+transcript to its model.
 
 ### Saving and recalling turns
 
@@ -336,7 +361,7 @@ When depends on whether the agent reports a chat's end:
   question, from the service when it can search it within those 3 s, else as
   a recent message, unless a forget, a word of forgetting or a credential
   holds the recent messages back (a credential does not when the service
-  keeps secrets, [Secrets](configuration.md#secrets)). A chat whose turn still runs keeps its
+  keeps secrets, [Privacy data](configuration.md#privacy-data)). A chat whose turn still runs keeps its
   batch, and goes once it has been idle a minute.
 - **Claude Code, Codex, Gemini CLI, Devin, goose, OpenCode, OpenClaw and
   DSH**: a closed chat goes out at its own session end. A new chat sends the
@@ -361,20 +386,22 @@ later hook, after a retry delay of up to 5 minutes, or at once when a hook's
 search reaches the service again. Turns queued when an agent's console is
 closed also go out on a later hook.
 
-To keep a forget in force, the plugins keep each forget request locally:
-the user's statement, secrets redacted, in `forgotten/` under `~/.quotemem`,
-and also under `QUOTEMEM_STATE_DIR` when that is set (one file per user and
-service; mode 600 in a 700 folder on macOS and Linux, the user profile's
-own access rights on Windows). So the statement text of a kept forget is
-also stored under `~/.quotemem/forgotten` (mode 600), even when
-`QUOTEMEM_STATE_DIR` points elsewhere, such as another volume. Set
-`QUOTEMEM_STATE_DIR` only in `~/.quotemem/env`, never in one agent's or MCP
-server's own settings: the hooks and the MCP server then use one folder,
-and `quotemem doctor` warns about a server it finds with another. A forget
-is kept in force for a week, at most 200 per user; its text stays in the file
-until a later forget rewrites it, so delete the file to remove the text sooner.
-Words said before a forget and saved later normally get it again; words known
-to be said after it are kept.
+For late captures, the plugins keep up to 200 keyed hashes per user and
+service for one week. They match the request with differences in case,
+spacing or punctuation. The files live in `~/.quotemem/forgotten` and,
+when set, in `QUOTEMEM_STATE_DIR/forgotten`. Set `QUOTEMEM_STATE_DIR`
+in `~/.quotemem/env` so the service and plugins can find the same files.
+
+While earlier turns can still arrive, a plugin can need the request again
+to catch a different wording. It keeps an encrypted copy with secrets
+redacted. A hook or sender removes that copy after the queue and open
+turns drain. A host that delivers a transcript only at the end can keep
+it until that delivery. The first hook after a week removes expired
+entries. The key lives alongside them, so protect your profile and its
+backups. Files use mode 600 on macOS and Linux and the user profile's
+access rights on Windows. Uninstall clears the replay files. Erasing a
+user through the local service clears that user's files in the folders
+the service knows.
 A forget through the MCP tools is kept only next to an automatic-memory
 plugin, once confirmed or when nothing matched. Without one, only the time
 of such a forget is noted, with no words, so that the plugins on this

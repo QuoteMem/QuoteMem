@@ -13,7 +13,8 @@ Codex's lifecycle hooks. The user does nothing and sees nothing:
 - **Silent forget.** When the user asks to forget something ("please forget
   that I live in Lisbon", "忘掉我的电话号码"), the conversation so far is
   saved first, then the memory is forgotten. Codex gets one short note so it
-  can confirm.
+  can confirm. If the request is unclear, the note holds numbered choices, and
+  the user answers with a number in the next message.
 - **Explicit tools.** The QuoteMem MCP tools (search, forget with
   confirmation, history, provenance, and a list of what is remembered with
   `quotemem_memories`) stay available.

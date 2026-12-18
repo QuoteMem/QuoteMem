@@ -26,8 +26,13 @@ from quotemem.core.provider_budget import (
     SendsSpent,
     UnitCallEndV1,
 )
-from quotemem.core.provider_diagnostics import access_refused
-from quotemem.core.request_budget import RequestBudget, current_budget, request_budget
+from quotemem.core.provider_diagnostics import access_refused, access_refused_sends
+from quotemem.core.request_budget import (
+    MAX_OWNER_RESUMES,
+    RequestBudget,
+    current_budget,
+    request_budget,
+)
 from quotemem.providers.adapters import ProviderError
 from quotemem.providers.attempts import provider_attempts
 
@@ -480,6 +485,28 @@ def reserve_unit_send(
         return updated
 
 
+def refund_unit_sends(
+    writer: Writer, owner_run_id: str, unit_no: int, call: int, binding: InferenceBindingV1,
+    sends: int, *, clock: Callable[[], int],
+) -> None:
+    """Give back the sends of a unit call that no provider read (``access_refused_sends``)."""
+    from quotemem.store.writer import RowWrite
+
+    with writer.write_scope():
+        owner = _owner(writer, owner_run_id)
+        key = unit_call_key(owner["scope_id"], owner_run_id, unit_no, call)
+        actual = _read_unit_call(writer, owner, key, binding)
+        if actual is None or actual[1].source_attempt != owner["attempt"]:
+            raise QuoteMemError("binding_mismatch", "A refused send has no allowance of its owner")
+        control, value = actual
+        updated = value.model_copy(update={
+            "attempts_reserved": max(0, value.attempts_reserved - sends)})
+        _, plan = writer.plan_rows([RowWrite("control", writer.materialize_control(
+            key, updated, control.version + 1, clock(), owner_run_id,
+        ))], writer.issue_ticket(owner_run_id))
+        writer.write_plan(plan)
+
+
 def resumed_call_allowance(
     writer: Writer, owner: Mapping[str, Any], unit_no: int, *, now: int, deadline_at: int,
     outage: bool = False,
@@ -552,12 +579,16 @@ def resumed_call_allowance(
         return None
     if outage and spent.attempts_reserved < _send_cap(binding) + spent.outage_resumes:
         return None
+    # At the bound of the grants a refused send is given back instead: a provider that refuses
+    # the key for hours reads none of them.
+    granted = min(spent.outage_resumes + 1, MAX_OWNER_RESUMES)
     value = ExtractionOwnerBudgetV1(
         purpose="extract", source_run_id=owner["object_id"], source_attempt=owner["attempt"] + 1,
         policy_digest=spent.policy_digest, started_at=now,
         deadline_at=min(now + binding.call_budget.logical_wall_ms, deadline_at),
-        attempts_reserved=spent.attempts_reserved if outage else 0,
-        outage_resumes=spent.outage_resumes + 1 if outage else 0,
+        attempts_reserved=min(spent.attempts_reserved, _send_cap(binding) + granted - 1)
+        if outage else 0,
+        outage_resumes=granted if outage else 0,
     )
     return RowWrite("control", writer.materialize_control(
         keys[call], value, control.version + 1, now, owner["object_id"],
@@ -778,16 +809,21 @@ class OwnerUnitAccounting:
                     except ProviderError as error:
                         if name_vote is not None:
                             raise
+                        if access_refused(error.diagnostics):
+                            # An outage never spends the unit: its sends are given back, and
+                            # the owner stays paused until the provider works again.
+                            refund_unit_sends(
+                                self.writer, self.owner_run_id, unit_no, call, binding,
+                                access_refused_sends(error.diagnostics), clock=self.clock,
+                            )
+                            raise
                         current = ensure_unit_call(
                             self.writer, self.owner_run_id, unit_no, call, binding,
                             clock=self.clock,
                         )
-                        # A key refused for access or quota never spends the unit:
-                        # the owner stays paused and each resume grants one send
-                        # until the provider works again.
                         if current.outage_resumes and current.attempts_reserved >= (
                             _send_cap(binding) + current.outage_resumes
-                        ) and not access_refused(error.diagnostics):
+                        ):
                             raise SendsSpent from error
                         raise
                     except QuoteMemError as error:

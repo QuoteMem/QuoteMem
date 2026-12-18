@@ -26,7 +26,9 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import OWNER_LOCK_NAME as OWNER_LOCK_NAME
 from quotemem.core.platform_files import (
     ensure_private_directory,
+    local_uri,
     open_private_file,
+    sqlite_uri,
     validate_private_path,
 )
 from quotemem.store.log_checkpoint import LogCheckpoint
@@ -332,7 +334,7 @@ def open_runtime(
         owner.validate()
     bootstrap = packaged_bootstrap()
     backend = cast(dict[str, Any], bootstrap["backend"])
-    backend["database"] = (root / "hb-system.db").as_uri()
+    backend["database"] = local_uri(root / "hb-system.db")
     config = ConfigManager(root=str(root), setup=True)
     # Apply before binding the deferred Registry, so even initial defaults are safe.
     # QuoteMem never relies on HeavenBase's own defaults for these settings.
@@ -353,7 +355,7 @@ def open_runtime(
             workspace_id,
             context=context,
             backends={"main": {
-                "type": "sqlite", "database": (root / "memory.db").as_uri(),
+                "type": "sqlite", "database": local_uri(root / "memory.db"),
                 "pool": dict(MAIN_POOL),
             }},
         )
@@ -377,7 +379,7 @@ def open_runtime(
                 raise RuntimeError(f"HeavenBase did not use the explicit database path: {filename}")
             # Startup owns all keeper SQL; the service may hand its serialized
             # final disposal to the already-owned close executor.
-            keeper = sqlite3.connect(path, check_same_thread=False)
+            keeper = sqlite3.connect(sqlite_uri(path), uri=True, check_same_thread=False)
             keepers.append(keeper)
             mode = keeper.execute("PRAGMA journal_mode").fetchone()[0]
             keeper.execute("PRAGMA synchronous=NORMAL")

@@ -212,12 +212,11 @@ export function tempDir(prefix = 'qm-core-') {
   return dir;
 }
 
-// The service's single forget pair tells a forget by the user's words from
-// a forget by id by the one target field the body names; a body naming
-// neither or both is refused before any handler runs, as the service does.
+// A forget body names one target. The stub refuses missing or ambiguous targets
+// before dispatch, as the HTTP service does.
 const FORGET_TARGETS = {
-  '/memory/forget/prepare': ['statement', 'memory_id'],
-  '/memory/forget/confirm': ['plan_binding', 'memory_id'],
+  '/memory/forget/prepare': ['statement', 'memory_id', 'memory_ids', 'conversation'],
+  '/memory/forget/confirm': ['plan_binding', 'memory_id', 'memory_ids'],
 };
 
 /** The service's answer to a forget body that names no single target, or null. */
@@ -241,12 +240,12 @@ export function serviceRead(body) {
   const text = String(body?.text ?? '').trim();
   const previous = String(body?.previous ?? '').trim();
   const hit = READS.find(([said, before]) => said.trim() === text && (before === null || before.trim() === previous));
-  if (!hit) return { body: { schema_version: 1, status: 'no', requests: [], hide_until: null } };
+  if (!hit) return { body: { schema_version: 1, status: 'no', requests: [], unsettled: false } };
   const requests = hit[2].map((statement) => ({
     statement, request_key: `k-${createHash('sha256').update(statement).digest('hex').slice(0, 16)}`, kind: null,
     sentence: { start: 0, end: Buffer.byteLength(text) }, refers_back: false, keeps_rest: false,
   }));
-  return { body: { schema_version: 1, status: 'yes', requests, hide_until: null } };
+  return { body: { schema_version: 1, status: 'yes', requests, unsettled: false } };
 }
 
 export async function stubServer(handlers = {}, port = 0, { token = TOKEN } = {}) {

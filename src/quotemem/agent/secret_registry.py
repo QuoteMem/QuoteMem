@@ -17,6 +17,11 @@ would. So every value found in an Add of a store that keeps secrets is registere
   found bare.
 - ``occurrence``: where each short value (a PIN, a plain word) was said with its label: the
   only places a short value is ever looked for.
+- ``piece``: what each part of a stored message holds of a value the parts' boundary cuts
+  (``cut_values.cut_pieces``), sealed, with the value it belongs to: a value is recognized in
+  its whole message, and every text that shows one part alone (a provider request, an
+  answer) still hides it. ``piece_scan`` names the users whose stored messages were read
+  with every value now registered.
 - ``sweep``: each forget of a kept value as a state machine (planned, marked, done,
   incomplete or abandoned) that survives a restart (``agent.value_sweeps``).
 
@@ -44,18 +49,24 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, cast
-from urllib.request import pathname2url
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from quotemem.agent.cut_values import (
+    CutPiece,
+    CutValues,
+    cut_pieces,
+    part_starts,
+    phrases,
+)
 from quotemem.agent.exact_values import ExactValues
 from quotemem.agent.secrets import (
     Registered,
@@ -64,11 +75,13 @@ from quotemem.agent.secrets import (
     ValueKey,
     change_setting,
     is_short,
+    normalize_value,
     refuse_pinned,
+    secret_spans,
 )
 from quotemem.core import privacy_epoch
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.platform_files import open_private_file
+from quotemem.core.platform_files import open_private_file, sqlite_uri
 
 REGISTRY_FILE: Final = "secret-values.sqlite"
 SCHEMA_VERSION: Final = 2
@@ -95,6 +108,12 @@ _V2: Final = (
     "CREATE INDEX IF NOT EXISTS sweep_state ON sweep (state, next_ms)",
     "CREATE INDEX IF NOT EXISTS sweep_user ON sweep (user_id)",
 )
+_PIECES: Final = (
+    "CREATE TABLE IF NOT EXISTS piece (user_id TEXT NOT NULL, digest TEXT NOT NULL, "
+    "owner TEXT NOT NULL, token TEXT, sealed TEXT, PRIMARY KEY (user_id, digest, owner))",
+    "CREATE TABLE IF NOT EXISTS piece_scan (user_id TEXT PRIMARY KEY)",
+)
+"""An earlier version that opens the registry leaves these tables as they are."""
 _COLUMNS: Final = (("sealed", "TEXT"), ("mark_ms", "INTEGER"))
 type SweepState = Literal["planned", "marked", "done", "incomplete", "abandoned"]
 OPEN_STATES: Final = frozenset({"planned", "marked"})
@@ -156,25 +175,31 @@ class KeptValue:
 class UserValues:
     """What the registry holds of one user: the values it can open, by value; the digests
     of those it cannot (an earlier version's, or a forgotten value past `SEALED_DAYS`) with
-    whether each is short and forgotten; and each value's fellow aliases."""
+    whether each is short and forgotten; each value's fellow aliases; and the pieces of cut
+    values, each with the digests of the registered values it belongs to (``lost``: the
+    digests of those it can open no more)."""
 
     values: Mapping[str, KeptValue]
     legacy: Mapping[str, tuple[bool, int | None]]
     groups: Mapping[str, frozenset[str]]
+    pieces: Mapping[CutPiece, frozenset[str]] = field(
+        default_factory=dict[CutPiece, frozenset[str]])
+    lost: frozenset[str] = frozenset()
 
     def long_values(self, *, forgotten: bool = True) -> list[str]:
         return [value for value, kept in self.values.items() if not kept.short
                 and (forgotten or kept.forgotten_ms is None)]
 
-    def matcher(self, key: ValueKey, *, forgotten: bool) -> SecretMatcher:
-        """Masking: long values by their own characters, short ones and digest-only ones as
-        whole tokens."""
-        exact = ExactValues.of(self.long_values(forgotten=forgotten))
-        digests = {kept.digest: True for kept in self.values.values()
-                   if kept.short and (forgotten or kept.forgotten_ms is None)}
-        digests.update({digest: short for digest, (short, gone) in self.legacy.items()
-                        if forgotten or gone is None})
-        return SecretMatcher(key, digests, exact or None)
+    def long_pieces(self, owners: Set[str] | None = None) -> list[str]:
+        """The pieces of a registered value that are found by their own characters, as a long
+        value is (with ``owners``, those of these values)."""
+        return [piece.text for piece, whole in self.pieces.items() if _found_anywhere(piece, whole)
+                and (owners is None or whole & owners)]
+
+    def short_pieces(self, owners: Set[str] | None = None) -> list[CutPiece]:
+        """Every other piece, found only where it stands (``SecretMatcher.pieces``)."""
+        return [piece for piece, whole in self.pieces.items() if not _found_anywhere(
+            piece, whole) and (owners is None or whole & owners)]
 
 
 @dataclass(frozen=True)
@@ -223,7 +248,7 @@ class SecretRegistry:
         fresh = not (self.path.exists() or self.path.is_symlink())
         os.close(open_private_file(self.path, (os.O_CREAT | os.O_EXCL | os.O_RDWR) if fresh
                                    else os.O_RDWR))
-        connection = sqlite3.connect(str(self.path), isolation_level=None,
+        connection = sqlite3.connect(sqlite_uri(self.path), uri=True, isolation_level=None,
                                      check_same_thread=False)
         try:
             connection.execute("PRAGMA secure_delete = ON")
@@ -238,6 +263,8 @@ class SecretRegistry:
                                     f"{REGISTRY_FILE} was written by a newer version")
             if version < SCHEMA_VERSION:
                 self._migrate(connection)
+            for statement in _PIECES:
+                connection.execute(statement)
             self._rows = {
                 (user, digest): (bool(short), forgotten)
                 for user, digest, short, forgotten in connection.execute(
@@ -341,6 +368,8 @@ class SecretRegistry:
                             "VALUES (?, ?, ?, ?, ?, ?, ?)",
                             [(user_id, self.key.digest(value), session_id, request_id, ordinal,
                               start, end) for value, ordinal, start, end in entry.places])
+                if changed:
+                    connection.execute("DELETE FROM piece_scan WHERE user_id = ?", (user_id,))
                 connection.execute("COMMIT")
             except BaseException:
                 connection.execute("ROLLBACK")
@@ -349,6 +378,49 @@ class SecretRegistry:
                 raise
             self._changed(user_id)
         return changed
+
+    def register_pieces(self, user_id: str, pieces: Iterable[CutPiece], *,
+                        whole: bool = False) -> None:
+        """Record the pieces the parts of the user's messages hold of cut values
+        (``cut_values.cut_pieces``), each sealed, with the registered values it belongs to;
+        ``whole``: values of several words as they stand (``cut_values.phrases``), a new one of
+        which the stored messages are read for as for any new value (`unread`)."""
+        with self._lock:
+            rows = self._loaded()
+            known = {(piece, owner) for piece, owners in self.user_values(user_id).pieces.items()
+                     for owner in owners or ("",)}
+            new: list[tuple[str, str, str, str | None, str | None]] = []
+            for piece in pieces:
+                owners = {digest for value in piece.values
+                          if (user_id, digest := self.key.digest(value)) in rows}
+                written = _piece_written(piece)
+                digest = self.key.digest(written)
+                token = None if piece.placed else self.key.digest(normalize_value(piece.text))
+                new.extend((user_id, digest, owner, token, None if self.seal is None else
+                            self.seal.seal(user_id, digest, written))
+                           for owner in sorted(owners or {""}) if (piece, owner) not in known)
+            if new:
+                self._open().executemany(
+                    "INSERT INTO piece (user_id, digest, owner, token, sealed) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT (user_id, digest, owner) DO UPDATE SET sealed = "
+                    "coalesce(excluded.sealed, piece.sealed)", new)
+                if whole:
+                    self._open().execute("DELETE FROM piece_scan WHERE user_id = ?", (user_id,))
+                self._changed(user_id)
+
+    def unread(self) -> list[str]:
+        """The users whose stored messages were not read for cut values since a value of
+        theirs was registered (``KeptSecrets.read_stored``)."""
+        with self._lock:
+            read = {row[0] for row in self._open().execute("SELECT user_id FROM piece_scan")}
+        return [user for user in self.users() if user not in read]
+
+    def was_read(self, user_id: str) -> None:
+        """The user's stored messages were read with every value now registered."""
+        with self._lock:
+            self._open().execute("INSERT OR IGNORE INTO piece_scan (user_id) VALUES (?)",
+                                 (user_id,))
 
     def user_values(self, user_id: str) -> UserValues:
         """The user's values, opened (cached until a change)."""
@@ -379,27 +451,55 @@ class SecretRegistry:
                 opened_members = {by_digest[digest] for digest in digests if digest in by_digest}
                 for value in opened_members:
                     groups.setdefault(value, set()).update(opened_members - {value})
+            pieces: dict[CutPiece, set[str]] = {}
+            lost: set[str] = set()
+            for digest, owner, token, sealed in connection.execute(
+                    "SELECT digest, owner, token, sealed FROM piece WHERE user_id = ?",
+                    (user_id,)):
+                written = None if sealed is None or self.seal is None else self.seal.open(
+                    user_id, digest, sealed)
+                if written is not None:
+                    pieces.setdefault(_piece_read(written), set()).update({owner} - {""})
+                elif token is not None:
+                    lost.add(token)
             result = UserValues(values, legacy,
-                                {value: frozenset(fellows) for value, fellows in groups.items()})
+                                {value: frozenset(fellows) for value, fellows in groups.items()},
+                                {piece: frozenset(owners) for piece, owners in pieces.items()},
+                                frozenset(lost))
             self._users[user_id] = result
             return result
 
-    def matcher(self, user_id: str | None = None, *, forgotten: bool = False) -> SecretMatcher:
+    def matcher(self, user_id: str | None = None, *, forgotten: bool = False,
+                pieces: bool = False) -> SecretMatcher:
         """A matcher for the current values of one user, or of every user (None); with
-        ``forgotten``, for the values forgotten since too."""
+        ``forgotten``, for the values forgotten since too; with ``pieces``, for what one part
+        of a stored message holds of a cut value too: what hides a text a part was read into,
+        never what a new message or query is read with, which holds its values whole."""
         with self._lock:
-            users = [user_id] if user_id is not None else sorted(
-                {user for user, _ in self._loaded()})
+            users = [user_id] if user_id is not None else self.users()
             parts = [self.user_values(user) for user in users]
-        exact = ExactValues.of(value for part in parts
-                               for value in part.long_values(forgotten=forgotten))
+        exact = ExactValues.of([*(value for part in parts
+                                  for value in part.long_values(forgotten=forgotten)),
+                                *(piece for part in parts if pieces
+                                  for piece in part.long_pieces())])
         digests: dict[str, bool] = {}
         for part in parts:
             digests.update({kept.digest: True for kept in part.values.values()
                             if kept.short and (forgotten or kept.forgotten_ms is None)})
             digests.update({digest: short for digest, (short, gone) in part.legacy.items()
                             if forgotten or gone is None})
-        return SecretMatcher(self.key, digests, exact or None)
+            if pieces:
+                digests.update(dict.fromkeys(part.lost, False))
+        if not pieces:
+            return SecretMatcher(self.key, digests, exact or None)
+        return SecretMatcher(
+            self.key, digests, exact or None,
+            pieces=(*(piece for part in parts for piece in part.short_pieces()),
+                    CutValues(tuple({*(value for part in parts for value in part.values),
+                                     *(piece.text for part in parts for piece in part.pieces
+                                       if not piece.placed)})),
+                    CutValues(tuple({piece.text for part in parts for piece in part.pieces
+                                     if piece.contact}))))
 
     def forget(self, user_id: str, values: Iterable[str], *, mark_ms: int | None = None,
                ) -> list[str]:
@@ -489,9 +589,14 @@ class SecretRegistry:
             sweeps = connection.execute(
                 "DELETE FROM sweep WHERE state NOT IN ('planned', 'marked') AND created_ms < ?",
                 (cutoff,)).rowcount
-            if changed:
+            # A piece of forgotten values alone goes with the last of them.
+            pieces = connection.execute(
+                "UPDATE piece SET sealed = NULL WHERE sealed IS NOT NULL AND "
+                "(user_id, owner) IN (SELECT user_id, digest FROM value WHERE forgotten_ms IS "
+                "NOT NULL AND coalesce(mark_ms, forgotten_ms) < ?)", (cutoff,)).rowcount
+            if changed or pieces:
                 self._changed(None)
-            if changed or occurrences or sweeps:
+            if changed or occurrences or sweeps or pieces:
                 privacy_epoch.advance()
             return changed
 
@@ -501,7 +606,7 @@ class SecretRegistry:
             rows = self._loaded()
             gone = [key for key in rows if key[0] == user_id]
             connection = self._open()
-            for table in ("value", "alias", "occurrence", "sweep"):
+            for table in ("value", "alias", "occurrence", "piece", "piece_scan", "sweep"):
                 connection.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
             for key in gone:
                 del rows[key]
@@ -515,7 +620,8 @@ class SecretRegistry:
 
     def users(self) -> list[str]:
         with self._lock:
-            return sorted({user for user, _ in self._loaded()})
+            return sorted({user for user, _ in self._loaded()} | {
+                row[0] for row in self._open().execute("SELECT DISTINCT user_id FROM piece")})
 
     # Sweeps -----------------------------------------------------------------------------
     def sweep_put(self, row: SweepRow) -> None:
@@ -600,7 +706,8 @@ def recorded_matchers(data_dir: Path, workspace: Path) -> Callable[[str], Secret
     key, seal = tenant_keys(workspace)
     rows: dict[str, dict[str, bool]] = {}
     clear: dict[str, list[str]] = {}
-    uri = f"file:{pathname2url(str(path))}?mode=ro"
+    alone: dict[str, list[CutPiece]] = {}
+    uri = sqlite_uri(path, "mode=ro")
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(value)")}
         query = "SELECT user_id, digest, short" + (", sealed" if "sealed" in columns else
@@ -611,8 +718,45 @@ def recorded_matchers(data_dir: Path, workspace: Path) -> Callable[[str], Secret
                 clear.setdefault(user_id, []).append(opened)
             else:
                 rows.setdefault(user_id, {})[digest] = bool(short)
+        for user_id, digest, owner, token, sealed in _piece_rows(connection):
+            written = None if sealed is None else seal.open(user_id, digest, sealed)
+            if written is None:
+                if token is not None:
+                    rows.setdefault(user_id, {})[token] = False
+            elif _found_anywhere(piece := _piece_read(written), owner):
+                clear.setdefault(user_id, []).append(piece.text)
+            else:
+                alone.setdefault(user_id, []).append(piece)
     return lambda user_id: SecretMatcher(
-        key, rows.get(user_id, {}), ExactValues.of(clear.get(user_id, ())) or None)
+        key, rows.get(user_id, {}), ExactValues.of(clear.get(user_id, ())) or None,
+        pieces=(*alone.get(user_id, ()), CutValues(tuple(clear.get(user_id, ()))),
+                CutValues(tuple(piece.text for piece in alone.get(user_id, ())
+                                if piece.contact))))
+
+
+def _found_anywhere(piece: CutPiece, owners: Collection[str]) -> bool:
+    """Whether a piece of the registered values ``owners`` is found by its own characters
+    wherever it stands, as a long value is."""
+    return bool(owners) and not piece.placed and not is_short(piece.text)
+
+
+def _piece_written(piece: CutPiece) -> str:
+    return json.dumps([piece.text, piece.before, piece.after, piece.placed, piece.contact,
+                       piece.begins, piece.ends])
+
+
+def _piece_read(written: str) -> CutPiece:
+    return CutPiece(*cast(tuple[str, str, str, bool, bool, bool, bool], json.loads(written)))
+
+
+def _piece_rows(connection: sqlite3.Connection,
+                ) -> list[tuple[str, str, str, str | None, str | None]]:
+    """Every row of the registry's pieces; none in a registry of an earlier version."""
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND "
+                          "name = 'piece'").fetchone() is None:
+        return []
+    return connection.execute(
+        "SELECT user_id, digest, owner, token, sealed FROM piece").fetchall()
 
 
 def marked_values(data_dir: Path, workspace: Path,
@@ -631,7 +775,7 @@ def marked_values(data_dir: Path, workspace: Path,
     cutoff = (time.time_ns() // 1_000_000 if now_ms is None else now_ms) - SEALED_MS
     marked: dict[str, set[str]] = {}
     found: dict[str, list[str]] = {}
-    uri = f"file:{pathname2url(str(path))}?mode=ro"
+    uri = sqlite_uri(path, "mode=ro")
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         tables = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -652,6 +796,11 @@ def marked_values(data_dir: Path, workspace: Path,
             opened = seal.open(user_id, digest, sealed)
             if opened is not None and key.digest(opened) == digest:
                 found.setdefault(user_id, []).append(opened)
+        for user_id, digest, owner, _, sealed in _piece_rows(connection):
+            written = None if sealed is None or owner not in marked.get(user_id, ()) else (
+                seal.open(user_id, digest, sealed))
+            if written is not None and _found_anywhere(piece := _piece_read(written), owner):
+                found.setdefault(user_id, []).append(piece.text)
     exact = {user_id: ExactValues.of(values) for user_id, values in found.items()}
     return exact.get
 
@@ -744,12 +893,51 @@ class KeptSecrets:
                                                 clock_ms=self.clock_ms)
             return self._registry
 
-    def matcher(self, user_id: str | None = None, *, forgotten: bool = False) -> SecretMatcher:
+    def matcher(self, user_id: str | None = None, *, forgotten: bool = False,
+                pieces: bool = False) -> SecretMatcher:
         """The detector with the registered values (of ``user_id``, or of everyone); with
-        ``forgotten``, the values forgotten since too."""
+        ``forgotten``, the values forgotten since too; with ``pieces``, the pieces of cut
+        ones too (`SecretRegistry.matcher`)."""
         registry = self.registry()
         return SecretMatcher() if registry is None else registry.matcher(
-            user_id, forgotten=forgotten)
+            user_id, forgotten=forgotten, pieces=pieces)
+
+    def read_parts(self, user_id: str, messages: Iterable[tuple[str, Sequence[int]]]) -> None:
+        """Register the pieces the parts of ``messages`` hold of every value recognized in a
+        message read whole: those a detector finds, with the registered ones of every user.
+        Each message is its text and the characters its second and later parts begin at. A
+        value of several words is registered as it stands too (``cut_values.phrases``)."""
+        registry = self.registry()
+        if registry is None:
+            return
+        held = list(messages)
+        registry.register_pieces(user_id, [piece for text, _ in held
+                                           for piece in phrases(text, secret_spans(text))],
+                                 whole=True)
+        # Known now in every message, also where it is said without its label.
+        matcher = registry.matcher(forgotten=True, pieces=True)
+        registry.register_pieces(user_id, [piece for text, starts in held
+                                           for piece in cut_pieces(text, starts,
+                                                                   matcher.spans(text))])
+
+    def read_add(self, user_id: str, texts: Sequence[str]) -> None:
+        """`read_parts` of one Add's messages, cut as the store will cut them, before
+        anything of the Add goes to a provider."""
+        self.read_parts(user_id, [(text, part_starts(text)) for text in texts])
+
+    def read_stored(self, messages: Callable[[str], Iterable[tuple[str, Sequence[int]]]],
+                    users: Iterable[str] | None = None) -> None:
+        """`read_parts` of the stored messages of each user (of ``users``) not read since a
+        value of theirs was registered: the messages an earlier version stored, and those
+        that said a value before it was known for one."""
+        registry = self.registry()
+        if registry is None:
+            return
+        wanted = None if users is None else set(users)
+        for user in registry.unread():
+            if wanted is None or user in wanted:
+                self.read_parts(user, messages(user))
+                registry.was_read(user)
 
     def change(self, keep: bool,
                prepare: Callable[[SecretsSetting], None] = lambda _setting: None,
@@ -790,7 +978,7 @@ class KeptSecrets:
         if cached is not None and cached[0] == registry.generation:
             return cached[1]
         generation = registry.generation
-        matcher = registry.matcher(forgotten=True)
+        matcher = registry.matcher(forgotten=True, pieces=True)
         self._wire = (generation, matcher)
         return matcher
 

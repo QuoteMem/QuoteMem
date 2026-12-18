@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from quotemem.agent.photo_debt import PhotoDebts
 from quotemem.agent.photo_media import MediaError, clean_image
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.platform_files import ensure_private_directory, open_private_file
+from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
 
 PHOTOS_FILE: Final = Path("console") / "photos.sqlite3"
 """The photos' file, relative to the data directory."""
@@ -252,7 +252,7 @@ class MediaVault:
             connection = sqlite3.connect(":memory:", isolation_level=None,
                                          check_same_thread=False)
         elif self._read_only:
-            connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True,
+            connection = sqlite3.connect(sqlite_uri(path.resolve(), "mode=ro"), uri=True,
                                          check_same_thread=False)
             connection.execute("PRAGMA query_only = ON")
         else:
@@ -262,7 +262,8 @@ class MediaVault:
             # journal takes the same mode.
             os.close(open_private_file(path, (os.O_CREAT | os.O_EXCL | os.O_RDWR) if fresh
                                        else os.O_RDWR))
-            connection = sqlite3.connect(str(path), isolation_level=None, timeout=1,
+            connection = sqlite3.connect(sqlite_uri(path), uri=True, timeout=1,
+                                         isolation_level=None,
                                          check_same_thread=False)
         try:
             if not self._read_only:
@@ -424,7 +425,7 @@ def shred_seq(path: Path) -> int:
     """
     if not path.is_file():
         return 0
-    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True,
+    with closing(sqlite3.connect(sqlite_uri(path.resolve(), "mode=ro"), uri=True,
                                  timeout=5.0)) as connection:
         row = connection.execute("SELECT value FROM meta WHERE name = 'shred_seq'").fetchone()
     return 0 if row is None else int(row[0])
@@ -443,7 +444,7 @@ def prune_copy(copy: Path, marks: Mapping[str, tuple[int, int, int]], seq: int,
     """
     from quotemem.core.identity import scope_id
 
-    connection = sqlite3.connect(str(copy), isolation_level=None)
+    connection = sqlite3.connect(sqlite_uri(copy), uri=True, isolation_level=None)
     try:
         _durable(connection)
         connection.execute("PRAGMA temp_store = FILE")

@@ -93,6 +93,8 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import httpx
@@ -111,6 +113,7 @@ from quotemem.agent.settings import (
     ChatEndpoint,
     EmbeddingEndpoint,
 )
+from quotemem.core.calibration import Calibration
 from quotemem.core.identity import canonical_json
 from quotemem.core.model_identity import ChatModelProfile
 
@@ -118,6 +121,7 @@ if TYPE_CHECKING:
     from quotemem.agent.spend import CheckSpend, SpendGuard
 
 type Role = Literal["chat", "embedding"]
+EMBEDDING_ROLE_NAME: Final[Role] = "embedding"
 EMBEDDING_PROBE_EXTENSION: Final = "quotemem_embedding_probe"
 KEEP_SECRET_PLACEHOLDERS_EXTENSION: Final = "quotemem_keep_secret_placeholders"
 """A chat request with this extension set gets its reply with secret placeholders as the
@@ -290,6 +294,8 @@ class ProviderRoutes:
     strict_thinking: bool = False
     judge: ChatEndpoint | None = None
     """The memory judge's own endpoint; None sends judge attempts to ``chat``."""
+    calibration_dir: Path | None = None
+    cache_calibration: bool = False
     _thinking_refused: threading.Event = field(default_factory=threading.Event, repr=False)
     """Set once the chat provider refused ``thinking`` (``off``); later calls omit it."""
 
@@ -297,7 +303,10 @@ class ProviderRoutes:
         self, options: dict[str, Any], *, asynchronous: bool = False,
     ) -> dict[str, Any]:
         """Keep local-only providers direct even with an environment proxy."""
-        if "trust_env" not in options and all(
+        if self.chat.managed:
+            options["trust_env"] = False
+            options["follow_redirects"] = False
+        elif "trust_env" not in options and all(
             loopback(httpx.URL(endpoint.base_url).host)
             for endpoint in (self.chat, self.embedding, self.judge) if endpoint is not None
         ):
@@ -407,7 +416,8 @@ class ProviderRoutes:
             (name, value) for name, value in request.headers.multi_items()
             if name.lower() not in _DROPPED_REQUEST_HEADERS
         ]
-        headers.append(("Authorization", f"Bearer {endpoint.api_key}"))
+        if endpoint.api_key:
+            headers.append(("Authorization", f"Bearer {endpoint.api_key}"))
         extensions: Mapping[str, Any] = request.extensions
         if wait is not None and _reasons(payload):
             extensions = _read_wait(extensions, wait, shortened=True)
@@ -948,6 +958,19 @@ class RoutedClient(httpx.Client):
         super().__init__(**routes.client_options(kwargs))
         self.routes = routes
 
+    @cached_property
+    def embedding_calibration(self) -> Calibration:
+        """Share one verified profile between provider admission and store bootstrap."""
+        from quotemem.agent.calibration import calibrate
+
+        return calibrate(self, self.routes)
+
+    @property
+    def embedding_timeout_ms(self) -> int | None:
+        """Use the launch timeout up to the core's five-minute provider attempt limit."""
+        command = self.routes.embedding.command
+        return min(300_000, int(command.timeout * 1000)) if command else None
+
     def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         """Route, send and adapt one request; a spend refusal sends nothing."""
         routes = self.routes
@@ -957,7 +980,12 @@ class RoutedClient(httpx.Client):
         if refused is not None:
             return refused
         try:
-            response = self._attempt(role, outgoing, **kwargs)
+            command = routes.embedding.command if role == EMBEDDING_ROLE_NAME else None
+            if command:
+                left = _time_left(request, time.monotonic() - started)
+                response = command.send(outgoing, left)
+            else:
+                response = self._attempt(role, outgoing, **kwargs)
             if response is not None and routes.refuses_thinking(
                     role, outgoing, response) and not routes.strict_thinking:
                 response.close()
@@ -1006,7 +1034,14 @@ class RoutedAsyncClient(httpx.AsyncClient):
             return refused
         unread = _Unread()
         try:
-            response = await self._attempt(role, outgoing, unread, **kwargs)
+            command = routes.embedding.command if role == EMBEDDING_ROLE_NAME else None
+            if command:
+                left = _time_left(request, time.monotonic() - started)
+                unread.sent = True
+                response = await command.send_async(outgoing, left)
+                unread.sent = False
+            else:
+                response = await self._attempt(role, outgoing, unread, **kwargs)
             if response is not None and routes.refuses_thinking(
                     role, outgoing, response) and not routes.strict_thinking:
                 await response.aclose()

@@ -69,6 +69,7 @@ from quotemem.cloud.formats import (
 )
 from quotemem.cloud.packs import copy_pieces, open_packs
 from quotemem.cloud.places import check_folder, places
+from quotemem.cloud.remote import RemoteTarget, Removed, Server
 from quotemem.cloud.runner import (
     PRIVACY_WAIT_MS,
     Cancelled,
@@ -144,7 +145,8 @@ class CloudStore(Protocol):
 def restore_command(folder: str) -> str:
     """The restore command for ``folder``, quoted for this computer's shell."""
     quoted = f'"{folder}"' if os.name == "nt" else shlex.quote(folder)
-    return f"quotemem cloud restore --folder {quoted}"
+    source = "--server" if folder.startswith("https://") else "--folder"
+    return f"quotemem cloud restore {source} {quoted}"
 
 
 class CloudService:
@@ -239,7 +241,12 @@ class CloudService:
         settings = self.settings
         assert settings is not None
         if self._target is None or self._target[0] != settings.folder:
-            self._target = (settings.folder, self._target_factory(Path(settings.folder)))
+            if settings.folder.startswith("https://"):
+                assert self.keys is not None
+                remote = RemoteTarget(Server.parse(settings.folder), self.keys)
+                self._target = (settings.folder, remote)
+            else:
+                self._target = (settings.folder, self._target_factory(Path(settings.folder)))
         return self._target[1]
 
     def unmounted(self) -> bool:
@@ -392,7 +399,7 @@ class CloudService:
             available = target.available()
         except OSError:
             available, info = False, None
-        chosen_present = Path(settings.folder).is_dir()
+        chosen_present = isinstance(target, RemoteTarget) or Path(settings.folder).is_dir()
         if not available and chosen_present and (self._reupload or (
                 first and state.root_at_ms is None)) and not self.unmounted():
             # Only a root never made yet (or one the user asked to make again) is created;
@@ -595,6 +602,8 @@ class CloudService:
 
     def _run(self, kind: str) -> None:
         target = self.target()
+        state = self.state
+        assert state is not None
         runner = Runner(self, target, kind)
         started = self.clock_ms()
         with self.lock:
@@ -616,6 +625,11 @@ class CloudService:
             result, code = "aborted", "cloud_privacy_changed"
             self._abandon()
             self._check_marks(self.clock_ms())
+        except Removed:
+            result, code = "failed", "cloud_replaced"
+            with self.lock:
+                state.replaced = {"at_ms": self.clock_ms(), "device": None}
+                self.save_state()
         except TargetDenied as error:
             # The folder is there but refuses this computer: not a disk to connect.
             result, code = "failed", "cloud_folder_not_writable"
@@ -624,6 +638,8 @@ class CloudService:
         except TargetUnavailable:
             result = "waiting"
             with self.lock:
+                if isinstance(self.target(), RemoteTarget):
+                    self._back_off(state, privacy=privacy)
                 self._waiting = {"reason": "folder_unavailable", "since_ms": self.clock_ms()}
             self._abandon()
         except EpochsExhausted:
@@ -1097,6 +1113,9 @@ class CloudService:
                 "enabled": True, "state": "attention" if off_failed else "syncing"
                 if state.turning_off else self._state_name(),
                 "folder": settings.folder, "root": self._root,
+                **({"server": Server.parse(settings.folder).origin,
+                    "account": Server.parse(settings.folder).name}
+                   if settings.folder.startswith("https://") else {}),
                 "folder_available": self._available, "folder_free_bytes": self._free,
                 "same_disk": self._same_disk, "mode": settings.mode,
                 "paused": settings.paused, "last_success_ms": state.last_success_ms,
@@ -1155,12 +1174,19 @@ class CloudService:
                 "expires_in_s": SETUP_SECONDS}
 
     def setup(self, path: object, mode: object, *, session_key: str | None = None,
-              canonical_path: bool = False) -> dict[str, object]:
+              canonical_path: bool = False, invite: object = None) -> dict[str, object]:
         if self.enabled:
             raise CloudError("cloud_already_on")
         mode = "hourly" if mode is None else mode
         if mode not in MODES:
             raise CloudError("invalid_request", "mode is manual, 15min, hourly or daily")
+        if invite is not None:
+            server, token = Server.invite(invite)
+            with self.lock:
+                drawn = self._draw("setup", server.location, cast(str, mode), session_key)
+                assert self._pending is not None
+                self._pending["token"] = token
+            return {**drawn, "path": server.location, "warnings": []}
         checked = self.check_folder(path)
         if not checked["ok"]:
             raise CloudError(cast(str, checked["code"]))
@@ -1206,7 +1232,10 @@ class CloudService:
             path = None if pending is None else pending.get("path")
             mode = None if pending is None else pending.get("mode")
         entropy = self._confirm("setup", setup_id, answers, session_key)
-        checked = self.check_folder(path)
+        token = pending.get("token") if pending else None
+        server = Server.parse(str(path)) if token else None
+        checked = ({"ok": True, "path": path, "root": server.origin}
+                   if server else self.check_folder(path))
         if not checked["ok"]:
             raise CloudError(cast(str, checked["code"]))
         if checked["path"] != path:
@@ -1222,6 +1251,13 @@ class CloudService:
                         recovery_set_at_ms=now, recovery_signing_public=recovery.signing_public,
                         certificates=[certificate(recovery, store_id=store_id,
                                                   device=DeviceKey(seed).public)])
+            if server and isinstance(token, str):
+                try:
+                    RemoteTarget(server, keys).call(
+                        "enroll", token.encode(), recovery=b64u(recovery.signing_public))
+                except (TargetUnavailable, TargetFull):
+                    raise CloudError("invalid_request",
+                                     "Check the invitation and server connection") from None
             folder = cast(str, checked["path"])
             settings = Settings(folder=folder, mode=cast(Mode, mode), paused=False,
                                 enabled_at_ms=now, mount_point=os.path.ismount(folder))

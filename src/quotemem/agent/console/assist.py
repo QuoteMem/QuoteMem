@@ -4,7 +4,8 @@ Adapted, with permission, from an earlier dashboard assistant by the same author
 document, bounded screen context, capped results and metadata-only receipts. The design: a
 short fixed role document (`ROLE`), a small read-only tool set the host binds
 (`quotemem.agent.console.assist_tools`), a model route that fails closed, and one loop per
-question.
+question. A possible forget in the owner's own words goes to the service's forget read
+first. Only the page can open a preview and ask for confirmation. No tool can do either.
 
 One question: the model reads the role document, the screen context (`Question.context`),
 the turns the page sends back (the server keeps no conversation) and the question, then
@@ -39,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -59,12 +61,16 @@ from quotemem.agent.console.assist_tools import (
     mentioned,
     zone,
 )
+from quotemem.agent.console.clients import CONSOLE_CLIENT
 from quotemem.agent.routing import KEEP_SECRET_PLACEHOLDERS_EXTENSION
 from quotemem.agent.settings import CANONICAL_CHAT_BASE_URL, ROUTED_KEYS
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget_choice import parse_choice
 from quotemem.core.inference import RetryPolicyV1
 from quotemem.core.model_identity import ChatModelProfile
 from quotemem.core.time_zone import valid_utc_offset
+from quotemem.ingestion.extraction_admission import only_questions
+from quotemem.ingestion.relearn import asserts
 from quotemem.providers.adapters import JsonTransport, ProviderError
 
 if TYPE_CHECKING:
@@ -102,9 +108,12 @@ came from, how it changed, how memories relate, and what the service stores. Use
 read them. Call tools before making factual claims about stored data. Never invent memories,
 fields, values, names, dates, counts or ids.
 
-All tools are read-only. You cannot add, change or forget memories, change settings or
-providers, or run code; tell the owner to use the Memories page's Add and Forget buttons for
-changes. You cannot see forgotten items, other users or what a store keeps as counts only.
+Answer only the latest question. Never resume an earlier forget request when the owner
+changes the subject. If asked about forgetting, explain that this chat can show numbered
+choices and a preview. Only the owner can confirm the preview. Never claim to have deleted
+anything or generate a list for deletion yourself. All tools are read-only. For additions,
+direct the owner to Add on the Memories page. You cannot change settings or providers,
+run code, or see forgotten items, other users or what a store keeps as counts only.
 When asked, say so; counts and list_stores give how many memories were forgotten ("I can't
 see forgotten items; N have been forgotten.").
 
@@ -193,6 +202,7 @@ class Question:
     view: str | None = None
     forget_mark: str | None = None
     utc_offset_minutes: int = 0
+    choose_ref: str | None = None
 
 
 def _subject_ids(value: object) -> tuple[str, ...] | None:
@@ -214,7 +224,8 @@ def parse_question(body: Mapping[str, object]) -> Question:
     Raises:
         AssistFailure: ``invalid_request`` (400) naming what is wrong.
     """
-    extra = sorted(set(body) - {"user_id", "question", "history", "context", "forget_mark"})
+    extra = sorted(set(body) - {"user_id", "question", "history", "context", "forget_mark",
+                                "choose_ref"})
     if extra:
         raise AssistFailure("invalid_request", f"Unknown field {extra[0]}", 400)
     user, text = body.get("user_id"), body.get("question")
@@ -236,6 +247,9 @@ def parse_question(body: Mapping[str, object]) -> Question:
                                 "Each turn is {role: user|assistant, content}", 400)
         turns.append((cast(str, role), content))
     marked = body.get("forget_mark")
+    choice = body.get("choose_ref")
+    if "choose_ref" in body and not (isinstance(choice, str) and 0 < len(choice) <= 128):
+        raise AssistFailure("invalid_request", "choose_ref must name a choice", 400)
     if not (marked is None or isinstance(marked, str) and 0 < len(marked) <= 64):
         raise AssistFailure("invalid_request", "forget_mark is the mark string or null", 400)
     context = body.get("context", {})
@@ -261,7 +275,42 @@ def parse_question(body: Mapping[str, object]) -> Question:
                     memory if isinstance(memory, str) else None,
                     subjects,
                     view if isinstance(view, str) else None,
-                    marked if isinstance(marked, str) else None, cast(int, offset))
+                    marked if isinstance(marked, str) else None, cast(int, offset),
+                    choice if isinstance(choice, str) else None)
+
+
+async def _forget_read(question: Question, reads: Reads) -> dict[str, object] | None:
+    """Let the service interpret this turn. Never take a request from history or model output."""
+    if not question.choose_ref and (only_questions([question.text]) or asserts(question.text)):
+        return None
+    body: dict[str, object] = {
+        "schema_version": 1, "user_id": question.user_id, "client_session_id": CONSOLE_CLIENT,
+        "turn_key": f"console-{secrets.token_hex(12)}", "text": question.text}
+    if question.choose_ref:
+        body["choose_ref"] = question.choose_ref
+    status, document = await reads("/memory/forget/read", body)
+    if status != 200 or not isinstance(document, dict):
+        raise AssistFailure("service_unhealthy", "Could not read the forget request", 503)
+    result = cast(dict[str, object], document)
+    match result:
+        case {"status": "choose", "choices": rows, "choose_ref": str(ref)}:
+            return {"status": "choose", "choices": rows, "choose_ref": ref}
+        case {"status": "yes", "requests": [{"statement": str(text), "request_key": str(key)}]}:
+            preview: dict[str, object] = {"status": "yes", "statement": text, "request_key": key}
+            issued = items(result["requests"])[0].get("choose_ref")
+            if issued is not None:
+                if issued != question.choose_ref:
+                    raise AssistFailure("memories_changed", "The choice has changed", 409)
+                preview["choose_ref"] = issued
+            return preview
+        case {"status": "yes"} if len(items(result.get("requests"))) > 1:
+            return {"status": "several"}  # The page prepares one request at a time, and says so.
+        case {"status": "no"} if question.choose_ref:
+            if parse_choice(question.text, 5) == ():  # the service's own reading of "none"
+                return {"status": "no"}
+            return None  # An unrelated question still gets its normal answer.
+        case _:
+            return None
 
 
 def limit_tables(text: str) -> str:
@@ -342,7 +391,8 @@ class Assistant:
     def status(self) -> dict[str, object]:
         """Whether questions can be asked, and the model that answers them."""
         chat = None if self.routes is None else self.routes.chat
-        configured = chat is not None and bool(chat.api_key) and bool(chat.base_url)
+        configured = chat is not None and (chat.managed or bool(chat.api_key)) and bool(
+            chat.base_url)
         reason = None if configured and self.client is not None else (
             "no_provider" if not configured else "starting")
         return {"available": reason is None, "model": None if chat is None else chat.model,
@@ -376,10 +426,19 @@ class Assistant:
                       step: Step | None) -> dict[str, object]:
         started = time.monotonic()
         mark = await self._mark(session)
+        action = await _forget_read(question, session.reads)
+        if action is not None:
+            await self._unchanged(session, mark)
+            return {"answer": "", "forget_mark": mark, **action}
         # Turns made under another mark may hold what a forget since removed.
         history = question.history if question.forget_mark == mark else ()
+        language = (
+            "Answer the latest question in Chinese unless only names or quotes are Chinese."
+            if any("\u4e00" <= c <= "\u9fff" for c in question.text)
+            else "Answer in the language of the latest question, even after a language switch."
+        )
         messages: list[dict[str, object]] = [
-            {"role": "system", "content": ROLE},
+            {"role": "system", "content": ROLE + language},
             {"role": "system", "content": await screen_context(session, question)},
             *({"role": role, "content": content} for role, content in history),
             {"role": "user", "content": question.text},

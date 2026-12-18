@@ -28,10 +28,24 @@
   var FLOAT = { w: 460, h: 780 };  // the window's size, where there is room (the universe page has the same: assist.js)
   var swept = false;
   var dom = {};
+  // Only the open conversation can answer a choice. Never save it or replay it to a model.
+  var choices = new WeakMap();
+  // The questions that are a reply to a choice: part of its exchange.
+  var replies = new WeakSet();
+  var preview = null;
+  var expiry = null;
+
+  function dismissPreview() {
+    if (preview && preview.footer.querySelector(".media-confirm")) {
+      QM.clear(preview.body);
+      preview.close();
+    }
+    preview = null;
+  }
 
   /* Requests: same origin, the page key in its header, as api.js sends them. */
   function pageKey() {
-    try { return window.sessionStorage.getItem(KEY_STORE); } catch (e) { return null; }
+    try { return (QM.phone ? window.localStorage : window.sessionStorage).getItem(KEY_STORE); } catch (e) { return null; }
   }
   function headers(json) {
     var h = { "Accept": json ? "application/json" : "text/event-stream" };
@@ -43,6 +57,8 @@
   function failure(status, data) {
     var code = data && typeof data.code === "string" ? data.code : "http_" + status;
     var message = data && typeof data.message === "string" ? data.message : "";
+    if (code === "phone_wait") { message = t("phone.wait", { seconds: data.seconds }); }
+    if (QM.phone && status === 401) { QM.sessionEnded(); }
     return new QM.ApiError(status, code, message, data);
   }
   function getJson(route) {
@@ -126,14 +142,37 @@
     var data = null;
     try { data = JSON.parse(window.localStorage.getItem(storeKey(user)) || "null"); } catch (e) { data = null; }
     if (!data || typeof data !== "object" || !Array.isArray(data.turns)) { data = { mark: null, turns: [] }; }
+    data.turns = whole(data.turns);
     return data;
+  }
+  /* The exchanges a reload can show whole: from each question to its answer. One that ended in
+     something never stored (a choice, a clarification, a forget's preview) goes as a whole, so
+     no question is left in the chat without its reply. */
+  function whole(turns) {
+    var kept = [], exchange = [];
+    function end() {
+      var last = exchange[exchange.length - 1];
+      if (last && last.role === "assistant" && !exchange.some(function (turn) { return choices.has(turn); })) {
+        kept = kept.concat(exchange);
+      }
+      exchange = [];
+    }
+    turns.forEach(function (turn) {
+      if (turn && turn.role === "user" && !replies.has(turn)) { end(); }
+      exchange.push(turn);
+    });
+    end();
+    return kept;
   }
   function save() {
     if (!s.user || !s.data) { return; }
     s.data.turns = s.data.turns.slice(-MAX_TURNS * 2);
-    try { window.localStorage.setItem(storeKey(s.user), JSON.stringify(s.data)); } catch (e) { /* storage may be full or off */ }
+    if (QM.phone) { return; }
+    var stored = { mark: s.data.mark, turns: whole(s.data.turns) };
+    try { window.localStorage.setItem(storeKey(s.user), JSON.stringify(stored)); } catch (e) { /* storage may be full or off */ }
   }
   function clearTranscript(notice) {
+    dismissPreview();
     if (!s.data) { return; }
     s.data.turns = [];
     save();
@@ -162,7 +201,7 @@
         s.data.mark = mark;
         s.verified = true;
         clearTranscript(had);
-      } else {
+      } else if (!s.verified) {
         s.verified = true;
         renderTranscript();
       }
@@ -184,6 +223,7 @@
     if (load(user).mark !== checked) { return; }
     try { window.localStorage.removeItem(storeKey(user)); } catch (e) { /* storage may be off */ }
     if (user === s.user) {
+      dismissPreview();
       s.data = { mark: null, turns: [] };
       renderTranscript();
     }
@@ -496,10 +536,105 @@
     QM.openMemory(id, QM.state.memoryCache && QM.state.memoryCache[id] || memory);
   }
 
+  function currentChoice() {
+    var turns = s.data && s.data.turns;
+    var choice = turns && choices.get(turns[turns.length - 1]);
+    return choice && choice.ref ? choice : null;
+  }
+
+  function showChoices(meta, question, retry) {
+    var rows = Array.isArray(meta.choices) ? meta.choices.slice(0, 5) : [];
+    if (!rows.length || typeof meta.choose_ref !== "string" || !meta.choose_ref ||
+        !rows.every(function (row, i) {
+          return row && row.n === i + 1 && typeof row.statement === "string" && row.statement.trim() &&
+            (row.takes === undefined || QM.forgetTakes.key(row));
+        })) { return; }
+    var turn = { role: "assistant", content: "" };
+    var expires = retry ? retry.expires : Date.now() + 10 * 60 * 1000;
+    choices.set(turn, { ref: meta.choose_ref, rows: rows, question: question, expires: expires,
+      notice: QM.forgetNotice(meta) || retry && retry.notice,
+      retry: !!retry, renew: retry && retry.renew, lang: /[一-鿿]/.test(question) ? "zh" : "en" });
+    s.data.turns.push(turn);
+    clearTimeout(expiry);
+    expiry = setTimeout(function () {
+      var active = currentChoice();
+      if (active) { active.ref = null; renderTranscript(); }
+    }, Math.max(0, expires - Date.now()));
+  }
+
+  // The service consumes a reference on read, before prepare can fail. On a new
+  // attempt, ask for a fresh offer. Never apply old numbers to a changed list.
+  function renewChoice(choice, body) {
+    if (!choice || !choice.renew || /^(none|都不要|算了)[.。]?$/i.test(body.question)) {
+      return Promise.resolve();
+    }
+    return postJson("assist", { user_id: body.user_id, question: choice.question,
+      forget_mark: body.forget_mark, context: body.context }).then(function (meta) {
+      if (meta.status === "yes" && meta.statement && meta.request_key) {
+        return QM.api.forgetPrepare({ user_id: body.user_id, statement: meta.statement, request_key: meta.request_key });
+      }
+      return meta;
+    }).then(function (offer) {
+      if (offer.status !== "choose" || !offer.choose_ref || !Array.isArray(offer.choices)) {
+        throw new Error("No choice available");
+      }
+      if (choice.rows.length !== offer.choices.length || !choice.rows.every(function (row, i) {
+        var next = offer.choices[i];
+        return next && row.n === next.n && row.memory_id && row.memory_id === next.memory_id &&
+          row.statement === next.statement && row.takes === next.takes;
+      })) { return offer; }
+      body.choose_ref = offer.choose_ref;
+    });
+  }
+
+  function choiceNode(choice) {
+    if (choice.message) { return el("div.assist-turn.assist-a", el("p", { text: choice.message })); }
+    var active = choice === currentChoice();
+    var words = QM.i18n.strings[choice.lang];
+    var boxes = [], texts = [];
+    var one = QM.forgetTakes.one(choice.rows);
+    function reply(text) {
+      if (choice !== currentChoice() || s.busy || dom.form.hidden) { return; }
+      dom.input.focus();
+      ask(text);
+    }
+    var submit = el("button.btn.btn-primary", { type: "button", disabled: true, on: { click: function () {
+      var numbers = boxes.filter(function (box) { return box.checked; }).map(function (box) { return box.value; });
+      if (one && choice.rows[Number(numbers[0]) - 1].takes === "nothing") { reply(choice.lang === "zh" ? "都不要" : "none"); return; }
+      if (numbers.length) { reply(numbers.join(choice.lang === "zh" ? "、" : " and ")); }
+    } } }, t(one ? "forget.choose_go" : "assist.forget_selected"));
+    var rows = choice.rows.map(function (row) {
+      var number = el("strong", { text: row.n + "." });
+      var takes = QM.forgetTakes.key(row);
+      var earlier = QM.forgetTakes.earlier(choice.rows, row);
+      var text = el("span", takes ? el("strong", { lang: choice.lang, text: words[takes] + " " }) : null, row.statement,
+        earlier ? el("div.item-sub", { lang: choice.lang, text: words[earlier] }) : null);
+      texts.push(text);
+      if (!active) { return el("li", number, " ", text); }
+      var box = el("input", { type: one ? "radio" : "checkbox", name: "assist-choice", value: row.n, on: { change: function () {
+        submit.disabled = !boxes.some(function (item) { return item.checked; });
+      } } });
+      boxes.push(box);
+      return el("li", el("label", box, number, text));
+    });
+    QM.tellApart(s.user, choice.rows, function (index, line) { texts[index].appendChild(el("div.item-sub", { text: line })); });
+    var failed = choice.notice ? "assist.prepare_again" : "assist.prepare_failed";
+    return el("div.assist-turn.assist-a.assist-choices",
+      choice.notice ? el("p", { text: choice.notice }) : null,
+      el("p", { lang: choice.lang, text: words[choice.retry ? failed : "assist.found"] }),
+      el("ol", { role: "list" }, rows),
+      active ? el("p", { lang: choice.lang, text: words[one ? "assist.choose_one" : "assist.choose"] }) : null,
+      active ? el("div.assist-choice-actions", submit,
+        el("button.btn.btn-secondary", { type: "button", on: { click: function () {
+          reply(choice.lang === "zh" ? "都不要" : "none");
+        } } }, t("assist.none"))) : null);
+  }
+
   function turnNode(turn) {
     if (turn.role === "user") {
       return el("div.assist-turn.assist-q", el("div.assist-bubble", { text: turn.content }));
     }
+    if (choices.has(turn)) { return choiceNode(choices.get(turn)); }
     var meta = turn.meta || {};
     var seconds = Math.max(1, Math.round((meta.elapsed_ms || 0) / 1000));
     var foot = meta.model ? el("div.assist-foot", { text: t("assist.footer", {
@@ -608,8 +743,8 @@
     if (!noticeAccepted()) {
       dom.gate.appendChild(el("div.assist-gate",
         el("h3", icon("shield"), el("span", { text: t("assist.notice_title") })),
-        el("p", { text: t("assist.notice_line", { model: status.model || "", host: status.host || "" }) }),
-        el("p.small.muted", { text: t("assist.notice_local") }),
+        el("p", { text: QM.phone ? t("phone.notice") : t("assist.notice_line", { model: status.model || "", host: status.host || "" }) }),
+        QM.phone ? null : el("p.small.muted", { text: t("assist.notice_local") }),
         el("button.btn.btn-primary", { type: "button", on: { click: function () {
           try { window.localStorage.setItem(NOTICE_STORE, "1"); } catch (e) { /* kept for this page */ }
           renderGate();
@@ -625,7 +760,7 @@
     dom.note = el("div.assist-note", { hidden: true });
     dom.gate = el("div.assist-gate-wrap");
     dom.context = el("div.assist-context", { hidden: true });
-    dom.input = el("textarea.input.assist-input", { rows: "2", maxlength: "4000",
+    dom.input = el("textarea.input.assist-input", { rows: "2", "data-typed": "assist", maxlength: "4000",
       placeholder: t("assist.placeholder"), "aria-label": t("assist.placeholder"),
       on: { keydown: function (e) {
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(); }
@@ -643,7 +778,7 @@
     document.body.appendChild(dom.panel);
     listen();
     document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape" && s.open && !document.body.classList.contains("has-overlay")) { close(); }
+      if (e.key === "Escape" && !e.defaultPrevented && s.open && !document.body.classList.contains("has-overlay")) { close(); }
     });
   }
 
@@ -660,6 +795,7 @@
   function useUser() {
     var user = QM.state && QM.state.user;
     if (user === s.user && s.data) { return; }
+    dismissPreview();
     s.user = user || null;
     s.data = user ? load(user) : { mark: null, turns: [] };
     s.verified = false;
@@ -777,6 +913,7 @@
     renderContext();
     if (!s.open) {
       s.open = true;
+      s.verified = false;
       dom.panel.hidden = false;
       renderTranscript();
       clearInterval(s.markTimer);
@@ -793,6 +930,7 @@
 
   function close() {
     if (!s.open) { return; }
+    dismissPreview();
     s.open = false;
     dom.panel.hidden = true;
     document.body.classList.remove("assist-open");
@@ -811,28 +949,36 @@
   }
 
   function history() {
-    return (s.data ? s.data.turns : []).slice(-MAX_TURNS).map(function (turn) {
+    return (s.data ? s.data.turns : []).filter(function (turn) { return !choices.has(turn); }).slice(-MAX_TURNS).map(function (turn) {
       return { role: turn.role, content: String(turn.content).slice(0, 8000) };
     });
   }
 
-  function ask() {
-    var question = dom.input.value.trim();
+  function ask(reply) {
+    var question = reply || dom.input.value.trim();
     if (!question || s.busy || !s.user) { return; }
     var user = s.user;
+    var choice = currentChoice();
     s.busy = true;
     dom.send.disabled = true;
     showNote(null);
     checkMark().then(function () {
-      if (user !== s.user) { return null; }
+      if (user !== s.user || (choice && choice !== currentChoice())) { return null; }
       var body = { user_id: user, question: question, history: history(), forget_mark: s.data.mark,
         context: { page: s.context && s.context.page ? s.context.page : QM.state.section === "source" ? "source" : "memories",
           utc_offset_minutes: offsetAt(s.context && s.context.said_ms),
           view: s.context && s.context.view ? s.context.view : null,
           memory_id: s.context ? s.context.memory_id : null,
           subject_ids: s.context ? s.context.subjects.map(function (x) { return x.id; }) : [] } };
-      s.data.turns.push({ role: "user", content: question });
-      dom.input.value = "";
+      if (choice) {
+        body.choose_ref = choice.ref;
+        choice.ref = null;
+        clearTimeout(expiry);
+      }
+      var asked = { role: "user", content: question };
+      if (choice) { replies.add(asked); }
+      s.data.turns.push(asked);
+      if (!reply) { dom.input.value = ""; }
       renderTranscript();
       var live = { steps: [], started: Date.now() };
       var pending = el("div.assist-turn.assist-a.is-pending",
@@ -841,6 +987,17 @@
       dom.log.appendChild(pending);
       dom.log.scrollTop = dom.log.scrollHeight;
       var result = { answer: null, meta: null, error: null };
+      var request = null;
+      function stillCurrent() {
+        return user === s.user && s.data.turns[s.data.turns.length - 1] === asked;
+      }
+      function retryChoice(offer) {
+        // Move the single list below the failed reply, preserving its original deadline.
+        s.data.turns.splice(-2, 1);
+        showChoices(offer || { choices: choice.rows, choose_ref: body.choose_ref }, choice.question,
+          { expires: choice.expires, renew: !offer, notice: choice.notice });
+        save();
+      }
       function onEvent(event) {
         if (event.type === "step") {
           live.steps.push(event);
@@ -850,29 +1007,74 @@
         else if (event.type === "done") { result.meta = event; }
         else if (event.type === "error") { result.error = new QM.ApiError(0, event.code, event.message); }
       }
-      return stream(body, onEvent).then(null, function (error) {
-        if (error && error.beforeStart && error.status === 0) {
-          return postJson("assist", body).then(function (doc) { result.answer = doc.answer; result.meta = doc; });
-        }
-        throw error;
+      return renewChoice(choice, body).then(function (changed) {
+        if (!stillCurrent()) { return; }
+        if (changed) { retryChoice(changed); return; }
+        return stream(body, onEvent).then(null, function (error) {
+          if (error && error.beforeStart && error.status === 0) {
+            return postJson("assist", body).then(function (doc) { result.answer = doc.answer; result.meta = doc; });
+          }
+          throw error;
+        });
       }).then(function () {
         if (result.error) { throw result.error; }
-        if (user !== s.user) { return; }
+        if (!stillCurrent()) { return; }
         var meta = result.meta || {};
-        /* Turns made under an older mark were not sent: they go from this browser too. */
+        if (meta.status === "yes" && meta.statement && meta.request_key) {
+          request = { user_id: user, statement: meta.statement, request_key: meta.request_key };
+          if (meta.choose_ref) { request.choose_ref = meta.choose_ref; }
+          return QM.api.forgetPrepare(request);
+        }
+        return meta;
+      }).then(function (meta) {
+        if (!stillCurrent()) { return; }
+        if (choice && request && (!meta || (meta.status === "nothing_matched" || meta.status === "which_one") &&
+            !QM.forgetNotice(meta))) {
+          retryChoice();
+          return;
+        }
+        if (!meta) { return; }
+        if (request && meta.status === "confirmation_required" && meta.confirmation) {
+          save();
+          return checkMark().then(function () {
+            if (s.open && user === s.user && s.data.turns[s.data.turns.length - 1] === asked) {
+              preview = QM.openForget({ prepared: meta, request: request }, function () {
+                if (user === s.user) { dropContext(); clearTranscript(true); }
+              });
+            }
+          });
+        }
+        if (meta.status === "no" && choice) {
+          result.answer = QM.i18n.strings[choice.lang][choice.notice ? "assist.no_more" : "assist.cancelled"];
+        }
         if (meta.history_dropped === true) { s.data.turns = s.data.turns.slice(-1); }
-        s.data.turns.push({ role: "assistant", content: String(result.answer || ""), meta: {
-          model: meta.model || null, calls: meta.calls || null, steps: meta.steps || live.steps,
-          elapsed_ms: meta.elapsed_ms || Date.now() - live.started, memories: meta.memories || {} } });
-        if (typeof meta.forget_mark === "string") { s.data.mark = meta.forget_mark; }
+        if (meta.status === "choose") {
+          if (choice) { retryChoice(meta); } else { showChoices(meta, question); }
+        } else if (meta.status === "which_one" || meta.status === "several" || meta.status === "nothing_matched" ||
+            meta.status === "completed" || meta.status === "incomplete" || meta.status === "not_done" || meta.status === "pending") {
+          // A clarification may name private details. Keep it out of storage and model history.
+          var notice = { role: "assistant", content: "" };
+          choices.set(notice, { message: meta.status === "several" ? t("assist.one_request")
+            : meta.status === "which_one" ? QM.forgetNotice(meta) || t("forget.which_line")
+            : QM.forgetReport(meta.receipt || meta) });
+          s.data.turns.push(notice);
+        } else if (result.answer) {
+          if (typeof meta.forget_mark === "string") { s.data.mark = meta.forget_mark; }
+          s.data.turns.push({ role: "assistant", content: String(result.answer), meta: {
+            model: meta.model || null, calls: meta.calls || null, steps: meta.steps || live.steps,
+            elapsed_ms: meta.elapsed_ms || Date.now() - live.started, memories: meta.memories || {} } });
+        }
         s.verified = true;
         save();
+        if (meta.status === "choose") { return checkMark(); }
       }).then(null, function (error) {
-        if (user === s.user && s.data.turns.length && s.data.turns[s.data.turns.length - 1].role === "user") {
+        if (choice && stillCurrent()) { retryChoice(); return; }
+        if (stillCurrent()) {
           s.data.turns.pop();
-          dom.input.value = question;
+          if (!dom.input.value) { dom.input.value = question; }
         }
-        showNote(QM.i18n.has("code." + error.code) ? t("code." + error.code) + " (" + error.code + ")" : QM.describeError(error), "danger");
+        if (error.code === "phone_wait") { showNote(error.message, "danger"); }
+        else { showNote(QM.i18n.has("code." + error.code) ? t("code." + error.code) + " (" + error.code + ")" : QM.describeError(error), "danger"); }
       }).then(function () {
         renderTranscript();
       });
@@ -920,6 +1122,7 @@
     });
     QM.on("memories-changed", function () { sweep(); if (s.open) { checkMark(); } });
     QM.on("lang", rebuild);
+    QM.on("overlays-closed", function () { preview = null; });
   }
   document.addEventListener("DOMContentLoaded", function () { listen(); addButton(); });
   window.addEventListener("resize", function () { if (s.open) { shape(s.want); } });

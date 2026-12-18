@@ -10,7 +10,7 @@
 // answers 200 when the batch is stored, as before.
 import { SECRETS_HEADER, maskForgotten } from './secrets.mjs';
 import { MAX_ID_CHARS } from './config.mjs';
-import { LOST_EFFECTS, effectCounts, memoryKey, requestKey } from './forget.mjs';
+import { LOST_EFFECTS, choiceReference, effectCounts, holdsRequest, memoryKey, partOnly, receiptCounts, requestKey, stillOf } from './forget.mjs';
 import { codeOf, errKind, postJson, retryAfterMs, retryable } from './http.mjs';
 
 export const AUTH_PAUSE_MS = 600_000;
@@ -75,7 +75,15 @@ export async function sendAdd(settings, job, signal) {
     const asked = Array.isArray(data?.agent?.forgets) ? data.agent.forgets.length : 0;
     maskForgotten(settings, data?.forgotten_value_digests, data?.forgotten_value_windows);
     if (data?.agent?.refused_units) return { kind: 'held', why: 'extraction_refused' };
-    return { kind: 'stored', outcome, forgets: chatForgetsOf(data), asked };
+    const choices = [];
+    for (const item of asked > 0 ? data.agent.forgets : []) {
+      const reference = choiceReference(item);
+      if (reference) {
+        const receipt = receiptCounts(item);
+        choices.push({ status: 'choose', reference, session: job.body.session_id, ...(receipt ? { receipt } : {}) });
+      }
+    }
+    return { kind: 'stored', outcome, forgets: chatForgetsOf(data), asked, ...(choices.length ? { choices } : {}) };
   }
   // The agent service's daily spend cap: the batch is kept until the reset.
   if (status === 429 && code === 'spend_cap_reached') return { kind: 'deferred', delay: deferMs(response) };
@@ -158,31 +166,40 @@ function lostOf(affected, keyed) {
 
 /**
  * What the service's in-chat forget did while it stored a batch, from the
- * /memory/add answer's `agent.forgets`: status and counts only. The request's words
+ * /memory/add answer's `agent.forgets`: status and counts, and the readable
+ * memories that still mention the forgotten value (`still`, see stillOf). The request's words
  * are never kept: an outcome the plugin's own forget by statement also
  * handled (`earlier`) gets their `key` (requestKey), so the two outcomes of
- * one request are counted once (DiskQueue.takeChatForgets).
- * @returns {{status: 'forgotten'|'nothing_matched'|'pending'|'which_one'|'incomplete', forgotten: number, withheld: number, bundled: number,
- *   dependents?: number, unreadable?: number, reworded?: number, affectedKeys?: [string|null, string][],
- *   earlier: boolean, key?: string}[]}
+ * one request are counted once (DiskQueue.takeChatForgets). Of the
+ * sentences the service could not read or carry out for sure (`not_done`) one stands for
+ * all, and none whose request has another outcome here.
+ * @returns {{status: 'not_done'|'forgotten'|'nothing_matched'|'pending'|'which_one'|'incomplete'|'left', forgotten: number, withheld: number, bundled: number,
+ *   part_only?: true, dependents?: number, unreadable?: number, reworded?: number, affectedKeys?: [string|null, string][],
+ *   still?: {key: string, statement: string}[], stillMore?: number, earlier: boolean, key?: string, asked?: string}[]}
  */
 export function chatForgetsOf(data) {
-  const list = Array.isArray(data?.agent?.forgets) ? data.agent.forgets : [];
-  return list
-    .filter((item) => item && typeof item === 'object' && ['forgotten', 'nothing_matched', 'pending', 'which_one', 'incomplete'].includes(item.status))
+  const rows = (Array.isArray(data?.agent?.forgets) ? data.agent.forgets : []).filter((item) => item && typeof item === 'object');
+  const list = rows.filter((item) => ['forgotten', 'nothing_matched', 'pending', 'which_one', 'incomplete', 'left'].includes(item.status));
+  const unread = rows.find((item) => item.status === 'not_done'
+    && ![...list, ...rows.filter((other) => other.status === 'choose')].some((other) => holdsRequest(item.request, other.request)));
+  return [...list, ...(unread ? [unread] : [])]
     .map((item) => {
       const earlier = handledEarlier(item.earlier);
       const key = earlier ? requestKey(item.request) : null;
       return {
         status: item.status,
+        ...partOnly(item),
         forgotten: count(item.forgotten),
         withheld: count(item.withheld_spans),
         ...(item.photo_notice ? { photo_notice: item.photo_notice } : {}),
         ...(count(item.photos_removed) ? { photos: item.photos_removed } : {}),
         bundled: count(item.bundled),
         ...lostOf(item.affected, earlier),
+        ...(['forgotten', 'incomplete', 'left'].includes(item.status) ? stillOf(item) : {}),
         earlier,
         ...(key ? { key } : {}),
+        // The key the service issued for the request: the plugin's own forget of it may have asked already.
+        ...(item.status === 'which_one' && typeof item.request_key === 'string' ? { asked: item.request_key } : {}),
       };
     });
 }

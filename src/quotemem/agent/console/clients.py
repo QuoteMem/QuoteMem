@@ -22,6 +22,7 @@ state is:
 ``sessions_recent`` counts the distinct Add ``session_id`` values of the last 15 minutes.
 Each finished request also becomes one event of a ring buffer of 1,000 (`events`), in
 memory only: client, kind, route, user id, status, duration and the Add's outcome.
+A partial Add includes counts by reason code when the items are known.
 
 The records persist, without ``in_flight`` and ``sessions_recent``, in
 ``<data-dir>/console/clients.json`` (`CLIENTS_FILE`): mode 600, replaced atomically,
@@ -76,6 +77,7 @@ ROUTE_KINDS: Final[dict[str, Kind]] = {
     "/memory/forget/prepare": "forget", "/memory/forget/confirm": "forget",
     "/memory/history": "history", "/memory/provenance": "provenance", "/memory/list": "list",
     "/memory/graph": "graph", "/memory/sessions": "source", "/memory/messages": "source",
+    "/memory/neighbourhood": "source",
     "/agent/admin/delete-user": "admin", "/agent/admin/repair": "admin",
     "/console/assist": "assist",
 }
@@ -220,7 +222,8 @@ class ClientTracker:
         if session_id is not None:
             call.session_id = session_id
 
-    def end(self, call: TrackedCall, status: int, outcome: str | None = None) -> None:
+    def end(self, call: TrackedCall, status: int, outcome: str | None = None,
+            reasons: dict[str, int] | None = None) -> None:
         """Finish one tracked request: count it and record its event.
 
         A 401 answer is not counted (the gateway tracks authenticated requests only).
@@ -255,12 +258,14 @@ class ClientTracker:
                 if len(client.sessions) > MAX_SESSIONS:
                     oldest = min(client.sessions, key=lambda key: client.sessions[key])
                     del client.sessions[oldest]
+            if call.kind != "add":
+                outcome, reasons = None, None
             self._seq += 1
             self._events.append({
                 "seq": self._seq, "at_ms": call.started_ms, "client": call.client_id,
                 "kind": call.kind, "route": call.route, "user_id": call.user_id,
                 "status": status, "duration_ms": duration,
-                "outcome": outcome if call.kind == "add" else None,
+                "outcome": outcome, **({"reasons": reasons} if reasons else {}),
             })
 
     # Reads ------------------------------------------------------------------------

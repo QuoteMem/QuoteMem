@@ -213,6 +213,12 @@ test('uninstallTarget: only a desktop app that is QuoteMem\'s and stays where it
 
 test('uninstallDesktop: takes out sign-in, the apps, the service and its record, then trashes both apps; memories and settings stay', async () => {
   const mac = fresh();
+  const replay = path.join(mac.home, '.quotemem', 'forgotten', '0123456789abcdef.json');
+  writeJson(replay, { items: [] });
+  const ranges = path.join(mac.home, '.quotemem', 'history-ranges.json');
+  const waitingRanges = path.join(mac.home, '.quotemem', 'history-ranges.d', '000000000000001-1-000000001-aabbccddeeff.json');
+  writeJson(ranges, { v: 1, users: {} });
+  writeJson(waitingRanges, { v: 1 });
   const workbuddy = path.join(mac.home, '.workbuddy');
   fs.mkdirSync(workbuddy, { recursive: true });
   fs.writeFileSync(path.join(workbuddy, 'mcp.json'), JSON.stringify({ mcpServers: { other: { command: 'x' } } }));
@@ -236,6 +242,8 @@ test('uninstallDesktop: takes out sign-in, the apps, the service and its record,
   assert.deepEqual(report.steps.map((item) => [item.step, item.ok, item.kept]), [
     ['autostart', true, null], ['apps', true, null], ['service', true, null], ['runtime', true, null],
   ]);
+  assert.ok(!fs.existsSync(replay), 'local forget replay was removed');
+  assert.ok(!fs.existsSync(ranges) && !fs.existsSync(path.dirname(waitingRanges)), 'the kept ranges of old chat messages were removed');
   assert.ok(!fs.existsSync(desktop.agentFile(mac.env, 'darwin')), 'the LaunchAgent is gone');
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(workbuddy, 'mcp.json'), 'utf8')).mcpServers), ['other']);
   assert.ok(!fs.existsSync(path.join(workbuddy, 'rules', 'quotemem.md')), 'the WorkBuddy rule is gone');

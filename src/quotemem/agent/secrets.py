@@ -44,7 +44,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 from quotemem.agent.exact_values import ExactValues, alias_cuts, is_digit_value
 from quotemem.core.errors import QuoteMemError
@@ -574,9 +574,14 @@ def is_short(value: str) -> bool:
     uses."""
     if is_digit_value(value):
         return False
-    if len(value) < 8 or value.isdigit():
-        return True
-    return value.isalpha() and (value.islower() or value.isupper() or value.istitle())
+    return len(value) < 8 or value.isdigit() or is_plain(value)
+
+
+def is_plain(value: str) -> bool:
+    """A number of under 8 digits, or a plain word (letters only, in one case or
+    capitalized)."""
+    return value.isdigit() and len(value) < 8 or value.isalpha() and (
+        value.islower() or value.isupper() or value.istitle())
 
 
 def span_entries(text: str, spans: Iterable[tuple[str, int, int]],
@@ -674,6 +679,12 @@ def value_digest(salt: bytes, value: str) -> str:
                     sha256).hexdigest()
 
 
+class Pieces(Protocol):
+    """What finds the pieces of cut values in a text (``agent.cut_values``)."""
+
+    def spans(self, text: str) -> list[tuple[int, int]]: ...
+
+
 @dataclass(frozen=True)
 class SecretMatcher:
     """Finds kept values: the union detector's spans, every registered long value by its
@@ -681,12 +692,14 @@ class SecretMatcher:
     token (`match_tokens`) whose digest is in ``digests``: the short values (`is_short`),
     and values the registry holds by digest alone, so a value the model wrote again without
     its label is still found. ``digests`` maps a digest to whether its value is short.
-    Without ``detect`` it finds only the given values, not what the detector recognizes."""
+    Without ``detect`` it finds only the given values, not what the detector recognizes.
+    ``pieces`` find what a text holds of a value that was cut (``agent.cut_values``)."""
 
     key: ValueKey | None = None
     digests: Mapping[str, bool] = field(default_factory=dict[str, bool])
     exact: ExactValues | None = None
     detect: bool = True
+    pieces: tuple[Pieces, ...] = ()
 
     def spans(self, text: str) -> list[tuple[str, int, int]]:
         found = secret_spans(text) if self.detect else []
@@ -707,6 +720,8 @@ class SecretMatcher:
                     hit = known[token] = value_if(token, registered) is not None
                 if hit:
                     extra.append(("registered", start, end))
+        for piece in self.pieces:
+            extra.extend(("registered", start, end) for start, end in piece.spans(text))
         return merge([*found, *extra]) if extra else found
 
     def values(self, text: str) -> list[tuple[str, str]]:
@@ -818,7 +833,7 @@ class SecretScrubbing:
         ones too) replaced and nothing the detector alone recognizes: a real id or digest
         stays as it is, a kept value copied into one does not."""
         if self._names is None:
-            self._names = replace(self.matcher, detect=False)
+            self._names = replace(self.matcher, detect=False, pieces=())
         return self._written(text, self._names.spans(text))
 
     def _written(self, text: str, spans: list[tuple[str, int, int]]) -> str:

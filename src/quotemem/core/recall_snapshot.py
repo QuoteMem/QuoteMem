@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from itertools import pairwise
-from operator import countOf
+from operator import attrgetter, countOf
 from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal, Self, cast
 
@@ -60,6 +60,7 @@ from quotemem.core.entities import (
     USER,
     ActivationMode,
     EffectiveBasis,
+    EndedV1,
     EntityBindingV1,
     EntityRef,
     EvidenceKind,
@@ -88,6 +89,7 @@ from quotemem.core.identity import (
 )
 from quotemem.core.readability import Readability
 from quotemem.core.recall_policy import RecallPolicySnapshot, parse_recall_policy_snapshot
+from quotemem.core.row_trie import RowLeaf, RowTrie, advanced, row_leaf, trie_count, trie_digest
 from quotemem.core.semantic import (
     HistoricalTimestamp,
     ScopeKind,
@@ -109,6 +111,7 @@ from quotemem.core.statement import (
     MAX_ENTITY_BINDINGS,
     MAX_WITHHELD_SPANS,
     HexDigest,
+    folded,
     is_name,
     memory_tokens,
     name_norm,
@@ -180,46 +183,51 @@ def _snapshot_in_space(snapshot_json: str, space: str) -> bool:
     Canonical JSON escapes every quote inside a string value, so the unescaped
     key-value pair can only be the snapshot's own top-level field.
     """
-    return f'"embedding_space":{json.dumps(space, ensure_ascii=False)}' in snapshot_json
+    # In canonical order the large embedding precedes this field. Search
+    # from the other end for the same complete key and quoted value.
+    pair = f'"embedding_space":{json.dumps(space, ensure_ascii=False)}'
+    return snapshot_json.rfind(pair) >= 0
 
 
 class CarriedRows:
-    """Each projection's canonical identity encoding, carried from one scope view to the next.
+    """Each projection's identity leaf, carried from one scope view to the next.
 
-    A scope view's root identity digests every row of its scope (``scope_view``),
+    A scope view's root identity names every row of its scope (``scope_view``),
     and every Add's finalize restricts the root again. A row unchanged since the
-    last view is the very same object in the persistent maps, so its encoding,
-    ``canonical_json(_identity_value(row))`` in UTF-8, is served under its
-    identity instead of being dumped and formatted again. Each entry holds its
+    last view is the very same object in the persistent maps, so its leaf, the
+    digest of ``canonical_json(_identity_value(row))`` under its key
+    (``row_trie.row_leaf``), is served under the row's identity instead of the
+    row being dumped, formatted and digested again. Each entry holds its
     row, so no other object can take over its ``id`` while the entry lives; a
     view keeps exactly the entries it used, so a row that left the scope or
-    was replaced is dropped by the next view. The digest stays byte for byte
-    the one ``integrity_digest`` takes of the whole value.
+    was replaced is dropped by the next view. The identity stays the one a
+    view built without a carrier has. A carrier holds digests, never a row's
+    encoding.
     """
 
     __slots__ = ("_current", "_previous")
 
     def __init__(self) -> None:
-        self._previous: dict[int, tuple[object, bytes]] = {}
-        self._current: dict[int, tuple[object, bytes]] = {}
+        self._previous: dict[int, tuple[object, RowLeaf]] = {}
+        self._current: dict[int, tuple[object, RowLeaf]] = {}
 
     def begin(self) -> None:
-        """Start a view: the last view's encodings are served, then dropped unless used."""
+        """Start a view: the last view's leaves are served, then dropped unless used."""
         self._previous, self._current = self._current, {}
 
     def end(self) -> None:
-        """End a view, keeping only the encodings it used."""
+        """End a view, keeping only the leaves it used."""
         self._previous = {}
 
-    def encoded(self, row: object) -> bytes:
-        """Return the row's canonical identity encoding, formatting it only when new."""
-        key = id(row)
-        entry = self._current.get(key)
+    def leaf(self, key: str, row: object) -> RowLeaf:
+        """Return the row's identity leaf, encoding and digesting the row only when new."""
+        name = id(row)
+        entry = self._current.get(name)
         if entry is None:
-            entry = self._previous.get(key)
+            entry = self._previous.get(name)
             if entry is None or entry[0] is not row:
-                entry = (row, canonical_json(_identity_value(row)).encode("utf-8"))
-            self._current[key] = entry
+                entry = (row, row_leaf(key, _encoded(row)))
+            self._current[name] = entry
         return entry[1]
 
 
@@ -245,20 +253,71 @@ def carried_rows(carried: CarriedRows) -> Iterator[None]:
         carried.end()
 
 
-def _root_identity(
+def _encoded(row: object) -> bytes:
+    """Return the canonical identity encoding of one projection or deletion."""
+    return canonical_json(_identity_value(row)).encode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class _RowTries:
+    """The digest trie of each row set of a root: its maps of the same names, absences left out."""
+
+    entities: RowTrie = None
+    held: RowTrie = None
+    memories: RowTrie = None
+    names: RowTrie = None
+    scopes: RowTrie = None
+    sources: RowTrie = None
+    spent: RowTrie = None
+
+
+_TRIES: Final = tuple(item.name for item in fields(_RowTries))
+
+
+class _TrieChanges:
+    """The leaves one delta writes and the keys it removes, by row set."""
+
+    def __init__(self) -> None:
+        self.puts: dict[str, list[RowLeaf]] = {kind: [] for kind in _TRIES}
+        self.drops: dict[str, list[str]] = {kind: [] for kind in _TRIES}
+
+    def note(self, kind: str, change: object, leaf: Callable[[str], RowLeaf]) -> None:
+        """Record one change of the delta list ``kind`` as its maps take it (``_apply``)."""
+        if isinstance(change, HeldEvidenceV1 | HeldEvidenceRelease):
+            key = change.candidate_id
+        elif isinstance(change, ScopeFence):
+            key = change.scope_id
+        else:
+            key = cast(str, cast(Any, change).object_id)
+        if isinstance(change, SpentMintV1):
+            # The declaration is spent: no active entity keeps its identity.
+            self.drops["entities"].append(key)
+            self.puts["spent"].append(leaf(key))
+        elif isinstance(change, _DELETIONS):
+            self.drops[kind].append(key)
+        else:
+            self.puts[kind].append(leaf(key))
+
+    def applied(self, tries: _RowTries) -> _RowTries:
+        """Return ``tries`` advanced by the recorded changes; unchanged sets are shared."""
+        return _RowTries(**{
+            kind: advanced(getattr(tries, kind), self.puts[kind], self.drops[kind])
+            if self.puts[kind] or self.drops[kind] else getattr(tries, kind)
+            for kind in _TRIES
+        })
+
+
+def _delta_identity(
     value: dict[str, object], rows: Mapping[str, Sequence[object]],
+    changes: _TrieChanges | None,
 ) -> IntegrityDigest:
     """Return ``integrity_digest`` of ``value`` plus each of ``rows`` as its identity values.
 
-    Inside ``carried_rows`` each row's encoding comes from the carrier and the
-    digest is fed piece by piece in the canonical encoder's order (sorted keys,
-    ``,`` and ``:`` separators), so it equals the digest of the whole value.
+    Each row is encoded once: the digest is fed piece by piece in the canonical
+    encoder's order (sorted keys, ``,`` and ``:`` separators), so it equals the
+    digest of the whole value, and the same encoding gives the row's leaf to
+    ``changes`` when the root carries its tries.
     """
-    carried = _ROWS.get()
-    if carried is None:
-        return integrity_digest({**value, **{
-            key: [_identity_value(row) for row in entries] for key, entries in rows.items()
-        }})
     digest = hashlib.sha256()
     separator = b"{"
     for key in sorted((*value, *rows)):
@@ -266,12 +325,40 @@ def _root_identity(
         digest.update(canonical_json(key).encode("utf-8"))
         digest.update(b":")
         if key in rows:
-            digest.update(b"[" + b",".join(carried.encoded(row) for row in rows[key]) + b"]")
+            digest.update(b"[")
+            for index, row in enumerate(rows[key]):
+                encoding = _encoded(row)
+                if index:
+                    digest.update(b",")
+                digest.update(encoding)
+                if changes is not None:
+                    changes.note(key, row, lambda name, encoding=encoding: row_leaf(name, encoding))
+            digest.update(b"]")
         else:
             digest.update(canonical_json(value[key]).encode("utf-8"))
         separator = b","
     digest.update(b"}")
     return IntegrityDigest(digest.hexdigest())
+
+
+def _complete_identity(
+    generation: int, embedding_space: str, embedding_token: str,
+    policy: RecallPolicySelection, tries: _RowTries,
+) -> IntegrityDigest:
+    """Return the identity of a complete root: its header and the digest of each row set.
+
+    It is a pure function of the rows the root holds, whether their tries were
+    built from all rows (``rebuild``) or advanced delta by delta (``compact``).
+    """
+    return integrity_digest({
+        "complete_root": 1,
+        "generation": generation,
+        "embedding_space": embedding_space,
+        "embedding_token": embedding_token,
+        "recall_policy": asdict(policy),
+        "rows": {kind: [trie_count(getattr(tries, kind)), trie_digest(getattr(tries, kind))]
+                 for kind in _TRIES},
+    })
 
 
 def _identity_value(value: object) -> object:
@@ -520,6 +607,19 @@ class ReplacedVersionV1:
         )
 
 
+def _reworded_through(chain: Sequence[Mapping[str, Any]]) -> int:
+    """The last version a forget reworded, or 0: every version before it may tell what the
+    forget took (``publication.history.reworded_through``). A cold chain holds its snapshots
+    as text, so only a requote and the version before it are decoded."""
+
+    def digest(row: Mapping[str, Any]) -> str:
+        return _parsed_snapshot(
+            _snapshot_json(row["snapshot"]), row["content_hash"]).statement_digest
+
+    return max((later["version"] for earlier, later in pairwise(chain)
+                if later["op"] == "requote" and digest(earlier) != digest(later)), default=0)
+
+
 @validated_dataclass(frozen=True, slots=True, config=_STRICT)
 class MemoryRowV2:
     """One memory in any lifecycle with its current head (``MemoryRowV2``).
@@ -531,7 +631,9 @@ class MemoryRowV2:
     Add read view's history. A ``historical`` memory also carries
     ``corrected_targets``, the target revision ids of every ``corrects_history``
     row of any of its revisions, erased heads included, and ``created_commit_seq``,
-    the ``commit_seq`` of its version 1; both are content-free.
+    the ``commit_seq`` of its version 1; both are content-free. ``ended`` and
+    ``history_from`` are the Item's own (``MemoryRow``); ``replaced`` holds no version the
+    latter leaves out.
     """
 
     object_id: ULID
@@ -557,6 +659,8 @@ class MemoryRowV2:
     replaced: tuple[ReplacedVersionV1, ...] = ()
     corrected_targets: tuple[ULID, ...] = ()
     created_commit_seq: _Positive | None = None
+    ended: EndedV1 | None = None
+    history_from: _Positive | None = None
 
     def __post_init__(self) -> None:
         """Prove head parity, the memory-head agreement and the link projection."""
@@ -650,6 +754,7 @@ class MemoryRowV2:
             raise QuoteMemError("parity_mismatch",
                                 "A memory projection needs its whole version chain")
         head = chain[-1]
+        told_from = max(item.get("history_from") or 1, _reworded_through(chain))
         historical = item["lifecycle_state"] == "historical"
         corrected = {
             link["target_key"]
@@ -683,10 +788,14 @@ class MemoryRowV2:
             )),
             replaced=tuple(
                 ReplacedVersionV1.from_rows(earlier, later)
-                for earlier, later in pairwise(chain) if later["op"] == "revise"
+                for earlier, later in pairwise(chain)
+                if later["op"] == "revise" and earlier["version"] >= told_from
             ),
             corrected_targets=tuple(sorted(corrected)),
             created_commit_seq=chain[0]["commit_seq"] if historical else None,
+            ended=None if item.get("ended") is None
+            else EndedV1.model_validate(item["ended"]),
+            history_from=item.get("history_from"),
         )
 
 
@@ -835,7 +944,8 @@ class EntityNameDeletion:
 
 @validated_dataclass(frozen=True, slots=True, config=_STRICT)
 class HeldEvidenceV1:
-    """The Evidence one pending candidate with ``hold_evidence`` cites."""
+    """The Evidence one pending candidate with ``hold_evidence`` holds: the parts its own
+    Add delivered, never an earlier Add's."""
 
     candidate_id: ULID
     scope_kind: ScopeKind
@@ -864,7 +974,8 @@ class HeldEvidenceV1:
             raise QuoteMemError("parity_mismatch", "Only a holding candidate has a hold projection")
         return cls(
             candidate_id=row["object_id"], scope_kind=row["scope_kind"],
-            scope_id=row["scope_id"], evidence_ids=tuple(row["evidence_ids"]),
+            scope_id=row["scope_id"],
+            evidence_ids=tuple(row["held_evidence_ids"] or row["evidence_ids"]),
         )
 
 
@@ -994,6 +1105,12 @@ class RecallPolicySelection:
         return parse_recall_policy_snapshot(self.snapshot_json)
 
 
+_DELETIONS: Final = (
+    SourceDeletion, MemoryDeletion, EntityDeletion, EntityNameDeletion, HeldEvidenceRelease,
+)
+"""The delta entries that remove a row."""
+
+
 def _absent(value: object) -> bool:
     """Whether a persistent-map value records only an absence: a deletion or an empty set."""
     return value is None or (isinstance(value, frozenset) and not value)
@@ -1011,6 +1128,8 @@ class _PersistentMap[T]:
     entries: Mapping[str, T]
     previous: _PersistentMap[T] | None = None
     depth: int = 1
+    settled: bool = False
+    """Whether ``settle`` made this layer: it stands alone and holds present entries only."""
 
     @classmethod
     def layer(cls, entries: Mapping[str, T], previous: Self | None = None) -> Self:
@@ -1025,6 +1144,35 @@ class _PersistentMap[T]:
                     merged[key] = value
             return cls(MappingProxyType(merged))
         return cls(MappingProxyType(dict(entries)), previous, previous.depth + 1)
+
+    def settle(self, absent: Callable[[Any], bool] = _absent) -> Self:
+        """Return one layer holding every present entry and no replaced value.
+
+        A settled map is returned as it is. Otherwise the nearest settled layer
+        below is copied and only the layers above it are read, so the work
+        follows the entries changed since the map was last settled.
+
+        Args:
+            absent: Whether a value only records that its key is gone.
+
+        Returns:
+            A settled map with the same present entries.
+        """
+        if self.settled:
+            return self
+        above: list[_PersistentMap[T]] = []
+        layer: _PersistentMap[T] | None = self
+        while layer is not None and not layer.settled:
+            above.append(layer)
+            layer = layer.previous
+        merged: dict[str, T] = {} if layer is None else dict(layer.entries)
+        for upper in reversed(above):
+            for key, value in upper.entries.items():
+                if absent(value):
+                    merged.pop(key, None)
+                else:
+                    merged[key] = value
+        return type(self)(MappingProxyType(merged), settled=True)
 
     def get(self, key: str) -> T | None:
         layer: _PersistentMap[T] | None = self
@@ -1150,6 +1298,11 @@ class _Changes:
         return members, keys
 
 
+def _routed(row: SourceRowV2 | None) -> bool:
+    """Whether an Evidence part is a route document: active and indexed."""
+    return row is not None and row.state == "active" and row.route_state == "indexed"
+
+
 def _visibility_changed(old: SourceRowV2 | None, new: SourceRowV2 | None) -> bool:
     """Whether an Evidence change can change ``p_ver`` or ``p_name`` of what cites it."""
     if old is None:
@@ -1189,6 +1342,9 @@ class RecallSnapshot:
     _members: _PersistentMap[_ScopeMembers] = _PersistentMap[_ScopeMembers].layer({})
     _keys: _PersistentMap[frozenset[str]] = _PersistentMap[frozenset[str]].layer({})
     _delta: _Delta | None = None
+    _tries: _RowTries | None = None
+    """The digest trie of each row set (``_TRIES``); None for a root whose identity the
+    caller bound instead (``search_view``) and for every delta of such a root."""
 
     @classmethod
     def rebuild(
@@ -1237,7 +1393,7 @@ class RecallSnapshot:
             _PersistentMap[ScopeFence].layer({}),
             _PersistentMap[_SourceVersion].layer({}),
         )
-        return empty._apply(
+        root = empty._apply(
             generation,
             sources=tuple(sources),
             memories=tuple(memories),
@@ -1251,6 +1407,7 @@ class RecallSnapshot:
             rebuilding=True,
             identity=identity,
         )
+        return root._detached(root.root_identity)
 
     def apply(
         self,
@@ -1470,16 +1627,39 @@ class RecallSnapshot:
                     changes.member(old.scope_id, "held").discard(old.candidate_id)
             held_updates[change.candidate_id] = row
         members, keys = changes.maps()
-        root_identity = identity if identity is not None else _root_identity({
-            "previous_root": self.root_identity,
-            "generation": generation,
-            "embedding_space": embedding_space,
-            "embedding_token": embedding_token,
-            "recall_policy": asdict(policy),
-        }, {
+        rows: Mapping[str, Sequence[object]] = {
             "sources": sources, "memories": memories, "entities": entities, "names": names,
             "held": held, "scopes": scopes,
-        })
+        }
+        tries: _RowTries | None = None
+        if rebuilding:
+            # A complete root: its identity names the rows it holds and nothing else.
+            if identity is None:
+                carried = _ROWS.get()
+                noted = _TrieChanges()
+                for kind, entries in rows.items():
+                    for row in entries:
+                        noted.note(kind, row, lambda name, row=row: (
+                            row_leaf(name, _encoded(row)) if carried is None
+                            else carried.leaf(name, row)
+                        ))
+                tries = noted.applied(_RowTries())
+                root_identity = _complete_identity(
+                    generation, embedding_space, embedding_token, policy, tries,
+                )
+            else:
+                root_identity = identity
+        else:
+            noted = None if self._tries is None else _TrieChanges()
+            root_identity = _delta_identity({
+                "previous_root": self.root_identity,
+                "generation": generation,
+                "embedding_space": embedding_space,
+                "embedding_token": embedding_token,
+                "recall_policy": asdict(policy),
+            }, rows, noted)
+            if noted is not None and self._tries is not None:
+                tries = noted.applied(self._tries)
         return type(self)(
             generation,
             root_identity,
@@ -1510,6 +1690,7 @@ class RecallSnapshot:
                 base=self.root_identity,
                 **{kind: frozenset(scope_ids) for kind, scope_ids in touched.items()},
             ),
+            tries,
         )
 
     def _scope_heads(self, scopes: tuple[ScopeFence, ...]) -> _PersistentMap[ScopeFence]:
@@ -1569,11 +1750,8 @@ class RecallSnapshot:
                     delta.member(old.scope_id, "sources").discard(old.object_id)
             version = _SourceVersion(change.object_id, generation, row)
             versions[change.object_id] = version
-            visible = row is not None and row.state == "active" and row.route_state == "indexed"
-            prior_visible = (
-                old is not None and old.state == "active" and old.route_state == "indexed"
-            )
-            if visible or prior_visible:
+            visible = _routed(row)
+            if visible or _routed(old):
                 indexed.append(
                     version if visible else _SourceVersion(change.object_id, generation, None)
                 )
@@ -1592,11 +1770,58 @@ class RecallSnapshot:
     def compact(self) -> Self:
         """Detach the latest complete state from every previous layer and segment.
 
+        The work follows what changed since the root was last complete: every
+        overlay map is settled into one layer (an unchanged map is shared as it
+        is), the source segments become one segment of current heads, and the
+        identity is read from the row tries the deltas advanced. The result
+        holds what ``rebuilt`` holds and has its identity.
+
         Args:
             None.
 
         Returns:
             A same-generation root containing no retired source or memory post-image.
+
+        Raises:
+            QuoteMemError: If rebuilding detects inconsistent frozen projection state.
+        """
+        if self._tries is None:
+            return self.rebuilt()
+        return self._detached(_complete_identity(
+            self.generation, self.embedding_space, self.embedding_token, self.recall_policy,
+            self._tries,
+        ))
+
+    def _detached(self, identity: IntegrityDigest) -> Self:
+        heads = self._source_heads.settle(lambda version: version.row is None)
+        segment = self.source_segments
+        if segment is not None and segment.previous is not None:
+            # A changed head always opens a new segment, so only a chain of segments
+            # can hold a replaced version; one segment holds current heads alone.
+            visible = sorted(
+                (version for version in heads.entries.values() if _routed(version.row)),
+                key=attrgetter("object_id"),
+            )
+            segment = SourceSegment(self.generation, tuple(visible)) if visible else None
+        return type(self)(
+            self.generation, identity, self.embedding_space, self.embedding_token,
+            self.recall_policy, self._scopes.settle(), heads, segment,
+            self._memories.settle(), self._entities.settle(), self._names.settle(),
+            self._held.settle(), self._spent.settle(), self._members.settle(),
+            self._keys.settle(), None, self._tries,
+        )
+
+    def rebuilt(self) -> Self:
+        """Rebuild the same state from every row: the audit of ``compact``.
+
+        Every row is validated, indexed and digested again, as a cold start does.
+        ``compact`` must give the same state and the same identity.
+
+        Args:
+            None.
+
+        Returns:
+            A same-generation complete root built from this root's current rows.
 
         Raises:
             QuoteMemError: If rebuilding detects inconsistent frozen projection state.
@@ -1641,7 +1866,8 @@ class RecallSnapshot:
 
         It holds what ``scope_view`` holds, so another scope's privacy drain never
         needs to revoke a Search reading it: it keeps no byte of any other scope.
-        Its identity binds this root and the scope instead of digesting every row
+        A rebuilt single-scope root already is its own view. Otherwise the view's
+        identity binds this root and the scope instead of digesting every row
         (vectors included): the read model builds it again whenever the scope
         changes, and no stored record carries it.
 
@@ -1654,6 +1880,12 @@ class RecallSnapshot:
         Raises:
             QuoteMemError: ``scope_denied`` when this root has no such scope.
         """
+        # A rebuilt root has no overlays retaining retired rows. If this is
+        # its only scope, it already is the view and owns the boot corpora.
+        if self._delta is None and self.holds_scope(scope_id) and all(
+            key == scope_id for key, _ in self._scopes.items()
+        ):
+            return self
         return self._restricted(scope_id, integrity_digest({
             "search_view": self.root_identity, "scope_id": scope_id,
         }))
@@ -1805,6 +2037,19 @@ class RecallSnapshot:
         """Read one memory's latest projection in any lifecycle, or None when absent."""
         return self._memories.get(object_id)
 
+    def snapshot_texts(self) -> Iterator[str]:
+        """The canonical snapshot text of every version this root carries, in any scope and
+        lifecycle: each memory's head and the versions a revise replaced.
+
+        Content-bearing memos keyed by these texts keep, across a privacy publish, exactly
+        what its root still holds (``snapshot_memo.keeping_published``).
+        """
+        for row in self._memories.values():
+            if row is not None:
+                yield row.snapshot_json
+                for earlier in row.replaced:
+                    yield earlier.snapshot_json
+
     def get_entity(self, object_id: str) -> EntityRowV1 | None:
         """Read one active entity's projection, or None when absent or erased."""
         return self._entities.get(object_id)
@@ -1852,8 +2097,9 @@ class RecallSnapshot:
                 if other not in allowed or other == entity:
                     continue
                 target = self.get_entity(other)
-                if target is not None and (target.scope_kind, target.scope_id) == (
-                        row.scope_kind, scope_id):
+                if (target is not None and target.scope_kind == row.scope_kind
+                        and target.scope_id == scope_id
+                        and folded(target.entity_type) == folded(row.entity_type)):
                     joined.setdefault(entity, set()).add(other)
                     joined.setdefault(other, set()).add(entity)
         return {entity: sorted(others) for entity, others in joined.items()}
@@ -1887,7 +2133,7 @@ class RecallSnapshot:
         ))
 
     def held_evidence(self, scope_id: str) -> frozenset[str]:
-        """Return the Evidence ids a pending ``hold_evidence`` candidate cites, and
+        """Return the Evidence ids a pending ``hold_evidence`` candidate holds, and
         those a forget-cancelled cohort's deleted rows held until their requests settle
         (``ScopeFence.held_evidence``)."""
         return frozenset(
@@ -2221,12 +2467,14 @@ class _CarryState:
 
 
 class AddViewCarry:
-    """The records one owner's successive Add views of one scope reuse.
+    """The records successive Add views of one scope reuse.
 
     A finalize owner reads its scope through a fresh `SnapshotAddView` for every
     component it commits, and each view used to rebuild the record of
     every memory of the scope: decoding its head, ``p_ver`` over its Evidence, σ and
     tokens. On a scope of 12.9k memories that was about 2.8 s per component.
+    The read model keeps one carry per scope from one owner to the next
+    (``StoreReadModel.add_view_carry``), so an owner's first view reuses them too.
 
     A record is a pure function of what its build read, so a later view reuses
     it exactly when those inputs are unchanged, and otherwise builds it afresh:
@@ -2268,6 +2516,35 @@ class AddViewCarry:
             if state is None or state.binding != binding:
                 state = self._state = _CarryState(binding, {}, {}, {})
             return state
+
+    def retain(self, rows: Iterable[MemoryRowV2]) -> None:
+        """Keep the records of these memory rows and their current heads; drop the rest.
+
+        A carry kept between owners would otherwise hold the record, and with it the
+        decoded snapshot, of every version a memory ever had while the carry lived.
+
+        Args:
+            rows: The scope's memory rows at the root the next view reads.
+        """
+        memories: set[str] = set()
+        heads: set[str] = set()
+        for row in rows:
+            memories.add(row.object_id)
+            heads.add(row.current_revision_id)
+        with self._lock:
+            state = self._state
+            if state is None:
+                return
+            for revision_id in [key for key in state.versions if key not in heads]:
+                state.versions.pop(revision_id, None)
+            for kept in (state.memories, state.links):
+                for memory_id in [key for key in kept if key not in memories]:
+                    kept.pop(memory_id, None)
+
+    def clear(self) -> None:
+        """Drop every carried record; the next view starts an empty carry."""
+        with self._lock:
+            self._state = None
 
 
 class SnapshotAddView:

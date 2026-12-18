@@ -27,7 +27,7 @@ from typing import Literal
 from quotemem.core.artifacts import SessionProviderFailureResultIndexV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ArtifactId
-from quotemem.core.provider_diagnostics import ProviderFailureDetailV1
+from quotemem.core.provider_diagnostics import ProviderFailureDetailV1, access_refused
 from quotemem.providers.adapters import ProviderError
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.writer import Writer
@@ -40,6 +40,25 @@ type PauseKind = Literal["extract", "embedding", "source_labels", "judge"]
 
 PROVIDER_PAUSE_FAILURE_CODE: Literal["provider_error"] = "provider_error"
 """The paused owner's failure code; the scheduler and the Add owner read exactly this."""
+
+
+def embedding_outage(index: SessionProviderFailureResultIndexV1) -> bool:
+    """Whether a statement embedding stopped for a temporary provider failure."""
+    detail = index.provider_failure
+    return (
+        index.provider_call_kind == "embedding"
+        and detail is not None
+        and (
+            detail.error_class in {"rate_limited", "server_error", "timeout", "unavailable"}
+            or access_refused(detail)
+        )
+    )
+
+
+def provider_outage(index: SessionProviderFailureResultIndexV1) -> bool:
+    """Whether the owner waits for its provider: a temporary failure of an embedding, or a key
+    refused at any stage. Nothing was read of the request, so no resume is used up by it."""
+    return embedding_outage(index) or access_refused(index.provider_failure)
 
 
 def pause_owner(

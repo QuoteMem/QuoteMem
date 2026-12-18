@@ -772,7 +772,9 @@ test('only the OpenCode request copy masks old messages and tool fields', async 
       return at < 0 ? [] : [[at, at + 6]];
     }) },
   }) });
-  const { hooks } = await v1(env(server.url));
+  const { hooks, user } = await v1(env(server.url));
+  await user('resume', 'continue');
+  assert.equal(server.of('/agent/history').length, 0, 'the prompt hook sends no transcript');
   const old = { info: { role: 'user' }, parts: [{ text: 'keep Nim' }, { text: 'bus' }] };
   const tool = { info: { role: 'assistant' }, parts: [{ type: 'tool', callID: 'keep', state: { output: 'Nimbus' } }] };
   const current = { info: { role: 'user' }, parts: [{ text: 'continue' }] };
@@ -784,6 +786,10 @@ test('only the OpenCode request copy masks old messages and tool fields', async 
   assert.equal(output.messages[2], current);
   assert.equal(old.parts[0].text, 'keep Nim');
   assert.equal(tool.parts[0].state.output, 'Nimbus');
+  const later = { messages: [old, current] };
+  await hooks['experimental.chat.messages.transform']({}, later);
+  assert.equal(server.of('/agent/history').length, 2, 'the second step checks again');
+  assert.equal(later.messages[0].parts.map((p) => p.text).join(''), 'keep ██████');
 });
 
 test('2.x context leaves the source, the current user and disabled or unavailable chats intact', async () => {

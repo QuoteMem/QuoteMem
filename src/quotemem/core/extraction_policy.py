@@ -45,8 +45,8 @@ from quotemem.core.provider_budget import (
     source_labels_call_budget,
 )
 from quotemem.core.semantic import (
-    BENCH_PIPELINE_V48,
-    PRODUCT_PIPELINE_V48,
+    BENCH_PIPELINE_V50,
+    PRODUCT_PIPELINE_V50,
     ShortText,
 )
 from quotemem.core.statement import (
@@ -60,12 +60,12 @@ from quotemem.core.statement import (
 )
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
-ExtractionContractVersion = Literal[48]
-"""The extraction contract that a provider configuration may pin: v48.
+ExtractionContractVersion = Literal[50]
+"""The extraction contract that a provider configuration may pin: v50.
 
-Its number is the one that every current pipeline name carries (``extract-v48-``).
+Its number is the one that every current pipeline name carries (``extract-v50-``).
 """
-DEFAULT_EXTRACTION_CONTRACT_VERSION: Final[ExtractionContractVersion] = 48
+DEFAULT_EXTRACTION_CONTRACT_VERSION: Final[ExtractionContractVersion] = 50
 TEMPLATE_ALLOWLIST: Final = frozenset(EXTRACTION_TEMPLATES)
 """The extraction templates that a policy may name: template v50."""
 MAX_EXTRACTION_CONCURRENCY: Final = 16
@@ -224,12 +224,11 @@ Every policy freezes it in its body."""
 ChatForgetRule = Literal["explicit-request-v1", "explicit-request-v2"]
 """The in-chat forget rules a policy may freeze (``ingestion/forget_requests.py``).
 
-Both find the same requests. ``explicit-request-v1`` (the benchmark modes) forgets the
-memories the judge picks, keeps the memory recording the request and the request sentence,
-and marks the sentences that still state the fact, which Search shows with a note.
-
-``explicit-request-v2`` (the ``agent`` mode) also takes what still states the
-forgotten fact (``service/forget_statement.py``):
+Both names carry out the same forget, through the one forget core
+(``service/forget_core.py``): the same request with the same votes ends the same in every Add
+mode. The names differ in one thing, how a later Add takes what the person says again
+(``learns_again``): ``explicit-request-v1`` is the full and lean-local modes'. A forget
+(``forgets_completely``, ``service/forget_statement.py``):
 
 - the memories recording this Add's requests ("The user asked to forget that ...") are
   forgotten with the fact, so a memory made in the same Add never outlives the request;
@@ -246,16 +245,28 @@ forgotten fact (``service/forget_statement.py``):
   Search lifts its shadow terms for it; review judges it (``core/relearn.py``); every other
   restatement is still checked against the tombstone.
 """
-CHAT_FORGET_COMPLETE: Final[ChatForgetRule] = "explicit-request-v2"
-"""The in-chat forget rule that forgets completely (``ChatForgetRule``)."""
 
 CHAT_FORGET_RULES: Final[Mapping[str, ChatForgetRule | None]] = MappingProxyType({
     "full": "explicit-request-v1", "lean-local": "explicit-request-v1",
-    "agent": CHAT_FORGET_COMPLETE,
+    "agent": "explicit-request-v2",
 })
 """The in-chat forget rule of each Add mode; None carries out no in-chat
 request. Every Add mode carries them out (``ingestion/forget_requests.py``,
-``service/chat_forget.py``); the ``agent`` mode forgets completely (``explicit-request-v2``)."""
+``service/chat_forget.py``), all of them completely (``forgets_completely``)."""
+
+
+def forgets_completely(rule: ChatForgetRule | None) -> bool:
+    """Whether a store whose frozen policy names ``rule`` carries out in-chat requests, and then
+    every forget, completely: each rule does (``ChatForgetRule``)."""
+    return rule is not None
+
+
+def learns_again(rule: ChatForgetRule | None) -> bool:
+    """Whether an Add learns again what the person states in their own words after a forget: the
+    ``agent`` mode's rule alone. Under the other, an Add refuses a forgotten statement for good,
+    as it always did, so how a full or lean-local Add runs does not change."""
+    return rule == "explicit-request-v2"
+
 
 SelfIdentityRule = Literal["user-role-v1"]
 """How an Add binds the speaker of its user's own messages.
@@ -351,11 +362,11 @@ class ExtractionPipeline:
 
 
 EXTRACTION_PIPELINES: Final[Mapping[str, ExtractionPipeline]] = MappingProxyType({
-    PRODUCT_PIPELINE_V48: ExtractionPipeline(
+    PRODUCT_PIPELINE_V50: ExtractionPipeline(
         profile="product", provider="openai", requested_model=PIPELINE_CHAT_MODEL,
         reasoning_effort="medium", judge_read_timeout_ms=JUDGE_FIRST_TIMEOUT_MS,
     ),
-    BENCH_PIPELINE_V48: ExtractionPipeline(
+    BENCH_PIPELINE_V50: ExtractionPipeline(
         profile="bench", provider="openai", requested_model=PIPELINE_CHAT_MODEL,
         reasoning_effort="medium", judge_read_timeout_ms=JUDGE_FIRST_TIMEOUT_MS,
     ),
@@ -548,6 +559,12 @@ class ExtractionPolicyConfigV2(StrictModel):
     config_version: Literal[2]
     parameters: ExtractionPolicyV2
 
+    @property
+    def checks_forget_result(self) -> bool:
+        """Check the whole fact on forget, in every Add mode and at every review level. How
+        ordinary Adds run does not change with it."""
+        return forgets_completely(self.parameters.chat_forget)
+
 
 class ExtractionPolicySnapshotV2(StrictModel):
     """An owner's frozen extraction parameters, with numbers at six decimal places.
@@ -611,7 +628,7 @@ def build_extraction_policy(
 
     Args:
         profile (Literal["product", "bench"]): Selects the product or the bench
-            v48 pipeline; the two policies differ in nothing else.
+            v50 pipeline; the two policies differ in nothing else.
         nomination_policy_digest (str): ``NominationPolicyV1.digest`` of the
             frozen nomination policy (``ingestion/nomination.py``).
         call_budget_trial (ExtractionCallBudgetTrial | None): An explicit
@@ -662,8 +679,8 @@ def build_extraction_policy(
             "source_labels_budget": source_labels_call_budget(trial),
             "extraction_concurrency": MAX_EXTRACTION_CONCURRENCY,
             "pipeline_version": (
-                PRODUCT_PIPELINE_V48 if profile == "product"
-                else BENCH_PIPELINE_V48
+                PRODUCT_PIPELINE_V50 if profile == "product"
+                else BENCH_PIPELINE_V50
             ),
             "extractor_schema_id": EXTRACT_V12_SCHEMA_ID,
             "overlap_messages": 6,

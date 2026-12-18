@@ -24,11 +24,16 @@ from typing import Final, cast
 
 import httpx
 
+from quotemem.agent.local_embedding import EmbeddingCommand, LocalModel
+from quotemem.agent.model_cache import LOCAL_MODEL, LOCAL_PROVIDER
 from quotemem.agent.probe import ProbeResult, probe_providers
 from quotemem.agent.routing import ProviderRoutes, RoutedClient
 from quotemem.agent.settings import (
+    EMBED_ROLE_NAME,
+    HOST_SETTINGS,
     ChatEndpoint,
     EmbeddingEndpoint,
+    describe_endpoints,
     resolve_endpoints,
     resolve_judge,
 )
@@ -38,7 +43,6 @@ from quotemem.core.model_identity import (
     PRESETS,
     PROVIDERS,
     ROLES,
-    describe_roles,
     variable,
 )
 from quotemem.core.platform_files import open_private_file, validate_private_path
@@ -61,7 +65,10 @@ def _variables() -> frozenset[str]:
 def provider_environment(environment: Mapping[str, str]) -> dict[str, str]:
     """The variables a role's resolution reads: every ``QUOTEMEM_<ROLE>_*`` setting, the
     chat options and the providers' own variables."""
-    names = _variables() | {
+    names = _variables() | HOST_SETTINGS | {
+        "QUOTEMEM_EMBED_COMMAND", "QUOTEMEM_EMBED_TIMEOUT_SECONDS", "QUOTEMEM_EMBED_WORKERS",
+        "QUOTEMEM_LOCAL_MODEL_SOURCE",
+    } | {
         name for spec in PROVIDERS.values()
         for name in (spec.api_key_variable, spec.base_url_variable) if name
     } | {"QUOTEMEM_CHAT_STRUCTURED_OUTPUT", "QUOTEMEM_CHAT_REASONING",
@@ -73,6 +80,7 @@ def provider_environment(environment: Mapping[str, str]) -> dict[str, str]:
 def catalog() -> dict[str, object]:
     """The presets, models and providers a setting may name."""
     return {
+        "local_embedding": LOCAL_MODEL,
         "presets": [{"role": spec.role, "description": spec.description, "model": spec.model,
                      "provider": spec.provider, "follows": spec.follows}
                     for spec in PRESETS.values()],
@@ -189,7 +197,7 @@ class ProviderSettings:
         """Each role's settings with keys shown only as set or missing, the catalog, the
         latest model each role's replies named, and the file a change is saved to."""
         with self._lock:
-            roles = describe_roles(self._environment)
+            roles = describe_endpoints(self._environment)
         health = self._routes.health.snapshot()
         chat = roles.get("chat")
         if isinstance(chat, dict):
@@ -197,9 +205,11 @@ class ProviderSettings:
                 "resolved_model")
         judge_set = any(self._environment.get(variable("judge", setting.upper()))
                         for setting in SETTINGS)
-        path = self._file()
+        managed = self._routes.chat.managed
+        path = None if managed else self._file()
         return {
-            "roles": roles, "judge_follows_chat": not judge_set,
+            "roles": roles, "judge_follows_chat": managed or not judge_set,
+            "host_managed": managed,
             "embedding_bound": self._embedding_model, "catalog": catalog(),
             "saved_to": None if path is None else str(path),
         }
@@ -220,7 +230,15 @@ class ProviderSettings:
                 model; ``provider_unavailable`` when a new endpoint does not answer as its
                 model (its code and hint).
         """
+        if self._routes.chat.managed or (
+                isinstance(self._routes.embedding.command, EmbeddingCommand)
+                and EMBED_ROLE_NAME in request):
+            raise QuoteMemError("invalid_request", "Change launch settings and restart QuoteMem")
         changes = _changes(request)
+        if changes.get("QUOTEMEM_EMBED_PROVIDER") == LOCAL_PROVIDER:
+            changes["QUOTEMEM_EMBED_MODEL"] = LOCAL_MODEL
+            for field in ("BASE_URL", "API_KEY", "MODEL_PATTERN"):
+                changes["QUOTEMEM_EMBED_" + field] = None
         with self._lock:
             updated = dict(self._environment)
             for name, value in changes.items():
@@ -237,7 +255,14 @@ class ProviderSettings:
                     "model needs a new store: run `quotemem rebuild --from <this data dir> "
                     "--to <new data dir>` with the new model set, then use the new data dir",
                 )
-            routes = ProviderRoutes(chat, embedding, self._routes.dimensions, judge=judge)
+            current = self._routes.embedding.command
+            if isinstance(embedding.command, LocalModel):
+                if isinstance(current, LocalModel):
+                    embedding = self._routes.embedding
+                else:
+                    embedding.command.prepare(self._routes.dimensions)
+            routes = ProviderRoutes(chat, embedding, self._routes.dimensions, judge=judge,
+                                    calibration_dir=self._routes.calibration_dir)
             with RoutedClient(routes, transport=self._transport) as client:
                 result = probe_providers(client, routes)
             if not result.ok:

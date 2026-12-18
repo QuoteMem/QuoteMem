@@ -40,16 +40,17 @@ import { SESSION_KEEP_MS, cutBatch, newCaptureState, ownerKey, recordTurn, sha16
 import { replaceOlder, SERVICE_RELEASE, setupNote } from './autostart.mjs';
 import { publicSettings, resolveSettings } from './config.mjs';
 import { DiskQueue, IDLE_LOCK_STALE_MS, runFlusher } from './diskqueue.mjs';
-import { FORGET_HEADER, chatForgetNote, forgetNote, forgetReadingNote, forgetUnsureNote, plainForgetDone, setupHeader, unavailableNote } from './format.mjs';
-import { forgetBody, forgetReadBody, forgottenOf, noteForgotten, readForgetRequests, readRequestId } from './forget.mjs';
+import { FORGET_HEADER, chatForgetNote, forgetChoiceNote, forgetNote, forgetReadingNote, forgetUnsureNote, plainForgetDone, setupHeader, unavailableNote } from './format.mjs';
+import { CHOICE_TTL_MS, forgetBody, forgetReadBody, openContext, pruneForgotten, readForgetRequests, readRequestId, sealContext } from './forget.mjs';
 import { isMemoryRelated } from './gate.mjs';
+import { takeUncheckedNotice, uncheckedNote } from './history-kept.mjs';
 import { errKind } from './http.mjs';
 import { lifecycleDir, pauseEpoch, STOPPED_MESSAGE } from './lifecycle.mjs';
 import { checkListener, onThisComputer } from './listener.mjs';
 import { adoptLock, readJson, releaseLock, touchLock, tryLock, withLock, writeFileAtomic } from './lock.mjs';
 import { homeDir, settleLaunches } from './proc.mjs';
 import { RecallBreaker, newRecallMemo, recallQuery, recallTurn, rememberIds, searchRecall } from './recall.mjs';
-import { leansOnReplies, listStateFolder, namesSecret, readRecent } from './recent.mjs';
+import { leansOnReplies, listStateFolder, namesSecret, noteForgetTime, readRecent } from './recent.mjs';
 import { REDACT_MARGIN, redactText } from './redact.mjs';
 import { redactFor } from './secrets.mjs';
 import { serviceToken } from './token.mjs';
@@ -269,7 +270,9 @@ export class HookMemory {
     this.settings = settings;
     this.idleWait = idleWait;
     this.listFolder = listFolder;
-    this.keepsTranscript = keepsTranscript;
+    // Cursor gets its own instruction on the next prompt, including when
+    // that prompt also carries a background completion.
+    this.keepsTranscript = keepsTranscript && host !== 'cursor';
     // The sessions this object wrote with turns the idle sweep would queue
     // (armIdle).
     this.idleSessions = new Set();
@@ -300,6 +303,7 @@ export class HookMemory {
     // success only to the session that asked, finishedForgets).
     this.forgetsFile = path.join(this.queue.ownerDir, 'forgets.json');
     if (idleWait) this.registerOwner();
+    pruneForgotten(env, settings);
   }
 
   // The waiting flusher of this service saves the idle chats of every owner
@@ -365,7 +369,7 @@ export class HookMemory {
     state.seq += 1;
     const assistant = reply ? { text: reply, time: time ?? Date.now() } : null;
     const due = recordTurn(this.settings, state.capture, { users: open.users, assistant, turn: state.seq, completed }, { label: this.label });
-    return due ? cutBatch(this.settings, state.capture, state.sessionId) : [];
+    return due || open.flushForget ? cutBatch(this.settings, state.capture, state.sessionId) : [];
   }
 
   // Before a new prompt (turn: its id, or null): the earlier open turn.
@@ -438,7 +442,7 @@ export class HookMemory {
   enqueue(jobs) {
     if (jobs.length === 0) return;
     try {
-      this.queue.enqueue(this.withForgetsAgain(jobs), { stopped: this.capturePause() });
+      this.queue.enqueue(jobs, { stopped: this.capturePause() });
       this.log.debug(`queued ${jobs.length} job(s)`);
     } catch (error) {
       this.log.warnOnce(`queue-write:${errKind(error)}`, `could not write the capture queue (${errKind(error)})`);
@@ -487,38 +491,6 @@ export class HookMemory {
       this.log.warnOnce(`notice:${errKind(error)}`, `could not show the memory status (${errKind(error)})`);
       return null;
     }
-  }
-
-  /**
-   * The jobs, with every forget asked since some batch's user messages were
-   * said (forgottenOf) after the last such batch: words said before a
-   * forget and saved after it get that forget too. The forget waits until the batches
-   * before it are stored (not `inChat`); a message without a time counts as
-   * said before.
-   */
-  withForgetsAgain(jobs) {
-    const owner = { url: this.settings.url, userId: this.settings.userId };
-    const forgets = jobs.some((job) => job.kind !== 'forget') ? forgottenOf(this.env, owner) : [];
-    if (forgets.length === 0) return jobs;
-    const firstSaid = jobs.map((job) => {
-      const messages = job.kind === 'forget' ? [] : (job.body?.messages ?? []).filter((m) => m?.role === 'user');
-      return messages.length === 0 ? Infinity : Math.min(...messages.map((m) => (Number.isFinite(m.timestamp) ? m.timestamp : -Infinity)));
-    });
-    const after = new Map();
-    for (const item of forgets) {
-      // Said before the forget, as far as its time tells: a turn known to
-      // be said after it (saidAfter, the reading before) is not.
-      // A stamp whose minute ended before the forget proves it was said
-      // before, whatever the bound says (a clock set back between runs).
-      const last = firstSaid.findLastIndex((said, index) => said < item.at
-        && ((Number.isFinite(said) && said + 60_000 <= item.at) || !(Number(jobs[index].saidAfter) >= item.at)));
-      if (last < 0) continue;
-      const job = jobs[last];
-      const body = forgetBody(this.settings, job.body.session_id, `again:${item.at}:${sha16(job.request_id)}`, item.statement);
-      if (!body || this.queue.result(body.request_id)) continue;
-      after.set(last, [...(after.get(last) ?? []), { kind: 'forget', request_id: body.request_id, body, inChat: false, quiet: true, url: this.settings.url, created: Date.now(), attempts: 0, nextAt: 0 }]);
-    }
-    return jobs.flatMap((job, index) => [job, ...(after.get(index) ?? [])]);
   }
 
   /** Start the background flusher if anything is queued and none runs. */
@@ -586,7 +558,11 @@ export class HookMemory {
     const history = advice && warn ? `This chat can still show the model something you asked QuoteMem to forget. ${advice}` : null;
     const nativeHistory = this.host === 'codex' || this.host === 'claude-code';
     const hint = history && !nativeHistory ? `[QuoteMem] Tell the user once in their language, without repeating the forgotten text: ${history}` : null;
-    const notices = [stopped, hint].filter(Boolean);
+    // The last model request went out while the service could not check its
+    // old messages (history.mjs): say so once. Counts only, never the text.
+    const missed = nativeHistory ? null : await takeUncheckedNotice(this.settings);
+    const unchecked = missed && (missed.unchecked || missed.stale) ? uncheckedNote(missed) : null;
+    const notices = [stopped, hint, unchecked].filter(Boolean);
     const context = notices.length === 0 ? result.context : (
       result.context?.startsWith(FORGET_HEADER) ? [result.context, ...notices] : [...notices, result.context]
     ).filter(Boolean).join('\n\n');
@@ -616,17 +592,8 @@ export class HookMemory {
       // itself. The read runs while the turn is recorded and the recall
       // searches.
       let reading = null;
-      // Not while recall's breaker is open (the service failed lately): nothing is sent then.
-      if (this.settings.forget === 'auto' && !RecallBreaker.from(readJson(this.breakerFile)).open) {
-        const known = readJson(this.fileOf(sessionId));
-        // Some hosts repeat turn IDs. This key belongs to this prompt and its Add.
-        const readTurnKey = randomBytes(16).toString('hex');
-        const body = forgetReadBody(this.settings, sessionId, readTurnKey, raw, typeof known?.lastUser === 'string' ? known.lastUser : '');
-        if (body) {
-          const deadline = started + this.settings.recallTimeoutMs;
-          reading = { id: readRequestId(sessionId, readTurnKey, body.text), body, deadline, answer: this.readRequests(body, deadline) };
-        }
-      }
+      const readEnabled = this.settings.forget === 'auto' && !RecallBreaker.from(readJson(this.breakerFile)).open;
+      let delayedChoice = null;
       const outcome = await this.update(sessionId, (state) => {
         // Without a host turn id, every prompt gets its own number: a prompt
         // whose turn got no reply must not make the next one a duplicate.
@@ -636,6 +603,18 @@ export class HookMemory {
           if (state.open?.said === said && Date.now() - (state.open.at ?? 0) < SAME_PROMPT_MS) return { duplicate: true };
         } else if ((state.open && state.open.turn === String(turn)) || runningOf(state).some((t) => t.turn === String(turn))) {
           return { duplicate: true };
+        }
+        if (state.choice && state.choice.until <= Date.now()) delete state.choice;
+        if (readEnabled) {
+          const choice = state.choice;
+          const ref = choice && !choice.used && choice.at <= started ? choice.reference : null;
+          if (!ref) delayedChoice = this.queue.takeChoice(sessionId, choice?.reference);
+          // Some hosts repeat turn IDs. This key belongs to this prompt and its Add.
+          const readTurnKey = randomBytes(16).toString('hex');
+          const previous = openContext(this.settings.stateDir, JSON.stringify([this.user, sessionId]), state.lastUser);
+          const body = forgetReadBody(this.settings, sessionId, readTurnKey, raw, previous, ref);
+          if (ref && raw.trim()) choice.used = true;
+          if (body) reading = { id: readRequestId(sessionId, readTurnKey, body.text), body, deadline: started + this.settings.recallTimeoutMs };
         }
         if (state.historyNotice) {
           onHistoryNotice?.();
@@ -657,7 +636,7 @@ export class HookMemory {
         nonce = randomBytes(6).toString('hex');
         // head: tells a transcript's user message apart from an earlier one
         // (openTurn), without keeping the raw text.
-        const forgetTurnKey = reading?.body.text === stored ? reading.body.turn_key : null;
+        const forgetTurnKey = !delayedChoice && reading?.body.text === stored ? reading.body.turn_key : null;
         const users = stored ? [{ text: stored, time: saidAt, ...(forgetTurnKey ? { forgetTurnKey } : {}) }] : [];
         state.open = { turn: turnKey, at: Date.now(), said, head: promptHead(raw), users };
         if (state.open.head) {
@@ -666,7 +645,7 @@ export class HookMemory {
           if ((!Array.isArray(state.seen) && state.prompts > 1) || (state.seen?.length ?? 0) >= MAX_SEEN) state.seenBlind = true;
           state.seen = [...(Array.isArray(state.seen) ? state.seen : []), state.open.head].slice(-MAX_SEEN);
         }
-        if (stored) state.lastUser = stored.slice(0, LAST_USER_CHARS);
+        if (stored) state.lastUser = sealContext(this.settings.stateDir, JSON.stringify([this.user, sessionId]), stored.slice(0, LAST_USER_CHARS));
         // A chat that names a password, a key, a token or a code gives no
         // recent message to recall for a while (recent.mjs): its next words
         // may hold the value.
@@ -676,12 +655,26 @@ export class HookMemory {
         this.enqueue(out);
         return { duplicate: false };
       });
+      if (delayedChoice) {
+        const note = await this.presentChoice(sessionId, turnKey, delayedChoice, started + this.settings.recallTimeoutMs);
+        if (note) {
+          this.flush();
+          return { context: note, kind: 'forget' };
+        }
+        if (reading?.body.text === stored) {
+          await this.update(sessionId, (state) => {
+            if (state.open?.turn === turnKey && state.open.users[0]) state.open.users[0].forgetTurnKey = reading.body.turn_key;
+          });
+        }
+      }
+      if (reading) reading.answer = this.readRequests(reading.body, reading.deadline);
       // A forget of this user still running (asked in this chat or another)
       // is waited for first when this prompt would search, so its outcome is
       // reported below; one still running after the wait leaves this turn
       // without recall.
       const held = !outcome.duplicate && Boolean(recallQuery(this.settings, raw)) && await this.forgetHeld();
-      const updates = outcome.duplicate ? [] : [...await this.finishedForgets(sessionId, onHistoryNotice), ...await this.chatForgets()];
+      const finished = outcome.duplicate ? [] : await this.finishedForgets(sessionId, onHistoryNotice);
+      const updates = outcome.duplicate ? [] : [...finished, ...await this.chatForgets(finished.includes(forgetUnsureNote({ earlier: true })))];
       const earlier = updates.length > 0 ? updates.join('\n') : null;
       // A new session (its first NEW_SESSION_MS): the unsent turns of this
       // user's other sessions idle for OTHER_IDLE_MS go now (a chat closed
@@ -723,11 +716,16 @@ export class HookMemory {
         const limit = this.settings.recallTimeoutMs;
         early = held ? null : this.recall(sessionId, raw, skip, waited > 0 ? Math.max(Math.min(1000, limit), limit - waited) : null, { keep: false }).catch(() => null);
         const read = await reading.answer;
+        if (read.status === 'choose') {
+          const note = await this.showChoice(sessionId, turnKey, read, Date.now());
+          this.flush();
+          return note ? { context: note, kind: 'forget' } : none;
+        }
         if (read.status === 'requests') {
           statements = read.requests
-            .map(({ statement, requestKey, refersBack }) => ({ statement, refersBack, body: forgetBody(this.settings, sessionId, `${turnKey}:${nonce}`, statement, { requestKey }) }))
+            .map(({ statement, requestKey, refersBack, choiceRef }) => ({ statement, refersBack, body: forgetBody(this.settings, sessionId, `${turnKey}:${nonce}`, statement, { requestKey, choiceRef }) }))
             .filter((item) => item.body);
-          unclear = read.hideUntil !== null;
+          unclear = read.unsettled;
         } else if (read.status === 'unsure') {
           this.flush();
           const note = forgetUnsureNote();
@@ -743,9 +741,19 @@ export class HookMemory {
         // Everything said before the request is queued before it, so the
         // forget can find it; so are the pending turns of this user's other
         // sessions.
-        await this.update(sessionId, (state) => this.enqueue(this.cutEarly(state)));
+        const readTurnKey = reading.body.turn_key;
+        await this.update(sessionId, (state) => {
+          if (statements.some(({ body }) => body.request_key)) {
+            const captured = [state.open, ...runningOf(state)].find(
+              (turn) => turn?.users.some((user) => user.forgetTurnKey === readTurnKey),
+            );
+            // Save this bound turn at Stop even if SessionEnd cannot run.
+            if (captured) captured.flushForget = true;
+          }
+          this.enqueue(this.cutEarly(state));
+        });
         await this.queueSessions({ all: true, except: sessionId });
-        const result = await this.forget(sessionId, statements, started + this.settings.forgetTimeoutMs, saidAt);
+        const result = await this.forget(sessionId, statements, started + this.settings.forgetTimeoutMs, saidAt, reading.body.turn_key, turnKey);
         if (NEW_SESSION[this.settings.client?.split('/')[0] ?? this.host] && result.forgets?.some((item) => item.status === 'forgotten')) {
           await this.update(sessionId, (state) => { state.historyNotice = true; });
         }
@@ -847,10 +855,11 @@ export class HookMemory {
 
   // What the service's in-chat forget did while storing this user's batches
   // (a request the plugin's own forget did not carry out, or what it removed
-  // beyond that forget's counts): one note, once.
-  async chatForgets() {
+  // beyond that forget's counts): one note, once. `unsure`: this prompt already
+  // says that a message could not be read for sure, so it is not said again.
+  async chatForgets(unsure = false) {
     try {
-      const items = await this.queue.takeChatForgets();
+      const items = (await this.queue.takeChatForgets()).filter((item) => !unsure || item.status !== 'not_done');
       return items.length > 0 ? [chatForgetNote(items, { keepsTranscript: this.keepsTranscript })] : [];
     } catch (error) {
       this.log.warnOnce(`chat-forgets:${errKind(error)}`, `could not read in-chat forget outcomes (${errKind(error)})`);
@@ -886,7 +895,7 @@ export class HookMemory {
             this.queue.markResultRead(item.requestId);
             continue;
           }
-          if (result?.status === 'none' || result?.status === 'unread') {
+          if (['none', 'unread', 'choose'].includes(result?.status)) {
             this.queue.markResultRead(item.requestId);
             continue;
           }
@@ -919,6 +928,32 @@ export class HookMemory {
       this.log.warnOnce(`forgets:${errKind(error)}`, `could not read earlier forgets (${errKind(error)})`);
       return [];
     }
+  }
+
+  async showChoice(sessionId, turnKey, read, at) {
+    const shown = await this.update(sessionId, (state) => {
+      if (state.open?.turn !== turnKey || state.choice?.reference === read.reference || Date.now() - at >= CHOICE_TTL_MS) return false;
+      state.choice = { reference: read.reference, at: Date.now(), until: at + CHOICE_TTL_MS };
+      return true;
+    });
+    return shown ? forgetChoiceNote(read.choices, read.receipt) : null;
+  }
+
+  async presentChoice(sessionId, turnKey, choice, deadline) {
+    const body = {
+      schema_version: 1,
+      user_id: this.settings.userId,
+      client_session_id: sessionId,
+      turn_key: randomBytes(16).toString('hex'),
+      choose_ref: choice.reference,
+      text: '',
+    };
+    const read = await this.readRequests(body, deadline);
+    if (read.status === 'retry') await this.queue.addChatForgets([choice]);
+    if (read.status !== 'choose' || read.reference !== choice.reference) return null;
+    const note = await this.showChoice(sessionId, turnKey, { ...read, receipt: choice.receipt ?? read.receipt }, choice.at);
+    if (!note && Date.now() - choice.at < CHOICE_TTL_MS) await this.queue.addChatForgets([choice]);
+    return note;
   }
 
   // The service's reading of one message's forget requests, answered by
@@ -959,20 +994,15 @@ export class HookMemory {
   // the next prompt of this session). The service also reads the request when
   // its turn is stored (`inChat`), so a forget waits only briefly for the
   // saved batches before it.
-  async forget(sessionId, statements, deadline, at = Date.now()) {
+  async forget(sessionId, statements, deadline, at = Date.now(), readTurnKey = null, turnKey = null) {
     const forgets = [];
     for (const { statement, body, refersBack = false } of statements) {
-      // Kept for the batches saved later with words from before it (withForgetsAgain).
-      try {
-        await noteForgotten(this.env, { url: this.settings.url, userId: this.settings.userId }, statement, at);
-      } catch (error) {
-        this.log.warnOnce(`forgotten-write:${errKind(error)}`, `could not keep a forget to apply again (${errKind(error)})`);
-      }
+      if (!body.request_key) noteForgetTime(this.env, this.settings, at);
       if (!this.queue.result(body.request_id) && !this.queue.has(body.request_id)) {
         // A batch before it that the service has not saved yet (held back as
         // busy) holds it until saved, for at most captureBusyMaxWaitMs: a
         // forget never runs ahead of an unsent batch.
-        this.enqueue([{ kind: 'forget', request_id: body.request_id, body, inChat: true, url: this.settings.url, created: Date.now(), attempts: 0, nextAt: 0 }]);
+        this.enqueue([{ kind: 'forget', request_id: body.request_id, body, readTurnKey, saidAt: at, inChat: true, url: this.settings.url, created: Date.now(), attempts: 0, nextAt: 0 }]);
       }
       forgets.push({ statement: redactText(statement).text, requestId: body.request_id, refersBack });
     }
@@ -986,9 +1016,15 @@ export class HookMemory {
     for (const item of forgets) {
       const result = await this.queue.waitResult(item.requestId, Math.max(0, until - Date.now()));
       item.status = result?.status ?? 'pending';
-      notes.push(forgetNote(item.statement, result ?? { status: 'pending' }, { refersBack: item.refersBack, keepsTranscript: this.keepsTranscript }));
+      if (result?.status === 'choose') {
+        const choice = this.queue.takeChoice(sessionId);
+        const note = choice && await this.presentChoice(sessionId, turnKey, choice, until);
+        if (note) notes.push(note);
+      } else if (result?.status !== 'none') {
+        notes.push(forgetNote(item.statement, result ?? { status: 'pending' }, { refersBack: item.refersBack, keepsTranscript: this.keepsTranscript }));
+      }
       if (result) this.queue.markResultRead(item.requestId);
-      this.log.debug(`forget ${item.requestId} ${item.status}`);
+      this.log.debug(`forget ${sha16(item.requestId)} ${item.status}`);
     }
     const pending = forgets.filter((item) => item.status === 'pending');
     if (pending.length > 0) {
@@ -1216,8 +1252,7 @@ export class HookMemory {
    *   the conversation and its words (no time), so a turn sent again (after
    *   the session file was lost, say) has the same id and body. A forget the
    *   user asked for in such a turn is queued as on a prompt, after the turns
-   *   before it and before its own turn; a forget asked later (a later
-   *   turn's hooks, or the tools) follows the batch (withForgetsAgain).
+   *   before it and before its own turn.
    * - The place is kept only once the batches are queued.
    * @param {{session: string, file: string}} input - the transcript path.
    * @returns {Promise<number>} turns queued.
@@ -1251,17 +1286,6 @@ export class HookMemory {
         }
         const base = Math.max(0, Number(mark.turns) || 0);
         let fresh = byPlace ? read.turns : read.turns.slice(base);
-        // When each turn was said at the earliest: after the last reading for
-        // a turn not there then, after the chat began for one read again.
-        // `begun` holds only for text after what the transcript held then.
-        // ... and only for the file it was taken from (none: a new chat).
-        const sameFile = mark.beginPath ? mark.beginPath === path.resolve(file) : mark.beginOffset === 0;
-        const begun = (turn) => (Number.isFinite(mark.begun) && Number.isInteger(mark.beginOffset) && sameFile && Number.isInteger(turn?.start) && turn.start >= mark.beginOffset ? mark.begun : 0);
-        const boundOf = (index) => {
-          if (!Number.isInteger(mark.offset)) return begun(fresh[index]);
-          if (index === 0 && Number.isFinite(mark.waitingBound)) return mark.waitingBound;
-          return mark.at ?? 0;
-        };
         // A turn is complete once a later user message, or (Cursor) its
         // {"type":"turn_ended"} line, follows it; another host's last turn
         // once it has a reply. A turn not complete yet waits for the next
@@ -1288,7 +1312,6 @@ export class HookMemory {
           ...(Number.isFinite(mark.begun) ? { begun: mark.begun, beginPath: mark.beginPath ?? null, ...(Number.isInteger(mark.beginOffset) ? { beginOffset: mark.beginOffset } : {}) } : {}),
           // Text after the place that was there already (a turn waiting, a
           // line being written) keeps the bound it has now.
-          ...(waiting || read.end < read.size ? { waitingBound: boundOf(fresh.length) } : {}),
         };
         const seen = Array.isArray(state.seen) ? state.seen : null;
         const blind = state.seenBlind === true || (seen === null && Number(state.prompts) > 0);
@@ -1326,7 +1349,7 @@ export class HookMemory {
           // A forget request among these turns is read by the service when their
           // batch is stored (its in-chat forget): the plugin reads none.
           const stored = this.stored(raw);
-          if (stored) state.lastUser = stored.slice(0, LAST_USER_CHARS);
+          if (stored) state.lastUser = sealContext(this.settings.stateDir, JSON.stringify([this.user, sessionId]), stored.slice(0, LAST_USER_CHARS));
           if (this.settings.captureEvery <= 0) continue;
           // No time when the transcript gives none: the same words then
           // make the same batch every time.
@@ -1335,15 +1358,13 @@ export class HookMemory {
           recordTurn(this.settings, capture, { users: stored ? [{ text: stored, time }] : [], assistant, turn: number, completed: assistant !== null }, { label: this.label });
           const jobs = cutBatch(this.settings, capture, sessionId, { untimed: true });
           if (jobs.length > 0) count += 1;
-          // Said after this time (withForgetsAgain): not a wire field.
-          for (const job of jobs) job.saidAfter = boundOf(index);
           out.push(...jobs);
         }
         const last = matches.reduce((most, at) => Math.max(most, at), -1);
         state.seen = (seen ?? []).slice(last + 1);
         // Queued for good first (an error leaves the place, so the next call
         // reads these turns again under the same ids); then the place moves.
-        if (out.length > 0) this.queue.enqueue(this.withForgetsAgain(out), { stopped: this.capturePause() });
+        if (out.length > 0) this.queue.enqueue(out, { stopped: this.capturePause() });
         state.transcript = { ...next, capture };
         return count;
       });
@@ -1399,6 +1420,9 @@ export class HookMemory {
   closeSession(state) {
     const out = this.commitAll(state);
     out.push(...this.cutEarly(state));
+    // A closed chat needs the sequence and recall memo, not the last
+    // prompt used to resolve "forget what I just said" within a turn.
+    delete state.lastUser;
     state.ended = Date.now();
     return out;
   }

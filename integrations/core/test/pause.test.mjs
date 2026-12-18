@@ -11,7 +11,7 @@ import { createAdapter } from '../../opencode/adapter.js';
 import { ensureService, resumeService, SERVICE_RELEASE } from '../autostart.mjs';
 import { buildJobs } from '../capture.mjs';
 import { DiskQueue, runFlusher, STOPPED_CAPTURE_AGE_MS, STOPPED_CAPTURE_BYTES } from '../diskqueue.mjs';
-import { requestHistory } from '../history.mjs';
+import { checkHistoryAhead, requestHistory } from '../history.mjs';
 import { HookMemory } from '../hooks.mjs';
 import { beginWorker, lifecycleDir, pauseEpoch, shutdownLifecycle } from '../lifecycle.mjs';
 import { writeFileAtomic } from '../lock.mjs';
@@ -243,4 +243,90 @@ test('only unacknowledged capture counts toward the paused cap, and loss is repo
   assert.equal(resumeService(w.env), true);
   assert.equal(await runFlusher(w.settings, w.log), 'empty');
   assert.deepEqual(service.of('/memory/add').map(({ body }) => body.messages[0].content), ['turn 5']);
+});
+
+test('a check made at prompt time answers the next model request without another wait', async (t) => {
+  const seen = [];
+  const service = await stubServer({ '/agent/history': (body) => {
+    const { texts } = body;
+    seen.push(texts);
+    return { body: { ranges: texts.map((text) => (text.startsWith('Nimbus') ? [[0, 6]] : [])) } };
+  } });
+  t.after(() => service.close());
+  const w = await workspace({ url: service.url });
+  const session = [
+    { info: { role: 'user' }, parts: [{ type: 'text', text: 'Nimbus is my cat' }] },
+    { info: { role: 'assistant' }, parts: [{ type: 'text', text: 'Nimbus, noted.' }] },
+  ];
+  const turn = [...session, { info: { role: 'user' }, parts: [{ type: 'text', text: 'Continue' }] }];
+
+  checkHistoryAhead(w.settings, async () => session);
+  await waitFor(() => seen.length === 1);
+  assert.deepEqual(seen[0], ['Nimbus is my cat', 'Nimbus, noted.']);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  // Settled before any timer or socket can run: the answer was already there.
+  let settled = false;
+  const first = requestHistory(w.settings, turn).then((value) => { settled = true; return value; });
+  await new Promise((resolve) => process.nextTick(resolve));
+  await Promise.resolve();
+  assert.equal(settled, true);
+  const result = await first;
+  assert.equal(result[0].parts[0].text, '██████ is my cat');
+  assert.equal(result[1].parts[0].text, '██████, noted.');
+  assert.equal(result[2].parts[0].text, 'Continue');
+  assert.equal(session[0].parts[0].text, 'Nimbus is my cat');
+  assert.equal(seen.length, 1);
+
+  // One use. The next step of the turn asks the service itself.
+  const again = await requestHistory(w.settings, turn);
+  assert.equal(again[0].parts[0].text, '██████ is my cat');
+  assert.equal(seen.length, 2);
+
+  // A message the earlier check never saw sends the whole request to the service.
+  checkHistoryAhead(w.settings, async () => session);
+  await waitFor(() => seen.length === 3);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const grown = [...session, { info: { role: 'assistant' }, parts: [{ type: 'text', text: 'Nimbus sleeps.' }] }, turn[2]];
+  const later = await requestHistory(w.settings, grown);
+  assert.equal(later[2].parts[0].text, '██████ sleeps.');
+  assert.deepEqual(seen[3], ['Nimbus is my cat', 'Nimbus, noted.', 'Nimbus sleeps.']);
+
+  // A paused service is asked nothing, ahead or at the request. What it
+  // answered before the stop stays masked, from the ranges kept of it.
+  await w.stop();
+  checkHistoryAhead(w.settings, async () => { throw new Error('not read while paused'); });
+  const stopped = await requestHistory(w.settings, turn);
+  assert.equal(stopped[0].parts[0].text, '██████ is my cat');
+  assert.equal(stopped[1].parts[0].text, '██████, noted.');
+  assert.equal(turn[0].parts[0].text, 'Nimbus is my cat');
+  assert.equal(seen.length, 4);
+});
+
+test('a check made ahead that fails or is still running leaves the request checked as before', async (t) => {
+  let hold = null;
+  const seen = [];
+  const service = await stubServer({ '/agent/history': async (body) => {
+    const { texts } = body;
+    seen.push(texts);
+    if (hold) await hold;
+    return { body: { ranges: texts.map((text) => (text === 'Nimbus' ? [[0, 6]] : [])) } };
+  } });
+  t.after(() => service.close());
+  const w = await workspace({ url: service.url });
+  const messages = [{ role: 'assistant', content: 'Nimbus' }, { role: 'user', content: 'Continue' }];
+
+  checkHistoryAhead(w.settings, async () => { throw new Error('host refused'); });
+  const result = await requestHistory(w.settings, messages);
+  assert.equal(result[0].content, '██████');
+  assert.equal(seen.length, 1);
+
+  // Still running when the request arrives: its answer is used once it comes.
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  checkHistoryAhead(w.settings, async () => messages);
+  await waitFor(() => seen.length === 2);
+  const pending = requestHistory(w.settings, messages);
+  setTimeout(release, 30);
+  assert.equal((await pending)[0].content, '██████');
+  assert.equal(seen.length, 2);
 });

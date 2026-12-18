@@ -175,9 +175,8 @@ class ExtractSourceV12(StrictModel):
     participant's E handle for a tuple or labelled speaker, else null. A source
     is fresh exactly when it belongs to the unit's own batch (``current``).
     ``role`` is the message role, except ``participant`` for a labelled
-    participant's turn behind an envelope header: an envelope sends every
-    speaker's line under a role of its own choosing, which says nothing about
-    who speaks it.
+    turn behind an envelope or a participant carried in the assistant slot.
+    The role alone never supplies a speaker name or an entity handle.
     """
 
     source_id: SourceId
@@ -625,6 +624,13 @@ class FactV12(StrictModel):
     sensitivity: list[SensitivityFindingV12]
 
 
+class ClauseGroupV1(StrictModel):
+    """A half-open range of independent positions cut from the same extraction."""
+
+    start: int
+    stop: int
+
+
 class ExtractOutputV12(StrictModel):
     """The verbatim extract-v12 reply, checked for structure only.
 
@@ -638,6 +644,9 @@ class ExtractOutputV12(StrictModel):
         list[UnresolvedReferentV12], Field(max_length=MAX_UNRESOLVED_REFERENTS),
     ]
     facts: Annotated[list[FactV12], Field(max_length=MAX_REPLY_FACTS)]
+    clause_groups: list[ClauseGroupV1] = Field(default_factory=list[ClauseGroupV1],
+                                              exclude_if=lambda groups: not groups)
+    """Recorded after decoding. Never accepted from the extractor."""
     supplement_from: Annotated[int, Field(ge=0)] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
@@ -673,6 +682,12 @@ class ExtractOutputV12(StrictModel):
         if self.name_checks is not None and any(
                 entry.position >= len(self.facts) for entry in self.name_checks.items):
             raise ValueError("A name check names a fact of the reply")
+        end = len(self.facts) if self.supplement_from is None else self.supplement_from
+        cursor = 0
+        for group in self.clause_groups:
+            if not cursor <= group.start < group.stop - 1 < end:
+                raise ValueError("A split covers disjoint runs of two or more ordinary facts")
+            cursor = group.stop
         if self.supplement_from is not None and self.supplement_from >= len(self.facts):
             raise ValueError("A supplement boundary must precede at least one fact")
         if self.rollup_from is not None and not (
@@ -731,7 +746,8 @@ def _beyond_output_bound(raw: object) -> bool:
     )
 
 
-_RECORDED: Final = frozenset({"supplement_from", "rollup_from", "name_checks"})
+_RECORDED: Final = frozenset({"supplement_from", "rollup_from", "name_checks",
+                              "clause_groups"})
 """The reply fields the program records after the provider answers; a provider reply that
 carries one is refused."""
 

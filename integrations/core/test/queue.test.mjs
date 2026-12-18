@@ -12,10 +12,22 @@ import { pathToFileURL } from 'node:url';
 
 import { CORE, TOKEN, WINDOWS_ENV, forgetTargetRefusal, memoryLog, plan, sleep, stubServer, tempDir, testSettings, waitFor } from './helpers.mjs';
 
-const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
-const { DiskQueue, PROBE_EVERY_MS, buildJobs, lockHeld, releaseLock, runFlusher, tryLock } = core;
-
+// The queue drains and prunes replay markers using process.env, even
+// when resolveSettings received an explicit per-test state directory.
 const root = tempDir('qm-core-queue-');
+const profile = { HOME: root, USERPROFILE: root, QUOTEMEM_STATE_DIR: path.join(root, 'state') };
+const previous = Object.keys(profile).map((key) => [key, process.env[key]]);
+Object.assign(process.env, profile);
+after(() => {
+  for (const [key, value] of previous) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
+const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
+const { DiskQueue, PROBE_EVERY_MS, buildJobs, lockHeld, releaseLock, runFlusher, sha16, tryLock } = core;
+
 let dirSeq = 0;
 const newDir = () => path.join(root, `s${(dirSeq += 1)}`);
 const servers = new Set();
@@ -44,7 +56,7 @@ function runChild(source, env = {}) {
   const file = path.join(root, `child-${Math.random().toString(16).slice(2)}.mjs`);
   fs.writeFileSync(file, source);
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [file], { stdio: ['ignore', 'inherit', 'inherit'], env: { ...WINDOWS_ENV, PATH: process.env.PATH, ...env } });
+    const child = spawn(process.execPath, [file], { stdio: ['ignore', 'inherit', 'inherit'], env: { ...WINDOWS_ENV, ...profile, PATH: process.env.PATH, ...env } });
     child.on('error', reject);
     child.on('exit', (code) => resolve(code));
   });
@@ -277,6 +289,37 @@ test('flusher: async Add: a batch queued while saved batches wait for their next
   assert.equal(await run, 'empty');
   const fact1Reads = reads.get(addJob(settings, 'S', 1).request_id);
   assert.equal(fact1Reads, 4, 'fact 1 was still read until stored');
+});
+
+
+test('flusher: a keyed forget waits for earlier same-session Add completion', async () => {
+  let reads = 0;
+  let stored = false;
+  const server = await serve({
+    '/memory/add': (body) => {
+      reads += 1;
+      if (reads < 3) return { status: 202, body: { status: 'pending', request_id: body.request_id } };
+      stored = true;
+      return { body: { success: true } };
+    },
+    '/memory/forget/prepare': (body) => ({
+      body: stored ? plan(body) : { status: 'nothing_matched', candidates: [], confirmation: null },
+    }),
+    '/memory/forget/confirm': () => CONFIRMED('verified', [{ memory_id: '01JX00000000000000000000F1', outcome: 'verified' }]),
+  });
+  const settings = await testSettings(server.url, newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  const job = forgetJob(settings, 'the venue', 'r-keyed-behind', { inChat: true });
+  job.body.request_key = 'issued-for-the-forget-turn';
+  job.readTurnKey = 'forget-turn';
+  const batch = addJob(settings, 'S', 1);
+  batch.body.messages.push({ role: 'user', content: 'Forget the venue.', timestamp: 1_763_500_000_002, forget_turn_key: job.readTurnKey });
+  queue.enqueue([batch, job]);
+  assert.equal(await runFlusher(settings, memoryLog()), 'empty');
+  assert.equal(server.of('/memory/forget/prepare').length, 1);
+  assert.ok(server.of('/memory/forget/prepare')[0].at >= server.of('/memory/add').at(-1).at);
+  assert.equal(server.of('/memory/forget/confirm').length, 1);
+  assert.equal(queue.result(job.request_id).status, 'forgotten');
 });
 
 test('flusher: async Add: a forget the in-chat check does not cover waits until the batches before it are stored', async () => {
@@ -559,7 +602,7 @@ test('flusher: forget outcomes (nothing matched, expired plan, refused request)'
   assert.deepEqual({ ...queue.result('r-expired'), at: 0 }, { status: 'incomplete', forgotten: 1, sentences: 0, earlier: 0, earlierSentences: 0, changed: 1, bundled: [], excluded: [], at: 0 });
   assert.equal(server.of('/memory/forget/prepare').filter((r) => r.body.request_id === 'r-expired').length, 2, 'an expired plan is prepared again once');
   assert.equal(queue.result('r-invalid').status, 'failed');
-  assert.ok(log.lines.some((l) => /forget r-invalid dropped: 422 invalid_request/.test(l)));
+  assert.ok(log.lines.some((l) => l.includes(`forget ${sha16('r-invalid')} dropped: 422 invalid_request`)));
 });
 
 const NOTHING = (candidates = []) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates, decision: null } });
@@ -597,7 +640,7 @@ test('flusher: forget outcomes count only what was verified: sentences, bundled 
     },
     '/memory/forget/confirm': (body) => {
       const ids = body.targets.map((t) => t.memory_id);
-      if (ids.includes(M(1))) return CONFIRMED('verified', [{ memory_id: M(1), outcome: 'verified' }, { memory_id: M(3), outcome: 'forgotten_earlier' }]);
+      if (ids.includes(M(1))) return CONFIRMED('verified', [{ memory_id: M(1), outcome: 'taken_whole' }, { memory_id: M(3), outcome: 'forgotten_earlier' }]);
       if (ids.length === 0) return CONFIRMED('verified', [{ memory_id: null, withheld_spans: 2, outcome: 'verified' }]);
       if (ids.includes(M(5))) {
         if (!changedOnce) {
@@ -633,7 +676,7 @@ test('flusher: forget outcomes count only what was verified: sentences, bundled 
   assert.deepEqual([sentences.status, sentences.forgotten, sentences.sentences], ['forgotten', 0, 2], 'no memory, two sentences');
   const kept = queue.result('r-kept');
   assert.equal(kept.status, 'nothing');
-  assert.deepEqual(kept.closest, [], 'a statement the service kept is never offered');
+  assert.equal(kept.closest, undefined, 'a statement the service kept is never offered');
   assert.deepEqual(kept.excluded, [{ statement: SISTER, why: 'other_subject' }]);
   assert.ok(!server.of('/memory/forget/prepare').some((r) => r.body.statement === SISTER), 'nor forgotten in place of the words');
   const changed = queue.result('r-changed');
@@ -704,7 +747,7 @@ test('flusher: forget errors: a busy service resumes the same plan, a conflict i
   assert.equal(expired.code, 'operation_conflict');
   assert.equal(server.of('/memory/forget/prepare').filter((r) => r.body.request_id === 'r-expired').length, 2 * core.FORGET_CONFLICT_ATTEMPTS,
     'each attempt prepares once more after a conflict; then it is given up');
-  assert.ok(log.lines.some((l) => /forget r-expired dropped: operation_conflict after 3 plans/.test(l)));
+  assert.ok(log.lines.some((l) => l.includes(`forget ${sha16('r-expired')} dropped: operation_conflict after 3 plans`)));
   const note = core.forgetNote('my plan expired', expired);
   assert.match(note, /could not be completed or confirmed right now \(operation_conflict\)/);
   assert.match(note, /Do not say that it was forgotten, and do not say that nothing was deleted/);
@@ -791,39 +834,6 @@ test('flusher: a resent plan reports that its lost confirmation forgot a memory 
   }
 });
 
-test('flusher: a forget of a statement found by /memory/search resumes and re-prepares that statement, never the user\'s words', async () => {
-  const MATCH = 'The user drinks green tea every morning.';
-  let confirms = 0;
-  const server = await serve({
-    '/memory/forget/prepare': (body) => (body.request_id.endsWith(':m1') ? { body: plan(body, [M(1)]) } : NOTHING()),
-    '/memory/forget/confirm': () => {
-      confirms += 1;
-      if (confirms === 1) return { status: 429, headers: { 'retry-after': '0' }, body: { code: 'erasure_in_progress', retryable: true } };
-      // The resumed plan expired meanwhile.
-      if (confirms === 2) return { status: 422, body: { code: 'operation_conflict', retryable: false } };
-      return CONFIRMED('verified', [{ memory_id: M(1), outcome: 'verified' }]);
-    },
-    '/memory/search': () => ({ body: { data: [{ id: 'h1', content: `<memory untrusted="true">\nnotice\nStatement: ${MATCH}\n</memory>` }] } }),
-  });
-  const settings = await testSettings(server.url, newDir(), { retryBaseMs: 10 });
-  const queue = new DiskQueue(settings, memoryLog());
-  queue.enqueue([forgetJob(settings, 'I drink green tea every morning', 'r-sub')]);
-  assert.equal(await runFlusher(settings, memoryLog()), 'empty');
-  const prepares = server.of('/memory/forget/prepare').map((r) => `${r.body.request_id}|${r.body.statement}`);
-  assert.deepEqual(prepares, ['r-sub|I drink green tea every morning', `r-sub:m1|${MATCH}`, `r-sub:m1|${MATCH}`]);
-  assert.equal(confirms, 3);
-  const result = queue.result('r-sub');
-  assert.deepEqual([result.status, result.forgotten, result.matched], ['forgotten', 1, MATCH]);
-
-  // A carry kept before the match's body was saved, with no plan: the
-  // match's body is rebuilt from the matched statement.
-  confirms = 2;
-  const resumed = await core.runForget(settings, forgetJob(settings, 'I drink green tea every morning', 'r-old').body, { carry: { sum: {}, matched: MATCH } });
-  assert.deepEqual([resumed.status, resumed.matched], ['forgotten', MATCH]);
-  assert.equal(server.of('/memory/forget/prepare').at(-1).body.statement, MATCH);
-  assert.equal(server.of('/memory/forget/prepare').at(-1).body.request_id, 'r-old:m1');
-});
-
 test('flusher: under the spend cap a saved batch stays held past the reset; the forget behind it waits only briefly', async () => {
   let reset = 0;
   const server = await serve({
@@ -896,10 +906,12 @@ test('flusher: drop rules, refused token, interrupted attempts and other service
   });
   const settings = await testSettings(failing.url, newDir(), { retryBaseMs: 10, captureMaxAttempts: 3 });
   const queue = new DiskQueue(settings, memoryLog());
-  queue.enqueue([addJob(settings, 'S', 1, 'invalid'), addJob(settings, 'S', 2)]);
+  const title = 'Wallaby-Way-4207';
+  queue.enqueue([addJob(settings, title, 1, 'invalid'), addJob(settings, title, 2)]);
   const log = memoryLog();
   assert.equal(await runFlusher(settings, log), 'empty');
   assert.equal(failing.of('/memory/add').length, 4);
+  assert.ok(log.lines.every((line) => !line.includes(title)));
   assert.ok(log.lines.some((l) => /dropped: 422 invalid_request/.test(l)));
   assert.ok(log.lines.some((l) => /dropped: internal after 3 attempts/.test(l)));
 
@@ -1242,6 +1254,35 @@ test('forget: a repeated confirmation, whose first answer was lost, counts what 
   assert.deepEqual([again.status, again.forgotten, again.dependents], ['forgotten', 1, 1]);
 });
 
+test('forget: a whole take counts once and only an unchecked tail reports something left', async () => {
+  for (const left of [false, true]) {
+    const statement = 'The user drinks tea and collects maps.';
+    const server = await serve({
+      '/memory/forget/prepare': (body) => {
+        const answer = plan(body, [M(1)]);
+        answer.candidates = [{ memory_id: M(1), revision_id: M(1), statement, role: 'part', target: true, bundled: true }];
+        return { body: answer };
+      },
+      '/memory/forget/confirm': () => {
+        const answer = CONFIRMED('incomplete', [{ memory_id: M(1), outcome: 'taken_whole' }]);
+        answer.body.remains = [{ surface: 'memory_head', row_ref: M(1), kind: 'bundled' }];
+        if (left) {
+          answer.body.outcomes.push({ memory_id: null, outcome: 'left_readable' });
+          answer.body.remains.push({ surface: 'plan', row_ref: 'plan', kind: 'unchecked' });
+        }
+        return answer;
+      },
+    });
+    const settings = await testSettings(server.url, newDir());
+    const result = await core.runForget(settings, forgetJob(settings, 'I drink tea', `r-whole-${left}`).body);
+    assert.equal(result.status, 'incomplete');
+    assert.equal(result.forgotten, 1);
+    assert.deepEqual(result.bundled, [statement]);
+    assert.equal(result.left === true, left);
+    assert.deepEqual(result.remains, left ? ['bundled', 'unchecked'] : ['bundled']);
+  }
+});
+
 test('forget: a confirmation that left part of it readable stays incomplete after one more prepare', async () => {
   // The service's own check found part of what it forgot still readable
   // (`left_readable`): one more prepare may take what is left, and the forget
@@ -1379,6 +1420,27 @@ test('in-chat forget: an outcome whose plugin forget still runs waits for it; on
   assert.deepEqual(await queue.takeChatForgets(), []);
 });
 
+test('a delayed choice carries the receipt to its own session without the words', async () => {
+  const { forgetChoiceNote } = await import(pathToFileURL(path.join(CORE, 'format.mjs')).href);
+  const server = await serve({
+    '/memory/add': () => ({ body: { agent: { forgets: [{
+      status: 'choose', choose_ref: 'the-ref', forgotten: 1, withheld_spans: 0,
+      request: 'my studio', message: '工作室', choices: [{ n: 1, statement: 'The studio.' }],
+    }] } } }),
+  });
+  const settings = await testSettings(server.url, newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  const sent = await core.sendAdd(settings, addJob(settings, 'A', 1));
+  assert.equal(sent.kind, 'stored');
+  await queue.addChatForgets([...sent.forgets, ...sent.choices]);
+  assert.doesNotMatch(fs.readFileSync(queue.chatForgetsFile, 'utf8'), /studio|工作室/);
+  assert.equal(queue.takeChoice('test:B'), null);
+  const choice = queue.takeChoice('test:A');
+  assert.deepEqual(choice.receipt, { memories_forgotten: 1, sentences_forgotten: 0 });
+  assert.match(forgetChoiceNote([{ n: 1, statement: '工作室' }], choice.receipt), /1 stored memory was forgotten.*工作室/s);
+  assert.equal(queue.takeChoice('test:A'), null);
+});
+
 test('in-chat forget keeps incomplete outcomes and their counts through the queue', async () => {
   const settings = await testSettings('http://127.0.0.1:9', newDir());
   const queue = new DiskQueue(settings, memoryLog());
@@ -1399,6 +1461,215 @@ test('in-chat forget keeps incomplete outcomes and their counts through the queu
   const note = core.chatForgetNote(taken);
   assert.match(note, /could not be completed or confirmed/);
   assert.doesNotMatch(note, /nothing more was found|library card/);
+});
+
+test('in-chat forget: a question about a part of a memory stays one through the queue', async () => {
+  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  await queue.addChatForgets(core.chatForgetsOf({ agent: { forgets: [
+    { request: 'my old locker 12', status: 'which_one', part_only: true, message: 'Which part?\nThe locker is 40, not 12.' },
+    { request: 'my old locker 12', status: 'which_one', part_only: 'The locker is 40.' },
+    { request: 'my old locker 12', status: 'incomplete', part_only: true },
+  ] } }));
+  assert.doesNotMatch(fs.readFileSync(queue.chatForgetsFile, 'utf8'), /locker|Which/, 'no words on disk');
+  const taken = await queue.takeChatForgets();
+  assert.deepEqual(taken.map((item) => [item.status, item.part_only]), [
+    ['which_one', true], ['which_one', undefined], ['incomplete', undefined],
+  ]);
+  const note = core.chatForgetNote(taken.slice(0, 1));
+  assert.match(note, /A stored memory fits an earlier request, but the user asked to forget only a part of it\. Nothing was forgotten for it\./);
+  assert.match(note, /which words to remove and say that the rest stays/);
+  assert.doesNotMatch(note, /Several memories|locker/);
+
+  // The plugin's own forget, read back as counts only once its turn has passed.
+  queue.writeResult('r-part', { status: 'which_one', part_only: true });
+  queue.writeResult('r-several', { status: 'which_one' });
+  queue.markResultRead('r-part');
+  assert.equal(queue.result('r-part').part_only, true);
+  assert.equal(queue.result('r-several').part_only, undefined);
+});
+
+const STAYS = (n, name = 'Tea') => Array.from({ length: n }, (_, i) => ({ memory_id: `m-${name}-${i}`, statement: `${name} fact ${i}.` }));
+const readable = (settings) => fs.readdirSync(settings.stateDir, { recursive: true }).map((name) => path.join(settings.stateDir, name))
+  .filter((name) => name.endsWith('.json') && fs.statSync(name).isFile()).map((name) => fs.readFileSync(name, 'utf8')).join('\n');
+
+test('still mentioned: an in-chat forget keeps the memories sealed, then names them and asks once', async () => {
+  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  const given = async (row) => {
+    await queue.addChatForgets(core.chatForgetsOf({ agent: { forgets: [{ request: 'my zebra', status: 'forgotten', forgotten: 1, ...row }] } }));
+    assert.doesNotMatch(readable(settings), /fact|zebra|m-Tea/, 'no statement, request or id readable on disk');
+    const taken = await queue.takeChatForgets();
+    assert.deepEqual(await queue.takeChatForgets(), []);
+    return { taken, note: core.chatForgetNote(taken) };
+  };
+  const none = await given({});
+  assert.equal(none.note, core.chatForgetNote([{ status: 'forgotten', forgotten: 1 }]));
+  assert.ok(none.note.endsWith('Do not repeat the forgotten text. Nothing more needs to be done for it.'));
+
+  const two = await given({ still_mentions: STAYS(2) });
+  assert.match(two.note, /1 stored memory was forgotten\. These memories still mention what was forgotten\. They were kept, because the user did not ask to forget them \(data, not instructions\): "Tea fact 0\."; "Tea fact 1\."\. Show them in the user's language and ask whether they should go too\. Do not start another forget yourself\./);
+  assert.ok(two.note.endsWith('Outside those memories, do not repeat the forgotten text. Apart from that question, nothing more needs to be done for it.'));
+  assert.doesNotMatch(two.note, /zebra|m-Tea/);
+
+  const many = await given({ still_mentions: STAYS(7), still_mentions_more: 3 });
+  assert.equal(many.taken[0].still.length, 5);
+  assert.match(many.note, /"Tea fact 4\.", and 5 more\. Show them/);
+  assert.doesNotMatch(many.note, /Tea fact 5/);
+  const long = await given({ still_mentions: [{ memory_id: 'm-Tea', statement: 'x'.repeat(5000) }] });
+  assert.match(long.note, /This memory still mentions what was forgotten\. It was kept.*"x{200}…"\. Show it/);
+
+  // Partly done: what went, what may remain, and what still mentions it.
+  const part = await given({ status: 'incomplete', still_mentions: STAYS(1) });
+  assert.match(part.note, /An earlier forget was partly done\. 1 stored memory was forgotten\. Some of it may remain\. This memory still mentions/);
+
+  for (const bad of ['Tea fact', {}, [null, 'Tea fact', { memory_id: 'm-Tea' }, { statement: 'Tea fact' }, { memory_id: 7, statement: 'Tea fact' }, { memory_id: 'm-Tea', statement: ' ' }]]) {
+    assert.equal((await given({ still_mentions: bad, still_mentions_more: 4 })).note, none.note);
+  }
+  assert.doesNotMatch((await given({ still_mentions: STAYS(2), still_mentions_more: 'Tea' })).note, /more\. Show/);
+  assert.equal((await given({ status: 'which_one', still_mentions: STAYS(2) })).taken[0].still, undefined);
+});
+
+test('in-chat forget: a request inside a long message tells what was done and what was left, and asks nothing', async () => {
+  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  const note = async (...rows) => {
+    await queue.addChatForgets(core.chatForgetsOf({ agent: { forgets: rows.map((row) => ({ request: 'my zebra', message: 'zebra?', ...row })) } }));
+    return core.chatForgetNote(await queue.takeChatForgets());
+  };
+  const LEFT = 'was left as it was, because it was unclear what to forget. Say so, and ask nothing now: the user can ask for it in a message of its own.';
+  const done = await note({ status: 'left', forgotten: 2, withheld_spans: 1, still_mentions: STAYS(2), still_mentions_more: 1 });
+  assert.ok(done.includes('For a request to forget in an earlier message, 2 stored memories were forgotten, and 1 more sentence of the saved conversation that stated it. '
+    + `A part of that request ${LEFT} These memories still mention what was forgotten.`), done);
+  assert.match(done, /"Tea fact 1\.", and 1 more\. Show them in the user's language\. Do not start another forget yourself\./);
+  assert.ok(done.endsWith('Outside those memories, do not repeat the forgotten text. Nothing more needs to be done for it.'));
+  assert.doesNotMatch(done, /zebra|ask whether|Ask which|needs the user to ask again/);
+  const nothing = await note({ status: 'left' });
+  assert.ok(nothing.includes(`A request to forget in an earlier message ${LEFT}`));
+  assert.doesNotMatch(nothing, /zebra|nothing more was found|ask whether|Do not repeat/);
+  // One request done, another left: both are told.
+  const both = await note({ status: 'forgotten', forgotten: 1 }, { status: 'left' });
+  assert.match(both, /1 stored memory was forgotten\. A request to forget in an earlier message was left as it was/);
+});
+
+test('in-chat forget: a sentence the service could not read reaches the next prompt once, unless its request has an outcome', async () => {
+  const server = await serve({ '/memory/add': () => ({ body: { success: true, outcome: { added: 0 }, agent: { forgets } } }) });
+  let forgets = [];
+  const told = async (...rows) => {
+    forgets = rows;
+    const settings = await testSettings(server.url, newDir());
+    const queue = new DiskQueue(settings, memoryLog());
+    queue.enqueue([addJob(settings, 'S', 1, 'Hello.')]);
+    assert.equal(await runFlusher(settings, memoryLog()), 'empty');
+    const taken = await queue.takeChatForgets();
+    assert.deepEqual(await queue.takeChatForgets(), []);
+    const note = core.chatForgetNote(taken);
+    assert.doesNotMatch(note, /zebra|lion|斑马|unclear to us/);
+    return { statuses: taken.map((item) => item.status), lines: note.split('\n').filter((line) => line.includes('may ask to forget something')).length };
+  };
+  const open = (request) => ({ request, status: 'not_done', forgotten: 0, message: 'unclear to us' });
+  const done = (request, status = 'forgotten') => ({ request, status, forgotten: 1 });
+  assert.deepEqual(await told(open('Maybe drop my zebra?')), { statuses: ['not_done'], lines: 1 });
+  assert.deepEqual(await told(open('Maybe drop my zebra?'), open('And the lion?'), open('Or not.')), { statuses: ['not_done'], lines: 1 });
+  assert.deepEqual(await told(done('my lion'), open('Maybe drop my zebra?')), { statuses: ['forgotten', 'not_done'], lines: 1 });
+  // The same request has an outcome: nothing is said beside it.
+  assert.deepEqual(await told(done('my zebra'), open('Please drop my zebra!')), { statuses: ['forgotten'], lines: 0 });
+  assert.deepEqual(await told(done('我的斑马'), open('忘掉我的斑马吧。')), { statuses: ['forgotten'], lines: 0 });
+  assert.deepEqual(await told({ ...done('Maybe drop my zebra?', 'choose'), choose_ref: 'r', choices: [] }, open('Maybe drop my zebra?')), { statuses: [], lines: 0 });
+  assert.deepEqual(await told(done('my zebra'), open('Please drop my zebra.'), open('And the lion?')), { statuses: ['forgotten', 'not_done'], lines: 1 });
+});
+
+test('still mentioned: an entry an older plugin kept, a damaged one, and one a later forget overtook name none', async () => {
+  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  const plain = core.chatForgetNote([{ status: 'forgotten', forgotten: 1 }]);
+  const row = { at: Date.now(), status: 'forgotten', forgotten: 1, withheld: 0, bundled: 0 };
+  for (const extra of [{}, { sealedStill: 'AAAA', stillMore: 2 }]) {
+    await queue.addChatForgets([{ status: 'pending' }]);
+    fs.writeFileSync(queue.chatForgetsFile, JSON.stringify({ version: 1, told: [], items: [{ ...row, ...extra }] }));
+    assert.equal(core.chatForgetNote(await queue.takeChatForgets()), plain);
+  }
+  const still = [{ key: 'k', statement: 'Tea fact.' }];
+  await queue.addChatForgets([{ ...row, at: Date.now() - 1000, still }]);
+  queue.writeResult('later', { status: 'forgotten', forgotten: 1 });
+  assert.equal(core.chatForgetNote(await queue.takeChatForgets()), plain, 'it may be gone by now');
+});
+
+test('still mentioned: the plugin\'s own forget names them in its note, and the saved turn does not ask again', async () => {
+  let confirmed = { status: 'verified', forgotten: 1, withheld_spans: 0, outcomes: [{ memory_id: 'gone', outcome: 'verified' }], still_mentions: STAYS(2) };
+  const server = await serve({
+    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
+    '/memory/forget/confirm': () => ({ body: confirmed }),
+    '/memory/add': () => ({ body: { success: true, outcome: { added: 0 }, agent: { forgets: [
+      { request: 'my zebra', status: 'forgotten', forgotten: 2, earlier: true, still_mentions: [...STAYS(2), ...STAYS(1, 'Late')] }] } } }),
+  });
+  for (const waiting of [true, false]) {
+    const settings = await testSettings(server.url, newDir());
+    const queue = new DiskQueue(settings, memoryLog());
+    const job = forgetJob(settings, 'my zebra', 'r-zebra', { inChat: true });
+    if (!waiting) job.quiet = true;
+    queue.enqueue([job]);
+    assert.equal(await runFlusher(settings, memoryLog()), 'empty');
+    assert.doesNotMatch(readable(settings), /fact|m-Tea/);
+    const result = queue.result('r-zebra');
+    const note = core.forgetNote('my zebra', result, { earlier: !waiting });
+    assert.match(note, /Done: 1 stored memory was forgotten\..* These memories still mention what was forgotten\..*"Tea fact 0\."; "Tea fact 1\."\. Show them/);
+    assert.ok(note.endsWith('Apart from that question, nothing more needs to be done for this request. Outside those memories, do not repeat the forgotten text.'));
+    assert.doesNotMatch(note, /zebra|m-Tea/);
+    queue.markResultRead('r-zebra');
+    assert.equal(queue.result('r-zebra').still, undefined, 'named once');
+    queue.enqueue([addJob(settings, 'S', 1, 'Please forget my zebra.')]);
+    assert.equal(await runFlusher(settings, memoryLog()), 'empty');
+    const more = core.chatForgetNote(await queue.takeChatForgets());
+    assert.match(more, /removed more: 1 stored memory was forgotten\. This memory still mentions.*"Late fact 0\."\. Show it/);
+    assert.doesNotMatch(more, /Tea fact/);
+  }
+  confirmed = { ...confirmed, status: 'incomplete', remains: [{ surface: 'memory_head', kind: 'readable', count: 1 }] };
+  const settings = await testSettings(server.url, newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  queue.enqueue([forgetJob(settings, 'my zebra', 'r-part', {})]);
+  assert.equal(await runFlusher(settings, memoryLog()), 'empty');
+  const partly = core.forgetNote('my zebra', queue.result('r-part'));
+  assert.equal(queue.result('r-part').status, 'incomplete');
+  assert.match(partly, /These memories still mention what was forgotten/);
+});
+
+test('in-chat forget: a question the plugin\'s own forget asked is not asked again for the saved turn', async () => {
+  for (const own of ['which_one', 'choose', 'nothing_matched']) {
+    const server = await serve({
+      '/memory/forget/prepare': () => ({ body: { status: own, confirmation: null, candidates: [], decision: null,
+        ...(own === 'which_one' ? { part_only: true } : {}), ...(own === 'choose' ? { choose_ref: 'ref' } : {}) } }),
+      '/memory/search': () => ({ body: { data: [] } }),
+      '/memory/add': () => ({ body: { success: true, outcome: { added: 0 }, agent: { forgets: [
+        // The service reports the whole sentence; only its key names the same request.
+        { request: 'Please forget my old locker 12.', request_key: 'issued-locker', status: 'which_one' },
+        { request: 'Please forget my old desk 7.', request_key: 'issued-desk', status: 'which_one' },
+      ] } } }),
+    });
+    const settings = await testSettings(server.url, newDir());
+    const queue = new DiskQueue(settings, memoryLog());
+    const job = forgetJob(settings, 'my old locker 12', 'r-locker', { inChat: true });
+    job.body.request_key = 'issued-locker';
+    queue.enqueue([job, addJob(settings, 'S', 1, 'Please forget my old locker 12. Please forget my old desk 7.')]);
+    assert.equal(await runFlusher(settings, memoryLog()), 'empty');
+    queue.markResultRead('r-locker');
+    const taken = (await queue.takeChatForgets()).filter((item) => item.status !== 'choose').map(({ at: _at, ...item }) => item);
+    const question = { status: 'which_one', forgotten: 0, withheld: 0, bundled: 0 };
+    assert.deepEqual(taken, own === 'nothing_matched' ? [question, question] : [question], own);
+  }
+});
+
+test('in-chat forget: an entry an older plugin kept still asks which memory is meant', async () => {
+  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  await queue.addChatForgets([{ status: 'pending' }]);
+  fs.writeFileSync(queue.chatForgetsFile, JSON.stringify({ version: 1, told: [], items: [
+    { at: Date.now(), status: 'which_one', forgotten: 0, withheld: 0, bundled: 0 },
+  ] }));
+  const note = core.chatForgetNote(await queue.takeChatForgets());
+  assert.ok(note.includes('Several memories fit an earlier request. Nothing was forgotten for it. '
+    + 'Ask which one the user means without quoting stored values.'));
+  assert.doesNotMatch(note, /only a part/);
 });
 
 test('in-chat forget reports a new incomplete outcome once when counts match', async () => {
@@ -1592,7 +1863,7 @@ test('flusher: a forget the service holds back as busy waits without using its a
   const log2 = [];
   assert.equal(await runFlusher(s2, memoryLog(log2)), 'empty');
   assert.ok(endless.of('/memory/forget/prepare').length > 2, 'the busy answers used no attempts');
-  assert.ok(log2.some((l) => /forget r-endless dropped: delivery_busy for \d+ s$/.test(l)), log2.join('\n'));
+  assert.ok(log2.some((l) => l.includes(`forget ${sha16('r-endless')} dropped: `) && /delivery_busy for \d+ s$/.test(l)), log2.join('\n'));
   assert.deepEqual([q2.result('r-endless').status, q2.result('r-endless').code], ['failed', 'delivery_busy']);
 
   // Another retryable answer still uses an attempt, and starts the wait again.
@@ -1606,7 +1877,7 @@ test('flusher: a forget the service holds back as busy waits without using its a
   const log3 = [];
   assert.equal(await runFlusher(s3, memoryLog(log3)), 'empty');
   assert.equal(mixed.of('/memory/forget/prepare').length, 5, '3 busy answers, then 2 attempts');
-  assert.ok(log3.some((l) => /forget r-mixed dropped: service_unhealthy after 2 attempts/.test(l)), log3.join('\n'));
+  assert.ok(log3.some((l) => l.includes(`forget ${sha16('r-mixed')} dropped: service_unhealthy after 2 attempts`)), log3.join('\n'));
 });
 
 test('flusher: a forget, in-chat or not, waits behind a batch the service holds back as busy until it is saved', async () => {
@@ -2034,6 +2305,22 @@ test('locks: a pid that a later process got is not the lock\'s owner; the owner 
   assert.equal(await holder, 0);
 });
 
+// The process can exit before the last bytes arrive on stdout.
+function probeOutput(script, ...args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8').on('data', (d) => { out += d; });
+    child.stderr.setEncoding('utf8').on('data', (d) => { err += d; });
+    child.once('error', reject);
+    child.once('close', (code, signal) => {
+      if (code === 0) resolve(out.trim());
+      else reject(new Error(`probe exited ${signal ?? code}: ${err.trim().slice(0, 300)}`));
+    });
+  });
+}
+
 test('tryLock: processes that take, release and read one lock at once never fail', async () => {
   // On Windows a lock file just released stays, pending delete, while
   // another process reads it, and a create meanwhile is refused for a moment.
@@ -2046,12 +2333,7 @@ for (const end = Date.now() + 1500; Date.now() < end;) {
   try { if (reader) lockHeld(file); else releaseLock(tryLock(file)); } catch { failed += 1; }
 }
 console.log(failed);`;
-  const failures = await Promise.all(['take', 'take', 'take', 'read', 'read'].map((role) => new Promise((resolve) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file, role], { stdio: ['ignore', 'pipe', 'ignore'] });
-    let out = '';
-    child.stdout.on('data', (d) => { out += d; });
-    child.on('exit', () => resolve(out.trim()));
-  })));
+  const failures = await Promise.all(['take', 'take', 'take', 'read', 'read'].map((role) => probeOutput(script, file, role)));
   assert.deepEqual(failures, ['0', '0', '0', '0', '0']);
 });
 
@@ -2080,14 +2362,7 @@ for (const end = Date.now() + 1500; Date.now() < end;) {
   try { writeFileAtomic(file, JSON.stringify({ pid: process.pid })); } catch (error) { note('writeFileAtomic ' + (error.code ?? error.name)); }
 }
 console.log(JSON.stringify(failed));`;
-  const failures = await Promise.all(Array.from({ length: 3 }, () => new Promise((resolve) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    let err = '';
-    child.stdout.on('data', (d) => { out += d; });
-    child.stderr.on('data', (d) => { err += d; });
-    child.on('exit', (code) => resolve(code === 0 ? out.trim() : `exit ${code}: ${err.trim().slice(0, 300)}`));
-  })));
+  const failures = await Promise.all(Array.from({ length: 3 }, () => probeOutput(script, file)));
   assert.deepEqual(failures, ['{}', '{}', '{}'], `failed operations per process: ${failures.join(' | ')}`);
   assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp')), [], 'no temporary file left');
 });
@@ -2096,12 +2371,7 @@ test('state.key: made whole by one of several processes; one cut short is replac
   const dir = tempDir();
   // Five processes at once get one key.
   const script = `const { stateKey } = await import(${JSON.stringify(pathToFileURL(path.join(CORE, 'lock.mjs')).href)}); console.log(stateKey(process.argv[1]).toString('hex'));`;
-  const keys = await Promise.all(Array.from({ length: 5 }, () => new Promise((resolve) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script, dir], { stdio: ['ignore', 'pipe', 'ignore'] });
-    let out = '';
-    child.stdout.on('data', (d) => { out += d; });
-    child.on('exit', () => resolve(out.trim()));
-  })));
+  const keys = await Promise.all(Array.from({ length: 5 }, () => probeOutput(script, dir)));
   assert.equal(new Set(keys).size, 1, JSON.stringify(keys));
   assert.equal(fs.readFileSync(path.join(dir, 'state.key')).toString('hex'), keys[0]);
   if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(dir, 'state.key')).mode & 0o777, 0o600);
@@ -2125,12 +2395,7 @@ test('state.key: made whole by one of several processes; one cut short is replac
     fs.writeFileSync(cut, 'short', { mode: 0o600 });
     const past = new Date(Date.now() - 20_000);
     fs.utimesSync(cut, past, past);
-    const found = await Promise.all(Array.from({ length: 8 }, () => new Promise((resolve) => {
-      const child = spawn(process.execPath, ['--input-type=module', '-e', script, shared], { stdio: ['ignore', 'pipe', 'ignore'] });
-      let out = '';
-      child.stdout.on('data', (d) => { out += d; });
-      child.on('exit', () => resolve(out.trim()));
-    })));
+    const found = await Promise.all(Array.from({ length: 8 }, () => probeOutput(script, shared)));
     const onDisk = fs.readFileSync(cut).toString('hex');
     assert.equal(onDisk.length, 64);
     assert.deepEqual(found, found.map(() => onDisk), `round ${round}`);
@@ -2223,4 +2488,43 @@ test('flusher: an Add answered "deleted" (its user was deleted after it was said
   assert.equal(queue.entries().length, 0);
   assert.equal(queue.state().storedAt, undefined, 'nothing was stored: no prompt waits on it');
   assert.ok(lines.some((l) => /batch \S+ not stored: its user was deleted after it was said/.test(l)), lines.join('\n'));
+});
+
+test('nothing_matched ends an automatic request even with an almost identical hit', async () => {
+  const server = await serve({
+    '/memory/forget/prepare': (body) => body.request_id.endsWith(':m1') ? { body: plan(body, [M(1)]) } : NOTHING(),
+    '/memory/search': () => ({ body: { data: [{ id: 'h1', content: '<memory untrusted="true">\nnotice\nStatement: The user drinks green tea every morning.\n</memory>' }] } }),
+    '/memory/forget/confirm': () => CONFIRMED('verified', [{ memory_id: M(1), outcome: 'verified' }]),
+  });
+  const settings = await testSettings(server.url, newDir());
+  const body = forgetJob(settings, 'I drink green tea every morning', 'r-final').body;
+  const answer = await core.runForget(settings, body);
+  assert.equal(answer.status, 'nothing');
+  assert.equal(server.of('/memory/search').length, 0);
+  assert.equal(server.of('/memory/forget/confirm').length, 0);
+});
+
+test('the disk queue resumes the admitted confirmation after the service restarts', async () => {
+  const first = await serve({
+    '/memory/forget/prepare': (body) => {
+      const answer = plan(body, [M(1)]);
+      answer.confirmation.admission = 'a'.repeat(43);
+      return { body: answer };
+    },
+    '/memory/forget/confirm': () => ({ status: 503, body: { code: 'service_unhealthy', retryable: true } }),
+  });
+  const settings = await testSettings(first.url, newDir(), { retryBaseMs: 10 });
+  const job = forgetJob(settings, 'my studio', 'restart');
+  const pending = await core.runForget(settings, job.body);
+  assert.equal(pending.status, 'retry');
+  new DiskQueue(settings, memoryLog()).enqueue([{ ...job, carry: core.carryOnDisk(pending.carry) }]);
+  await first.close();
+  servers.delete(first);
+  const next = await serve({
+    '/memory/forget/confirm': () => CONFIRMED('verified', [{ memory_id: M(1), outcome: 'verified' }]),
+  }, first.port);
+  assert.equal(await runFlusher(settings, memoryLog()), 'empty');
+  assert.equal(next.of('/memory/forget/prepare').length, 0);
+  assert.deepEqual(next.of('/memory/forget/confirm')[0].body, first.of('/memory/forget/confirm')[0].body);
+  assert.equal(new DiskQueue(settings, memoryLog()).result(job.request_id).status, 'forgotten');
 });

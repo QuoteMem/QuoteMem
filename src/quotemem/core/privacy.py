@@ -22,6 +22,7 @@ from typing import Annotated, Any, Final, Literal, Protocol, Self
 
 from pydantic import model_validator
 
+from quotemem.core import privacy_epoch
 from quotemem.core.entities import MemorySnapshotV2, QuoteSpanV1, RevisionReason
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ULID, ContentBindingDigest
@@ -125,7 +126,8 @@ def expire_candidate(row: Mapping[str, Any], *, commit_seq: int, now: int) -> di
         raise QuoteMemError("immutable_field", "Only a pending candidate expires")
     return CandidateRowV2.model_validate({
         **row, "status": "expired", "reason_code": "evidence_invalidated",
-        "hold_evidence": False, "terminal_at": now, "commit_seq": commit_seq,
+        "hold_evidence": False, "held_evidence_ids": None, "terminal_at": now,
+        "commit_seq": commit_seq,
     }).model_dump(mode="json")
 
 
@@ -182,14 +184,9 @@ class CompensationChoice:
 
 
 def surviving_groups(snapshot: MemorySnapshotV2, read: Readability) -> tuple[int, ...]:
-    """Return the indexes of the support groups that pass ``p_group``; none for an erased
-    version."""
-    if snapshot.erased:
-        return ()
-    return tuple(
-        index for index, group in enumerate(snapshot.support_groups)
-        if read.p_group(snapshot.quote_spans, group)
-    )
+    """Return the indexes of the support groups whose Evidence is still readable; none for an
+    erased version. Withheld bytes hide a quote and never end its support (``p_ver``)."""
+    return () if snapshot.erased else read.sources(snapshot)
 
 
 def choose_compensation(
@@ -333,6 +330,7 @@ def _token_words(tokens: Sequence[str]) -> list[str | None]:
     return words
 
 
+@privacy_epoch.derived
 def support_words(text: str) -> frozenset[str]:
     """The words a dependent's trim compares: stems of ``token_seq``'s tokens.
 
@@ -392,12 +390,13 @@ English: personal pronouns and 们, the structural and aspect particles, 是 and
 adverbs 也 都 就 还 又 很."""
 
 _CLAUSE_CUT: Final = re.compile(
-    r"\s*(?:[，,；;、。！？!?：:]"
+    r"\s*(?:[，；;、。！？!?]|[,：:](?!(?<=\d.)\d)"
     r"|(?:而且|并且|但是|可是|不过|同时|所以|因为|还有|和|还|也|但)(?=我|你|您|他|她|它|用户)"
     r"|\b(?:and|but|so)\b)\s*",
     re.IGNORECASE,
 )
-"""Where a quote in any script is cut into clauses (``clause_runs``): clause marks, and a
+"""Where a quote in any script is cut into clauses (``clause_runs``): clause marks, but none
+inside a number or a time ("1,200", "6:40"), and a
 connective (和, 并且, 而且, 还, 也, 但是 …) only where a subject follows it, so it joins two
 clauses, not two nouns; "and", "but" and "so" in a mixed quote."""
 
@@ -462,6 +461,7 @@ def fact_terms(text: str) -> frozenset[str]:
     return frozenset(found)
 
 
+@privacy_epoch.derived
 def shown_terms(text: str) -> frozenset[str]:
     """The terms a text shows, as ``fact_terms`` forbids them: its words of other scripts,
     and of each Han, Kana or Hangul run its adjacent pairs and every character.
@@ -856,6 +856,11 @@ def own_clauses(text: str, statement: str, description: str | None) -> tuple[tup
         if han and han <= allowed:
             found.append((start, end))
     return tuple(found)
+
+
+def clause_separator(text: str) -> bool:
+    """Whether the gap between two clauses contains only their join or punctuation."""
+    return not _CLAUSE_CUT.sub("", text).strip()
 
 
 def clause_pieces(text: str, start: int = 0, end: int | None = None) -> list[tuple[int, int]]:

@@ -15,6 +15,8 @@ from quotemem.core.early_check import EarlyCheckReplyV1, EarlyWordReplyV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import EXTRACT_V12_SCHEMA_ID, ExtractOutputV12
 from quotemem.core.extraction_records import ExtractionAdmissionV2
+from quotemem.core.forget_forms import ForgetFormsV1
+from quotemem.core.forget_parts import ForgetPartsReplyV1
 from quotemem.core.forget_pick import (
     ForgetPickClassifyV1,
     ForgetPickRemaindersV1,
@@ -45,7 +47,9 @@ from quotemem.core.reader_note import ReaderNoteV1
 from quotemem.core.session_rollup import SessionRollupV1
 from quotemem.core.source_labels import SourceLabelsOutputV1
 from quotemem.forget.ask import AskReplyV1
+from quotemem.forget.effect import EffectReplyV1
 from quotemem.forget.parse_reply import ParseReplyV1, ScreenReplyV1
+from quotemem.forget.wish import WishReplyV1
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
 MAX_JUDGE_CONCURRENCY = 16
@@ -275,10 +279,12 @@ ProviderUsage = ProviderUsageV1
 
 
 InferenceOutput = (SourceLabelsOutputV1 | ExtractOutputV12 | JudgeBatchOutputV8 | JudgeV8
+                   | ForgetPartsReplyV1
                    | ForgetPickClassifyV1 | ForgetPickRemaindersV1 | ForgetPickTellsV1
                    | PremiseVerdictV1 | RerankOrderV1 | ConflictVerdictV1 | ReaderNoteV1
                    | SessionRollupV1 | EarlyCheckReplyV1 | EarlyWordReplyV1
-                   | NameCheckOutputV3 | AskReplyV1 | ParseReplyV1 | ScreenReplyV1)
+                   | ForgetFormsV1 | NameCheckOutputV3 | AskReplyV1 | ParseReplyV1 | ScreenReplyV1
+                   | WishReplyV1 | EffectReplyV1)
 """Every model registered with `quotemem.providers.contracts.register_output`."""
 
 InferenceRecord = ExtractionAdmissionV2
@@ -334,6 +340,8 @@ class StoredInferenceOutput(StrictModel):
     @model_validator(mode="after")
     def output_parity(self) -> Self:
         """Reject a purpose/schema mismatch even after loading archived data."""
+        if isinstance(self.output, ForgetFormsV1):
+            raise ValueError("A forget dictionary reply cannot be stored")
         if self.call_no and self.schema_id != EXTRACT_V12_SCHEMA_ID:
             raise ValueError("Only an extraction reply has a fresh logical call")
         if self.timeout_ms > 300000 and (

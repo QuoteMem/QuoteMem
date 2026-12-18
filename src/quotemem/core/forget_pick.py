@@ -34,7 +34,7 @@ import json
 import random
 from collections import Counter
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, Final, Literal, cast, get_args
 
 from pydantic import Field
@@ -43,6 +43,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import AdvertisedRequest
 from quotemem.core.forget_detail import detail_question
 from quotemem.core.forget_match import name_only
+from quotemem.core.statement import token_contained
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
 FORGET_PICK_PROMPT_VERSION = "memory-forget-pick-v1"
@@ -56,6 +57,11 @@ MAX_FORGET_CANDIDATES = 10
 """Candidates per pick: the Search ``top_k`` of the statement (``top_k=10``)."""
 FIRST_FORGET_PICK_VOTES = 2
 MAX_FORGET_PICK_VOTES = 7
+_NAMING_READINGS: Final = 4
+"""More readings of a page, asked beside the first two. They decide no role: a memory one of them
+names comes to the effect votes, which decide. Of 47 readings of "all memories about events from
+December 2025" in one store, 28 called the holiday of that month unrelated: two readings miss it
+in one request of three, six in one of twenty."""
 """Calls (votes) per stage and therefore per decision (at most 7)."""
 MAX_FORGET_STATEMENT_CHARS = 1000
 _MAX_RECORDS = 1 + MAX_FORGET_CANDIDATES + 1
@@ -126,10 +132,27 @@ FORGET_TELLS_PROMPT_DIGEST = hashlib.sha256(FORGET_TELLS_PROMPT.encode("utf-8"))
 """SHA-256 of the system prompt every ``tells`` request of a complete forget sends: its own
 prompt, so the pick's prompt and its digest stay as every other mode sends them."""
 
+_RECEIPT_PROMPT = FORGET_TELLS_PROMPT.partition("For every memory")[0] + """\
+For every memory answer "tells": true if a reader can still learn any substantive part of \
+the target fact about the same subject. Count an implied fact, including a past activity, \
+a plan that went ahead, or an activity revealed by a reaction to doing it. The date and \
+other qualifiers may be missing. [value] hides words for privacy. Judge the remaining \
+claim without requiring those words. Answer false for a different subject, an unrelated \
+use of a name or number, or a shared topic alone.
+
+Reply with JSON only, answering every id exactly once in the order given."""
+_RECEIPT_DIGEST = hashlib.sha256(_RECEIPT_PROMPT.encode("utf-8")).hexdigest()
+
 Role = Literal["same_fact", "part", "identity", "unrelated"]
 _SAME: Final[Role] = get_args(Role)[0]
 """The ``same_fact`` role."""
-_ABOUT: Final = frozenset(get_args(Role)[:3])
+PART: Final[Role] = get_args(Role)[1]
+"""Only a part of the candidate was requested."""
+IDENTITY: Final[Role] = get_args(Role)[2]
+"""A candidate identifying a participant in the request."""
+UNRELATED: Final[Role] = get_args(Role)[3]
+"""A different assertion, even if its subject is the same."""
+_ABOUT: Final = frozenset((_SAME, PART, IDENTITY))
 """The roles of a candidate about a whole referent: ``same_fact``, ``part``, ``identity``."""
 Stage = Literal["classify", "remainders", "tells"]
 Method = Literal["same_fact", "minimal", "minimal_identity", "joint_fallback"]
@@ -194,7 +217,7 @@ which the pinned prompt read as telling the request. Only the rewordings' check 
 to withhold, never the judge's to take whole."""
 
 
-def forget_prompt(stage: Stage, target: str, *, rewordings: bool = False,
+def forget_prompt(stage: Stage, target: str, *, rewordings: bool = False, receipt: bool = False,
                   ) -> tuple[str, str, str]:
     """The system prompt, its version and its digest a vote of ``stage`` sends for
     ``target``: a detail question's own (`detail_question`), the ``tells`` of the
@@ -202,6 +225,8 @@ def forget_prompt(stage: Stage, target: str, *, rewordings: bool = False,
     tells'."""
     detail = detail_question(target) is not None
     if stage == "tells":
+        if receipt and not detail:
+            return _RECEIPT_PROMPT, "memory-forget-receipt-v1", _RECEIPT_DIGEST
         if rewordings and not detail and name_only(target):
             return (FORGET_TELLS_NAME_PROMPT, FORGET_TELLS_NAME_PROMPT_VERSION,
                     FORGET_TELLS_NAME_PROMPT_DIGEST)
@@ -355,16 +380,46 @@ class ForgetPickV1:
     roles: tuple[Role, ...]
     method: Method | None
     stages: tuple[StageTallyV1, ...]
+    denied_match: bool = False
+    """The classifier found neither an individual link nor a joint match."""
+    tells_only: tuple[int, ...] = ()
+    """Whole-request candidates nominated by presence alone, before checking joint scope."""
+    together: bool = False
+    """Whether classification also endorsed a whole-request match jointly."""
+    not_fact: tuple[int, ...] = ()
+    """For a whole request, whose roles are folded into one: the candidates most votes did not
+    call the asked fact itself or one that identifies it."""
+    some_part: tuple[int, ...] = ()
+    """The candidates at least one vote called a part: more is told there than was asked."""
+    also: tuple[int, ...] = ()
+    """The candidates a reading beside the votes named as the asked fact or a part of it."""
+    also_itself: tuple[int, ...] = ()
+    """Those of ``also`` that no such reading called a part of it."""
+    beside: int = 0
+    """How many such readings were asked."""
 
     @property
     def calls(self) -> int:
         """Provider calls the pick made."""
-        return sum(stage.calls for stage in self.stages)
+        return sum(stage.calls for stage in self.stages) + self.beside
 
     @property
     def fallbacks(self) -> int:
         """Decisions settled by their fallback."""
         return sum(decision.fallback for stage in self.stages for decision in stage.decisions)
+
+
+def named_by_one(pick: ForgetPickV1) -> set[int]:
+    """The candidates one vote at least named: as the asked fact or a part of it, or as
+    telling it, or a reading beside them. What the votes decided does not matter here."""
+    found = set(pick.also)
+    for stage in pick.stages:
+        for item in stage.decisions:
+            key, _, index = item.key.partition(":")
+            if any(count and (value in (_SAME, PART) if key == "role" else
+                              key == "tells" and value == "true") for value, count in item.votes):
+                found.add(int(index))
+    return found
 
 
 def _sequential(calls: Sequence[Callable[[], ForgetPickOutput | None]]) -> list[
@@ -381,6 +436,33 @@ def _order(count: int, stage: Stage, vote: int) -> list[int]:
 
 def _message(payload: Mapping[str, object]) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+class PickText(str):
+    """A candidate's statement with the names of whom it is about, as the store knows them and
+    the statement does not say: "The user's coworker got promoted." of Jhon."""
+
+    about: tuple[str, ...] = ()
+
+    @classmethod
+    def of(cls, statement: str, about: Sequence[str]) -> str:
+        """``statement`` itself when there is nothing to add."""
+        if not about:
+            return statement
+        text = cls(statement)
+        text.about = tuple(about)
+        return text
+
+
+def unsaid(names: Sequence[str], text: str) -> tuple[str, ...]:
+    """The names a shown text does not say itself."""
+    return tuple(name for name in names if not token_contained(name, text))
+
+
+def _shown(handle: str, statement: str) -> dict[str, object]:
+    """One memory on a page: the names stand beside the statement, as data of their own."""
+    about = statement.about if isinstance(statement, PickText) else ()
+    return {"id": handle, "statement": str(statement), **({"about": list(about)} if about else {})}
 
 
 @dataclass(frozen=True)
@@ -402,21 +484,31 @@ def _majority(counts: Counter[str]) -> str | None:
     return value if top * 2 > answered else None
 
 
-def _poll(ballot: _Ballot, send: Send, rounds: RoundRunner) -> tuple[
-        dict[Hashable, str], StageTallyV1]:
+def _poll(ballot: _Ballot, send: Send, rounds: RoundRunner, *,
+          beside: _Ballot | None = None, named: dict[int, set[str]] | None = None) -> tuple[
+              dict[Hashable, str], StageTallyV1]:
+    """Vote until every decision is settled. The readings of ``beside`` are asked with the first
+    round, so they take no time of their own, and only fill ``named``."""
     counts: dict[Hashable, Counter[str]] = {key: Counter[str]() for key in ballot.keys}
     calls = answered = 0
     while True:
         size = FIRST_FORGET_PICK_VOTES if calls == 0 else min(
             2, MAX_FORGET_PICK_VOTES - calls)
         built = [ballot.build(calls + offset) for offset in range(size)]
+        more = [beside.build(MAX_FORGET_PICK_VOTES + offset) for offset in range(
+            _NAMING_READINGS)] if beside is not None and calls == 0 else []
 
         def call(message: str) -> Callable[[], ForgetPickOutput | None]:
             return lambda: send(ballot.stage, message)
 
-        replies = rounds([call(message) for message, _ in built])
+        replies = rounds([call(message) for message, _ in (*built, *more)])
         calls += size
-        for (_, read), reply in zip(built, replies, strict=True):
+        for (_, read), reply in zip(more, replies[size:], strict=True):
+            found_roles = None if reply is None else read(reply)
+            for key, value in (found_roles or {}).items():
+                if named is not None and isinstance(key, int) and value in (_SAME, PART):
+                    named.setdefault(key, set()).add(value)
+        for (_, read), reply in zip(built, replies[:size], strict=True):
             decided = None if reply is None else read(reply)
             if decided is None:
                 continue
@@ -440,7 +532,9 @@ def _poll(ballot: _Ballot, send: Send, rounds: RoundRunner) -> tuple[
     return result, StageTallyV1(ballot.stage, calls, answered, tuple(tallies))
 
 
-def _classify_ballot(target: str, statements: Sequence[str], *, whole: bool = False) -> _Ballot:
+def _classify_ballot(target: str, statements: Sequence[str], *, whole: bool = False,
+                     heard: Sequence[Counter[str]] | None = None) -> _Ballot:
+    """``heard`` receives every vote's own role of each candidate, which ``whole`` folds."""
     count = len(statements)
     keys: tuple[Hashable, ...] = (*range(count), "together")
 
@@ -448,7 +542,7 @@ def _classify_ballot(target: str, statements: Sequence[str], *, whole: bool = Fa
         order = _order(count, "classify", vote)
         handles = {f"m{position + 1}": index for position, index in enumerate(order)}
         message = _message({"task": "classify", "target": target, "memories": [
-            {"id": handle, "statement": statements[index]} for handle, index in handles.items()]})
+            _shown(handle, statements[index]) for handle, index in handles.items()]})
 
         def read(reply: ForgetPickOutput) -> dict[Hashable, str] | None:
             if not isinstance(reply, ForgetPickClassifyV1):
@@ -460,6 +554,9 @@ def _classify_ballot(target: str, statements: Sequence[str], *, whole: bool = Fa
                 handles[row.id]: _SAME if whole and row.role in _ABOUT else row.role
                 for row in reply.memories}
             decided["together"] = "true" if reply.together else "false"
+            if heard is not None:
+                for row in reply.memories:
+                    heard[handles[row.id]][row.role] += 1
             return decided
 
         return message, read
@@ -468,7 +565,7 @@ def _classify_ballot(target: str, statements: Sequence[str], *, whole: bool = Fa
         if key == "together":
             return "true"
         # The most voted role; a tie keeps an identification protected.
-        ranked = ("identity", "part", "same_fact", "unrelated")
+        ranked = (IDENTITY, PART, _SAME, UNRELATED)
         return max(ranked, key=lambda role: (counts[role], -ranked.index(role)))
 
     def name(key: Hashable) -> str:
@@ -490,8 +587,7 @@ def _remainders_ballot(
         labels = {f"r{number + 1}": record for number, record in enumerate(records)}
         message = _message({
             "task": "remainders", "target": target,
-            "memories": [{"id": handle[index], "statement": statements[index]}
-                         for index in order],
+            "memories": [_shown(handle[index], statements[index]) for index in order],
             "records": [{"id": label, "memories": sorted(handle[index] for index in record)}
                         for label, record in labels.items()],
         })
@@ -522,6 +618,7 @@ def _remainders_ballot(
 def pick_targets(
     target: str, statements: Sequence[str], send: Send, *,
     rounds: RoundRunner = _sequential, minimal: bool = True, whole: bool = False,
+    widely: bool = False,
 ) -> ForgetPickV1:
     """Decide which candidates to forget so the scope no longer states ``target``.
 
@@ -529,7 +626,7 @@ def pick_targets(
     reads as stating it, part of it or identifying that one is about it: those roles are one
     class (`_ABOUT`) when the votes settle, so a split among them is agreement; and each
     candidate is asked on its own too (task ``tells``): one that states or presupposes the
-    referent is taken.
+    referent is nominated. The caller must preserve the extent of a tells-only match.
 
     A complete forget (the ``agent`` Add mode, ``minimal`` False) takes every candidate
     stating the target or part of it whatever the minimal set would be, so when the
@@ -545,6 +642,8 @@ def pick_targets(
         rounds: Runs one round's calls, concurrently or in order.
         minimal: Whether the targets are the minimal set; False for a complete
             forget.
+        widely: Whether more readings of the page only name candidates (`ForgetPickV1.also`),
+            for a caller whose effect votes decide on each.
 
     Returns:
         ForgetPickV1: The targets, roles, method and votes; no targets when nothing
@@ -556,23 +655,49 @@ def pick_targets(
     """
     if not statements or len(statements) > MAX_FORGET_CANDIDATES:
         raise QuoteMemError("invalid_request", "A forget pick needs 1 to 10 candidates")
-    decided, classify = _poll(_classify_ballot(target, statements, whole=whole), send, rounds)
+    heard, also = [Counter[str]() for _ in statements], dict[int, set[str]]()
+    pick = _picked(target, statements, send, heard=heard, rounds=rounds, minimal=minimal,
+                   whole=whole, also=also if widely else None)
+    return replace(pick, some_part=tuple(i for i, votes in enumerate(heard) if votes[PART]),
+                   also=tuple(sorted(also)),
+                   also_itself=tuple(i for i in sorted(also) if PART not in also[i]),
+                   beside=_NAMING_READINGS if widely else 0)
+
+
+def _picked(
+    target: str, statements: Sequence[str], send: Send, *, heard: list[Counter[str]],
+    rounds: RoundRunner, minimal: bool, whole: bool,
+    also: dict[int, set[str]] | None,
+) -> ForgetPickV1:
+    """`pick_targets`, with each vote's own word for every candidate left in ``heard`` and what
+    the readings beside the votes name in ``also``."""
+    decided, classify = _poll(
+        _classify_ballot(target, statements, whole=whole, heard=heard), send, rounds,
+        beside=None if also is None else _classify_ballot(target, statements, whole=whole),
+        named=also)
     roles: tuple[Role, ...] = tuple(
         cast(Role, decided[index]) for index in range(len(statements)))
-    first: tuple[StageTallyV1, ...] = (classify,)
     if whole:
-        # A whole referent is asked per memory too (task ``tells``): a memory that states or
-        # presupposes it is about it, whatever role the classify votes gave it alone.
-        told, tells_tally = _poll(_tells_ballot(target, statements), send, rounds)
-        roles = tuple(_SAME if said else role for said, role in zip(
-            _told(told, tells_tally, len(statements)), roles, strict=True))
-        first = (classify, tells_tally)
+        # Classification has already folded all about roles into same_fact. Preserve
+        # the origin of each extra match: presence alone says nothing about its extent.
+        told, tally = _poll(_tells_ballot(target, statements), send, rounds)
+        extra = tuple(i for i, yes in enumerate(_told(told, tally, len(statements)))
+                      if yes and roles[i] == UNRELATED)
+        roles = tuple(_SAME if i in extra else role for i, role in enumerate(roles))
+        targets = tuple(i for i, role in enumerate(roles) if role == _SAME)
+        joint = decided["together"] == "true"
+        return ForgetPickV1(targets, roles, "same_fact" if targets else None, (classify, tally),
+                            denied_match=not targets and not joint, tells_only=extra,
+                            together=joint, not_fact=tuple(
+                                i for i, votes in enumerate(heard)
+                                if 2 * (votes[_SAME] + votes[IDENTITY]) <= votes.total()))
+    first: tuple[StageTallyV1, ...] = (classify,)
     same = tuple(index for index, role in enumerate(roles) if role == "same_fact")
     rest = tuple(index for index in range(len(statements)) if index not in same)
-    parts = tuple(index for index in rest if roles[index] == "part")
-    named = tuple(index for index in rest if roles[index] == "identity")
+    parts = tuple(index for index in rest if roles[index] == PART)
+    named = tuple(index for index in rest if roles[index] == IDENTITY)
     if not same and decided["together"] == "false":
-        return ForgetPickV1((), roles, None, first)
+        return ForgetPickV1((), roles, None, first, denied_match=not parts and not named)
     if not parts and not named:
         return ForgetPickV1(same, roles, "same_fact" if same else None, first)
     if not minimal:
@@ -626,7 +751,7 @@ def _tells_ballot(target: str, statements: Sequence[str], *,
         handles = {f"m{position + 1}": index for position, index in enumerate(order)}
         message = _message({"task": "tells", "target": target, **(
             {"rewordings": True} if rewordings else {}), "memories": [
-            {"id": handle, "statement": statements[index]} for handle, index in handles.items()]})
+            _shown(handle, statements[index]) for handle, index in handles.items()]})
 
         def read(reply: ForgetPickOutput) -> dict[Hashable, str] | None:
             # An answer out of the given order, or naming another id, answers nothing (fail

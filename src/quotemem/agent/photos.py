@@ -600,6 +600,24 @@ class SubjectPhotos(Attachments):
             raise PhotoError("photos_settling", "Memories changed. Check the photos again")
         return result
 
+    def attachment_states(self, user_id: str,
+                          store: PhotoStore) -> dict[str, tuple[str, int, int]]:
+        """Every memory photo of the user with its state (``shown``, ``asking`` or ``held``),
+        width and height, read at a settled forget mark (place models are served only while
+        all their memory photos are shown, and removed when one is gone).
+
+        Raises:
+            PhotoError: ``photos_settling``.
+            QuoteMemError: ``index_rebuilding`` or ``service_unhealthy``.
+        """
+        served = self._served(user_id, store)
+        if not served.complete:
+            raise PhotoError("photos_settling", "The photos are being checked. Try again")
+        return self._read(lambda connection: {
+            row[0]: (row[1], row[2], row[3]) for row in connection.execute(
+                "SELECT photo_id, state, width, height FROM item WHERE user_id = ? AND "
+                "kind = 'attachment'", (user_id,))}, {})
+
     def listing(self, user_id: str, store: PhotoStore) -> dict[str, object]:
         """The photos of the user's live subjects, each with its thumbnail as a ``data:``
         URL, whether the user still has to read the notice, and the folder's limit.

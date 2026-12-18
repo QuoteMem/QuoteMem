@@ -60,7 +60,7 @@ from quotemem.core.entities import (
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ULID
 from quotemem.core.query import ScopeV1
-from quotemem.core.readability import Readability
+from quotemem.core.readability import Readability, quote_pieces
 from quotemem.core.semantic import HistoricalTimestamp, SystemTimestamp, TimeGranularity
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.providers.auth import AuthProvider, AuthRequest, PrincipalGrant
@@ -242,6 +242,9 @@ class HistoryVersionV3(WireValue):
     valid_to: HistoricalTimestamp | None
     time_granularity: TimeGranularity | None
     quotes: Quotes
+    source_removed: bool = Field(default=False, exclude_if=lambda value: not value)
+    """A forget withheld words the version quotes: it keeps its statement and ``quotes`` hold
+    what is left of them, perhaps nothing. Sent only then."""
 
     @model_validator(mode="after")
     def check_redaction(self) -> Self:
@@ -249,7 +252,7 @@ class HistoryVersionV3(WireValue):
         content = (self.statement, self.kind, self.time_granularity)
         if self.redacted and (
             content != (None, None, None) or self.valid_from is not None
-            or self.valid_to is not None or self.quotes
+            or self.valid_to is not None or self.quotes or self.source_removed
         ):
             raise ValueError("A redacted version carries no content")
         if not self.redacted and None in content:
@@ -352,13 +355,14 @@ class MemoryRows:
     def __init__(
         self, writer: Writer, scope: ScopeV1, grant: PrincipalGrant,
         guard: SnapshotReadGuard, clock: Callable[[], int],
-        hidden: frozenset[str] = frozenset(),
+        hidden: frozenset[str] = frozenset(), masked: tuple[tuple[str, int, int], ...] = (),
     ) -> None:
         self.writer, self.scope, self.grant, self.guard = writer, scope, grant, guard
         self.clock = clock
         # The memories an agent read never shows (``MemoryReads``' ``hidden``): each reads
         # as one an accepted forget takes.
         self._hidden = hidden
+        self._ranges = masked
         self._indexed = writer.indexed_reader()
         self._rows: dict[tuple[str, str], tuple[str | None, dict[str, Any] | None]] = {}
         self._pages: dict[str, tuple[_Lookup, list[dict[str, Any]]]] = {}
@@ -375,7 +379,11 @@ class MemoryRows:
 
     def _read_row(self, kind: str, object_id: str) -> tuple[str | None, dict[str, Any] | None]:
         self.guard.check_operation(self.writer, self.scope)
-        raw = self.writer.get_row(kind, object_id)
+        return self._row_state(self.writer.get_row(kind, object_id))
+
+    def _row_state(
+        self, raw: dict[str, Any] | None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
         return (None if raw is None else self.writer.bind_content("row-state", raw)), raw
 
     def row(self, kind: str, object_id: str) -> dict[str, Any] | None:
@@ -450,6 +458,20 @@ class MemoryRows:
         if key not in self._pages:
             self._pages[key] = lookup, self._read_page(lookup)
         return [dict(raw) for raw in self._pages[key][1]]
+
+    def prefetch_memories(self, memory_ids: Sequence[str]) -> None:
+        """Record one batch for the source sweep. Each row still goes through
+        the exact scope and identity checks in `row` and the delivery recheck.
+        """
+        kind = "item"
+        missing = [mid for mid in dict.fromkeys(memory_ids) if (kind, mid) not in self._rows]
+        if not missing:
+            return
+        self.guard.check_operation(self.writer, self.scope)
+        batch = self.writer.get_rows(kind, missing)
+        for mid, raw in zip(missing, batch, strict=True):
+            self._rows[kind, mid] = self._row_state(raw)
+        self.guard.check_operation(self.writer, self.scope)
 
     def memory(self, memory_id: str) -> MemoryRow | None:
         """Read one memory of the exact scope, or None when it does not exist."""
@@ -582,7 +604,7 @@ class MemoryRows:
                 raise QuoteMemError("binding_mismatch", "A predicate read unrecorded Evidence")
             return self._held_view(evidence_id)
 
-        return Readability(self.scope.scope_kind, self.scope.scope_id, now, lookup)
+        return Readability(self.scope.scope_kind, self.scope.scope_id, now, lookup, self._ranges)
 
     def finish(self) -> None:
         """Recheck every recorded row and lookup, and the authority, before delivery.
@@ -618,7 +640,8 @@ def cite(rows: MemoryRows, snapshot: MemorySnapshotV2) -> None:
 def version_quotes(
     snapshot: MemorySnapshotV2, read: Readability, rows: MemoryRows, speakers: QuoteSpeakers,
 ) -> tuple[MemoryQuoteV1, ...]:
-    """Render a version's ``p_quote`` spans as quotes, in span order.
+    """Render a version's ``p_quote`` spans as quotes, in span order; a span a forget cut
+    gives one quote per piece that is left (`quote_pieces`).
 
     Args:
         snapshot (MemorySnapshotV2): The version; its Evidence is recorded (`cite`).
@@ -627,8 +650,8 @@ def version_quotes(
         speakers (QuoteSpeakers): The speaker resolution.
 
     Returns:
-        tuple[MemoryQuoteV1, ...]: One quote per readable span, with the lowest
-            usable group containing it; empty for an erased or unreadable version.
+        tuple[MemoryQuoteV1, ...]: The quotes of each span, with the lowest usable group
+            containing it; empty for an erased or unreadable version.
 
     Raises:
         QuoteMemError: ``service_unhealthy`` when a span lies outside its Evidence
@@ -636,30 +659,31 @@ def version_quotes(
     """
     readable = read.p_quote(snapshot)
     return tuple(
-        span_quote(
+        quote for index in sorted((*readable.spans, *readable.cut))
+        for quote in span_quotes(
             rows, snapshot.quote_spans[index], speakers,
             group=next(
                 (group for group in readable.groups if index in snapshot.support_groups[group]),
                 None,
             ),
         )
-        for index in readable.spans
     )
 
 
-def span_quote(
+def span_quotes(
     rows: MemoryRows, span: QuoteSpanV1, speakers: QuoteSpeakers, *, group: int | None,
-) -> MemoryQuoteV1:
-    """Render one readable span of recorded Evidence as a quote (``Quote``).
+) -> tuple[MemoryQuoteV1, ...]:
+    """Render one span of recorded Evidence as quotes (``Quote``): the span itself, or what a
+    forget left of it.
 
     Args:
         rows (MemoryRows): The read's guarded rows; the span's Evidence is recorded.
-        span (QuoteSpanV1): A span that passes ``p_span``.
+        span (QuoteSpanV1): A span whose Evidence passes ``p_src``.
         speakers (QuoteSpeakers): The speaker resolution.
         group (int | None): The usable group containing the span, or None.
 
     Returns:
-        MemoryQuoteV1: The quote with its exact bytes and source metadata.
+        tuple[MemoryQuoteV1, ...]: Each piece with its exact bytes and source metadata.
 
     Raises:
         QuoteMemError: ``binding_mismatch`` when the Evidence is gone;
@@ -675,19 +699,18 @@ def span_quote(
     ):
         raise QuoteMemError("service_unhealthy", "A quote has inconsistent Evidence coordinates")
     try:
-        text = data[span.byte_start - evidence.byte_start:span.byte_end - evidence.byte_start]
-        quote = text.decode()
+        pieces = quote_pieces(span, evidence)
     except UnicodeDecodeError:
         raise QuoteMemError("service_unhealthy", "A quote splits a UTF-8 character") from None
-    return MemoryQuoteV1(
-        evidence_id=span.evidence_id, byte_start=span.byte_start, byte_end=span.byte_end,
+    return tuple(MemoryQuoteV1(
+        evidence_id=span.evidence_id, byte_start=start, byte_end=end,
         quote=quote, role=evidence.role, speaker=speakers.speaker(rows, span),
         source_time=evidence.source_observed_at, time_granularity=evidence.time_granularity,
         group=group,
         diary_date=diary_date(
             evidence.kind, evidence.session_id, evidence.source_observed_at,
             evidence.source_descriptor.utc_offset_minutes if evidence.source_descriptor else None),
-    )
+    ) for start, end, quote in pieces)
 
 
 def erased_through(chain: Sequence[RevisionRowV2]) -> int:
@@ -788,7 +811,8 @@ def _walk(rows: MemoryRows, item: MemoryRow) -> _Walk:
         reached.extend(
             _Reached(
                 revision, links, via if position == 0 else "revision",
-                erased=held or revision.version <= erased or revision.version < reworded,
+                erased=held or revision.version <= erased or revision.version < reworded
+                or not Readability.p_old(revision.version, current.history_from),
             )
             for position, (revision, links) in enumerate(chain)
         )
@@ -939,6 +963,7 @@ class _Builder:
             and not self.rows.held_memory(correction.item.object_id)
             and (at is None or correction.recorded_at <= at)
         ]
+        quotes = () if redacted else version_quotes(snapshot, read, self.rows, self.speakers)
         return HistoryVersionV3(
             memory_id=revision.memory_id, revision_id=revision.object_id,
             version=revision.version, recorded_at=revision.recorded_at,
@@ -977,7 +1002,7 @@ class _Builder:
             valid_from=None if redacted else snapshot.valid_from,
             valid_to=None if redacted else snapshot.valid_to,
             time_granularity=None if redacted else snapshot.time_granularity,
-            quotes=() if redacted else version_quotes(snapshot, read, self.rows, self.speakers),
+            quotes=quotes, source_removed=not redacted and bool(read.p_quote(snapshot).cut),
         )
 
 
@@ -1086,9 +1111,11 @@ class MemoryReads:
     def __init__(
         self, writer: Writer, auth: AuthProvider, publisher: StoreReadModel,
         *, clock: Callable[[], int], hidden: Callable[[ScopeV1], frozenset[str]] | None = None,
+        visibility: Callable[[ScopeV1, list[tuple[str, int, int]]], frozenset[str]] | None = None,
     ) -> None:
         self.writer, self.auth, self.publisher, self.clock = writer, auth, publisher, clock
         self.hidden = hidden
+        self.visibility = visibility
 
     def consume[T](
         self, scope: ScopeV1, read: Callable[[MemoryRows], T], consumer: Callable[[T], None],
@@ -1119,28 +1146,42 @@ class MemoryReads:
             )
         grant = self.auth.resolve(AuthRequest(requested_scope=exact, now_ms=self.clock()))
         check_add_grant(grant, exact, self.clock())
-        # What an agent read never shows, read before the pin (it reads through a Search pin
-        # of its own); a forget accepted after it fails the read (``delivery_busy``).
+        # A forget accepted while the result is built makes it build again, from what an
+        # agent read never shows read again too: a result never shows what a forget accepted
+        # before its delivery withholds, and a read that only met one forget still answers.
+        for _ in range(_READ_ATTEMPTS):
+            if self._deliver(exact, grant, read, consumer, completions=completions):
+                return
+        raise QuoteMemError("delivery_busy", "Forgets kept changing the read")
+
+    def _deliver[T](
+        self, exact: ScopeV1, grant: PrincipalGrant, read: Callable[[MemoryRows], T],
+        consumer: Callable[[T], None], *, completions: bool,
+    ) -> bool:
+        """Build one read and deliver it; False, delivering nothing, when a forget of its
+        scope was accepted after the build began (`hold_generation`).
+
+        What an agent read never shows is read before the pin (it reads through a Search pin
+        of its own), after the generation, so a forget accepted after it changes that.
+        """
         shown_at = hold_generation(self.writer, exact.scope_id)
-        hidden: frozenset[str] = frozenset() if self.hidden is None else self.hidden(exact)
+        ranges: list[tuple[str, int, int]] = []
+        hidden = (self.visibility(exact, ranges) if self.visibility is not None else
+                  frozenset[str]() if self.hidden is None else self.hidden(exact))
+        delivered = False
         with self.publisher.pin([exact], completions=completions) as guard:
 
             def deliver() -> None:
-                # A forget accepted while the result is built makes it build again, so a
-                # result never shows what a forget accepted before its delivery withholds.
-                for _ in range(_READ_ATTEMPTS):
-                    holds = hold_generation(self.writer, exact.scope_id)
-                    if self.hidden is not None and holds != shown_at:
-                        raise QuoteMemError("delivery_busy", "A forget changed the read")
-                    result = read(MemoryRows(self.writer, exact, grant, guard, self.clock,
-                                             hidden))
-                    if hold_generation(self.writer, exact.scope_id) == holds:
-                        consumer(result)
-                        check_add_grant(grant, exact, self.clock())
-                        return
-                raise QuoteMemError("delivery_busy", "Forgets kept changing the read")
+                nonlocal delivered
+                result = read(MemoryRows(self.writer, exact, grant, guard, self.clock, hidden,
+                                         tuple(ranges)))
+                if hold_generation(self.writer, exact.scope_id) == shown_at:
+                    consumer(result)
+                    check_add_grant(grant, exact, self.clock())
+                    delivered = True
 
             guard.consume_operation(exact, deliver)
+        return delivered
 
 
 class MemoryHistoryReader:

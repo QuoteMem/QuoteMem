@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Final, cast
 
+from quotemem.cloud import view
 from quotemem.cloud.approval import Arguments
 from quotemem.cloud.formats import RETRY_AFTER, CloudError
+from quotemem.cloud.remote import Server
 from quotemem.cloud.service import CloudService
 from quotemem.cloud.state import MODES
 
 ACTIONS: Final[Mapping[str, str]] = {
+    view.PENDING: "POST", view.APPROVE: "POST",
     "status": "GET", "places": "GET", "check-folder": "POST", "approval": "POST",
     "setup": "POST", "setup/confirm": "POST", "setup/cancel": "POST", "frequency": "POST",
     "pause": "POST", "resume": "POST", "sync": "POST", "recovery": "POST",
@@ -20,6 +23,7 @@ ACTIONS: Final[Mapping[str, str]] = {
 MAX_BODY: Final = 65_536
 _BEFORE_OPEN: Final = frozenset({"status", "places"})
 _PROTECTED: Final = {
+    view.APPROVE: "Approve web sign-in",
     "setup": "Set up the cloud copy",
     "recovery": "Replace the recovery key",
     "disable": "Turn off and delete the cloud copy",
@@ -45,8 +49,16 @@ def _approval(cloud: CloudService, request: Mapping[str, Any],
         if copy is not None:
             raise CloudError("cloud_already_on")
         mode = data.get("mode", "hourly")
-        if set(data) - {"path", "mode"} or not isinstance(mode, str) or mode not in MODES:
-            raise CloudError("invalid_request", "Send a folder path and a valid frequency")
+        if not isinstance(mode, str) or mode not in MODES:
+            raise CloudError("invalid_request")
+        destination = "invite" if data.get("invite") is not None else "path"
+        if set(data) - {destination, "mode"}:
+            raise CloudError("invalid_request")
+        if data.get("invite") is not None:
+            server, _ = Server.invite(data["invite"])
+            arguments = {"invite": cast(str, data["invite"]), "mode": mode}
+            return cloud.approvals.issue(action, arguments, copy, session_key,
+                                         f"{description} ({mode})\nServer {server.location}")
         checked = cloud.check_folder(data.get("path"))
         if not checked["ok"]:
             raise CloudError(cast(str, checked["code"]))
@@ -57,7 +69,19 @@ def _approval(cloud: CloudService, request: Mapping[str, Any],
         if copy is None:
             raise CloudError("cloud_off")
         _, folder, _ = copy
-        if action == "disable":
+        if action == view.APPROVE:
+            user = data.get("user_id")
+            if session_key is None or not isinstance(user, str) or not user or len(user) > 512:
+                raise CloudError("invalid_request")
+            match = next((item for item in view.pending(cloud)
+                          if item["session"] == data.get("session")
+                          and item["public"] == data.get("public")), None)
+            if match is None:
+                raise CloudError("cloud_confirm_invalid")
+            arguments = {"session": match["session"], "public": match["public"], "user_id": user}
+            description += f" {match['code']} (1 hour)"
+            folder = f"{ascii(user)} on {folder}"
+        elif action == "disable":
             keep = data.get("keep_copy", False)
             if set(data) - {"keep_copy", "confirm"} or data.get("confirm") != "turn off" \
                     or not isinstance(keep, bool):
@@ -78,39 +102,48 @@ def _approval(cloud: CloudService, request: Mapping[str, Any],
 
 def _dispatch(cloud: CloudService, action: str, request: Mapping[str, Any],
               session_key: str | None) -> dict[str, object]:
-    if action == "status":
-        return cloud.status()
-    if action == "places":
-        return cloud.places()
-    if action == "check-folder":
-        return cloud.check_folder(request.get("path"))
-    if action == "setup":
-        return cloud.setup(request.get("path"), request.get("mode"), session_key=session_key,
-                           canonical_path=True)
-    if action == "setup/confirm":
-        return cloud.setup_confirm(request.get("setup_id"), request.get("answers"),
-                                   session_key=session_key)
-    if action == "setup/cancel":
-        return cloud.setup_cancel(request.get("setup_id"), session_key=session_key)
-    if action == "frequency":
-        return cloud.frequency(request.get("mode"))
-    if action == "pause":
-        return cloud.pause()
-    if action == "resume":
-        return cloud.resume()
-    if action == "sync":
-        return cloud.request_sync()
-    if action == "recovery":
-        return cloud.recovery_new(session_key=session_key)
-    if action == "recovery/confirm":
-        return cloud.recovery_confirm(request.get("setup_id"), request.get("answers"),
-                                      session_key=session_key)
-    if action == "recovery/verify":
-        return cloud.verify(request.get("words"))
-    if action == "disable":
-        return cloud.disable(request.get("confirm"), request.get("keep_copy", False))
-    assert action == "reupload"
-    return cloud.reupload()
+    match action:
+        case view.PENDING:
+            if session_key is None:
+                raise CloudError("invalid_request")
+            return {"requests": view.pending(cloud)}
+        case view.APPROVE:
+            return view.approve(cloud, dict(request))
+        case "status":
+            return cloud.status()
+        case "places":
+            return cloud.places()
+        case "check-folder":
+            return cloud.check_folder(request.get("path"))
+        case "setup":
+            return cloud.setup(request.get("path"), request.get("mode"), session_key=session_key,
+                               canonical_path=True, invite=request.get("invite"))
+        case "setup/confirm":
+            return cloud.setup_confirm(request.get("setup_id"), request.get("answers"),
+                                       session_key=session_key)
+        case "setup/cancel":
+            return cloud.setup_cancel(request.get("setup_id"), session_key=session_key)
+        case "frequency":
+            return cloud.frequency(request.get("mode"))
+        case "pause":
+            return cloud.pause()
+        case "resume":
+            return cloud.resume()
+        case "sync":
+            return cloud.request_sync()
+        case "recovery":
+            return cloud.recovery_new(session_key=session_key)
+        case "recovery/confirm":
+            return cloud.recovery_confirm(request.get("setup_id"), request.get("answers"),
+                                          session_key=session_key)
+        case "recovery/verify":
+            return cloud.verify(request.get("words"))
+        case "disable":
+            return cloud.disable(request.get("confirm"), request.get("keep_copy", False))
+        case "reupload":
+            return cloud.reupload()
+        case _:
+            raise CloudError("invalid_request")
 
 
 def answer(cloud: CloudService, action: str, request: Mapping[str, Any], *,

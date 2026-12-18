@@ -25,10 +25,19 @@ service's listening address and the client's address are loopback ones, as
 - ``POST /console/api/session`` ``{"code"}``: trades the code for the cookie
   ``qm_console_<port>`` (`cookie_name`; ``HttpOnly; SameSite=Strict; Path=/console``, 12 hours)
   and the page key ``{"ok": true, "key"}``; 401 ``console_code_invalid`` for an unknown,
-  used or expired code. On Linux, where other users can read the code in the browser's
-  command line, a connection another user opened is refused first (403
-  ``console_other_user``, the code left valid), as ``/proc/net/tcp`` names its owner
-  (`peer`). ``POST /console/api/logout`` ends the session and clears the cookie.
+  used or expired code, whose ``reopen`` says whether the page may ask for a fresh sign-in.
+  On Linux, where other users can read the code in the browser's command line, a connection
+  another user opened is refused first (403 ``console_other_user``, the code left valid), as
+  ``/proc/net/tcp`` names its owner (`peer`). ``POST /console/api/logout`` ends the session
+  and clears the cookie.
+- ``POST /console/api/reopen`` ``{"code"}`` (JSON; the same-user check of ``session``): the
+  page of a code that expired or was traded asks once for a fresh sign-in
+  (`ConsoleAuth.reopen`), and the tray icon, the service's own child process, opens a new
+  console window with a new code (`TrayLike.open_console`), as a click on it does, on the
+  section the old code was minted for. The answer
+  is ``{"ok": true}`` and never holds a code; 409 ``console_reopen_unavailable`` when the code
+  may not ask or no icon shows, 429 ``console_reopen_wait`` (``Retry-After``) within
+  `REOPEN_GAP_MS` of the last fresh sign-in.
 - Every other ``/console/api/<route>`` (`API_ROUTES`) requires the session cookie and its
   page key in the header ``x-quotemem-console`` (else 401 ``console_session_required``):
   a cookie reaches every program on this computer's loopback address that a browser
@@ -42,25 +51,28 @@ be ``http://`` and that host (else 403 ``console_origin_refused``). Bodies are a
 64 KiB (an Add 256 KiB, a photo upload 6 MiB; else 413
 ``payload_too_large``). Every answer carries a strict
 ``Content-Security-Policy`` (`SECURITY_HEADERS`), ``nosniff``, ``no-referrer`` and
-``DENY`` framing (the memory universe page may frame the assistant page, `FILE_HEADERS`,
-and nothing else frames or is framed); API answers are ``no-store``, files ``no-cache``
-(or, at their versioned address, kept).
+``DENY`` framing (the memory universe page may frame the assistant page and the console page
+the memory universe, `FILE_HEADERS`; nothing else frames or is framed); API answers are
+``no-store``, files ``no-cache`` (or, at their versioned address, kept).
 
 The memory routes are not served again here: ``memories``, ``graph``, ``graph_mark``,
 ``system/tables``, ``system/rows``, ``system/stats``, ``sessions``, ``messages``,
-``history``, ``provenance``, ``search``, ``add``, ``forget/prepare``, ``forget/confirm``
-and ``delete-user`` build the body of ``/memory/list``, ``/memory/graph``,
+``neighbourhood``, ``history``, ``provenance``, ``search``, ``add``, ``forget/prepare``,
+``forget/confirm`` and ``delete-user`` build the body of ``/memory/list``, ``/memory/graph``,
 ``/memory/graph/mark``, ``/memory/system/*``, ``/memory/sessions``, ``/memory/messages``,
-``/memory/history``, ``/memory/provenance``, ``/memory/search``, ``/memory/add``, the forget
-pair and ``/agent/admin/delete-user`` and run it through the gateway itself with the service
-token and the console or diary client header (`_proxy`), so normalization, the request log, the
-client tracking and every check apply unchanged, and the answer comes back with its status. A
+``/memory/neighbourhood``, ``/memory/history``, ``/memory/provenance``, ``/memory/search``,
+``/memory/add``, the forget pair and ``/agent/admin/delete-user`` and run it through the gateway
+itself with the service token and the console or diary client header (`_proxy`), so
+normalization, the request log, the client tracking and every check apply unchanged, and the
+answer comes back with its status. A
 History or Provenance answer also carries the ``source`` of each memory it names
 (`_with_sources`, ``AgentGateway.sources_of``), as the memory list does. ``provenance`` also
 takes ``{"user_id", "item": {"session_id", "request_id", "item_ref"}}`` for an Add item that
 wrote no memory (the Add report's ``item_ref``): the Why of the item, whose quotes are only
 the words a read still shows; an item a forget or an erasure took answers 404 as one that
-does not exist. ``overview``, ``clients``, ``activity``, ``users`` and ``tray`` are the
+does not exist. ``add-review`` and ``add-held`` relay only the review fields of the named
+user, under the usual body limit.
+``overview``, ``clients``, ``activity``, ``users`` and ``tray`` are the
 console's own reads (their delivery's projection hides, with the privacy-data setting off,
 the email addresses and phone numbers in ``users`` labels and in the user ids ``clients``
 and ``activity`` name). ``privacy`` ``{"privacy_data": "off"}``
@@ -89,6 +101,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import gzip
 import hashlib
 import json
@@ -96,17 +109,19 @@ import os
 import re
 import secrets
 import sqlite3
-from collections.abc import Callable, Mapping
+import threading
+from collections.abc import Callable, Coroutine, Mapping
 from datetime import UTC, date, datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, Protocol, cast
 from urllib.parse import parse_qs
 from uuid import uuid4
 
 from pydantic import ValidationError
 from starlette.types import Message, Receive, Scope, Send
 
+from quotemem.agent.client import head_revision
 from quotemem.agent.console import peer, versioned
 from quotemem.agent.console.assist import (
     KEEPALIVE_SECONDS,
@@ -116,18 +131,29 @@ from quotemem.agent.console.assist import (
     Reads,
     parse_question,
 )
-from quotemem.agent.console.auth import CODE_TTL_MS, SESSION_TTL_MS, ConsoleAuth
+from quotemem.agent.console.auth import (
+    CODE_TTL_MS,
+    PHONE_TTL,
+    SESSION_TTL_MS,
+    ConsoleAuth,
+    Device,
+    PhoneAuth,
+    Reopen,
+)
 from quotemem.agent.console.clients import (
     ACTIVE_WINDOW_MS,
     CLIENT_HEADER,
     CONSOLE_CLIENT,
     CONSOLE_SCOPE,
     ClientTracker,
-    local_day,
 )
+from quotemem.agent.console.phone import PHONE_ROUTES, Phone
 from quotemem.agent.gateway import is_loopback, plain_address, write_line
 from quotemem.agent.photos import PhotoError, SubjectPhotos
-from quotemem.agent.places import PACKS, WATERFRONT, Action, Place, asset, listing
+from quotemem.agent.place_models import routes as place_model_routes
+from quotemem.agent.place_models.vault import VaultError
+from quotemem.agent.places import WATERFRONT, Action, Place, asset, listing
+from quotemem.agent.places.local import BUILD, Builds, install, lookup, recover_build
 from quotemem.agent.privacy_projection import ASSIST_PROVIDER, EGRESS, project_document
 from quotemem.cloud.routes import ACTIONS as CLOUD_ACTIONS
 from quotemem.core.errors import QuoteMemError
@@ -139,6 +165,7 @@ from quotemem.publication.why import WhyItemTargetV2
 if TYPE_CHECKING:
     from quotemem.agent.admin import AgentStore
     from quotemem.agent.gateway import AgentGateway
+    from quotemem.agent.place_models import PlaceModels
     from quotemem.agent.provider_settings import ProviderSettings
 
 STATIC_DIR: Final = Path(__file__).with_name("static")
@@ -146,7 +173,14 @@ STATIC_DIR: Final = Path(__file__).with_name("static")
 CODE_ROUTE: Final = "/agent/console/code"
 CONSOLE_ROOT: Final = "/console"
 FIGURES_API: Final = "figures"
-API_PREFIX: Final = "/console/api/"
+FORGET_CONFIRM_API: Final = "forget/confirm"
+API_ROOT: Final = "/console/api/"
+PHONE_API: Final = "phone"
+PAIR_API: Final = "pair"
+REOPEN_API: Final = "reopen"
+"""The route by which a stale link's page asks for a fresh sign-in (`ConsoleApp._reopen`)."""
+TLS_SCHEME: Final = "https"
+ASSIST_ROUTES: Final = {"assist": False, "assist/stream": True}
 COOKIE: Final = "qm_console"
 """The session cookie's name before its port (`cookie_name`)."""
 KEY_HEADER: Final = b"x-quotemem-console"
@@ -182,10 +216,11 @@ SECURITY_HEADERS: Final[tuple[tuple[bytes, bytes], ...]] = (
     (b"cross-origin-opener-policy", b"same-origin"),
     (b"cross-origin-resource-policy", b"same-origin"),
 )
-FRAMED_FILES: Final = frozenset({"assist.html"})
+FRAMED_FILES: Final = frozenset({"assist.html", "universe/index.html"})
 """Pages this origin, and only it, may frame: the memory universe frames the assistant beside
-its 3D view. Every other answer refuses framing."""
-FRAMING_FILES: Final = frozenset({"universe/index.html"})
+its 3D view, and the console frames the memory universe over its memory drawer. Every other
+answer refuses framing."""
+FRAMING_FILES: Final = frozenset({"index.html", "universe/index.html"})
 """Pages that may frame pages of this origin (`FRAMED_FILES`), and nothing else."""
 
 
@@ -197,11 +232,14 @@ def _with(headers: tuple[tuple[bytes, bytes], ...], **changes: str,
 
 
 FILE_HEADERS: Final[Mapping[str, tuple[tuple[bytes, bytes], ...]]] = {
-    **{name: _with(SECURITY_HEADERS, content_security_policy=CSP.replace(
-        "frame-ancestors 'none'", "frame-ancestors 'self'"), x_frame_options="SAMEORIGIN")
-       for name in FRAMED_FILES},
-    **{name: _with(SECURITY_HEADERS, content_security_policy=f"{CSP}; frame-src 'self'")
-       for name in FRAMING_FILES},
+    name: _with(
+        SECURITY_HEADERS,
+        content_security_policy=(
+            CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+            if name in FRAMED_FILES else CSP)
+        + ("; frame-src 'self'" if name in FRAMING_FILES else ""),
+        x_frame_options="SAMEORIGIN" if name in FRAMED_FILES else "DENY")
+    for name in FRAMED_FILES | FRAMING_FILES
 }
 """A file's security headers where they differ from `SECURITY_HEADERS`: framing by this
 origin only."""
@@ -215,32 +253,41 @@ MIME_TYPES: Final[Mapping[str, str]] = {
     ".fbx": "application/octet-stream", ".glb": "model/gltf-binary", ".hdr": "image/vnd.radiance",
 }
 PLACES_API: Final = "places"
+STOPPING: Final = "stopping"
 PRIVACY_API: Final = "privacy"
 """The console route that changes the privacy-data setting (`ConsoleApp._privacy`)."""
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _ATTACHMENTS: Final = (
     "attachments/index", "attachments/thumbs", "attachment/get", "attachment/put",
     "attachment/tag", "attachment/untag", "attachment/remove", "attachment/keep")
+NEIGHBOURHOOD_API: Final = "neighbourhood"
+HELD_API: Final = "add-held"
+REVIEW_ROUTES: Final = {HELD_API: "/memory/add-held", "add-review": "/memory/add-review"}
+PAGE_DEFAULTS: Final = {"limit": 50, "offset": 0}
+ITEM_FIELDS: Final = {"user_id", "action", "item_ref"}
+BATCH_FIELDS: Final = {"user_id", "action", "item_refs"}
+DROP_ACTION: Final = "drop"
+CONFIRM_ACTION: Final = "confirm"
 API_ROUTES: Final[Mapping[str, str]] = {
     **{route: "POST" for route in _ATTACHMENTS},
-    "session": "POST", "logout": "POST", "overview": "GET", "clients": "GET",
+    **PHONE_ROUTES, PHONE_API: "POST", PAIR_API: "POST",
+    "session": "POST", REOPEN_API: "POST", "logout": "POST", "overview": "GET", "clients": "GET",
     PLACES_API: "GET", FIGURES_API: "POST", "figures/index": "POST",
-    "activity": "GET", "users": "GET", "memories": "POST", "history": "POST",
-    "provenance": "POST", "search": "POST", "add": "POST", "forget/prepare": "POST",
-    "forget/confirm": "POST", "delete-user": "POST", "tray": "POST", "providers": "GET",
-    "providers/change": "POST", PRIVACY_API: "POST", "graph": "POST",
-    "sessions": "POST", "messages": "POST",
-    "graph_mark": "POST", "imports": "GET", "import/preview": "POST", "import/start": "POST",
+    "activity": "GET", "delete-user": "POST", "tray": "POST", "providers": "GET",
+    "providers/change": "POST", PRIVACY_API: "POST",
+    "imports": "GET", "import/preview": "POST", "import/start": "POST",
     "import/control": "POST",
     **{route: "POST" for route in ("system/tables", "system/rows", "system/stats")},
-    "assist": "POST", "assist/stream": "POST", "assist/status": "GET",
     "subject-photos": "POST", "subject-photo/put": "POST", "subject-photo/remove": "POST",
     "subject-photo/get": "POST", "subject-photo/keep": "POST", "subject-photo/permit": "POST",
     **{f"cloud/{action}": method for action, method in CLOUD_ACTIONS.items()},
+    **{route: "POST" for route in (*place_model_routes.ROUTES, place_model_routes.GLB_ROUTE)},
 }
 """The method for each route. Places also accepts JSON POST actions."""
 BODY_LIMITS: Final[Mapping[str, int]] = {
-    "add": MAX_ADD_BODY, "subject-photo/put": MAX_PHOTO_BODY, "attachment/put": MAX_PHOTO_BODY}
+    "add": MAX_ADD_BODY, "subject-photo/put": MAX_PHOTO_BODY, "attachment/put": MAX_PHOTO_BODY,
+    place_model_routes.PUT_ROUTE: place_model_routes.BODY_LIMIT,
+    place_model_routes.FILE_ROUTE: place_model_routes.BODY_LIMIT}
 """The routes whose body may be longer than `MAX_BODY`."""
 PHOTO_ERRORS: Final[Mapping[str, int]] = {
     "invalid_request": 400, "subject_not_found": 404, "photo_not_found": 404,
@@ -280,6 +327,12 @@ class TrayLike(Protocol):
 
     def hide(self) -> None:
         """Hide the icon; the service keeps running."""
+        ...
+
+    def open_console(self, section: str | None = None) -> bool:
+        """Open a console window on ``section`` (None: the first page) with a fresh code
+        through the icon's own process, as a click on the icon does; False when no icon
+        shows or nothing could be opened."""
         ...
 
 
@@ -381,6 +434,13 @@ def _accepts_gzip(scope: Scope) -> bool:
 def _header(scope: Scope, name: bytes) -> list[bytes]:
     return [value for key, value in cast(list[tuple[bytes, bytes]], scope["headers"])
             if key.lower() == name]
+
+
+def _json_body(scope: Scope) -> bool:
+    """Whether the request says its body is JSON, which a form on another site cannot send."""
+    types = _header(scope, b"content-type")
+    return len(types) == 1 and types[0].decode(
+        "latin-1").split(";", 1)[0].strip().lower() == "application/json"
 
 
 async def _read(receive: Receive, limit: int) -> bytes | None:
@@ -506,6 +566,13 @@ def _cookie_sessions(scope: Scope, port: int) -> list[str]:
     return found
 
 
+def _connection(receive: Receive) -> asyncio.Transport | None:
+    """The connection a phone request came on: the Uvicorn request cycle whose method
+    ``receive`` is holds it as ``transport``. None under another server."""
+    transport: object = getattr(getattr(receive, "__self__", None), "transport", None)
+    return transport if isinstance(transport, asyncio.Transport) else None
+
+
 class ConsoleApp:
     """The ASGI handler of ``/console*`` and ``/agent/console/code``.
 
@@ -537,9 +604,13 @@ class ConsoleApp:
         self.auth = auth
         self.tracker = tracker
         self.info = info
+        self.builds = Builds(lambda: self.gateway.state.phase == STOPPING)
         # Recover a stopped install or removal even if the city is never opened.
         data_dir = info().get("data_dir")
+        self.phone = Phone(Path(data_dir).expanduser(), self.phone_request) if isinstance(
+            data_dir, str) else None
         if isinstance(data_dir, str):
+            recover_build(Path(data_dir).expanduser())
             listing(Path(data_dir).expanduser())
         self.tray = tray
         self.peer_uid = peer_uid
@@ -550,14 +621,11 @@ class ConsoleApp:
             if name.endswith(".html") else (data, kind)
             for name, (data, kind) in files.items()}
         self.etags = static_etags(self.files)
-        self.gzipped: dict[str, tuple[bytes, bytes]] = {}
-        for name, (data, _) in self.files.items():
-            if (name.startswith(("universe/real", "universe/three-"))
-                    and os.path.splitext(name)[1].lower() in GZIP_SCENE_TYPES):
-                packed = gzip.compress(data, compresslevel=6, mtime=0)
-                if len(packed) < len(data):
-                    tag = hashlib.sha256(packed).hexdigest()
-                    self.gzipped[name] = packed, f'"{tag}"'.encode("ascii")
+        self.gzipped: dict[str, tuple[bytes, bytes] | None] = {}
+        self._packing = {
+            name: threading.Lock() for name in self.files
+            if name.startswith(("universe/real", "universe/three-"))
+            and os.path.splitext(name)[1].lower() in GZIP_SCENE_TYPES}
         self.assistant: Assistant | None = None
         """The memory assistant (`quotemem.agent.console.assist`); None without one."""
 
@@ -602,10 +670,128 @@ class ConsoleApp:
             await self._error(send, 403, "console_origin_refused",
                               "The request comes from another site")
             return
-        if path.startswith(API_PREFIX):
-            await self._api(scope, receive, send, path[len(API_PREFIX):], method, host)
+        if path.startswith(API_ROOT):
+            await self._api(scope, receive, send, path[len(API_ROOT):], method, host)
         else:
             await self._static(scope, send, path, method)
+
+    async def phone_request(self, scope: Scope, receive: Receive, send: Send,
+                            auth: PhoneAuth) -> None:
+        """The TLS socket calls only this entry. Never dispatch a LAN path to the gateway."""
+        phone = self.phone
+        path, method = str(scope["path"]), str(scope["method"])
+        origins = _header(scope, b"origin")
+        client = cast(tuple[str, int] | None, scope.get("client"))
+        if (phone is None or phone.auth is not auth or scope.get("scheme") != TLS_SCHEME
+                or not client or not phone.admits(client[0])
+                or _header(scope, b"host") != [phone.host.encode()]
+                or not path.startswith("/console/") or scope.get("query_string")
+                or (origins or method == "POST") and origins != [f"https://{phone.host}".encode()]):
+            await self._answer(send, 403, None, body=b"")
+            return
+        api = path.startswith(API_ROOT)
+        route = path[len(API_ROOT):]
+        if api and route == PAIR_API and method == "POST":
+            if _header(scope, b"content-type") != [b"application/json"]:
+                await self._answer(send, 403, None, body=b"")
+                return
+            body = _json_object(await _read(receive, 512), unique=True)
+            agent = b"".join(_header(scope, b"user-agent")).decode("latin-1")
+            signed = auth.redeem(body.get("code") if body else None, agent, client[0]) if (
+                phone.auth is auth) else None
+            if signed is None:
+                await self._answer(send, 401, {"code": "pair_refused"})
+                return
+            phone.save()
+            cookie, key = signed
+            await self._answer(send, 200, {"key": key}, headers=[
+                (b"content-type", b"application/json"),
+                (b"set-cookie", f"{cookie_name(phone.settings.port)}={cookie}; Path=/console; "
+                 f"Secure; HttpOnly; SameSite=Strict; Max-Age={PHONE_TTL}".encode())])
+            return
+        cookies = _cookie_sessions(scope, phone.settings.port)
+        cookie = cookies[0] if len(cookies) == 1 else ""
+        if api:
+            keys = _header(scope, KEY_HEADER)
+            key = keys[0].decode("latin-1") if len(keys) == 1 else ""
+            device = auth.lookup(cookie, key)
+            if device is None:
+                await self._answer(send, 401, None, body=b"")
+                return
+            if route not in PHONE_ROUTES:
+                await self._answer(send, 403, None, body=b"")
+                return
+            phone.seen(device)
+            await self._as_device(auth, device, receive, send, lambda sent: self._api(
+                scope, receive, self.gateway.delivered(scope, sent), route, method, phone.host,
+                device=device))
+            return
+        if method == "GET" and path == "/console/":
+            await self._pair_page(send)
+            return
+        device = auth.lookup(cookie)
+        if device is None:
+            if method == "GET" and path == "/console/index.html":
+                await self._pair_page(send)
+            else:
+                await self._answer(send, 401, None, body=b"")
+            return
+        auth.hold(device, _connection(receive))
+        named = versioned.split(path.removeprefix("/console/"), self.version)
+        if named is None or named[0] not in self.files or (
+                named[0].endswith(".html") and named[0] != "index.html"):
+            await self._answer(send, 403, None, body=b"")
+            return
+        await self._static(scope, send, path, method)
+
+    async def _as_device(self, auth: PhoneAuth, device: Device, receive: Receive, send: Send,
+                         serve: Callable[[Send], Coroutine[object, object, None]]) -> None:
+        """Serve one paired request so that removing its device ends it at once
+        (`PhoneAuth.remove`): its connection is aborted and the request cancelled, an
+        assistant answer and its tool reads included. Without a connection to abort, the
+        request ends with the empty 401, or with the end of a body already begun."""
+        started = complete = False
+
+        async def sending(message: Message) -> None:
+            nonlocal started, complete
+            if message["type"] == "http.response.start":
+                started = True
+            elif message["type"] == "http.response.body" and not message.get("more_body"):
+                complete = True
+            await send(message)
+
+        task = asyncio.create_task(serve(sending))
+        connection = _connection(receive)
+        auth.hold(device, task, connection)
+        try:
+            await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not task.cancelled() or current is not None and current.cancelling():
+                raise
+        if not task.cancelled():
+            return
+        if connection is not None and connection.is_closing():
+            # Return once the server has seen the abort, so it reports no unfinished answer.
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(1):
+                    while (await receive())["type"] != "http.disconnect":
+                        pass
+        elif not started:
+            await self._answer(send, 401, None, body=b"")
+        elif not complete:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def _pair_page(self, send: Send) -> None:
+        nonce = secrets.token_hex(16)
+        data = (STATIC_DIR.parent / "pair.html").read_bytes().replace(
+            b"__NONCE__", nonce.encode())
+        policy = CSP.replace("script-src 'self'", f"script-src 'nonce-{nonce}'").replace(
+            "style-src 'self'", f"style-src 'nonce-{nonce}'")
+        await send({"type": "http.response.start", "status": 200, "headers": [
+            (b"content-type", b"text/html; charset=utf-8"), (b"cache-control", b"no-store"),
+            *_with(SECURITY_HEADERS, content_security_policy=policy)]})
+        await send({"type": "http.response.body", "body": data})
 
     def _host(self, scope: Scope, port: int) -> str | None:
         """The request's ``Host`` when it names this service on a loopback name, else None."""
@@ -645,9 +831,11 @@ class ConsoleApp:
     async def _twin(self, scope: Scope, send: Send, name: str, method: str) -> None:
         port = cast(tuple[str, int], scope["server"])[1]
         place, _, path = name.partition("/")
-        pack = PACKS.get(place)
-        if pack is None or not any(self.auth.signed_in(cookie)
-                                   for cookie in _cookie_sessions(scope, port)):
+        if not any(self.auth.signed_in(cookie) for cookie in _cookie_sessions(scope, port)):
+            await self._error(send, 404, "not_found", "Not found")
+            return
+        pack = await asyncio.to_thread(lookup, self._data_dir(), place)
+        if pack is None:
             await self._error(send, 404, "not_found", "Not found")
             return
         try:
@@ -656,7 +844,8 @@ class ConsoleApp:
             await self._error(send, 404, "not_found", "Not found")
             return
         etag = f'"{pack.sha256}-{digest}"'.encode("ascii")
-        headers = [(b"etag", etag), (b"cache-control", b"private, no-cache"),
+        cache = b"private, no-cache" if pack.url else b"private, no-store"
+        headers = [(b"etag", etag), (b"cache-control", cache),
                    (b"vary", b"Cookie"), *SECURITY_HEADERS]
         unchanged = _not_modified(scope, etag)
         if not unchanged:
@@ -668,6 +857,19 @@ class ConsoleApp:
                     "headers": headers})
         await send({"type": "http.response.body",
                     "body": b"" if unchanged or method == "HEAD" else data})
+
+    def _gzip(self, name: str) -> tuple[bytes, bytes] | None:
+        """A scene file's gzip bytes and their ETag, or None when they are not smaller. Only the
+        3D view asks for these files, so each is packed at its first request, not at the start,
+        and kept; a request for the same file meanwhile waits for it."""
+        with self._packing[name]:
+            if name not in self.gzipped:
+                data = self.files[name][0]
+                packed = gzip.compress(data, compresslevel=6, mtime=0)
+                tag = hashlib.sha256(packed).hexdigest()
+                self.gzipped[name] = (packed, f'"{tag}"'.encode("ascii")) if (
+                    len(packed) < len(data)) else None
+            return self.gzipped[name]
 
     async def _static(self, scope: Scope, send: Send, path: str, method: str) -> None:
         if method not in ("GET", "HEAD"):
@@ -699,6 +901,8 @@ class ConsoleApp:
         etag = self.etags.get(name)
         encoding: list[tuple[bytes, bytes]] = []
         packed = self.gzipped.get(name)
+        if name in self._packing and name not in self.gzipped:
+            packed = await asyncio.to_thread(self._gzip, name)
         if packed is not None:
             encoding.append((b"vary", b"Accept-Encoding"))
             if _accepts_gzip(scope):
@@ -722,7 +926,7 @@ class ConsoleApp:
 
     # API --------------------------------------------------------------------------
     async def _api(self, scope: Scope, receive: Receive, send: Send, route: str,
-                   method: str, host: str) -> None:
+                   method: str, host: str, *, device: Device | None = None) -> None:
         wanted = API_ROUTES.get(route)
         if wanted is None:
             await self._error(send, 404, "not_found", "Not found")
@@ -735,6 +939,9 @@ class ConsoleApp:
         if route == "session":
             await self._session(scope, receive, send)
             return
+        if route == REOPEN_API:
+            await self._reopen(scope, receive, send)
+            return
         if route == "logout":
             for session in sessions:
                 self.auth.drop(session)
@@ -745,53 +952,100 @@ class ConsoleApp:
             return
         keys = _header(scope, KEY_HEADER)
         key = keys[0].decode("latin-1") if len(keys) == 1 else None
-        if not any(self.auth.session_ok(session, key) for session in sessions):
+        if route == PAIR_API:
+            await self._answer(send, 404, None, body=b"")
+            return
+        if device is None and not any(self.auth.session_ok(session, key) for session in sessions):
             await self._error(send, 401, "console_session_required",
                               "Open QuoteMem from the tray icon, or run `quotemem open`")
             return
         if method == "GET":
+            if device is not None and route == "assist/status":
+                await self._answer(send, 200, {"available": bool(
+                    self.assistant and self.assistant.status()["available"])})
+                return
             if route.startswith("cloud/"):
                 await self._cloud(send, route, {})
                 return
             await self._read_route(scope, send, route)
             return
-        types = _header(scope, b"content-type")
-        if len(types) != 1 or types[0].decode(
-                "latin-1").split(";", 1)[0].strip().lower() != "application/json":
+        if not _json_body(scope):
             await self._error(send, 403, "console_csrf", "Send Content-Type: application/json")
             return
         body = await _read(receive, BODY_LIMITS.get(route, MAX_BODY))
         if body is None:
             await self._error(send, 413, "payload_too_large", "The request body is too large")
             return
-        request = _json_object(body)
+        review = route in REVIEW_ROUTES
+        request = _review_body(body, route) if review else _json_object(
+            body, unique=route == PLACES_API)
         if request is None:
-            await self._error(send, 400, "invalid_request", "The body is one JSON object")
+            message = "Invalid review request" if review else "The body is one JSON object"
+            await self._error(send, 400, "invalid_request", message)
             return
-        if route in ("assist", "assist/stream"):
-            await self._assist(scope, receive, send, request, stream=route == "assist/stream")
+        if route == PHONE_API:
+            if self.phone is None:
+                await self._answer(send, 404, None)
+                return
+            try:
+                result = await self.phone.manage(request)
+            except (OSError, QuoteMemError, ValueError):
+                await self._error(send, 409, "phone_unavailable", "Phone access unavailable")
+                return
+            await self._answer(send, 200, result)
+            return
+        if device is not None:
+            phone = self.phone
+            if (not phone or not phone.auth
+                    or not any(d is device for d in phone.auth.devices)):
+                await self._answer(send, 401, None, body=b"")
+                return
+            if route == "add-review" and request.get("action") != DROP_ACTION:
+                await self._answer(send, 403, None, body=b"")
+                return
+            if route in ASSIST_ROUTES:
+                wait = device.wait(phone.auth.clock())
+                if wait:
+                    await self._answer(send, 429, {"code": "phone_wait", "seconds": wait},
+                                       headers=[(b"content-type", b"application/json"),
+                                                (b"retry-after", str(wait).encode())])
+                    return
+                phone.save()
+        if route in ASSIST_ROUTES:
+            await self._assist(scope, receive, send, request, stream=ASSIST_ROUTES[route])
             return
         await self._write_route(scope, send, route, request, host, key)
 
-    async def _session(self, scope: Scope, receive: Receive, send: Send) -> None:
+    async def _other_user(self, scope: Scope, send: Send, event: str) -> bool:
+        """Refuse (403 ``console_other_user``) a connection another user of this computer
+        opened, where the system names its owner (`peer`); True when refused."""
         client = cast(tuple[str, int], scope["client"])
         server = cast(tuple[str, int], scope["server"])
         owner = await asyncio.to_thread(self.peer_uid, (client[0], client[1]),
                                         (server[0], server[1]))
-        if owner is not None and owner != os.geteuid():
-            # The code stays valid: the page of this service's own user can still trade it.
-            self.gateway.log({"event": "console_session", "ok": False,
-                              "code": "console_other_user"})
-            await self._error(send, 403, "console_other_user",
-                              "This connection belongs to another user of this computer")
+        if owner is None or owner == os.geteuid():
+            return False
+        self.gateway.log({"event": event, "ok": False, "code": "console_other_user"})
+        await self._error(send, 403, "console_other_user",
+                          "This connection belongs to another user of this computer")
+        return True
+
+    async def _session(self, scope: Scope, receive: Receive, send: Send) -> None:
+        server = cast(tuple[str, int], scope["server"])
+        # A refused connection leaves the code valid: this service's own user can still trade it.
+        if await self._other_user(scope, send, "console_session"):
             return
         body = await _read(receive, MAX_BODY)
         request = _json_object(body) if body is not None else None
-        signed = self.auth.redeem(None if request is None else request.get("code"))
+        code = None if request is None else request.get("code")
+        signed = self.auth.redeem(code)
         self.gateway.log({"event": "console_session", "ok": signed is not None})
         if signed is None:
-            await self._error(send, 401, "console_code_invalid",
-                              "This sign-in link was used or has expired; open QuoteMem again")
+            tray = await self._tray_call(None)
+            await self._answer(send, 401, {
+                "code": "console_code_invalid",
+                "message": "This sign-in link was used or has expired; open QuoteMem again",
+                "reopen": tray["visible"] is True and self.auth.stale(code)})
             return
         session, key = signed
         await self._answer(send, 200, {"ok": True, "key": key}, headers=[
@@ -800,10 +1054,50 @@ class ConsoleApp:
                             f"SameSite=Strict; Max-Age={SESSION_TTL_MS // 1000}"
                             .encode("ascii"))])
 
+    async def _reopen(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """``POST /console/api/reopen``: a stale link's page asks for a fresh sign-in.
+
+        Only the tray icon opens it: the service's child process, of the service's own user,
+        told over its standard input, never over a network. The new code goes into the new
+        window's address only; this answer holds none."""
+        if await self._other_user(scope, send, "console_reopen"):
+            return
+        if not _json_body(scope):
+            await self._error(send, 403, "console_csrf", "Send Content-Type: application/json")
+            return
+        body = await _read(receive, MAX_BODY)
+        request = _json_object(body) if body is not None else None
+        code = None if request is None else request.get("code")
+        tray = self.tray
+        shown = (await self._tray_call(None))["visible"] is True
+        granted: Reopen | None = (self.auth.reopen(code) if shown and tray is not None
+                                  else None)
+        if granted is not None and granted.wait_ms:
+            seconds = str(-(-granted.wait_ms // 1000))
+            await self._answer(send, 429, {
+                "code": "console_reopen_wait", "message": "Wait a moment and try again"},
+                headers=[(b"content-type", b"application/json"),
+                         (b"retry-after", seconds.encode("ascii"))])
+            return
+        opened = False
+        if granted is not None and tray is not None:
+            try:
+                opened = await asyncio.to_thread(tray.open_console, granted.section)
+            except Exception:  # noqa: BLE001 - the tray never fails the console
+                opened = False
+        self.gateway.log({"event": "console_reopen", "ok": opened})
+        if not opened:
+            await self._error(send, 409, "console_reopen_unavailable",
+                              "Open QuoteMem from the tray icon, or run `quotemem open`")
+            return
+        await self._answer(send, 200, {"ok": True})
+
     async def _read_route(self, scope: Scope, send: Send, route: str) -> None:
         now = self.tracker.now_ms()
         if route == PLACES_API:
-            await self._answer(send, 200, await asyncio.to_thread(listing, self._data_dir()))
+            build = self.builds.status()
+            rows = await asyncio.to_thread(listing, self._data_dir())
+            await self._answer(send, 200, dict(rows, build=build))
         elif route == "overview":
             document = await self.gateway.status_document()
             facts = dict(self.info())
@@ -917,18 +1211,40 @@ class ConsoleApp:
         if route.startswith("import/"):
             await self._import(send, route[len("import/"):], request)
             return
+        if route.startswith(place_model_routes.LIST_ROUTE[:-1]):
+            await self._place_models(scope, send, route, request)
+            return
         if route == PLACES_API:
             action, name = request.get("action"), request.get("place")
-            if (len(request) != 2 or not isinstance(name, str)
-                    or not isinstance(action, str) or action not in Action
-                    or name != WATERFRONT["id"] and name not in PACKS):
+            if BUILD in request and action != BUILD:
+                await self._answer(send, 400, dict(code="invalid_request", field="action"))
+                return
+            if action == BUILD:
+                status, result = await asyncio.to_thread(self.builds.start, self._data_dir(),
+                                                         request)
+                await self._answer(send, status, result)
+                return
+            if action == Action.CANCEL and name == BUILD and len(request) == 2:
+                await self._answer(send, *self.builds.cancel())
+                return
+            pack = (await asyncio.to_thread(lookup, self._data_dir(), name)
+                    if isinstance(name, str) else None)
+            if (len(request) != 2 or not isinstance(action, str) or action not in Action
+                    or name != WATERFRONT["id"] and
+                    (pack is None or not pack.url and action != Action.REMOVE)):
                 await self._error(send, 400, "invalid_request", "Unknown place or action")
-            elif name == WATERFRONT["id"]:
+            elif pack is None:
                 await self._error(send, 409, "built_in", "The waterfront is built in")
             else:
-                place = Place(self._data_dir(), PACKS[name])
-                row = await asyncio.to_thread(place.change, action, background=True)
-                await self._answer(send, 202 if action == Action.INSTALL else 200, row)
+                place = Place(self._data_dir(), pack)
+                if action == Action.INSTALL:
+                    await self._answer(send, *await asyncio.to_thread(install, place))
+                else:
+                    if action == Action.REMOVE and isinstance(name, str):
+                        # The models first: a removal cut short leaves no model of a place
+                        # that is gone (the service's sweep finishes either half).
+                        await self._remove_place_models(name)
+                    await self._answer(send, 200, await asyncio.to_thread(place.change, action))
             return
         if route == "tray":
             visible = request.get("visible")
@@ -945,6 +1261,11 @@ class ConsoleApp:
             return
         if route == "memories":
             await self._relay(scope, send, "/memory/list", request)
+            return
+        if route == NEIGHBOURHOOD_API:
+            # One memory's neighbourhood: the gateway checks the body and answers 400 or 404.
+            await self._relay(scope, send, "/memory/neighbourhood",
+                              {**request, "schema_version": 1})
             return
         if route == "providers/change":
             await self._providers(send, request)
@@ -988,9 +1309,16 @@ class ConsoleApp:
                 if key in ("user_id", "query", "top_k")})
         elif route == "add":
             await self._add(scope, send, user, request)
+        elif route in REVIEW_ROUTES:
+            await self._relay(scope, send, REVIEW_ROUTES[route], request)
         elif route == "forget/prepare":
             await self._prepare(scope, send, user, request)
-        elif route == "forget/confirm":
+        elif (route == FORGET_CONFIRM_API and request.get("progress") is not None
+              and request.get("confirmation") is None):
+            await self._relay(scope, send, "/memory/forget/read", {
+                "schema_version": 1, "user_id": user, "client_session_id": CONSOLE_CLIENT,
+                "turn_key": "progress", "text": "", "progress": request["progress"]})
+        elif route == FORGET_CONFIRM_API:
             confirmation = request.get("confirmation")
             if not isinstance(confirmation, dict) or cast(
                     dict[str, object], confirmation).get("user_id") != user:
@@ -999,7 +1327,7 @@ class ConsoleApp:
                 return
             await self._relay(scope, send, "/memory/forget/confirm",
                               cast(dict[str, object], confirmation))
-        else:
+        elif route == "delete-user":
             await self._relay(scope, send, "/agent/admin/delete-user", {
                 "user_id": user, "confirm": request.get("confirm")})
 
@@ -1197,6 +1525,70 @@ class ConsoleApp:
                 name: value for name, value in answer.items() if isinstance(value, int)}})
         await self._answer(send, 200, answer)
 
+    async def _remove_place_models(self, place: str) -> None:
+        """A removed place takes its models, their photos and jobs with it."""
+        models = self.gateway.place_models
+        if models is not None:
+            removed = await asyncio.to_thread(models.remove_place, place)
+            self.gateway.log({"event": "place_models", "action": "remove_place", "ok": True,
+                              **{f"{key}_removed": value for key, value in removed.items()}})
+
+    async def _place_models(self, scope: Scope, send: Send, route: str,
+                            request: dict[str, object]) -> None:
+        """Place models from photos (``agent.place_models.routes``): ids, counts and codes
+        are logged, never a picture, a name or a position."""
+        models = self.gateway.place_models
+        if models is None:
+            await self._error(send, 404, "not_found", "Not found")
+            return
+        # As for the photo routes: the page names its user; one-user mode makes it the one user.
+        user = request.get("user_id")
+        if route.startswith(place_model_routes.ENGINE_ROUTE):
+            user = self.gateway.default_user_id  # the engine is the computer's, not a user's
+        if not isinstance(user, str) or not user:
+            await self._error(send, 400, "invalid_request", "user_id is required")
+            return
+        if self.gateway.main_user is not None:
+            user = self.gateway.main_user
+        try:
+            if route == place_model_routes.GLB_ROUTE:
+                await self._place_model_glb(scope, send, models, user, request)
+                return
+            answer = await asyncio.to_thread(place_model_routes.ROUTES[route], models, user,
+                                             request)
+        except VaultError as error:
+            await self._place_model_error(send, route, error)
+            return
+        except (OSError, sqlite3.Error):
+            await self._place_model_error(send, route, VaultError(
+                "store_unavailable", "The place models cannot be read now"))
+            return
+        if route in place_model_routes.CHANGING:
+            self.gateway.log({"event": "place_model", "action": route.partition("/")[2],
+                              "ok": True})
+        await self._answer(send, 202 if route in place_model_routes.ACCEPTED else 200, answer)
+
+    async def _place_model_error(self, send: Send, route: str, error: VaultError) -> None:
+        status = place_model_routes.ERROR_STATUS.get(error.code, 503)
+        self.gateway.log({"event": "place_model", "action": route.partition("/")[2],
+                          "ok": False, "code": error.code})
+        headers = [(b"retry-after", b"1")] if status == 503 else []
+        await self._answer(send, status, place_model_routes.error_body(error),
+                           headers=[(b"content-type", b"application/json"), *headers])
+
+    async def _place_model_glb(self, scope: Scope, send: Send, models: PlaceModels,
+                               user: str, request: dict[str, object]) -> None:
+        model = request.get("model_id")
+        if not isinstance(model, str) or not model:
+            raise VaultError("invalid_request", "model_id is required")
+        data, rev = await asyncio.to_thread(models.glb, user, model)
+        etag = f'"{model}-{rev}"'.encode("ascii")
+        if _not_modified(scope, etag):
+            await self._answer(send, 304, None, body=b"", headers=[(b"etag", etag)])
+            return
+        await self._answer(send, 200, None, body=data, headers=[
+            (b"content-type", b"model/gltf-binary"), (b"etag", etag)])
+
     async def _add(self, scope: Scope, send: Send, user: str,
                    request: dict[str, object]) -> None:
         text, session = request.get("text"), request.get("session_id")
@@ -1244,25 +1636,45 @@ class ConsoleApp:
         if offset:
             # The browser's offset: "yesterday" is read on the user's day, not the UTC one.
             message["utc_offset_minutes"] = offset
+        # The console page sends its sitting's session (api.js). An Add without one is a
+        # conversation of its own, as a diary entry is: forgetting it takes this note only.
         await self._relay(scope, send, "/memory/add", {
-            "user_id": user,
-            "session_id": session or f"console-{local_day(int(now.timestamp() * 1000))}",
+            "user_id": user, "session_id": session or f"console-{uuid4().hex}",
             "messages": [message],
         })
 
     async def _prepare(self, scope: Scope, send: Send, user: str,
                        request: dict[str, object]) -> None:
-        statement, memory = request.get("statement"), request.get("memory_id")
+        statement_form = "statement"
+        forms = [key for key in (statement_form, "memory_id", "memory_ids", "conversation")
+                 if key in request]
+        if len(forms) != 1 or ("expected_revision_id" in request and "memory_id" not in request):
+            await self._error(send, 400, "invalid_request", "Name exactly one forget target")
+            return
+        form = forms[0]
         body: dict[str, object] = {
             "schema_version": 1, "user_id": user, "client_session_id": CONSOLE_CLIENT,
-            "request_id": f"console-{secrets.token_hex(12)}"}
-        if isinstance(statement, str) == isinstance(memory, str):
-            await self._error(send, 400, "invalid_request",
-                              "Name exactly one of statement or memory_id")
-            return
-        if isinstance(statement, str):
-            body["statement"] = statement
-        else:
+            "request_id": f"console-{secrets.token_hex(12)}", form: request[form]}
+        if "choose_ref" in request:
+            if form != statement_form:
+                await self._error(send, 400, "invalid_request", "Answer the choice separately")
+                return
+            body["choose_ref"] = request["choose_ref"]
+        if form == "memory_id" and "reword" in request:
+            body["reword"] = request["reword"]
+        if form == "memory_ids":
+            # Accept the public wire as-is and fill only omitted console defaults.
+            body.update(request)
+            body["user_id"] = user
+        if form == statement_form:
+            body["shows_preview"] = True
+        if form == statement_form and "request_key" in request:
+            body["request_key"] = request["request_key"]
+        if form == "memory_id":
+            memory = request[form]
+            if not isinstance(memory, str):
+                await self._error(send, 400, "invalid_request", "Name a memory")
+                return
             revision = request.get("expected_revision_id")
             if not isinstance(revision, str):
                 status, headers, answer = await self._proxy(scope, "/memory/history", {
@@ -1270,12 +1682,12 @@ class ConsoleApp:
                 if status != 200:
                     await self._answer(send, status, None, headers=headers, body=answer)
                     return
-                revision = _head_revision(answer, cast(str, memory))
+                revision = head_revision(_json_object(answer), memory)
                 if revision is None:
                     await self._error(send, 404, "memory_not_found",
                                       "This memory has no readable current version")
                     return
-            body.update(memory_id=memory, expected_revision_id=revision)
+            body["expected_revision_id"] = revision
         status, headers, answer = await self._proxy(scope, "/memory/forget/prepare", body)
         prepared = _json_object(answer) if status == 200 else None
         if prepared is None or not prepared.get("confirmation"):
@@ -1286,8 +1698,8 @@ class ConsoleApp:
         prepared["photo_fates"] = []
         if photos is not None and store is not None:
             try:
-                prepared["photo_fates"] = await self.gateway.photo_forgets.prepare(
-                    photos, store, owner, prepared, console=True)
+                prepared.update(await self.gateway.photo_forgets.prepare(
+                    photos, store, owner, prepared, console=True))
             except (PhotoError, QuoteMemError, ValidationError, sqlite3.Error):
                 await self._error(send, 503, "photos_settling", "Prepare the forget again",
                                   [(b"retry-after", b"1")])
@@ -1337,8 +1749,10 @@ class ConsoleApp:
 
     async def _relay(self, scope: Scope, send: Send, route: str,
                      body: Mapping[str, object]) -> None:
-        """Run ``body`` through the gateway at ``route``; send its answer as it is."""
+        """Run ``body`` through the gateway and keep free-form labels out of the held list."""
         status, headers, answer = await self._proxy(scope, route, body)
+        if route == REVIEW_ROUTES[HELD_API] and status == 200:
+            answer = _held_page(answer)
         await self._answer(send, status, None, headers=headers, body=answer)
 
     async def _proxy(self, scope: Scope, route: str, body: Mapping[str, object],
@@ -1396,11 +1810,78 @@ class ConsoleApp:
         return cast(int, starts[0]["status"]), kept, data
 
 
-def _json_object(body: bytes | None) -> dict[str, object] | None:
+def _held_page(body: bytes) -> bytes:
+    """A tool may have used forgotten words as its session id. As in Original text,
+    identify a conversation only by the service's opaque handle, even on the wire.
+    """
+    page = _json_object(body)
+    items = page.get("items") if page else None
+    if not isinstance(items, list):
+        return body
+    for item in cast(list[object], items):
+        if isinstance(item, dict):
+            row = cast(dict[str, object], item)
+            session = row.get("session_id")
+            if isinstance(session, str) and session.strip():
+                row["session_id"] = row.get("conversation")
+    return json.dumps(page).encode()
+
+
+def _unique(fields: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(fields)
+    if len(fields) != len(result):
+        raise ValueError("Duplicate field")
+    return result
+
+
+def _review_body(body: bytes, route: str) -> dict[str, object] | None:
+    """Accept only the fields for this decision or listing, without duplicate keys."""
+    request = _json_object(body, unique=True)
+    if request is None:
+        return None
+
+    def identifier(field: object) -> bool:
+        return isinstance(field, str) and bool(field.strip()) and field.isprintable()
+
+    user = request.get("user_id")
+    if not isinstance(user, str) or not user.strip() or len(user) > 1024:
+        return None
+    try:
+        user.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if route == HELD_API:
+        page = {**PAGE_DEFAULTS, **request}
+        limit, offset = page["limit"], page["offset"]
+        if (request.keys() - PAGE_DEFAULTS.keys() == {"user_id"}
+                and type(limit) is int and 1 <= limit <= 100
+                and type(offset) is int and offset >= 0):
+            return request
+    elif request.keys() == ITEM_FIELDS:
+        if request["action"] in (DROP_ACTION, CONFIRM_ACTION) and identifier(request["item_ref"]):
+            return request
+    elif request.keys() == BATCH_FIELDS and request["action"] == DROP_ACTION:
+        refs = request["item_refs"]
+        if isinstance(refs, list):
+            items = cast(list[object], refs)
+            if (1 <= len(items) <= 100 and all(identifier(item) for item in items)
+                    and len(set(items)) == len(items)):
+                return request
+    return None
+
+
+def _json_object(body: bytes | None, *, unique: bool = False) -> dict[str, object] | None:
+    """One JSON object whose every text is valid Unicode; None for anything else.
+
+    Every console request body is read here. ``json.loads`` takes the escape of a lone
+    surrogate (``\\ud800``), which no later UTF-8 encoding (the relay, a model call) can
+    carry, so such a body is refused as invalid as a whole. Escaped pairs are kept."""
     if body is None:
         return None
     try:
-        value: object = json.loads(body)
+        value: object = json.loads(body, object_pairs_hook=_unique if unique else None)
+        if b"\\u" in body:
+            json.dumps(value, ensure_ascii=False).encode("utf-8")
     except (ValueError, RecursionError):
         return None
     return cast(dict[str, object], value) if isinstance(value, dict) else None
@@ -1413,21 +1894,3 @@ def _integer(query: dict[str, list[str]], name: str, default: int) -> int | None
     if len(values) != 1 or not re.fullmatch(r"[0-9]{1,12}", values[0]):
         return None
     return int(values[0])
-
-
-def _head_revision(answer: bytes, memory_id: str) -> str | None:
-    """The newest readable version's revision id of ``memory_id`` in a History answer."""
-    document = _json_object(answer)
-    data = None if document is None else document.get("data")
-    entries = cast(dict[str, Any], data).get("entries") if isinstance(data, dict) else None
-    if not isinstance(entries, list):
-        return None
-    for entry in cast(list[object], entries):
-        if not isinstance(entry, dict):
-            continue
-        fields = cast(dict[str, object], entry)
-        revision = fields.get("revision_id")
-        if fields.get("memory_id") == memory_id and fields.get("redacted") is not True \
-                and isinstance(revision, str):
-            return revision
-    return None

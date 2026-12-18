@@ -21,7 +21,7 @@ from typing import Any, Literal, Self, cast
 from pydantic import ValidationError
 
 from quotemem.core import privacy_epoch
-from quotemem.core.add_read_view import AddReadView, TombstoneSource
+from quotemem.core.add_read_view import AddReadView, TombstoneRecord, TombstoneSource
 from quotemem.core.admission import admission_identity, finalize_admission
 from quotemem.core.controls import (
     CancelledFinalizeLeaseV1,
@@ -56,7 +56,7 @@ from quotemem.core.query import (
     ScopeGrantV1,
     ScopeV1,
 )
-from quotemem.core.recall_corpora import SnapshotRecallCache
+from quotemem.core.recall_corpora import SnapshotRecallCache, prepared_search_view
 from quotemem.core.recall_policy import normalize_recall_policy
 from quotemem.core.recall_snapshot import (
     AddViewCarry,
@@ -74,6 +74,7 @@ from quotemem.core.recall_snapshot import (
 from quotemem.core.retained_policy import read_released_recall_config
 from quotemem.core.run_inputs import FinalizeOwnerRunInputV1, SessionDurableRunInputV1
 from quotemem.core.semantic import ScopeKind
+from quotemem.core.snapshot_memo import keeping_published
 from quotemem.providers.auth import PrincipalGrant
 from quotemem.service.forget_hooks import HOOKS, published
 from quotemem.store.domain import (
@@ -91,6 +92,7 @@ from quotemem.store.erasure_gate import (
 from quotemem.store.failures import is_runtime_failure
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.indexed import IndexedReader
+from quotemem.store.scope_evidence import is_active_evidence, memoize_evidence_binding
 from quotemem.store.snapshot_rows import ColdRevisions, cold_projections, commit_delta
 from quotemem.store.withheld_bytes import restored_row
 from quotemem.store.writer import CommittedRows, Writer
@@ -388,6 +390,28 @@ def _quarantine_view_holds(view: _QuarantineView, scope_id: str, fence: ScopeFen
 _MAX_SEARCH_VIEWS = 8
 """The scopes whose Search views the read model retains, least recently used first out."""
 
+@dataclass(frozen=True, slots=True)
+class _NoTombstones:
+    """The tombstone source of a view that reads only what its root holds
+    (``StoreReadModel.prepare_add_view``): it names its scope and serves no tombstone."""
+
+    scope_kind: ScopeKind
+    scope_id: str
+    tombstone_seq: int = 0
+
+    def tombstones(self) -> tuple[TombstoneRecord, ...]:
+        """No tombstone: the view that holds this source reads none."""
+        return ()
+
+    def tombstone(self, entity_id: str, statement_digest: str) -> TombstoneRecord | None:
+        """No tombstone, whatever the pair."""
+        del entity_id, statement_digest
+        return None
+
+
+_CARRIES_LOCK = threading.Lock()
+"""Guards each read model's table of Add view carries; no carry is used under it."""
+
 _CARRIED_SCOPES = 4
 """The scopes whose baseline view row encodings are carried between finalizes.
 
@@ -491,8 +515,11 @@ class _ReaderRegistry:
     states: dict[int, _ReaderState] = field(default_factory=dict[int, _ReaderState])
     states_by_scope: dict[str, set[int]] = field(default_factory=dict[str, set[int]])
     publication: int = 0
-    searches: dict[int, tuple[weakref.ReferenceType[SearchContext], bool]] = field(
-        default_factory=dict[int, tuple[weakref.ReferenceType[SearchContext], bool]],
+    # Only unconsumed contexts. Dropping a context can run from arbitrary
+    # code, including a backend read while a finalize pin holds the reader
+    # condition. Weak removal must never enter that condition.
+    searches: weakref.WeakValueDictionary[int, SearchContext] = field(
+        default_factory=weakref.WeakValueDictionary[int, SearchContext],
     )
     finalize_baselines: dict[str, _FinalizeBaseline] = field(
         default_factory=dict[str, _FinalizeBaseline],
@@ -1425,7 +1452,7 @@ class StoreReadModel:
         with writer.mutex:
             token = writer.storage_epoch
             builder._audited = audited
-            root = builder._rebuild()
+            root = builder._rebuild(evidence_token=token if retain else None)
             with _BOOT_ROOTS_LOCK:
                 if retain:
                     _BOOT_ROOTS[writer] = root, token
@@ -1725,13 +1752,103 @@ class StoreReadModel:
             return
         self._prepared().update({scope_id: (root, view)})
 
+    def encode_scope_rows(self, scope_id: str) -> None:
+        """Encode one scope's rows of the current root for its next view, keeping no view.
+
+        A scope's view digests every row of the scope, and each view carries its row
+        encodings to the next (``_scope_view``). This call fills that carrier ahead of the
+        scope's first owner of a process lifetime. It retains no root and no view; a failure
+        builds nothing and changes nothing.
+
+        Args:
+            scope_id: The scope whose rows to encode.
+        """
+        try:
+            self._scope_view(self._live_publisher().current, scope_id)
+        except Exception:  # noqa: BLE001 - the first hold encodes the rows itself
+            return
+
+    def add_view_carry(self, scope_id: str) -> AddViewCarry:
+        """The records the Add views of one scope reuse, kept from one owner to the next.
+
+        Each owner's views share one carry, and a record is reused only while every
+        input its build read is unchanged (``AddViewCarry``), so the carry of a scope's
+        last owner serves its next one the same way: the next owner builds the records
+        of the memories written since, not of the whole scope. Called as an owner starts,
+        it keeps the records of the scope's current heads and drops the others. At most
+        ``_CARRIED_SCOPES`` scopes are carried, and every carry is dropped when the
+        privacy epoch advances, as the decoded snapshots its records hold are.
+
+        Args:
+            scope_id: The owner's scope.
+
+        Returns:
+            AddViewCarry: The scope's carry; a new one for a scope not carried.
+        """
+        carries = self._add_view_carries()
+        with _CARRIES_LOCK:
+            carry = carries.pop(scope_id, None) or AddViewCarry()
+            while len(carries) >= _CARRIED_SCOPES:
+                carries.pop(next(iter(carries))).clear()
+            carries[scope_id] = carry
+        try:
+            carry.retain(self._live_publisher().current.memory_rows(scope_id))
+        except Exception:  # noqa: BLE001 - an unknown scope's view refuses by itself
+            carry.clear()
+        return carry
+
+    def prepare_add_view(self, scope_id: str, *, now: int) -> None:
+        """Build the records an Add view of one scope derives from the current root.
+
+        The records of the scope's heads are left in the scope's carry
+        (``add_view_carry``) ahead of its first owner of a process lifetime. They are
+        derived from the root alone: no tombstone is read, and the view is dropped at
+        once. A failure builds nothing and changes nothing.
+
+        Args:
+            scope_id: The scope whose heads to prepare.
+            now: The trusted clock in epoch milliseconds.
+        """
+        try:
+            root = self._live_publisher().current
+            kind = root.scope_fence(scope_id).scope_kind
+            root.build_add_view(
+                kind, scope_id, now=now, tombstones=_NoTombstones(kind, scope_id),
+                carry=self.add_view_carry(scope_id),
+            ).heads()
+        except Exception:  # noqa: BLE001 - the first owner builds its records itself
+            return
+
+    def _add_view_carries(self) -> dict[str, AddViewCarry]:
+        """The Add view carries by scope, least recently used first."""
+        carries = self.__dict__.get("_carried_views")
+        if carries is None:
+            carries = self.__dict__.setdefault("_carried_views", {})
+            privacy_epoch.owned(self._drop_add_view_carries)
+        return cast(dict[str, AddViewCarry], carries)
+
+    def _drop_add_view_carries(self) -> None:
+        """Drop every scope's carried Add view records (the privacy epoch advanced)."""
+        carries = self._add_view_carries()
+        with _CARRIES_LOCK:
+            dropped = list(carries.values())
+            carries.clear()
+        for carry in dropped:
+            carry.clear()
+
+    @property
+    def carried_scopes(self) -> int:
+        """How many scopes' view state is carried from one Add to the next: their baseline
+        row encodings and their Add view records."""
+        return _CARRIED_SCOPES
+
     def _scope_view(self, root: RecallSnapshot, scope_id: str) -> RecallSnapshot:
         """Restrict ``root`` to one scope, encoding only rows new since the last view.
 
-        The view's identity digests every row of the scope with its vector, and
+        The view's identity names every row of the scope with its vector, and
         every Add's finalize restricts the root again: a BEAM-1M user's 8,000
         Evidence rows, each dumped and its vector formatted, every Add. The row
-        encodings the last view of the scope used are carried to the next
+        digests the last view of the scope used are carried to the next
         (``CarriedRows``), under the scope's erasure and consent epochs: a
         change of either drops them, and a row that left the scope or changed is
         dropped by the next view. At most ``_CARRIED_SCOPES`` scopes are carried;
@@ -1750,7 +1867,7 @@ class StoreReadModel:
         return view
 
     def _carriers(self) -> dict[str, tuple[tuple[int, int], CarriedRows]]:
-        """The row encodings carried between scope views, by scope, least recent first."""
+        """The row digests carried between scope views, by scope, least recent first."""
         carriers = self.__dict__.get("_carried_vectors")
         if carriers is None:
             carriers = self.__dict__.setdefault("_carried_vectors", {})
@@ -2288,20 +2405,13 @@ class StoreReadModel:
                         _initial_search(baseline.root, raw, query_time),
                         finalize_phase=current.scope_fence(scope.scope_id).finalize_phase,
                     )
-                self._issue_search(context)
+                self._readers.searches[id(context)] = context
                 return context
         if raw_user_id is None or clock is None:
             raise QuoteMemError("scope_denied",
                                 "Unregistered Search requires its actual user identity")
         self._register_search_scope(raw, raw_user_id, clock)
         return self.begin_search(raw, query_time=clock())
-
-    def _issue_search(self, context: SearchContext) -> None:
-        identity = id(context)
-        def discard(_: weakref.ReferenceType[SearchContext]) -> None:
-            with self._readers.condition:
-                self._readers.searches.pop(identity, None)
-        self._readers.searches[identity] = (weakref.ref(context, discard), False)
 
     def _search_view(self, current: RecallSnapshot, scope_id: str) -> RecallSnapshot:
         """The scope's Search view of the published ``current`` root.
@@ -2314,7 +2424,7 @@ class StoreReadModel:
         views = self._readers.search_views
         view = views.pop(scope_id, None)
         if view is None or view.source is not current:
-            view = _SearchView(current, current.search_view(scope_id))
+            view = _SearchView(current, prepared_search_view(current, scope_id))
         views[scope_id] = view
         while len(views) > _MAX_SEARCH_VIEWS:
             del views[next(iter(views))]
@@ -2409,7 +2519,7 @@ class StoreReadModel:
         self._await_erasure((context.allowed_scopes.requested_scope.scope_id,))
         with self._readers.condition:
             issued = self._readers.searches.get(id(context))
-            if issued is None or issued[0]() is not context or issued[1]:
+            if issued is not context:
                 raise QuoteMemError("binding_mismatch",
                                     "Search context is unissued or already pinned")
             scope = context.allowed_scopes.requested_scope
@@ -2431,7 +2541,7 @@ class StoreReadModel:
                     # Issued before the quarantine, or before its view changed:
                     # one recompute reads the view it leaves (``begin_search``).
                     raise QuoteMemError("delivery_stale", "Search authority changed before pinning")
-                self._readers.searches[id(context)] = (issued[0], True)
+                del self._readers.searches[id(context)]
                 guard = SnapshotReadGuard(self._readers, committed, (scope,))
                 guard._search_context = context  # pyright: ignore[reportPrivateUsage]
                 guard._state.quarantine_search = True  # pyright: ignore[reportPrivateUsage]
@@ -2455,7 +2565,7 @@ class StoreReadModel:
                 context.embedding_space, context.embedding_token,
             ):
                 raise QuoteMemError("delivery_stale", "Search authority changed before pinning")
-            self._readers.searches[id(context)] = (issued[0], True)
+            del self._readers.searches[id(context)]
             guard = SnapshotReadGuard(self._readers, root, (scope,))
             guard._search_context = context  # pyright: ignore[reportPrivateUsage]
             if baseline is not None:
@@ -3121,6 +3231,32 @@ class StoreReadModel:
             scope.scope_kind, scope.scope_id,
         )
 
+    def published_head(self, memory_id: str) -> tuple[str, str, str] | None:
+        """The head the published root carries for a memory: its revision id, its content
+        hash and its canonical snapshot text, proved against each other when the row was
+        projected; None when the root holds no such memory or no root is published.
+
+        The content hash is the integrity digest of the snapshot, so a reader that holds the
+        stored revision of that id with that hash holds the snapshot this text decodes to: it
+        can share the one decoding every view of the root shares
+        (``snapshot_memo.decoded_snapshot``) instead of validating the row again. The proof
+        is in the two values, not in the root's generation: a root that lags or leads the
+        reader answers with another revision or hash, and the reader decodes its own row.
+
+        Args:
+            memory_id: Any memory id.
+
+        Returns:
+            ``(current_revision_id, content_hash, snapshot_json)`` of the root's row.
+        """
+        publisher = self._publisher
+        if publisher is None or self._closed or self._withdrawn:
+            return None
+        row = publisher.current.get_memory(memory_id)
+        if row is None:
+            return None
+        return row.current_revision_id, row.content_hash, row.snapshot_json
+
     def publish_erasure(
         self,
         writer: Writer,
@@ -3221,7 +3357,10 @@ class StoreReadModel:
                     scope_changes=[fence],
                 ).compact()
                 self._publish(following, [scope.scope_id])
-                privacy_epoch.advance()
+                # The epoch change drops what was decoded from any text this root no longer
+                # carries, and keeps the decodings of the memories the publish left alone.
+                with keeping_published(following.snapshot_texts):
+                    privacy_epoch.advance()
                 self._privacy_cutoff[scope.scope_id] = self._readers.publication
                 self._quiesced.pop(scope.scope_id, None)
             except Exception:
@@ -3670,7 +3809,7 @@ class StoreReadModel:
                     removed.add(scope_id)
         return removed
 
-    def _rebuild(self) -> RecallSnapshot:
+    def _rebuild(self, *, evidence_token: int | None = None) -> RecallSnapshot:
         writer = self.writer
         policy = writer.get_control("policy:recall")
         embedding = writer.get_control("policy:embedding_space")
@@ -3782,6 +3921,8 @@ class StoreReadModel:
                     fence, finalized=None, finalize_barrier=None, finalize_phase=None,
                 ))
         sources: list[SourceRowV2] = []
+        epoch = writer.storage_epoch
+        bindings = writer.binding_memo() if evidence_token is not None else None
         for raw in writer.iter_rows("evidence"):
             evidence = EvidenceRowV1.model_validate(raw)
             if (
@@ -3791,10 +3932,17 @@ class StoreReadModel:
                 raise QuoteMemError(
                     "service_unhealthy", "Cold source projection crosses workspace binding"
                 )
+            if bindings is not None and evidence_token is not None and is_active_evidence(evidence):
+                # The retained boot scan already decoded the complete stored row. Its
+                # row-state digest can serve the first freeze while the row stays current.
+                memoize_evidence_binding(writer, bindings, evidence_token, evidence)
             sources.append(_source_projection(evidence, writer))
+            writer.cover_evidence(epoch, raw)
         audited = self._audited
-        if audited is not None and not audited.current(writer):
-            audited = None
+        if audited is None or not audited.current(writer):
+            audited = ColdRevisions(writer)
+            for raw in writer.indexed_reader().cold_revisions():
+                audited.record(raw)
         projected = cold_projections(writer.iter_rows, audited)
         return RecallSnapshot.rebuild(
             generation=writer.get_counter("commit_seq"),

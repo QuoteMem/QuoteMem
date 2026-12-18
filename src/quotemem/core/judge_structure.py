@@ -1011,7 +1011,7 @@ def topic_request(statement: str, tombstone: str) -> bool:
     if not (_english(statement) and _english(tombstone)) or _CLAUSE_MARKS.search(statement):
         return False
     words = _tokens(statement)
-    if words[:2] != ["the", "user"] or (_NUMBER_WORDS | _REASONS) & set(words):
+    if words[:2] != _speaker_words(None) or (_NUMBER_WORDS | _REASONS) & set(words):
         return False
     rest = words[2:]
     request = next((index for index, word in enumerate(rest[:4]) if word in _REQUESTS), None)
@@ -1045,7 +1045,7 @@ def _asserted(tombstone: str) -> tuple[set[str], set[str]] | None:
     verb is an auxiliary or a negation, has no shape here.
     """
     words = [FORMAL_KINSHIP.get(word, word) for word in _tokens(tombstone)]
-    if words[:2] != ["the", "user"] or len(words) < 4:
+    if words[:2] != _speaker_words(None) or len(words) < 4:
         return None
     rest = words[2:]
     if rest[0] == "s":
@@ -1187,7 +1187,7 @@ def self_report(
         for reporter, text in _self_lines(quote):
             if (primary == "self") != (reporter is None):
                 continue
-            name = _tokens(reporter) if reporter is not None else ["the", "user"]
+            name = _speaker_words(reporter)
             stated = _tokens(statement)
             if not any(stated[start:start + len(name)] == name
                        for start in range(len(stated) - len(name) + 1)):
@@ -1256,17 +1256,21 @@ def _told(text: str) -> list[str]:
     return [part.strip() for part in re.split(r"[.!]", text) if part.strip()]
 
 
+def _speaker_words(reporter: str | None) -> list[str]:
+    return _tokens("the user" if reporter is None else reporter)
+
+
 def _self_words(text: str, *, reporter: str | None, source: bool) -> list[str]:
     """Normalize only person/verb agreement, articles and degree intensifiers."""
     words = _uncontracted(_tokens(text))
     intensifiers = _SELF_INTENSIFIERS if not _negations(words) else frozenset[str]()
-    name = _tokens(reporter) if reporter is not None else ["the", "user"]
+    name = _speaker_words(reporter)
     out: list[str] = []
     index = 0
     introduced = False
     while index < len(words):
         word = words[index]
-        if not source and words[index:index + len(name)] == name:
+        if not source and name and words[index:index + len(name)] == name:
             out.append(_SELF)
             introduced = True
             index += len(name)
@@ -1286,6 +1290,41 @@ def _self_words(text: str, *, reporter: str | None, source: bool) -> list[str]:
             out.append(_SELF_GRAMMAR.get(word, word))
         index += 1
     return out
+
+
+def repeated_predicate(
+    statement: str, quote: str, subject: str | None, *, supported: bool = False,
+) -> bool:
+    """Check a speaker's assertion against its proposed statement.
+
+    Splitting requires a first-person subject and independent scope. After
+    the judge confirms support and the speaker, a citation may start with
+    the predicate alone. A plural pronoun still requires a plural subject.
+    Never take a missing name or date from the judge's explanation.
+    """
+    if not _speaker_words(subject) or _QUOTATION.search(quote) or "?" in quote:
+        return False
+    words = _tokens(quote)
+    if not supported and (_SUBORDINATORS | _HEDGES | _REPORT_DOUBT).intersection(words):
+        return False
+    said = _self_words(quote, reporter=subject, source=True)
+    claim = _self_words(statement, reporter=subject, source=False)
+    if len(said) < 2 or claim[:1] != [_SELF]:
+        return False
+    if supported:
+        if not _english(quote):
+            return False
+        if said[0] == "we":
+            # Expand the contraction before comparing the predicate.
+            if said[1] == "re":
+                said[1] = _SELF_GRAMMAR["are"]
+            plural = [_SELF, *_tokens("and others")]
+            return claim == [*plural, *said[1:]]
+        if claim[1:] == said:
+            return True
+    # Only verb agreement can differ after first-person normalization.
+    return (said[0] == _SELF and len(said) == len(claim) and said[2:] == claim[2:]
+            and (said[1] == claim[1] or said[1] + "s" == claim[1]))
 
 
 def whole_report(statement: str, user_quotes: Sequence[StructureQuoteV1]) -> bool:
@@ -1790,12 +1829,14 @@ def one_replacement(statement: str, target: str) -> bool:
     return _plain_value(core, words, claim, target=_main(target), replaced=replaced)
 
 
-def ended_parts(statement: str) -> list[str]:
+def ended_parts(statement: str, *, displaced: bool = False) -> list[str]:
     """The parts of an English statement that name a value as replaced, ended or denied
     (rule 11; the forget reads them, ``store.forget_admission.names_replaced``).
 
     Args:
         statement (str): Any statement.
+        displaced (bool): Only the parts a value held now took the place of, after a
+            contrast or left by a move: the rest of the statement tells that value.
 
     Returns:
         list[str]: The text after each ``instead of``, ``rather than`` or ``, not`` and an
@@ -1814,9 +1855,9 @@ def ended_parts(statement: str) -> list[str]:
     leading = _LEADING_CONTRAST.match(text.strip())
     if leading is not None:
         parts.append(leading["replaced"])
-    parts += [found["old"] for pattern in (_LEFT_FROM, _ENDED_OBJECT)
+    parts += [found["old"] for pattern in (_LEFT_FROM, _ENDED_OBJECT)[:1 if displaced else 2]
               for found in pattern.finditer(text)]
-    for clause in re.split(r"[,;]|[.!?](?:\s|$)", text):
+    for clause in [] if displaced else re.split(r"[,;]|[.!?](?:\s|$)", text):
         # A bare negation ("has never played badminton") states the opposite and presupposes
         # no old value; only an ending word does.
         if _ENDING_WORDS & set(_tokens(clause)) or "used to" in clause.casefold():
@@ -2048,7 +2089,7 @@ def _restates(statement: str, sentence: str, reporter: str | None) -> bool:
     lead = _lead(said)
     said = said[lead:]
     cased = _WORD.findall(unicodedata.normalize("NFKC", sentence))[lead:]
-    possessive = ["the", "user", "s"] if reporter is None else [*_tokens(reporter), "s"]
+    possessive = [*_speaker_words(reporter), "s"]
     for split in range(1, len(words)):
         subject, rest = words[:split], words[split:]
         for start in range(1, min(len(said) - len(rest), _DESCRIPTION_TOKENS + 1) + 1):
@@ -2135,7 +2176,7 @@ def _restates_clause(
         return False
     sentence, context, reporter = _line_reading(sentence, context, reporter)
     words = _uncontracted(_tokens(statement))
-    possessive = ["the", "user", "s"] if reporter is None else [*_tokens(reporter), "s"]
+    possessive = [*_speaker_words(reporter), "s"]
     said, cased = _pieces(sentence)
     earlier_said, earlier_cased = _pieces(context)
     readable = WITHHELD_MARKER not in context and _QUOTATION.search(context) is None

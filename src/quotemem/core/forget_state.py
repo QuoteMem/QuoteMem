@@ -26,12 +26,14 @@ finds it expired) keeps no seed: it becomes ``expired``, keeping only its
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, Self, cast
+from typing import Annotated, Final, Literal, Self, cast
 
 from pydantic import BeforeValidator, ConfigDict, Field, model_validator
 
-from quotemem.core.entities import EntityRef, QuoteSpanV1
+from quotemem.core.entities import EntityRef, QuoteSpanV1, SealedBytesV1
 from quotemem.core.forget import MAX_FORGET_SOURCES, MAX_FORGET_TOMBSTONES, ForgetCountsV1
+from quotemem.core.forget_consent import ConsentV1
+from quotemem.core.forget_receipts import ForgetChangedV1
 from quotemem.core.forget_reword import MAX_REWORDINGS
 from quotemem.core.identity import ULID, ArtifactId, PrincipalId, ScopeId
 from quotemem.core.semantic import EmbeddingVector
@@ -73,6 +75,8 @@ MAX_FORGET_KEPT_LISTED = 512
 """The most memories a forget's intent records its prepare named (``ForgetIntentV1.listed``)."""
 """Memories the selected one ended by ``correct`` or ``retract``, transitively, that one forget
 takes with it; a longer chain is ``budget_exceeded`` before writes."""
+CONVERSATION_PURPOSE: Final = "source-conversation"
+"""Binds the same scoped handle for reading, erasure and replay."""
 MAX_RESTATING_SPANS = 256
 """Restating sentences one intent adds to its S (`ForgetIntentV1.restating_spans`)."""
 MAX_INTENT_REQUESTS = 34
@@ -193,6 +197,8 @@ class ForgetIntentV1(StrictModel):
     session_token: ContentDigest
     memory_id: _Local | None
     """The selected memory; None for a forget of sentences."""
+    kept_projection: ContentDigest | None = Field(default=None, exclude_if=lambda v: v is None)
+    """Keyed binding of the already judged quote projections on a consumed by-ID intent."""
     expected_revision_id: _Local | None
     selection_digest: ContentDigest
     local_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
@@ -249,6 +255,15 @@ class ForgetIntentV1(StrictModel):
         BeforeValidator(_optional_array)] = None
     """What the prepare named it takes or changes: an admission whose chain takes a memory
     outside it refuses (``operation_conflict``); None, and left out, when unbounded."""
+    companions: Annotated[tuple[_Local, ...], Field(
+        max_length=MAX_FORGET_CHAIN, exclude_if=lambda value: not value),
+        BeforeValidator(_array)] = ()
+    """Other selected head revisions: of this page of a confirmed statement, or the further
+    whole items of the consent, which go in the same forget."""
+    consent: Annotated[ConsentV1 | None, Field(exclude_if=lambda value: value is None)] = None
+    """The closed list this forget is bound to (``core/forget_consent.py``): the admission
+    refuses a plan that takes, rewords or withholds anything it does not name
+    (``consent_exceeded``). None, and left out, for a forget prepared without one."""
     deletes: Annotated[tuple[_Local, ...] | None, Field(
         max_length=MAX_FORGET_CHAIN, exclude_if=lambda value: value is None),
         BeforeValidator(_optional_array)] = None
@@ -291,6 +306,7 @@ class ForgetIntentV1(StrictModel):
     of the same request finds every forget that request ran. Left out when empty, as for
     every other forget."""
 
+    conversation: ContentDigest | None = Field(default=None, exclude_if=lambda v: v is None)
     seed_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     """A forget of no sentence and no memory that writes its seed's tombstone alone (a complete
     confirmation's tombstone of a fact whose target another forget took first,
@@ -305,16 +321,76 @@ class ForgetIntentV1(StrictModel):
     def consumed_names_controller(self) -> Self:
         if (self.state == "consumed") != (self.controller_run_id is not None):
             raise ValueError("Only a consumed intent names its controller")
+        if self.kept_projection is not None and (
+                self.controller_run_id is None or self.memory_id is None or self.local_only):
+            raise ValueError("Only a consumed by-ID check binds kept projections")
+        if self.conversation is not None and (
+                self.memory_id or self.seed or self.seed_only or self.rewordings or self.naming):
+            raise ValueError("A conversation cut takes only whole message parts")
         if (self.memory_id is None) != (self.expected_revision_id is None) or (
                 self.memory_id is None and bool(self.restating_spans) == self.seed_only) or (
-                self.memory_id is None and self.state == "active" and self.seed is None) or (
+                self.memory_id is None and self.state == "active" and self.seed is None
+                and self.conversation is None) or (
                 self.seed_only and self.memory_id is not None) or (
                 bool(self.sources) != self.seed_only):
             raise ValueError("An intent selects an Item at its head, or sentences with a seed")
+        if self.companions and (self.memory_id is None or self.deletes is not None or (
+                self.consent is None and (self.listed is None or self.enforces is None))):
+            raise ValueError("A statement page requires a fixed selection and cutoff")
         if self.state == "expired" and (self.seed is not None or self.naming is not None):
             raise ValueError("An expired intent keeps no seed")
         if self.expires_at <= self.issued_at:
             raise ValueError("A forget intent must expire after it is issued")
+        return self
+
+
+MAX_FORGET_SHADOW_TERMS: Final = 4096
+"""Name keys, and topic keywords, one scope's forget shadow holds at most (the oldest go)."""
+MAX_SHADOW_TOPIC_TERMS: Final = 8
+"""Terms one shadow topic keyword holds at most."""
+
+
+class ForgetShadowV1(StrictModel):
+    """What the scope's forgotten facts were about, as keyed digests: ``forget_shadow:{s}``.
+
+    Every forget (so also each target of an in-chat forget) adds the name terms and
+    topic keywords of the versions it tombstones, a forget of sentences those
+    of its seed (``recall_agent.shadow_terms``), each term as the workspace's keyed digest
+    ``forget-shadow-term``; nothing of what they say is copied. The interactive Search
+    drops the hits they mark (``recall_agent.forget_shadowed``);
+    the bench Search never reads it.
+    """
+
+    names: Annotated[list[ContentDigest], Field(max_length=MAX_FORGET_SHADOW_TERMS)]
+    topics: Annotated[
+        list[Annotated[list[ContentDigest],
+                       Field(min_length=1, max_length=MAX_SHADOW_TOPIC_TERMS)]],
+        Field(max_length=MAX_FORGET_SHADOW_TERMS),
+    ]
+    name_times: Annotated[list[Timestamp], Field(max_length=MAX_FORGET_SHADOW_TERMS,
+                                                 exclude_if=lambda value: not value)] = []
+    """When a complete forget (``explicit-request-v2``, the ``agent`` Add mode) last added
+    each name, in ``names`` order; empty (left out) in every other mode. The interactive
+    Search does not shadow with a name what the user stated again in their own words after
+    it (``ingestion/relearn.py``)."""
+    topic_times: Annotated[list[Timestamp], Field(max_length=MAX_FORGET_SHADOW_TERMS,
+                                                  exclude_if=lambda value: not value)] = []
+    """The same for each topic keyword, in ``topics`` order."""
+
+    @model_validator(mode="after")
+    def validate_shadow(self) -> Self:
+        """Require sorted, unique names, topics and topic terms, and some content."""
+        if self.names != sorted(set(self.names)):
+            raise ValueError("Shadow names are sorted and unique")
+        if any(topic != sorted(set(topic)) for topic in self.topics) or (
+                self.topics != sorted({tuple(topic): topic for topic in self.topics}.values())):
+            raise ValueError("Shadow topics are sorted and unique")
+        if not self.names and not self.topics:
+            raise ValueError("A forget shadow names something")
+        if (self.name_times or self.topic_times) and (
+                len(self.name_times) != len(self.names)
+                or len(self.topic_times) != len(self.topics)):
+            raise ValueError("Shadow times name every name and topic")
         return self
 
 
@@ -369,8 +445,7 @@ class ErasureFenceV1(StrictModel):
             memory's own rows leave.
         trim_dependents: Whether deletion may keep a dependent readable on the readable
             quotes of one of its groups (``trimmed_support``): admission sets it
-            when no forgotten version has a sensitivity class. The deletion step clears it if a
-            dependents batch was refused (``ForgetOwner._settle_untrimmed``).
+            when no forgotten version has a sensitivity class.
         artifacts / controls: The deleted positions' retention records,
             frozen with the deletion of their rows.
         recalls: The Search deliveries that returned a deleted memory or an
@@ -402,6 +477,11 @@ class ErasureFenceV1(StrictModel):
     spans: Annotated[
         tuple[QuoteSpanV1, ...], Field(max_length=MAX_FORGET_SPANS), BeforeValidator(_array),
     ]
+    late_reviews: Annotated[
+        tuple[ContentDigest, ...], Field(max_length=MAX_RESTATING_SPANS,
+                                         exclude_if=lambda value: not value),
+        BeforeValidator(_array),
+    ] = ()
     tombstone_ids: Annotated[
         tuple[_Local, ...], Field(max_length=MAX_FORGET_TOMBSTONES), BeforeValidator(_array),
     ]
@@ -417,13 +497,26 @@ class ErasureFenceV1(StrictModel):
     scope_seq: NonNegativeInt
     commit_seq: NonNegativeInt
     counts: ForgetCountsV1
+    sealed_gates: SealedBytesV1 | None = Field(default=None, exclude_if=lambda value: value is None)
+    """Bound assertion indexes for the admitting phase, including after a restart."""
+    shadow: ForgetShadowV1 | None = Field(default=None, exclude_if=lambda value: value is None)
+    """The scope's forget shadow as this forget leaves it, until its first effects are written:
+    a forget that is refused before that leaves none."""
     replay_at: Annotated[Timestamp | None, Field(exclude_if=lambda value: value is None)] = None
     """Original cutoff for tombstones, including after a resumed rebuild."""
+    changed: ForgetChangedV1 | None = Field(default=None, exclude_if=lambda value: value is None)
+    """What the forget changes for a reader, compared at its admission; left out for a user's
+    deletion."""
     spans_done: NonNegativeInt = 0
     dependents_after: _Local | None = None
     expired_after: _Local | None = None
     cancelled_owner_run_id: _Local | None = None
     trim_dependents: bool = False
+    kept_keywords: Annotated[tuple[_Local, ...], Field(
+        max_length=MAX_FORGET_CHAIN, exclude_if=lambda value: not value),
+        BeforeValidator(_array)] = ()
+    """The surviving memories that keep keywords the forget would drop, since the Writer refused
+    to write them without (``ForgetOwner._rekey_dependents``); left out when empty."""
     artifacts: Annotated[
         tuple[Annotated[ArtifactId, OpaqueIdSpec("local")], ...],
         Field(max_length=MAX_FORGET_ARTIFACTS), BeforeValidator(_array),
@@ -474,6 +567,7 @@ class ErasureFenceV1(StrictModel):
         BeforeValidator(_array)] = ()
     """``ForgetIntentV1.asked``, which the rewording reads (``ForgetOwner._kept_names``);
     left out when empty."""
+    conversation: ContentDigest | None = Field(default=None, exclude_if=lambda v: v is None)
     seed_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     """``ForgetIntentV1.seed_only``: a forget writing its seed's tombstone alone, with no
     sentence and no memory; left out when False."""
@@ -483,15 +577,30 @@ class ErasureFenceV1(StrictModel):
     """``ForgetIntentV1.sources``: the Evidence a seed alone's tombstone cites; left out when
     empty."""
 
+    consent: Annotated[ConsentV1 | None, Field(exclude_if=lambda value: value is None)] = None
+    """The closed list the forget was admitted under (``core/forget_consent.py``): what its
+    commits may change is read from it. None, and left out, for a forget admitted without one."""
+    listed: Annotated[tuple[_Local, ...], Field(
+        max_length=MAX_FORGET_KEPT_LISTED + MAX_FORGET_CHAIN, exclude_if=lambda value: not value),
+        BeforeValidator(_array)] = ()
+    """The memories the forget may take, in id order (``ForgetIntentV1.listed``, and the selected
+    memories themselves), until every route brings a consent. Left out when empty."""
+
     @model_validator(mode="after")
     def coherent(self) -> Self:
-        if self.memory_id is None and (
+        if self.conversation is not None:
+            if (not self.spans or self.memory_id or self.seed or self.seed_only or self.chain_ids
+                    or self.reworded_ids or self.rewordings or self.tombstone_ids or self.naming):
+                raise ValueError("A conversation cut takes only whole message parts")
+        elif self.memory_id is None and (
                 self.seed is None or self.chain_ids or self.reworded_ids
-                or bool(self.spans) == self.seed_only
-                or not 1 <= len(self.tombstone_ids) <= 1 + len(self.rewordings)
-                or (self.seed_only and (self.rewordings or len(self.tombstone_ids) != 1))):
+                or not self.tombstone_ids or (self.seed_only and self.rewordings)
+                or (not (self.consent is not None and self.consent.versions()) and (
+                    bool(self.spans) == self.seed_only
+                    or len(self.tombstone_ids) > 1 + len(self.rewordings)))):
             # Its tombstones are the seed and the present wordings of what it rewords; a seed
-            # alone withholds nothing and writes its one tombstone.
+            # alone withholds nothing and writes its one tombstone. A forget of earlier
+            # versions tombstones each wording, and may find no byte of them left to withhold.
             raise ValueError("A forget of sentences withholds them under its one seed")
         if bool(self.sources) != self.seed_only:
             raise ValueError("Only a seed alone cites its sources apart from its sentences")

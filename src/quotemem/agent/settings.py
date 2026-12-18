@@ -25,20 +25,29 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal, cast, get_args
 
+import httpx
 from pydantic import ValidationError
 
+from quotemem.agent.local_embedding import EmbeddingCommand, LocalModel
+from quotemem.agent.model_cache import LOCAL_MODEL, LOCAL_PROVIDER, ModelSource
 from quotemem.core.bootstrap import WorkspaceConfiguration
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
 from quotemem.core.model_identity import (
+    LOOPBACK_HOSTS,
+    ROLES,
     ResolvedRole,
     Role,
+    endpoint_url,
+    model_name,
+    model_pattern,
     resolve_role,
     variable,
 )
 from quotemem.core.platform_files import (
     ensure_private_directory,
     open_private_file,
+    storage_path,
     validate_private_path,
 )
 from quotemem.providers.config import DEFAULT_ADD_MODE, ProviderConfig
@@ -118,6 +127,7 @@ class ChatEndpoint:
             bound (``QUOTEMEM_CHAT_REASONING_TOKENS``).
         reasoning_wait: Under ``high``, the longest wait in seconds for one reasoning reply
             (``QUOTEMEM_CHAT_REASONING_SECONDS``).
+        managed: The host supplies a loopback gateway and an optional scoped token.
         model_pattern: A full-match pattern for reported model ids; None admits the
             configured name and that name with a date suffix.
     """
@@ -130,11 +140,12 @@ class ChatEndpoint:
     model_pattern: re.Pattern[str] | None = None
     reasoning_room: int = DEFAULT_REASONING_TOKENS
     reasoning_wait: float = DEFAULT_REASONING_SECONDS
+    managed: bool = False
 
 
 @dataclass(frozen=True)
 class EmbeddingEndpoint:
-    """One OpenAI-compatible embeddings endpoint.
+    """One OpenAI-compatible HTTP or local executable embeddings endpoint.
 
     Attributes:
         base_url: The service root, ``https`` or loopback ``http``.
@@ -143,6 +154,7 @@ class EmbeddingEndpoint:
         send_dimensions: Send the store's dimension; models without that parameter
             return their native size, which is zero-padded when smaller.
         model_pattern: As for chat.
+        command: A local executable in place of HTTP, with exact model and dimensions.
     """
 
     base_url: str
@@ -150,6 +162,7 @@ class EmbeddingEndpoint:
     api_key: str = field(repr=False)
     send_dimensions: bool = True
     model_pattern: re.Pattern[str] | None = None
+    command: EmbeddingCommand | LocalModel | None = None
 
 
 class RoutedEnvironment(Mapping[str, str]):
@@ -229,6 +242,76 @@ def _bounded(environment: Mapping[str, str], name: str, bounds: tuple[float, flo
     return number
 
 
+EMBED_ROLE_NAME: Final[Role] = "embed"
+HOST_SETTINGS: Final = frozenset({
+    "QUOTEMEM_HOST_BASE_URL", "QUOTEMEM_HOST_MODEL", "QUOTEMEM_HOST_TOKEN",
+    "QUOTEMEM_HOST_MODEL_PATTERN",
+})
+
+
+def host_managed(environment: Mapping[str, str]) -> bool:
+    """A partial launch configuration must never fall back to another chat provider."""
+    return not HOST_SETTINGS.isdisjoint(environment)
+
+
+def _role(environment: Mapping[str, str], role: Role) -> ResolvedRole:
+    """Keep launch credentials separate from the normal cross-role key defaults."""
+    command = role == EMBED_ROLE_NAME and "QUOTEMEM_EMBED_COMMAND" in environment
+    selector = "QUOTEMEM_EMBED_PROVIDER"
+    if role == EMBED_ROLE_NAME and environment.get(selector, "").strip() == LOCAL_PROVIDER:
+        if command or environment.get("QUOTEMEM_EMBED_BASE_URL", "").strip():
+            raise QuoteMemError("schema_invalid", "Local embeddings cannot use an embedding "
+                                "command or URL. Remove that setting and retry")
+        if environment.get("QUOTEMEM_EMBED_MODEL", "").strip() not in ("", LOCAL_MODEL):
+            raise QuoteMemError("schema_invalid", f"Local embeddings require {LOCAL_MODEL}")
+        return ResolvedRole(role, LOCAL_PROVIDER, LOCAL_MODEL, "local://127.0.0.1", None, None,
+                            None, {"model": selector, "base_url": selector})
+    if not command and not host_managed(environment):
+        return resolve_role(environment, role)
+
+    host = role != EMBED_ROLE_NAME
+    prefix = "QUOTEMEM_HOST" if host else "QUOTEMEM_EMBED"
+    name = prefix + "_MODEL"
+    model = model_name(environment.get(name, ""), name)
+    url = prefix + "_BASE_URL"
+    sources = {"model": name}
+    key = None
+    pattern = None
+    if command:
+        if environment.get(url, "").strip():
+            raise QuoteMemError("schema_invalid",
+                                "Choose QUOTEMEM_EMBED_COMMAND or QUOTEMEM_EMBED_BASE_URL")
+        base = "stdio://local"
+        sources["base_url"] = "QUOTEMEM_EMBED_COMMAND"
+    else:
+        try:
+            base = endpoint_url(environment.get(url, ""), url)
+            target = httpx.URL(base)
+        except (ValueError, httpx.InvalidURL):
+            raise QuoteMemError("schema_invalid", f"Check {url}") from None
+        if host and target.host not in LOOPBACK_HOSTS:
+            raise QuoteMemError("schema_invalid", f"{url} must use loopback")
+        sources["base_url"] = url
+        auth = "QUOTEMEM_HOST_TOKEN" if host else "QUOTEMEM_EMBED_API_KEY"
+        key = environment.get(auth) or None
+        if key:
+            if not _visible_ascii(key):
+                raise QuoteMemError("schema_invalid", f"{auth} must be visible ASCII")
+            sources["api_key"] = auth
+        elif not host and target.host not in LOOPBACK_HOSTS:
+            raise QuoteMemError("provider_unavailable", f"Set {auth} for remote embeddings")
+        match = prefix + "_MODEL_PATTERN"
+        pattern = model_pattern(environment.get(match, ""), match)
+        if pattern:
+            sources["model_pattern"] = match
+    return ResolvedRole(role, "custom", model, base, key, pattern, None, sources)
+
+
+def describe_endpoints(environment: Mapping[str, str]) -> dict[str, object]:
+    """The resolved service roles without credentials or command arguments."""
+    return {role: _role(environment, role).describe() for role in ROLES}
+
+
 def _keyed(resolved: ResolvedRole) -> str:
     if resolved.api_key is None:
         raise QuoteMemError("provider_unavailable",
@@ -237,8 +320,10 @@ def _keyed(resolved: ResolvedRole) -> str:
 
 
 def _chat_endpoint(environment: Mapping[str, str], resolved: ResolvedRole) -> ChatEndpoint:
+    managed = host_managed(environment)
     return ChatEndpoint(
-        base_url=resolved.base_url, model=resolved.model, api_key=_keyed(resolved),
+        base_url=resolved.base_url, model=resolved.model, managed=managed,
+        api_key=(resolved.api_key or "") if managed else _keyed(resolved),
         structured_output=_choice(
             environment, "QUOTEMEM_CHAT_STRUCTURED_OUTPUT", _STRUCTURED_OUTPUTS,
             cast(StructuredOutput, "json_schema"),
@@ -267,14 +352,32 @@ def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, Emb
         QuoteMemError: ``provider_unavailable`` naming a missing key, or ``schema_invalid``
             naming a malformed variable. Values are never named.
     """
-    chat = _chat_endpoint(environment, resolve_role(environment, "chat"))
-    embed = resolve_role(environment, "embed")
+    chat = _chat_endpoint(environment, _role(environment, "chat"))
+    embed = _role(environment, EMBED_ROLE_NAME)
+    command: EmbeddingCommand | LocalModel | None = None
+    if embed.provider == LOCAL_PROVIDER:
+        timeout = _bounded(environment, "QUOTEMEM_EMBED_TIMEOUT_SECONDS", (0.01, 900), 120)
+        source = environment.get("QUOTEMEM_LOCAL_MODEL_SOURCE", "").strip()
+        try:
+            command = LocalModel(timeout, ModelSource(source or ModelSource.HUGGING_FACE))
+        except ValueError:
+            raise QuoteMemError("schema_invalid", "QUOTEMEM_LOCAL_MODEL_SOURCE must be "
+                                "huggingface or modelscope") from None
+    elif "QUOTEMEM_EMBED_COMMAND" in environment:
+        timeout = _bounded(environment, "QUOTEMEM_EMBED_TIMEOUT_SECONDS", (0.01, 900), 30)
+        command = EmbeddingCommand.from_environment(environment, embed.model, timeout)
     send = environment.get("QUOTEMEM_EMBED_SEND_DIMENSIONS", "").strip().lower()
     if send not in {"", "true", "false", "1", "0"}:
         raise QuoteMemError("schema_invalid", "QUOTEMEM_EMBED_SEND_DIMENSIONS is true or false")
+    send_dimensions = send not in {"false", "0"}
+    if command and not send_dimensions:
+        setting = ("QUOTEMEM_EMBED_COMMAND" if isinstance(command, EmbeddingCommand)
+                   else "QUOTEMEM_EMBED_PROVIDER=local")
+        raise QuoteMemError("schema_invalid", f"{setting} requires dimensions")
     embedding = EmbeddingEndpoint(
-        base_url=embed.base_url, model=embed.model, api_key=_keyed(embed),
-        send_dimensions=send not in {"false", "0"}, model_pattern=embed.pattern,
+        base_url=embed.base_url, model=embed.model, command=command,
+        api_key=(embed.api_key or "") if command or chat.managed else _keyed(embed),
+        send_dimensions=send_dimensions, model_pattern=embed.pattern,
     )
     return chat, embedding
 
@@ -286,6 +389,8 @@ def resolve_judge(environment: Mapping[str, str]) -> ChatEndpoint | None:
     Raises:
         QuoteMemError: As ``resolve_endpoints``.
     """
+    if host_managed(environment):
+        return None
     if not any(environment.get(variable("judge", setting), "").strip()
                for setting in ("PROVIDER", "MODEL", "BASE_URL", "API_KEY", "MODEL_PATTERN")):
         return None
@@ -318,9 +423,9 @@ def default_data_dir(environment: Mapping[str, str]) -> Path:
     """``QUOTEMEM_DATA_DIR``, else ``$XDG_DATA_HOME/quotemem``, else ~/.local/share/quotemem."""
     configured = environment.get("QUOTEMEM_DATA_DIR", "").strip()
     if configured:
-        return Path(configured).expanduser()
+        return storage_path(Path(configured).expanduser())
     base = environment.get("XDG_DATA_HOME", "").strip()
-    return (Path(base) if base else Path.home() / ".local" / "share") / "quotemem"
+    return storage_path((Path(base) if base else Path.home() / ".local" / "share") / "quotemem")
 
 
 def prepare_data_dir(data_dir: Path) -> Path:
@@ -336,11 +441,24 @@ def prepare_data_dir(data_dir: Path) -> Path:
         QuoteMemError: ``workspace_unsafe`` when an existing directory is not private to
             this user; it is never repaired.
     """
-    data_dir = data_dir.expanduser()
-    data_dir.parent.mkdir(parents=True, exist_ok=True)
-    ensure_private_directory(data_dir)
+    data_dir = storage_path(data_dir.expanduser())
     workspace = data_dir / "workspace"
-    ensure_private_directory(workspace)
+    try:
+        data_dir.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_directory(data_dir)
+        ensure_private_directory(workspace)
+    except OSError as error:
+        # Win32 reports an overlong component as ERROR_INVALID_NAME on
+        # verbatim paths, or PATH_NOT_FOUND if the component is a parent.
+        code = getattr(error, "winerror", None)
+        if code == 206 or (code in (3, 123) and any(
+                len(part.encode("utf-16-le")) > 2 * 255 for part in data_dir.parts)):
+            raise QuoteMemError(
+                "workspace_unsafe",
+                "Windows refused the length of the data folder name. "
+                "Choose a shorter path with --data-dir or QUOTEMEM_DATA_DIR and try again.",
+            ) from error
+        raise
     return workspace
 
 
@@ -664,7 +782,8 @@ def store_provider_config(
             "workspace_binding_mismatch",
             f"This store was created with review {stored.review_mode}, which is fixed for "
             f"the store; unset {REVIEW_VARIABLE} and --review (or set {stored.review_mode}) "
-            f"to keep it, or switch with `quotemem rebuild --from <this data dir> --to "
+            f"to keep it. Within the same release, switch with "
+            f"`quotemem rebuild --from <this data dir> --to "
             f"<new data dir> --review {review}`",
         )
     return stored

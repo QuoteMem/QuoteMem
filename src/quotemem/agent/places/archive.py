@@ -9,6 +9,7 @@ import os
 import stat
 import string
 import struct
+import sys
 import zipfile
 import zlib
 from collections.abc import Callable, Iterator
@@ -27,6 +28,19 @@ ROOT_FILES = {"pack.json", "trees.json", "things.json", "SOURCES.json", "ATTRIBU
 TYPES = {"mesh": ".glb", "tex": ".webp", "light": ".webp"}
 
 
+def places_directory(root: Path) -> Path:
+    """Keep deep generations usable even when Windows limits ordinary paths to 260 chars."""
+    folder = root / "places"
+    if sys.platform != "win32":
+        return folder
+    path = os.path.abspath(folder)
+    if path.startswith(("\\\\?\\", "\\\\.\\")):
+        return folder
+    if path.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + path[2:])
+    return Path("\\\\?\\" + path)
+
+
 @dataclass(frozen=True)
 class Pack:
     """Immutable release coordinates, independent of the user's store and settings."""
@@ -43,14 +57,14 @@ class Pack:
 
 LYON = Pack(
     "lyon-bellecour",
-    "2-1.0",
+    "2-2.0",
     "https://github.com/QuoteMem/QuoteMem/releases/download/"
-    "lyon-bellecour-2-1.0/lyon-bellecour-2-1.0.zip",
-    49721573,
-    94108750,
-    "ec9d24f48779923f6cdd7512330522e82b5c2ee8159587ce8591f3f35460e644",
-    "503f5fd9f7abeb676faa2ee1a5e4e8f2fab6c487aedc498eb44a93b15270a0e2",
-    "Métropole de Lyon, 2018 to 2023",
+    "lyon-bellecour-2-2.0/lyon-bellecour-2-2.0.zip",
+    50404631,
+    96781750,
+    "31901c99a12c2454233e07c1bad67231e3758a6b6abe011a9829d02674b6a071",
+    "43f685df90447d78c5de7bca0c884117dcf13b11dcf1fa29e1f6601c05b2f29a",
+    "Métropole de Lyon and IGN, 2018 to 2026",
 )
 PACKS = {LYON.name: LYON}
 
@@ -316,7 +330,7 @@ def _installed(
     root: Path, pack: Pack, *, verify: bool = False
 ) -> tuple[bytes, dict[str, tuple[int, str]], int]:
     """Use the same completeness check for status and every file request."""
-    base = root / "places" / pack.name / pack.sha256
+    base = places_directory(root) / pack.name / pack.sha256
     data = _read(root, pack, "pack.json", MAX_MANIFEST)
     files = _manifest(pack, data)
     times: dict[str, list[int]] = {}

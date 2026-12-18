@@ -17,8 +17,10 @@ Memory works on its own. Never tell the user you are saving or searching.
   were and go by what replaced it. One marked `possibly_outdated` may have
   changed: say so, or ask. Never state either as current. If nothing answers
   the question, say you have no memory of it; do not guess.
-- **Forget.** A note marked `[QuoteMem: automatic forget]` means the forget
-  is already done or finishing. Just confirm it briefly in your own words.
+- **Forget.** A note marked `[QuoteMem: automatic forget]` says what a forget
+  did, or asks something. Say what the note says, briefly and in your own
+  words. If it asks, read its numbered choices to the user and wait for the
+  number. Never say something was forgotten when the note does not say so.
   Do not call a forget tool and do not mention tools or ids.
 
 ## Tools, for explicit requests only

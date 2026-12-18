@@ -51,6 +51,7 @@ from quotemem.core.platform_files import (
     exclusive_owner,
     open_private_file,
     own_new_files,
+    sqlite_uri,
     validate_private_path,
 )
 from quotemem.store.records_scrub import (
@@ -106,12 +107,16 @@ def _flush_folder(folder: Path) -> None:
         os.close(descriptor)
 
 
+def _open_database(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(sqlite_uri(path), uri=True, isolation_level=None)
+
+
 def _rewrite(workspace: Path, name: str, temp: Path) -> CompactedFile | None:
     database = workspace / name
     if not database.is_file():
         return None
     new = workspace / (name + COMPACT_SUFFIX)
-    with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+    with closing(_open_database(database)) as connection:
         busy, frames, moved = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         if busy or frames > 0 and moved != frames:
             raise QuoteMemError("workspace_locked", "The store's log could not be emptied")
@@ -123,9 +128,9 @@ def _rewrite(workspace: Path, name: str, temp: Path) -> CompactedFile | None:
         # A file SQLite creates gets the process's default permissions; VACUUM INTO keeps
         # those of an existing empty file.
         os.close(open_private_file(new, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-        with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+        with closing(_open_database(database)) as connection:
             connection.execute("VACUUM INTO ?", (str(new),))
-        with closing(sqlite3.connect(new, isolation_level=None)) as connection:
+        with closing(_open_database(new)) as connection:
             if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise QuoteMemError("parity_mismatch", "The rewritten store failed its check")
             if journal == "wal":

@@ -78,6 +78,7 @@ from typing import Any, Literal, Protocol, cast
 from quotemem.core import privacy_epoch
 from quotemem.core.add_outcome import ReentryCensusV1, ReviewedPositionsV1, Round2CensusV1
 from quotemem.core.add_read_view import AddReadView, MessageKey, MessageRecord, TombstoneRecord
+from quotemem.core.calibration import calibration
 from quotemem.core.commit_plan import DuplicatePositionV1
 from quotemem.core.controls import ControlRowV1
 from quotemem.core.embedding import embedding_state_token
@@ -85,9 +86,9 @@ from quotemem.core.entities import PositionKey, QuoteSpanV1, ReasonCode
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_context import ExtractContextV2
 from quotemem.core.extraction_policy import (
-    CHAT_FORGET_COMPLETE,
     ExtractionPolicyConfigV2,
     agent_release,
+    learns_again,
 )
 from quotemem.core.identity import integrity_digest
 from quotemem.core.inference import InferenceBindingV1
@@ -96,6 +97,7 @@ from quotemem.core.query import ScopeV1
 from quotemem.core.readability import Readability
 from quotemem.core.resolution import IssueV1, PickV1, Round2Cause, Round2EntryV1
 from quotemem.core.review_rounds import MAX_ROUND, RoundNo, next_round
+from quotemem.ingestion.confirmed_code import confirmed_change
 from quotemem.ingestion.descriptor_repair import prepare_repairs, renaming_members
 from quotemem.ingestion.extraction_stage import ExtractionOutcome, Phase
 from quotemem.ingestion.judge import JudgedMemberV1, JudgeStage, ReviewMemberV1
@@ -114,6 +116,7 @@ from quotemem.ingestion.judge_input import (
 from quotemem.ingestion.lean_judge import LeanLocalJudge
 from quotemem.ingestion.nomination import DeclarationV1, NominationIndex, NominationPolicyV1
 from quotemem.ingestion.owner_pipeline import OwnerSession, Round, RoundsCensus
+from quotemem.ingestion.part_gate import states_target
 from quotemem.ingestion.reentry import (
     PendingCandidateV1,
     ReentryAction,
@@ -151,7 +154,7 @@ from quotemem.store.domain import CandidateRowV2
 from quotemem.store.finalize_privacy import PrivacyResumeV1, committed_positions, privacy_resume
 from quotemem.store.forget_admission import DENSE_FLOOR, value_near
 from quotemem.store.forget_run import workspace_embedding
-from quotemem.store.forget_values import stored_values
+from quotemem.store.forget_values import stored_forms, stored_values
 from quotemem.store.judge_records import EarlierReviewV1, WriterJudgeRecords
 from quotemem.store.memory_commit import (
     DispositionV1,
@@ -347,9 +350,8 @@ def judge_provider(
 
 def relearns(policy: ExtractionPolicyConfigV2) -> bool:
     """Whether the owner's review learns again what the user states after a forget
-    (``ingestion/relearn.py``): the complete in-chat forget rule
-    (``explicit-request-v2``, the ``agent`` Add mode) only; bench modes never."""
-    return policy.parameters.chat_forget == CHAT_FORGET_COMPLETE
+    (``ingestion/relearn.py``, ``learns_again``)."""
+    return learns_again(policy.parameters.chat_forget)
 
 
 def targeted_gate(policy: ExtractionPolicyConfigV2) -> Callable[[ReviewMemberV1], bool] | None:
@@ -419,9 +421,29 @@ def _forgotten_reads(view: AddReadView, writer: Writer, embedder: EmbeddingProvi
             lambda texts: workspace_embedding(writer, embedder, texts),
             lambda: stored_values(writer, stone.scope_id, stone.object_id))
 
+    def gate(member: str, statement: str) -> bool | None:
+        stone = stones().get(statement)
+        if stone is None:
+            return None
+        forms = stored_forms(writer, stone.scope_id, stone.object_id)
+        target = states_target(forms, member)
+        if target is not None:
+            return target
+        # A text may occur more than once in this review. Never borrow a
+        # different member's evidence or choose between identical tombstones.
+        rows = [row.nomination.member for row in members
+                if row.nomination.member.statement == member]
+        if (len(rows) == 1 and len(rows[0].quotes) == 1
+                and (part := view.evidence(rows[0].quotes[0].evidence_id)) is not None
+                and confirmed_change(writer.bind_content, stone, member, part, rows[0].quotes[0])
+                and sum(item.statement == statement for item in view.tombstones()) == 1):
+            return False
+        return None
+
+    floor = calibration(view.embedding_space).cross(DENSE_FLOOR)
     return ForgottenReads(
-        close=lambda member, statement: scored.get((member, statement), -1.0) >= DENSE_FLOOR,
-        near=near)
+        close=lambda member, statement: scored.get((member, statement), -1.0) >= floor,
+        near=near, gate=gate)
 
 
 def _weights(policy: ExtractionPolicyConfigV2) -> dict[str, float]:
@@ -1120,7 +1142,7 @@ class OwnerRounds:
             publish=owner.publish, groups_of=proposal_groups(writer),
             policy_release_ref=owner.policy_release_ref, reentry_woken=(), clock=owner.clock,
             observe=self.commits,
-            forgotten_names=owner.policy.parameters.chat_forget == CHAT_FORGET_COMPLETE,
+            forgotten_names=relearns(owner.policy),
         )
         if carried:
             judged.committed.round2 = sorted([*judged.committed.round2, *carried],

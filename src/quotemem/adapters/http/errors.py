@@ -24,6 +24,7 @@ HTTPErrorCode = Literal[
     "operation_conflict",
     "extraction_refused",
     "repair_required",
+    "revision_changed",
 ]
 
 _POLICY: dict[HTTPErrorCode, tuple[int, bool]] = {
@@ -45,6 +46,7 @@ _POLICY: dict[HTTPErrorCode, tuple[int, bool]] = {
     "extraction_refused": (422, False),
     # Terminal until an explicit completion repair; resending cannot succeed.
     "repair_required": (409, False),
+    "revision_changed": (409, False),
 }
 
 _INTERNAL: dict[str, HTTPErrorCode] = {
@@ -119,11 +121,16 @@ _FORGET_INTERNAL: dict[str, HTTPErrorCode] = {
     "intent_expired": "operation_conflict",
     "reception_stale": "operation_conflict",
     "budget_exceeded": "operation_conflict",
+    # The request's record no longer allows the change: ask again.
+    "consent_refused": "operation_conflict",
+    # The plan grew beyond the list that was confirmed, and nothing was written: prepare again.
+    "consent_exceeded": "operation_conflict",
 }
 """Internal codes the forget routes, and only they, answer as ``operation_conflict``."""
 
 FORGET_CODES: frozenset[HTTPErrorCode] = frozenset({
     "invalid_request", "authentication_failed", "scope_denied", "operation_conflict",
+    "revision_changed",
     "erasure_in_progress", "index_rebuilding", "authorization_unavailable", "service_unhealthy",
 })
 """The public codes ``/memory/forget/prepare`` and ``/memory/forget`` answer."""

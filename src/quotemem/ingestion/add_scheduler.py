@@ -17,6 +17,14 @@ owner invocation through the ``OwnerExecutor`` and classify how it ended:
 a durable stop retires the owner before bounded recovery, a retryable
 refusal backs off within the owner's deadline, an integrity failure
 quarantines the scope and a runtime failure withdraws the runtime.
+
+A process stop (``AddController.interrupt``) does not wait for owners: every owner is
+durable from its admission and the next start resumes it, as it would after a crash.
+The stop drops queued owners and cancels running invocations, their model calls
+included (each invocation's calls run under a budget of its own that the stop
+cancels, so the transport closes them), and joins them. A cancelled invocation
+settles nothing: no pause, retirement, quarantine or exhaustion is recorded for it.
+A Writer transaction it had begun finishes or rolls back as a whole.
 """
 
 from __future__ import annotations
@@ -27,6 +35,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Never, Protocol
 
@@ -67,7 +76,6 @@ from quotemem.core.errors import FinalizeCovered, QuoteMemError, RecoveryInProgr
 from quotemem.core.failure_reason import FailureReason, describe, failure_reason
 from quotemem.core.identity import control_id, scope_id
 from quotemem.core.provider_budget import CallAllowanceEnded
-from quotemem.core.provider_diagnostics import access_refused
 from quotemem.core.query import ScopeV1
 from quotemem.core.request_budget import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -111,7 +119,7 @@ from quotemem.store.finalize_privacy import held_ticket, privacy_rebase_scope
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.indexed import IndexedReader
 from quotemem.store.owner_lease import bind_finalize_pool, pause_finalize, resume_finalize
-from quotemem.store.owner_pause import paused_index
+from quotemem.store.owner_pause import paused_index, provider_outage
 from quotemem.store.quarantine_skip import skip_quarantined_cycle
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.request_completion import (
@@ -160,6 +168,9 @@ scoped failure needs a durable quarantine before the pass continues.
 
 _BUDGET_REFUSALS = frozenset({"delivery_busy", "index_rebuilding", "budget_exceeded"})
 """Refusals that may mean the owner's own allowance ran out rather than a retryable fault."""
+
+_MIN_INVOCATION_SECONDS = 0.000001
+"""The least an invocation's own budget is given; an owner past its deadline fails its check."""
 
 DISCOVERY_INTERVAL_SECONDS = 0.5
 """Seconds between two complete discovery passes, measured from the previous pass's end."""
@@ -222,10 +233,10 @@ RECOVERY_JOIN_SECONDS = 2.0
 """Longest wait of a request for a concurrent automatic recovery to finish."""
 
 ACCESS_RESUME_FIRST_SECONDS = 15
-"""Wait after a key refusal (401/403/429) before the first automatic resume of its owner."""
+"""Initial wait after a key refusal or a temporary statement embedding failure."""
 
 ACCESS_RESUME_MAX_SECONDS = 60
-"""Longest wait between key-refusal resumes: AMLB's longest honored Retry-After.
+"""Longest wait between provider outage retries: AMLB's longest honored Retry-After.
 
 The wait doubles from ``ACCESS_RESUME_FIRST_SECONDS`` up to this cap, so the
 32 automatic resumes span about 31 minutes, longer than a key proxy's
@@ -234,14 +245,13 @@ The wait doubles from ``ACCESS_RESUME_FIRST_SECONDS`` up to this cap, so the
 
 
 def access_resume_delay_ms(recovery_count: int) -> int:
-    """The quiet time between an owner's key-refusal pause and its next automatic resume.
+    """The quiet time before retrying a key refusal or a statement embedding outage.
 
     Args:
-        recovery_count: The owner's counted resumes so far.
+        recovery_count: Counted resumes, or the attempt number for an embedding outage.
 
     Returns:
-        int: Milliseconds; resuming sooner only spends the owner's bounded resumes
-            on a key that is still refused.
+        int: Milliseconds to wait before retrying the same provider.
     """
     seconds = ACCESS_RESUME_FIRST_SECONDS * 2 ** min(recovery_count, 8)
     return min(ACCESS_RESUME_MAX_SECONDS, seconds) * 1000
@@ -428,6 +438,7 @@ class AddController:
         self._owner_budgets: OrderedDict[tuple[str, int], RequestBudget] = OrderedDict()
         self._retry_backoff = RetryBackoff()
         self._retries: OrderedDict[str, int] = OrderedDict()
+        self._resumed: set[str] = set()
         self._failure = threading.Event()
         self._failure_reason: FailureReason | None = None
         self._refusal_reason: FailureReason | None = None
@@ -446,6 +457,10 @@ class AddController:
         self._refill_due = 0.0
         self._threads: list[threading.Thread] = []
         self._heartbeat_stop = False
+        # Cancelled once, by a process stop (`interrupt`): it closes every owner
+        # invocation's model calls (`_invocation_budget`).
+        self._halt = WorkCancellation()
+        self._interrupted = False
         self._reader = IndexedReader(
             ready.runtime.workspace, ready.writer.entities, tenant_id=ready.writer.tenant_id,
         )
@@ -604,6 +619,9 @@ class AddController:
         resume follows at once. Any other refusal that is no integrity
         failure holds the invocation for the owner's next backoff delay
         (``_back_off``) before it returns for a retry.
+
+        An invocation a process stop cancelled (`interrupt`) settles nothing, however it
+        ended: its owner stays as durable as a crash would leave it, for the next start.
         """
         if work.kind == "reception":
             return self._execute_reception(work, cancellation)
@@ -625,9 +643,7 @@ class AddController:
                 budget = self._owner_budget(work.run_id, selected.version, deadline_at)
             # Worker ownership is independent of every HTTP waiter. Repeated
             # invocations keep the same persisted allowance and clock mapping.
-            with request_budget(budget):
-                if budget is not None:
-                    budget.check()
+            with self._invocation_budget(budget):
                 self._execute_owned(work, cancellation)
             with self._condition:
                 self._retries.pop(work.run_id, None)
@@ -639,6 +655,8 @@ class AddController:
                 raise QuoteMemError("binding_mismatch", "Drained work changed its exact scope")
             if current["status"] == "succeeded":
                 return BenchWorkOutcome("ok")
+            if self._halt.cancelled:
+                return BenchWorkOutcome("retry_later")
             if budget is not None and budget.cancelled:
                 return self._settle_ended_allowance(scope, work.run_id)
             if current["status"] in {"failed", "manual_attention"} or (
@@ -647,6 +665,11 @@ class AddController:
                 return BenchWorkOutcome("settled_failure")
             return BenchWorkOutcome("retry_later")
         except BaseException as error:
+            if self._halt.cancelled:
+                # Whatever the stop's cancellation surfaced as (a closed model call's
+                # ``delivery_busy``, a refused checkpoint, a submission the closed pool
+                # refused), the next start redoes it; the stop decides nothing here.
+                return BenchWorkOutcome("retry_later")
             if is_runtime_failure(error):
                 return BenchWorkOutcome("fatal", failure_reason("execute", error))
             if self._cancelled(work.run_id):
@@ -682,7 +705,8 @@ class AddController:
         scope = ScopeV1(scope_kind="user", scope_id=work.scope_id)
         budget = RequestBudget(DEFAULT_REQUEST_TIMEOUT_SECONDS)
         try:
-            with cancellation.on_cancel(budget.cancel), request_budget(budget):
+            with cancellation.on_cancel(budget.cancel), self._halt.on_cancel(budget.cancel), \
+                    request_budget(budget):
                 budget.check()
                 if self._scope_unavailable(scope):
                     return BenchWorkOutcome("retry_later")
@@ -699,6 +723,9 @@ class AddController:
             self._reception_changed.set()
             return BenchWorkOutcome("ok")
         except BaseException as error:
+            if self._halt.cancelled:
+                # A process stop: the saved head is indexed after the next start.
+                return BenchWorkOutcome("retry_later")
             if is_runtime_failure(error):
                 return BenchWorkOutcome("fatal", failure_reason("reception", error))
             # Any other refusal, an integrity failure or a defect included, belongs
@@ -752,6 +779,28 @@ class AddController:
                     self._owner_budgets.popitem(last=False)
             return budget
 
+    @contextmanager
+    def _invocation_budget(self, budget: RequestBudget | None) -> Iterator[None]:
+        """Run one invocation under a budget of its own: the owner's allowance, and the stop.
+
+        The owner's allowance budget is shared by all of its invocations, and its
+        cancellation means the allowance ended, so a stop must never cancel it. The
+        invocation's own budget ends at the same deadline, with the allowance's
+        cancellation and with a process stop (``_halt``). Every model call binds its
+        send budget under the current one, so a stop closes the calls in flight.
+        An owner without an allowance (no ``finalize_budget``) keeps none.
+        """
+        if budget is None:
+            with request_budget(None):
+                yield
+            return
+        budget.check()
+        own = RequestBudget(max(budget.until_deadline(), _MIN_INVOCATION_SECONDS))
+        with budget.on_cancel(own.cancel), self._halt.on_cancel(own.cancel), \
+                request_budget(own):
+            own.check()
+            yield
+
     def _execute_owned(self, work: BenchWork, cancellation: WorkCancellation) -> None:
         ready = self._ready
         scope = ScopeV1(scope_kind="user", scope_id=work.scope_id)
@@ -794,7 +843,8 @@ class AddController:
                 # ``_execute`` ends the owner's allowance.
                 raise CallAllowanceEnded
         except QuoteMemError as error:
-            if is_runtime_failure(error):
+            if self._halt.cancelled or is_runtime_failure(error):
+                # A stop's cancellation pauses, retires and preserves nothing here.
                 raise
             if error.code in {"erase_fenced", "consent_fenced"} and self._privacy_cancelled(work):
                 # A privacy change cancelled the owner before its first review:
@@ -1059,13 +1109,20 @@ class AddController:
             )
             if not quarantined and not provider_paused and not ended:
                 return False
-            if value.recovery_count >= MAX_AUTOMATIC_RESUMES:
-                return False
-            if provider_paused and self._clock() < self._access_resume_at(
-                owner, value.recovery_count,
+            pause = (
+                paused_index(writer, owner_run_id) if provider_paused and not quarantined else None
+            )
+            outage = pause is not None and provider_outage(pause[1])
+            if value.recovery_count >= MAX_AUTOMATIC_RESUMES and not outage:
+                # The release that runs now may get past what stopped an earlier one: an
+                # owner this process has not resumed yet is tried once more.
+                if not quarantined or owner_run_id in self._resumed:
+                    return False
+            self._resumed.add(owner_run_id)
+            # Pace uncounted pauses by the durable attempt, including after restart.
+            if outage and self._clock() < owner["updated_at"] + access_resume_delay_ms(
+                owner["attempt"],
             ):
-                # A refused key is temporary backpressure: resuming now
-                # would only spend a counted resume on the same refusal.
                 return True
             if (value.erase_epoch, value.consent_epoch) != (
                 writer.get_counter(f"erase_epoch:{scope.scope_id}"),
@@ -1152,18 +1209,6 @@ class AddController:
             raise
         finally:
             self._recovery_lock.release()
-
-    def _access_resume_at(self, owner: dict[str, Any], recovery_count: int) -> int:
-        """When a provider-paused owner may resume automatically: at once, or after a key refusal.
-
-        The pause wrote the owner's provider-failure index with the failed
-        call's HTTP diagnostics and stamped the owner Run (``pause_owner``), so
-        the wait survives a restart. Only an access or quota refusal waits.
-        """
-        found = paused_index(self._ready.writer, owner["object_id"])
-        if found is None or not access_refused(found[1].provider_failure):
-            return 0
-        return int(owner["updated_at"]) + access_resume_delay_ms(recovery_count)
 
     def _refuse_quarantined_scope(self, scope: ScopeV1) -> Never:
         """Recheck the actual quarantine cycle before requiring explicit repair."""
@@ -1416,10 +1461,10 @@ class AddController:
 
         An owner holds its input fence until release, so a new Add cannot be
         ordered behind it. While that owner is live the Add waits within its own
-        response allowance. A stopped owner receives at most 32 automatic
-        resumptions through the same durable recovery and callback-join proofs
-        as explicit recovery. A retry during that transition gets delivery_busy;
-        an exhausted automatic bound or a failed proof needs explicit repair.
+        response allowance. A stopped owner receives at most 32 counted
+        automatic resumes. Temporary embedding failures use the same recovery
+        proofs without spending that allowance. A retry during recovery gets
+        delivery_busy. A failed proof requires explicit repair.
         """
         budget.check()
         scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", request.user_id))
@@ -2528,6 +2573,28 @@ class AddController:
             self._condition.notify_all()
         self._reception_changed.set()
 
+    def interrupt(self) -> None:
+        """Make the coming drain a process stop's: it waits for no owner's work.
+
+        Discovery stops and every running invocation is cancelled, its model calls
+        included (`_invocation_budget`). The pool stays open until ``drain`` has joined
+        the discovery thread: a pass already under way may still submit, and its
+        invocation ends at once, settling nothing, where a sealed pool would have
+        refused the submission as a runtime failure. ``drain`` then drops the queue,
+        joins the workers and skips the scan of saved owners. Every owner is durable
+        from its admission, so the next start resumes it, as after a crash, and a
+        cancelled invocation settles nothing (`_execute`). The invocations'
+        checkpoints are cancelled before their calls close, so the error a closed
+        call raises meets a refused checkpoint before any write. Idempotent.
+        """
+        self.withdraw()
+        with self._condition:
+            self._draining = True
+            self._interrupted = True
+            self._condition.notify_all()
+        self._pool.cancel_active()
+        self._halt.cancel()
+
     def abandon(self, deadline: float) -> bool:
         """Stop discovery and heartbeats, cancel every worker and join by the deadline.
 
@@ -2564,6 +2631,10 @@ class AddController:
                 thread.join(max(0.0, deadline - time.monotonic()))
                 if thread.is_alive():
                     return False
+        if self._interrupted and not self._pool_sealed:
+            # Nothing submits any more: drop the queue and cancel what started meanwhile.
+            self._pool.abandon()
+            self._pool_sealed = True
         if not self._pool_sealed:
             if self._started and not self._failure.is_set() and not self._pool.failed \
                     and not self._drain_saved_owners(deadline):

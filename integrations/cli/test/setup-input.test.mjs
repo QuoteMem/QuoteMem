@@ -257,6 +257,9 @@ test('a failed check is two short lines: what failed, with the provider\'s code,
   // A refused configuration (the check's error line) and no report at all.
   assert.deepEqual(checkFailure({ status: 'failed', code: 'schema_invalid', message: 'QUOTEMEM_CHAT_BASE_URL must be an https URL' }, 1, null),
     ['Check failed: schema_invalid.', 'QUOTEMEM_CHAT_BASE_URL must be an https URL']);
+  const upgrade = 'Leave the folder as it is. Start with a new, empty one.';
+  assert.deepEqual(checkFailure({ status: 'failed', code: 'schema_mismatch', message: 'Unknown physical fingerprint', upgrade }, 1, null),
+    ['Check failed: schema_mismatch.', upgrade]);
   assert.deepEqual(checkFailure(null, 3, 'default'), ['Check failed: `quotemem check` exited with 3.', 'Run `quotemem check` to see why; the settings are saved.']);
   // Only plain codes are shown.
   assert.equal(checkFailure(chat('http_400', 'two words\nline'), 1, 'default')[0], 'Check failed: chat model, HTTP 400.');

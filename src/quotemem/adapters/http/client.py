@@ -281,7 +281,8 @@ def _response(
             raise ValueError("Forget receipt differs from the confirmed operation")
         if isinstance(result, MemoryForgetStatementPreparedV1):
             if (not isinstance(selected, MemoryForgetStatementPrepareRequestV1)
-                    or result.request_key != selected.request_key):
+                    or selected.request_key is not None
+                    and result.request_key != selected.request_key):
                 raise ValueError("Forget preparation changed the selected request key")
             identities = {"user_id", "client_session_id"}
             if selected.request_key is None:

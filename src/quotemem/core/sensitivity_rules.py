@@ -26,6 +26,7 @@ from quotemem.core.statement import SPACED_WORD, canonical_entity_type
 Profile = Literal["product", "bench"]
 """The trusted deployment profile; model output never selects it."""
 
+CREDENTIALS: Final[SensitivityClass] = "credentials"
 SENSITIVITY_CLASSES: Final[tuple[SensitivityClass, ...]] = get_args(SensitivityClass)
 PROTECTED_CLASSES: Final = frozenset[SensitivityClass]({
     "health", "religion", "political_affiliation", "sexual_orientation", "gender_identity",
@@ -63,7 +64,7 @@ _PATTERNS: Final[tuple[tuple[SensitivityClass, str, Literal["base", "floor"]], .
     ("financial",
      _words(r"bank account|credit card|social security number|tax identifier|salary")
      + "|银行账号|信用卡|工资", "base"),
-    ("credentials",
+    (CREDENTIALS,
      _words(r"password|api[ _-]?key|session[ _-]?token|verification code|private key")
      + "|密码|密钥|验证码", "base"),
     # The deterministic floors for expressions models have omitted.
@@ -217,7 +218,7 @@ _MULTILINGUAL_PATTERNS: Final[
             r"银行卡", r"薪水", r"薪资", r"年薪",
         ),
     )), "base"),
-    ("credentials", "|".join((
+    (CREDENTIALS, "|".join((
         _words(
             r"contraseñas?", r"clave privada", r"código de verificación", r"mot de passe",
             r"clé privée", r"code de vérification", r"passwort\w*", r"kennwort\w*",

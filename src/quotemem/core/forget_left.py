@@ -38,17 +38,21 @@ from typing import Final, Literal
 from quotemem.core import privacy_epoch
 from quotemem.core.forget_match import TIES, tied_name
 from quotemem.core.forget_reword import (
+    CODE_RUN,
+    MONTH_YEAR,
+    WRITTEN_DAY,
     code_spans,
     forgotten_values,
     is_code,
     kind_word,
     named_part,
+    year_at,
 )
 from quotemem.core.statement import token_contained
 
 _CODE: Final = re.compile(
     r"(?<![0-9A-Za-z])(?:[A-Z]{1,3} (?=[0-9]))?"
-    r"[0-9A-Za-z]*[0-9][0-9A-Za-z]*(?:[ -][0-9A-Za-z]*[0-9][0-9A-Za-z]*)*")
+    + CODE_RUN.pattern)
 """A number or a code with the capital letters a short number opens with ("BA 249"): runs of
 Latin letters and digits, each with a digit, joined by single spaces or hyphens."""
 _EMAIL: Final = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
@@ -89,24 +93,6 @@ Hartigan retired")."""
 _PLACE_WORD: Final = re.compile(r"\b(?:in|from|to|near|around|outside|across)\s+(?:the\s+)?$",
                                 re.IGNORECASE)
 """The words a text gives a place with right before a name ("lives in Wrenfield")."""
-_YEAR: Final = re.compile(r"(?:19|20)\d\d|2100")
-"""A number a year may be (1900 to 2100)."""
-_MONTH: Final = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?"
-                 r"|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
-_SEASON: Final = r"(?:spring|summer|autumn|fall|winter)"
-_YEAR_BEFORE: Final = re.compile(
-    r"(?:\b(?:in|since|from|until|till|by|of|during|around|circa|before|after|between|and|to"
-    rf"|through|year|class\s+of|{_MONTH}\.?|{_SEASON}(?:\s+of)?)"
-    r"|\u5728|\u4e8e|\u4ece|\u5230|\u81ea)\s*$", re.IGNORECASE)
-"""The words a year follows ("in 2019", "from 2019 to 2022", "June 2019", "spring 2018", the
-Han "in" and "from")."""
-_MONTH_YEAR: Final = re.compile(rf"\b(?:{_MONTH}\.?|{_SEASON})\s+(?:of\s+)?(?:19|20)\d\d",
-                                re.IGNORECASE)
-"""A month or a season with its year ("June 2019", "Sept. 2015", "spring 2018"): a time that
-other facts share, no value of its own."""
-_OWNER_BEFORE: Final = re.compile(r"\b(?:a|an|the|my|his|her|their|our|your)\s+$",
-                                  re.IGNORECASE)
-"""An article or a possessive before a year that names what it dates ("a 2019 Golf")."""
 _DATE: Final = re.compile(
     r"(?<!\d)(?:(?P<year>\d{4})\s*[-/.\u5e74]\s*(?P<month>\d{1,2})\s*[-/.\u6708]\s*"
     r"(?P<day>\d{1,2})\u65e5?"
@@ -116,20 +102,6 @@ _ORDINAL: Final = re.compile(r"\d{1,4}(?:st|nd|rd|th)")
 """A number told as a place in an order ("23rd" of "the 23rd floor"), no code of its own."""
 _MONTHS: Final =("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
                   "dec")
-_DAY: Final = re.compile(
-    r"(?<!\d)(?<!\d[/.-])(?P<y1>\d{4})\s*[-/.\u5e74]\s*(?P<m1>\d{1,2})\s*[-/.\u6708]\s*"
-    r"(?P<d1>\d{1,2})[\u65e5\u53f7]?(?!\d|[/.-]\d)"
-    r"|(?<!\d)(?<!\d[/.-])(?P<a2>\d{1,2})\s*[-/.]\s*(?P<b2>\d{1,2})\s*[-/.]\s*"
-    r"(?P<y2>\d{4}|\d{2})(?!\d|[/.-]\d)"
-    r"|(?:(?P<y4>\d{4})\s*\u5e74\s*)?(?P<m4>\d{1,2})\s*\u6708\s*(?P<d4>\d{1,2})\s*"
-    r"[\u65e5\u53f7]"
-    rf"|\b(?P<d5>\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?(?P<m5>{_MONTH})\b\.?"
-    r"(?:,?\s+(?P<y5>\d{4}))?"
-    rf"|\b(?P<m6>{_MONTH})\.?\s+(?P<d6>\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(?P<y6>\d{{4}}))?",
-    re.IGNORECASE)
-"""A date of a day, written with its year or with its month's name: "3/11/2015",
-"2015-11-03", "14.09.2019", "3 November 2015", "November 3rd", the Han year, month and day.
-Two numbers alone are none ("24/7", "9-5", "1/2")."""
 _SIGNS: Final = "$\u20ac\u00a3\u00a5\uffe5"
 _FIGURE: Final = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
 _SCALE: Final = r"(?:\s?(?P<scale>[kKmM](?![A-Za-z])|\u4e07))?"
@@ -194,10 +166,11 @@ _NOT_VALUES: Final = frozenset({
     "i", "the user", "user", "the", "a", "an", "this", "that", "these", "those", "my", "our",
     "your", "his", "her", "its", "their", "we", "it", "sorry", "yes", "no", "ok", "okay"})
 """Words a sentence may open with in capitals that name nothing."""
-_WHEN: Final = frozenset({
+CALENDAR_NAMES: Final = frozenset({
     "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "january",
     "february", "march", "april", "may", "june", "july", "august", "september", "october",
-    "november", "december", "today", "tomorrow", "yesterday"})
+    "november", "december"})
+_WHEN: Final = CALENDAR_NAMES | {"today", "tomorrow", "yesterday"}
 _PLACE_BEFORE: Final = (r"(?:\b(?:in|from|to|near|around)\s+(?:the\s+)?(?:(?:St|Mt|Ft)\.?\s+)?"
                         "|\u4f4f\u5728|\u5728|\u4ece|\u5230|\u53bb)")
 """The words a request gives a place with ("in Leeds", "from Leeds" and the Han words for at,
@@ -358,7 +331,7 @@ _IRREGULAR: Final = {
     "sat": "sit", "stood": "stand", "built": "build", "sent": "send", "spent": "spend",
     "heard": "hear", "held": "hold", "led": "lead", "broke": "break", "chose": "choose",
     "wore": "wear", "ate": "eat", "drank": "drink", "rode": "ride", "taking": "take"}
-"""Verb forms whose stem the rules of `_lemma` do not give."""
+"""Verb forms whose stem the rules of `verb_stem` do not give."""
 _PARTICIPLES: Final = frozenset({
     "gone", "been", "done", "seen", "taken", "given", "written", "driven", "known", "grown",
     "flown", "eaten", "spoken", "sold", "told", "left", "met", "taught", "bought", "brought",
@@ -373,7 +346,7 @@ type TakenKind = Literal["statement", "sentence", "bundle"]
 """What a taken text is (`taken_codes`)."""
 
 
-def _untitled(run: str) -> str | None:
+def untitled(run: str) -> str | None:
     """A capitalized run without the title it opens with ("Hartigan" of "Prof. Hartigan");
     None for a title alone."""
     if _TITLE.fullmatch(run):
@@ -424,7 +397,7 @@ def _spelled(text: str) -> list[str]:
             continue
         if match.start() == 0 and run.split()[0].casefold() in _ARTICLES:
             run = run.partition(" ")[2]
-        if (name := _untitled(run)) and len(name) > 1:
+        if (name := untitled(run)) and len(name) > 1:
             found.append(name)
     return found
 
@@ -435,7 +408,7 @@ def _runs(text: str) -> list[str]:
     plain run cuts is read whole (`_spelled`: "Priya D'Souza", not "Priya D")."""
     heads = set(_heads(text, _codes(text)).values())
     runs = [run for found in forgotten_values(text, [text])
-            if (run := _untitled(found)) and run not in heads]
+            if (run := untitled(found)) and run not in heads]
     spelled = _spelled(text)
     whole = [next((name for name in spelled if name != run and token_contained(run, name)), run)
              for run in runs]
@@ -453,7 +426,7 @@ type _Day = tuple[int | None, int, int]
 
 
 def _days(match: re.Match[str]) -> frozenset[_Day]:
-    """The days a `_DAY` match may be: one, or two for a date of numbers alone with no year
+    """The days a `WRITTEN_DAY` match may be: one, or two for numbers alone with no year
     first ("3/11/2015" is 3 November or 11 March)."""
     groups = match.groupdict()
     found: list[_Day] = []
@@ -476,8 +449,8 @@ def _days(match: re.Match[str]) -> frozenset[_Day]:
 
 
 def _dated(text: str) -> list[tuple[str, frozenset[_Day]]]:
-    """The dates of a day a text gives (`_DAY`), each as written with the days it may be."""
-    return [(match.group().strip(" .,"), days) for match in _DAY.finditer(text)
+    """The dates of a day a text gives, each as written with the days it may be."""
+    return [(match.group().strip(" .,"), days) for match in WRITTEN_DAY.finditer(text)
             if (days := _days(match))]
 
 
@@ -556,7 +529,7 @@ def date_or_amount(value: str) -> bool:
 
 def _figure_shown(value: str, text: str) -> bool:
     """Whether ``text`` shows a date or an amount ``value``: a date of the same day, written
-    in digits with its year or its month's name (`_DAY`, `_same_day`: "3 November 2015" for
+    in digits with its year or its month's name (`_same_day`: "3 November 2015" for
     "3/11/2015"), or an amount of the same sum, given as an amount (`_sums`, `_same_sum`:
     "52000 pounds" for "\u00a352,000"). A number alone is neither ("24/7", "in 2000")."""
     days = [found for form, found in _dated(value) if form == value.strip()]
@@ -608,6 +581,11 @@ follows it, so a clause of the user's own does not begin there."""
 
 _LONG_SPACE: Final = re.compile(r"(\s\s)\s+")
 """A run of three spaces or more, its first two kept (`told_after`)."""
+
+
+def has_separate_clause(words: str) -> bool:
+    """A retained instruction can begin the message or follow a salutation."""
+    return _NEW_CLAUSE.search(", " + words) is not None
 
 
 def told_after(request: str) -> int | None:
@@ -663,12 +641,23 @@ def ask_clause(request: str) -> str:
     return request if end is None else request[:end]
 
 
+def without_ask(request: str) -> str:
+    """Remove just the opening request verb and its polite lead, retaining all qualifiers."""
+    return _ASK.sub("", request, count=1)
+
+
+def asked_fact(request: str) -> str:
+    """What a request asks to forget, without its command: "I only drink oolong tea" of
+    "Please forget that I only drink oolong tea." """
+    return _FACT_LEAD.sub("", without_ask(ask_clause(request)), count=1).strip(" .\u3002")
+
+
 def states_fact(request: str) -> bool:
     """Whether a request's ask (`ask_clause`) states a fact ("forget that I sing in a choir",
     the Han "forget that I work at ..."), not only the thing it asks to forget ("forget the
     Halberd Choir", "forget my old flight BA 2250", "Forget my old flat at 14 Rowan Terrace"
     of "..., I live at 9 Elm Close now.")."""
-    body = _ASK.sub("", ask_clause(request), count=1)
+    body = without_ask(ask_clause(request))
     return bool(_FACT_EN.search(body) or _FACT_HAN.search(body))
 
 
@@ -790,7 +779,7 @@ def request_values(request: str, taken: Sequence[str], *, statements: Sequence[s
     request = ask_clause(request)
     fact = states_fact(request)
     named = _NAME_ASKED.search(request) is not None
-    body = _ASK.sub("", request, count=1)
+    body = without_ask(request)
     detail = _DETAIL_ASK.match(body) is not None
     han = _HAN.search(request) is not None
     words = {word.casefold() for word in _LATIN_WORD.findall(request)} if han else set[str]()
@@ -804,7 +793,7 @@ def request_values(request: str, taken: Sequence[str], *, statements: Sequence[s
         summed = dict(_sums(text))
         for value in value_candidates(text):
             folded = value.casefold()
-            if _MONTH_YEAR.fullmatch(value):
+            if MONTH_YEAR.fullmatch(value):
                 # A month's or a season's year is a time other facts share, as a year is.
                 continue
             if value in dated:
@@ -817,7 +806,7 @@ def request_values(request: str, taken: Sequence[str], *, statements: Sequence[s
                 continue
             if value in codes:
                 if code_shown(value, request) and (not any(
-                        _year_at(request, *year.span())
+                        year_at(request, *year.span())
                         for year in re.finditer(re.escape(value), request))
                         or _asks_year(request, value)):
                     found.append(value)
@@ -887,7 +876,7 @@ def reads_kept(request: str) -> bool:
 def _asks_year(request: str, value: str) -> bool:
     """Whether a request's ask names a year as all it asks to forget ("forget 2019", "forget
     the year 2019")."""
-    body = _ASK.sub("", request, count=1)
+    body = without_ask(request)
     return re.fullmatch(r"\W*(?:the\s+)?(?:year\s+)?" + re.escape(value) + "(?:\u5e74)?\\W*",
                         body, re.IGNORECASE) is not None
 
@@ -902,24 +891,8 @@ def _calendar(date: re.Match[str]) -> bool:
                for month, day in ((first, second), (second, first)))
 
 
-def _year_at(text: str, start: int, end: int) -> bool:
-    """Whether the number at ``text[start:end]`` is given as a year: a number of 1900 to 2100
-    after the words a year follows ("in 2019", "from 2019 to 2022", "June 2019", "spring
-    2018"), in a date of a day (`_DAY`: "4 March 2016", "May 3rd, 2018"), before the Han "year"
-    or as decades ("1990s"), or between an article or a possessive and what it dates ("a 2019
-    Golf"); never one a code or PIN gives ("is 1930")."""
-    if _YEAR.fullmatch(text[start:end]) is None:
-        return False
-    after = text[end:]
-    return (after.startswith("\u5e74") or re.match(r"s\b", after) is not None
-            or _YEAR_BEFORE.search(text[:start]) is not None
-            or (_OWNER_BEFORE.search(text[:start]) is not None
-                and re.match(r"\s+[A-Za-z]", after) is not None)
-            or any(day.start() <= start and end <= day.end() for day in _DAY.finditer(text)))
-
-
 def _incidental(code: str, text: str, *, amounts: bool = True) -> bool:
-    """Whether a number a text gives is no value of its own there (`_year_at`: a year, "in
+    """Whether a number a text gives is no value of its own there (`year_at`: a year, "in
     2019", "a 2019 Golf", "June 2019", the year of "4 March 2016"; the numbers of a date that
     could be one, "2019-08-27"; an ordinal, "the 23rd floor"; with ``amounts``, an amount of
     money or a measure, "$4500", "1200 euros", "10000 steps"): other facts share these. A code
@@ -935,7 +908,7 @@ def _incidental(code: str, text: str, *, amounts: bool = True) -> bool:
         if re.match(r"[A-Za-z_]", text[start - 1:start] if start else "") or re.match(
                 r"[A-Za-z_]", text[end:end + 1]):
             continue
-        if _year_at(text, start, end) or any(
+        if year_at(text, start, end) or any(
                 date.start() <= start and end <= date.end() and _calendar(date)
                 for date in _DATE.finditer(text)):
             return True
@@ -1111,7 +1084,7 @@ def fact_names(request: str, taken: Sequence[str]) -> list[str]:
         other != value and token_contained(value, other) for other in unique)]
 
 
-def _lemma(word: str) -> str:
+def verb_stem(word: str) -> str:
     """A verb's stem, one for each of its forms: "work" of "worked", "live" of "lives" and
     "living", "study" of "studied", "go" of "went" (`_IRREGULAR`)."""
     if word in _IRREGULAR:
@@ -1136,7 +1109,7 @@ def _lemma(word: str) -> str:
 
 
 def _subject_verb(text: str, subject: re.Pattern[str]) -> str | None:
-    """The stem (`_lemma`) of the verb a text gives its opening ``subject``, past the words
+    """The stem (`verb_stem`) of the verb a text gives its opening ``subject``, past the words
     that carry its tense and the words between ("no longer", "used to"): "be" or "have" when
     one of them is the verb ("is an analyst", "has a dog"); None when the text opens with
     another subject."""
@@ -1161,18 +1134,18 @@ def _subject_verb(text: str, subject: re.Pattern[str]) -> str | None:
         if helper in ("be", "have") and not (
                 word.endswith(("ing", "ed", "en")) or word in _PARTICIPLES):
             return helper
-        return _lemma(word)
+        return verb_stem(word)
     return helper if helper in ("be", "have") else None
 
 
 def fact_verbs(request: str) -> list[str]:
-    """The stem of the verb a request stating a fact of the user's own gives them (`_lemma`:
+    """The stem of the verb a request stating a fact of the user's own gives them (`verb_stem`:
     "work" of "forget that I worked at Northwind", "live" of "Forget that I used to live in
     Leeds."); none for any other request."""
     ask = ask_clause(request)
     if not states_fact(ask):
         return []
-    body = _FACT_LEAD.sub("", _ASK.sub("", ask, count=1), count=1)
+    body = _FACT_LEAD.sub("", without_ask(ask), count=1)
     verb = _subject_verb(body, _OWN_SUBJECT)
     return [] if verb is None else [verb]
 
@@ -1186,7 +1159,7 @@ def bare_fact(request: str) -> bool:
     ask = ask_clause(request)
     if not states_fact(ask):
         return False
-    body = _FACT_LEAD.sub("", _ASK.sub("", ask, count=1), count=1)
+    body = _FACT_LEAD.sub("", without_ask(ask), count=1)
     return _BARE_FACT.fullmatch(body) is not None
 
 

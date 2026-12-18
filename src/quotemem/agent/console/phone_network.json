@@ -1,0 +1,19 @@
+{
+  "hotspot_prefixes": ["172.20.10.", "192.168.43.", "192.168.137."],
+  "profile_warnings": {
+    "en": ["captive", "portal", "iphone", "hotspot", "guest", "public"],
+    "zh": ["热点", "访客", "公共", "熱點", "訪客"]
+  },
+  "os_output": {
+    "at": "at",
+    "on": "on",
+    "netmask": "netmask",
+    "prefixlen": "prefixlen",
+    "gateway": "gateway:",
+    "ssid": "Current Wi-Fi Network: ",
+    "default": "default",
+    "via": "via",
+    "dev": "dev",
+    "lladdr": "lladdr"
+  }
+}

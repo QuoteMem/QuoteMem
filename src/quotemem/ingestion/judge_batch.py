@@ -116,6 +116,7 @@ class ForgottenReads:
 
     close: Callable[[str, str], bool]
     near: Callable[[str], Callable[[str], bool] | None]
+    gate: Callable[[str, str], bool | None] | None = None
 
 
 def prepare_member_outputs(
@@ -166,12 +167,20 @@ def prepare_member_outputs(
     ):
         raise QuoteMemError("binding_mismatch", "Judge reply differs from its physical request")
     shown = [request_texts(plan.request)]
-    acceptances = accept_judge_batch(
-        plan.request, result.output,
-        carries=lambda member, statement: carries_forgotten(
+
+    def carries(member: str, statement: str) -> bool:
+        # The user's sealed roles, when available, are authoritative here
+        # too. Other members in this batch cannot supply a missing value.
+        if forgotten is not None and forgotten.gate is not None:
+            matched = forgotten.gate(member, statement)
+            if matched is not None:
+                return matched
+        return carries_forgotten(
             statement, shown, member,
             close=forgotten is None or forgotten.close(member, statement),
-            near=None if forgotten is None else forgotten.near(statement)))
+            near=None if forgotten is None else forgotten.near(statement))
+
+    acceptances = accept_judge_batch(plan.request, result.output, carries=carries)
     accepted: list[AcceptedJudgeMemberV8] = []
     refused: list[JudgeMemberAcceptanceV8] = []
     for member, acceptance in zip(plan.members, acceptances, strict=True):
@@ -220,7 +229,7 @@ REQUEST_PURPOSE: Final = "judge-batch-v8-request"
 
 _LOG = logging.getLogger(__name__)
 _WHOLE_REPLY: Final[JudgeFault] = "envelope"
-"""The fault that refuses a whole reply: a duplicate or unknown member id."""
+"""An id fault. Halve the retry when no member had a usable id."""
 
 
 def adapter_refusal(members: int, error: ProviderError) -> JudgeReplyRefusalV1:
@@ -817,8 +826,8 @@ class _Round:
                                          halve=True))
         else:
             unaccepted = [member for member in fresh if member.digest in refused]
-            # An envelope fault (a duplicate or unknown member id) refuses the whole reply, as
-            # a timeout does: resending the same members together repeats it.
+            # When no id was usable, resending the same members together
+            # risks repeating the failure. Keep valid neighbours otherwise.
             whole = len(unaccepted) == len(fresh) and all(
                 refused[member.digest].fault == _WHOLE_REPLY for member in unaccepted)
             following.extend(self.second(

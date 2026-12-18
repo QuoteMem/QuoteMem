@@ -16,7 +16,11 @@
 
    Only ids, the label or names the page already shows and the said time cross into the frame; the
    service reads each memory's own text from the listing, so the frame never carries text
-   this page holds. Messages from anywhere but the frame on this origin are ignored. */
+   this page holds. Messages from anywhere but the frame on this origin are ignored.
+
+   A forget in the panel makes the page load itself again, and the panel goes with it. How the
+   forget ended stays: dropAssistant() keeps the open result's state and the ids it names (never a
+   text) for this tab, and showKeptResult() opens the panel with it on the page that follows. */
 
 import { floatButton, PHONE } from "./assist-float.js";
 
@@ -35,6 +39,8 @@ let dragFrom = null;
 let moved = false;   // the viewer dragged the window since it opened
 let stood = "";      // the free room the button and the window were last placed in
 const FLOAT = { w: 460, h: 780 }; // where there is room; the console's pages have the same (views-assist.js)
+const KEPT_KEY = "quotemem.universe.forgotten"; // per tab: the result this page was showing when it loaded itself again
+const KEPT_MS = 120000; // an older one is not shown any more
 const listeners = new Set();
 const NARROW = 1280; // px: below it the open panel hides the card (app.css)
 
@@ -48,7 +54,8 @@ function restoreFocus() {
   const back = returnTo && returnTo.isConnected ? returnTo
     : document.querySelector ? document.querySelector("#card-panel .card-ask") : null;
   returnTo = null;
-  if (back && typeof back.focus === "function") { back.focus(); }
+  // The card may show another memory by now, from its first line: the focus does not scroll it.
+  if (back && typeof back.focus === "function") { back.focus({ preventScroll: true }); }
 }
 
 function setOpen(on, { focus = true } = {}) {
@@ -70,6 +77,8 @@ function onMessage(event) {
     tellShape();
   } else if (data.type === "assist-closed") {
     setOpen(false);
+  } else if (data.type === "assist-changed" && host && host.changed) {
+    host.changed();
   } else if (data.type === "assist-drag" && floating && Number.isFinite(data.dx) && Number.isFinite(data.dy)) {
     if (!dragFrom || (data.dx === 0 && data.dy === 0)) { dragFrom = { ...box }; }
     if (!moved && (data.dx !== 0 || data.dy !== 0)) {
@@ -175,6 +184,52 @@ export function addAssistantButton(words) {
 }
 /* A view was shown, with its controls: the button takes its place clear of them. */
 export function placeAssistantButton() { if (fab && !fab.node.hidden) { fab.handle.refresh(); } }
+
+/* Fit the button to the visible scene after projection, including the shift for
+   an open card. Keep the new spot even when the old spot clears. */
+export function clearAssistant(stage, planets, best) {
+  if (!fab || opened || stage.canvas.parentElement?.id !== "view-" + document.body.dataset.view) { return; }
+  const at = fab.handle.parked;
+  const now = performance.now();
+  if (!at || (!best && at === fab.checked && now < fab.next)) { return; }
+  fab.checked = at;
+  fab.next = now + 100;
+  const size = fab.node.offsetWidth;
+  if (!size) { return; }
+  const rect = stage.canvas.getBoundingClientRect();
+  const point = {};
+  stage.camera.updateMatrixWorld();
+  const under = (x, y, pad) => {
+    for (const body of planets) {
+      if (!body || !body.object.visible) { continue; }
+      stage.project(body.object.position, point);
+      if (point.visible && Math.abs(point.x + rect.left - x - size / 2) <= size / 2 + pad
+          && Math.abs(point.y + rect.top - y - size / 2) <= size / 2 + pad) { return body; }
+    }
+    return null;
+  };
+  const body = under(at.x, at.y, 2);
+  if (!body) { fab.wait = null; return; }
+  // A turn can take many bodies past the button. Wait for one to rest there.
+  const w = fab.wait;
+  if (!w || w.body !== body || w.at !== at || Math.hypot(point.x - w.x, point.y - w.y) > 3) {
+    fab.wait = { body, at, x: point.x, y: point.y, since: now };
+  }
+  if (!best && now - fab.wait.since < 1000) { return; }
+  const inset = room();
+  const avoid = Array.from(document.querySelectorAll("#legend, #picks, #card-panel, .view:not([hidden]) .u-controls, #skin-switch, .place-panel"))
+    .filter((el) => el.offsetWidth).map((el) => el.getBoundingClientRect());
+  const inward = at.x > window.innerWidth / 2 ? -1 : 1;
+  for (let d = 16; d < Math.max(rect.width, rect.height); d += 16) {
+    for (const [x, y] of [[at.x, at.y - d], [at.x + inward * d, at.y], [at.x, at.y + d]]) {
+      if (x < inset.left || x + size > window.innerWidth - inset.right || y < inset.top || y + size > window.innerHeight - inset.bottom) { continue; }
+      if (avoid.some((r) => x < r.right && x + size > r.left && y < r.bottom && y + size > r.top) || under(x, y, 10)) { continue; }
+      fab.handle.stepAside(x, y, !best && !stage.reducedMotion);
+      fab.wait = null;
+      return;
+    }
+  }
+}
 function labelButton() {
   if (!fab) { return; }
   const { name, hint } = fab.words();
@@ -300,11 +355,12 @@ export function assistantSelection() {
   }
 }
 
-export function openAssistant({ memoryId = null, label = null, question = "", saidMs = null, title = "", as = "side" } = {}) {
+export function openAssistant({ memoryId = null, label = null, question = "", saidMs = null, title = "", as = "side", forgot = "" } = {}) {
   if (!host) { return false; }
   const message = {
     ...selected(typeof memoryId === "string" ? { memoryId, label, saidMs } : host.selection ? host.selection() : null),
     type: "assist-open", lang: host.lang(), question: typeof question === "string" ? question : "",
+    ...(forgot ? { forgot } : {}),
   };
   const active = document.activeElement;
   if (!opened && active && active !== frame && active !== document.body) { returnTo = active; }
@@ -322,10 +378,29 @@ export function closeAssistant() {
   setOpen(false);
 }
 
+/* The result of a forget that the panel shows now, as views-memories.js marks it (data-forgot). */
+function keepResult() {
+  const head = opened && frame?.contentDocument?.querySelector("#overlays .backdrop:not(.out) [data-forgot]");
+  if (!head) { return; }
+  const kept = { at: Date.now(), user: host.user(), as: floating ? "float" : "side", forgot: head.dataset.forgot };
+  try { window.sessionStorage.setItem(KEPT_KEY, JSON.stringify(kept)); } catch (e) { /* storage may be blocked */ }
+}
+/* Opens the panel with the result kept for this page, once; `title` names the panel. */
+export function showKeptResult(title) {
+  let kept = null;
+  try {
+    kept = JSON.parse(window.sessionStorage.getItem(KEPT_KEY));
+    window.sessionStorage.removeItem(KEPT_KEY);
+  } catch (e) { kept = null; }
+  if (!kept || !host || kept.user !== host.user() || !(Date.now() - kept.at < KEPT_MS)) { return; }
+  openAssistant({ as: kept.as, title, forgot: kept.forgot });
+}
+
 /* The page is clearing itself (a forget may have run, or the store changed): the frame goes with
    everything it shows (the "Talking about" statement, the transcript, the cited memories), and
    the next openAssistant builds a fresh one. */
 export function dropAssistant() {
+  keepResult();
   window.removeEventListener("message", onMessage);
   removeButton();
   if (frame) { frame.remove(); }

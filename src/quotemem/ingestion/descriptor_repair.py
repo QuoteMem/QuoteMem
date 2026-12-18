@@ -225,7 +225,8 @@ _CORRECT_RELATION = "correct"
 
 def _quoted_names(view: AddReadView, read: Readability,
                   groups: Iterable[Sequence[QuoteSpanV1]],
-                  names: Sequence[str], *, subject: str | None = None) -> bool:
+                  names: Sequence[str], *, subject: str | None = None,
+                  prior: Sequence[QuoteSpanV1] = ()) -> bool:
     """Locate each spelling once. A prior job may also quote its bearer's namesake.
     In that case require a unique quote identifying the subject of the correction.
     """
@@ -245,6 +246,16 @@ def _quoted_names(view: AddReadView, read: Readability,
         else:
             if all(sum(len(exact_name_spans(name, source)) for source in sources) == 1
                    for name in names):
+                return True
+            # One earlier introduction can accompany a self-contained
+            # correction. It must come from the quote that grounded this bearer.
+            if len(names) == len(sources) == 2 and any(
+                    any(old.evidence_id == span.evidence_id and old.byte_start <= span.byte_start
+                        and old.byte_end >= span.byte_end for old in prior)
+                    and len(exact_name_spans(names[0], sources[i])) == 1
+                    and not exact_name_spans(names[1], sources[i])
+                    and all(len(exact_name_spans(name, sources[1 - i])) == 1 for name in names)
+                    for i, span in enumerate(group)):
                 return True
             if subject and len(names) == 1:
                 matches = [source for source in sources if shows_whom(subject, source)
@@ -286,6 +297,13 @@ def _naming_change(
             if kind == FORMER and entity and entity != USER and (bearer := view.entity(entity)):
                 prior_ids.update(row.naming_memory_id for row in bearer.names
                                  if row.name_kind == NAME and row.name_norm == name_norm(name))
+                if not prior_ids and any(row.entity_id == entity
+                                         for row in view.entities_by_name(name_norm(name))):
+                    prior_ids.update(record.memory_id for record in view.heads()
+                                     if record.head.snapshot.entity_id == entity
+                                     and any(row.name_kind == DESCRIPTIVE and row.name == name
+                                             and row.entity_id == entity
+                                             for row in record.head.snapshot.naming))
     if not prior_ids or not any(kind == NAME for _, _, kind in member.naming):
         return None
 
@@ -330,7 +348,8 @@ def _naming_change(
                         name_norm(contrast.old), name_norm(contrast.new)):
                     continue
                 names = (old, new) if descriptive or write.reason != "correction" else (new,)
-                if _quoted_names(view, read, write.groups, names):
+                if _quoted_names(view, read, write.groups, names,
+                                 prior=prior.quote_spans if renames and not external else ()):
                     change = DescriptorChangeV1(old=old, new=new, naming=True)
                     # Several heads can name one bearer. Prefer the head that
                     # states the same relationship over a job that mentions it.
@@ -685,9 +704,12 @@ def plan_repairs(
                         None if revised is None else revised.head.snapshot.statement)
                     relational = relational_descriptor(
                         [statement] if prior is None else [statement, prior], change)
-                    # An existing description can stay in its own fact. Introducing
-                    # it into another fact needs the user's words for the relationship.
-                    told = relational is not None and _told_ties(view, write, relational)
+                    # A pronoun correction may omit the role the prior naming
+                    # already gave. Commit still requires the new wording to
+                    # be supported by the surviving quotes of each job.
+                    told = relational is not None and (
+                        _told_ties(view, write, relational) or (
+                            grounded is not None and token_contained(relational, grounded[2])))
                     if renamed_out is not None:
                         renamed_out[key] = (renamed, change.old)
             if not change.naming:

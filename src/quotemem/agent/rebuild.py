@@ -1,9 +1,12 @@
 """``quotemem rebuild``: make a new agent store from an old one's source journal.
 
-A store from another release, or one bound to another embedding model, is never
-migrated in place. The rebuild replays what the user said through the current
-code into a new data directory, so every derived record (memories, vectors, judge
-records, indexes) is made again by this release:
+Use rebuild within the same release, for example to change the embedding model
+or review. It reads a store or a journal of the running release only: a journal another
+release wrote (its header's ``aml_version``, ``journal.require_release``) or a store
+another release made (its store contract, ``export.require_store_release``) is refused
+before anything is written; a new release starts with a new, empty folder. The rebuild
+replays what the user said through the current code into a new data directory, so every
+derived record (memories, vectors, judge records, indexes) is made again by this release:
 
 1. The old store is exported (``quotemem.agent.export``) into
    ``<new>/rebuild/journal.jsonl``, its forgotten statements sealed under a new
@@ -58,14 +61,11 @@ records, indexes) is made again by this release:
    ``AgentStore.held_memories``, below). After the last record a
    safety pass (``safety_pass``) replays every forget once more, in time order: each
    statement is forgotten again over the Evidence of its user's Adds the old store
-   took at or before it alone (``AgentStore.forget_earlier``: a current memory drawn
-   only from there goes without a vote when its words are the statement's or the
-   statement's forget shadow matches it, as Search's would; another the judge finds
-   stating it goes too) and tombstoned over every withheld marker of the
-   user (``AgentStore.forget_withheld``). So nothing said before a forget is current
-   after the rebuild, however the rebuild's chat model re-decided an extraction, a
-   pick or a relearn check; only what the user said after it can survive, as the
-   relearn check admitted it, and a memory drawing on a later Add is never reached.
+   took at or before it alone (``AgentStore.forget_earlier``) and tombstoned over
+   the markers the export inserted (``AgentStore.forget_withheld``). A name or topic
+   shared with the forgotten fact can propose a candidate. The store checks the
+   proposed changes against the evidence of the earlier Adds. A memory drawing
+   on a later Add is outside that replay.
    What the old store held when it was exported is no candidate (``held_ranges``,
    ``AgentStore.held_memories``): a memory the replay drew with the statement and the
    quoted words of one the journal names as ``held`` stays, as the old store kept it
@@ -107,13 +107,14 @@ import httpx
 from pydantic import ConfigDict, Field
 
 from quotemem.agent.admin import AgentStore
-from quotemem.agent.export import export_store
+from quotemem.agent.export import export_store, require_store_release
 from quotemem.agent.journal import (
     Forget,
     Journal,
     JournalAddV1,
     ReplayEntry,
     read_journal,
+    require_release,
 )
 from quotemem.agent.journal_key import JournalKey, KeySource, key_for, write_key_file
 from quotemem.agent.photo_transfer import read_sidecar, sidecar_path
@@ -140,9 +141,11 @@ from quotemem.agent.settings import (
     store_provider_config,
 )
 from quotemem.api.memory_retire import QuotedRange
+from quotemem.core.entities import EndedV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
 from quotemem.core.platform_files import ensure_private_directory, open_private_file
+from quotemem.core.readability import WITHHELD_MARKER
 from quotemem.core.request_budget import DEFAULT_REQUEST_CONTRACT_VERSION
 from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
 from quotemem.providers.config import DEFAULT_ADD_MODE
@@ -191,6 +194,7 @@ class RebuildPlan:
     content_bytes: int
     resume_at: int
     total: int
+    source_removed: tuple[str, ...] = ()
 
     def estimate(self) -> dict[str, object]:
         """The plan as a content-free JSON document, with call estimates."""
@@ -200,6 +204,10 @@ class RebuildPlan:
             "forget_statements": self.forget_statements, "messages": self.messages,
             "content_bytes": self.content_bytes, "records": self.total,
             "resume_at": self.resume_at, "remaining_records": remaining,
+            "source_removed_count": len(self.source_removed),
+            "source_removed_memory_ids": list(self.source_removed),
+            **({"warning": "These memories cannot be rebuilt because their original words "
+                           "were removed at your request."} if self.source_removed else {}),
             "estimated_chat_calls": self.adds * CHAT_CALLS_PER_ADD
             + self.forget_statements * CALLS_PER_FORGET_STATEMENT,
             "estimated_embedding_calls": self.adds * EMBEDDING_CALLS_PER_ADD,
@@ -325,6 +333,36 @@ def late_markers(entries: tuple[ReplayEntry, ...]) -> dict[int, Forget]:
                 span.reason in LATE_REASONS for span in entry.withheld)):
             found[index] = latest[entry.user_id]
     return found
+
+
+def marker_ranges(
+    entries: tuple[ReplayEntry, ...], hide: SecretMatcher | None,
+) -> dict[str, frozenset[QuotedRange]]:
+    """Locate only export's markers, after masking has shifted the message bytes."""
+    found: dict[str, set[QuotedRange]] = {}
+    marker = WITHHELD_MARKER.encode()
+    for entry in entries:
+        if isinstance(entry, Forget) or not any(message.markers for message in entry.messages):
+            continue
+        contents = [message.content for message in entry.messages]
+        if hide is not None:
+            contents = mask_across(contents, hide)
+        for ordinal, message in enumerate(entry.messages):
+            if not message.markers:
+                continue
+            pieces = contents[ordinal].encode().split(marker)
+            if len(pieces) != message.content.count(WITHHELD_MARKER) + 1 or (
+                    max(message.markers) >= len(pieces) - 1):
+                raise QuoteMemError("parity_mismatch", "A replay marker changed place")
+            wanted = set(message.markers)
+            at = 0
+            for number, piece in enumerate(pieces[:-1]):
+                at += len(piece)
+                if number in wanted:
+                    found.setdefault(entry.user_id, set()).add(QuotedRange(
+                        entry.session_id, entry.request_id, ordinal, at, at + len(marker)))
+                at += len(marker)
+    return {user: frozenset(ranges) for user, ranges in found.items()}
 
 
 def held_ranges(
@@ -460,8 +498,9 @@ def prepare(
     Raises:
         QuoteMemError: ``operation_conflict`` when the target holds anything but this
             rebuild, or names the source; ``input_required`` or ``secret_rejected``
-            when a journal's forgets cannot be opened; the export's and journal's
-            refusals.
+            when a journal's forgets cannot be opened; ``schema_invalid`` for a journal
+            and ``schema_mismatch`` for a store of another release, before anything is
+            written; the export's and journal's refusals.
     """
     keys = keys or KeySource()
     source, target = options.source.expanduser(), options.target.expanduser()
@@ -473,6 +512,7 @@ def prepare(
         if state.complete:
             raise QuoteMemError("operation_conflict", "This rebuild has already completed")
         journal = read_journal(journal_path)
+        require_release(journal.header)
         if journal.sha256 != state.journal_sha256:
             raise QuoteMemError("parity_mismatch", "The rebuild's journal copy changed")
         if source.is_file() and read_journal(source).sha256 != journal.sha256:
@@ -487,9 +527,13 @@ def prepare(
     copied: Journal | None = None
     opened: tuple[ReplayEntry, ...] | None = None
     if source.is_file():
-        # Refuse a journal whose forgets cannot be opened before creating anything.
+        # Refuse a journal of another release, or whose forgets cannot be opened, before
+        # creating anything.
         copied = read_journal(source)
+        require_release(copied.header)
         opened = _open(copied, keys, target)
+    else:
+        require_store_release(source)
     target.parent.mkdir(parents=True, exist_ok=True)
     ensure_private_directory(target)
     ensure_private_directory(_rebuild_dir(target))
@@ -542,6 +586,10 @@ def plan(journal: Journal, state: RebuildStateV1) -> RebuildPlan:
         adds=counts.adds, forget_statements=counts.forget_statements,
         messages=counts.messages, content_bytes=counts.content_bytes,
         resume_at=state.next, total=state.total,
+        source_removed=tuple(sorted({
+            memory.memory_id for entry in journal.entries if isinstance(entry, JournalAddV1)
+            for memory in entry.source_removed
+        })),
     )
 
 
@@ -678,12 +726,12 @@ def restamp_times(entries: tuple[ReplayEntry, ...]) -> dict[int, int]:
 
 async def _forget(
     store: AgentStore, entry: Forget, *, record: int, sources: frozenset[tuple[str, str]],
-    keep: frozenset[str], complete: bool, stamp: tuple[int, int] | None = None,
+    markers: frozenset[QuotedRange],
+    keep: frozenset[str], stamp: tuple[int, int] | None = None,
 ) -> _Forgotten:
     """Forget each statement of one journal forget at its place in time; what that did.
 
-    No statement and no value of it is sent to a provider. In a store whose forgets forget
-    sentences alone (``complete``, the ``agent`` Add mode), each statement is first
+    No statement and no value of it is sent to a provider. Each statement is first
     tombstoned over the user's withheld markers (``AgentStore.forget_withheld``), with the
     old store's vectors of it when they are in this store's space (``Forget.carried``): the
     old store's forget withheld its words, so the replay holds the marker where they were,
@@ -710,16 +758,16 @@ async def _forget(
     at = entry.at_ms if stamp is None else stamp[1]
     try:
         for statement, vectors in zip(entry.statements, entry.carried(), strict=True):
-            if complete:
-                await asyncio.to_thread(partial(store.forget_withheld, entry.user_id,
-                                                statement, vectors=vectors, replay_at=at))
+            await asyncio.to_thread(partial(
+                store.forget_withheld, entry.user_id, statement, markers=markers,
+                vectors=vectors, replay_at=at))
             done_by.memories += await asyncio.to_thread(partial(
                 store.forget_earlier, entry.user_id, statement, sources, keep=keep, replay_at=at))
-            if complete and await asyncio.to_thread(partial(
-                    store.forget_withheld, entry.user_id, statement,
+            if await asyncio.to_thread(partial(
+                    store.forget_withheld, entry.user_id, statement, markers=markers,
                     vectors=vectors, replay_at=at)):
                 done_by.tombstoned += 1
-        if complete and stamp is not None:
+        if stamp is not None:
             await asyncio.to_thread(partial(store.restamp_names, entry.user_id,
                                             since=stamp[0], at=stamp[1]))
     except RebuildStopped:
@@ -734,8 +782,9 @@ async def _forget(
 type Progress = Callable[[int, RebuildStateV1], None]
 
 
-type Retirement = tuple[str, Literal["update", "correct", "retract"], QuotedRange]
-"""(user id, the relation that ended the memory, its quoted range in the new store)."""
+type Retirement = tuple[str, Literal["update", "correct", "retract"], QuotedRange, EndedV1 | None]
+"""(user id, the relation that ended the memory, its quoted range in the new store, the end its
+old row recorded)."""
 
 
 def retirements(entries: tuple[ReplayEntry, ...]) -> dict[int, list[Retirement]]:
@@ -763,17 +812,20 @@ def retirements(entries: tuple[ReplayEntry, ...]) -> dict[int, list[Retirement]]
             found.setdefault(after, []).append((entry.user_id, span.ended, QuotedRange(
                 entry.session_id, entry.request_id, span.message, span.byte_start,
                 span.byte_end,
-            )))
+            ), span.end_at))
     return found
 
 
 def _retire(service: AgentService, retiring: list[Retirement]) -> int:
     """End the memories of the new store that quote ``retiring``; how many this ended."""
-    grouped: dict[tuple[str, Literal["update", "correct", "retract"]], list[QuotedRange]] = {}
-    for user_id, relation, quoted in retiring:
-        grouped.setdefault((user_id, relation), []).append(quoted)
-    return sum(service.store.retire(user_id, ranges, relation)
-               for (user_id, relation), ranges in sorted(grouped.items()))
+    grouped: dict[tuple[str, Literal["update", "correct", "retract"], str],
+                  tuple[EndedV1 | None, list[QuotedRange]]] = {}
+    for user_id, relation, quoted, end_at in retiring:
+        key = user_id, relation, "" if end_at is None else end_at.model_dump_json()
+        grouped.setdefault(key, (end_at, []))[1].append(quoted)
+    return sum(service.store.retire(user_id, ranges, relation, end_at)
+               for (user_id, relation, _), (end_at, ranges) in sorted(
+                   grouped.items(), key=lambda entry: entry[0]))
 
 
 async def replay(
@@ -802,6 +854,7 @@ async def replay(
             if isinstance(entry, Forget) else entry for entry in entries)
     ending = retirements(entries)
     rewithholding = late_markers(entries)
+    markers = marker_ranges(entries, hide)
     stamps = restamp_times(entries)
     befores = earlier_adds(entries)
     held = held_ranges(entries)
@@ -831,14 +884,24 @@ async def replay(
             headers={"Authorization": f"Bearer {service.credentials.secret}"},
         ) as http:
             forgotten = retired = tombstoned = 0
-            # Only a complete forget (the agent Add mode) forgets sentences alone.
-            withheld = service.store.forget_withheld if service.config.add_mode == "agent" \
-                else None
             while state.next < state.total:
                 entry = entries[state.next]
                 if isinstance(entry, JournalAddV1):
-                    answer = await _post(http, "/memory/add", add_body(entry, hide=hide),
-                                         record=state.next)
+                    pending = {i: [review.model_dump_json() for review in message.reviews]
+                               for i, message in enumerate(entry.messages) if message.reviews}
+                    if pending:
+                        service.store.restore_reviews(
+                            entry.user_id, entry.session_id, entry.request_id, pending)
+                    try:
+                        answer = await _post(http, "/memory/add", add_body(entry, hide=hide),
+                                             record=state.next)
+                    finally:
+                        if pending:
+                            service.store.restore_reviews(
+                                entry.user_id, entry.session_id, entry.request_id, {})
+                    if any(span.reason == "forgotten_conversation" for span in entry.withheld):
+                        await asyncio.to_thread(service.store.restore_conversation_cut,
+                                                entry.user_id, entry.session_id, entry.request_id)
                     report = cast(dict[str, object] | None, answer.get("agent"))
                     if report and report.get("refused_units"):
                         raise RebuildStopped(
@@ -849,10 +912,11 @@ async def replay(
                     if state.next in ending:
                         retired += await asyncio.to_thread(
                             _retire, service, ending[state.next])
-                    if withheld is not None and state.next in rewithholding:
+                    if state.next in rewithholding:
                         late = rewithholding[state.next]
                         await asyncio.to_thread(partial(
                             service.store.forget_withheld, late.user_id, late.statements[-1],
+                            markers=markers.get(late.user_id, frozenset()),
                             enforces=late.at_ms, vectors=late.carried()[-1]))
                 else:
                     # What the old store held is spared, as by the safety pass.
@@ -863,7 +927,8 @@ async def replay(
                     # is this forget's, an interrupted attempt's included.
                     done_by = await _forget(
                         service.store, entry, record=state.next, sources=befores[state.next],
-                        keep=keep, complete=withheld is not None,
+                        markers=markers.get(entry.user_id, frozenset()),
+                        keep=keep,
                         stamp=(state.updated_at_ms, stamps[state.next]))
                     forgotten += done_by.memories
                     tombstoned += done_by.tombstoned
@@ -877,7 +942,7 @@ async def replay(
                     notice({"status": "rebuilding", "done": state.next, "total": state.total,
                             "memories_forgotten": forgotten, "memories_retired": retired,
                             "statements_tombstoned": tombstoned})
-            if not state.complete and withheld is not None:
+            if not state.complete:
                 # The safety pass, run again whole by a resumed rebuild (it is idempotent).
                 # A repeat adds to what the replay forgot: the forget shadow keeps the stamps
                 # the replay gave it, and what it adds takes the forget's own time. What the
@@ -899,6 +964,7 @@ async def replay(
                             held=quoted.get(forget.user_id, frozenset())))
                         if await asyncio.to_thread(partial(
                                 service.store.forget_withheld, forget.user_id, statement,
+                                markers=markers.get(forget.user_id, frozenset()),
                                 enforces=forget.at_ms, vectors=vectors)):
                             tombstoned += 1
                 notice({"status": "safety_pass", "memories_forgotten": forgotten,
@@ -1023,13 +1089,21 @@ TARGET_IN_USE = ("Another QuoteMem process is using the --to directory; stop it,
 
 def describe_upgrade(code: str) -> dict[str, object] | None:
     """The fix-it hint for a store this release cannot open, else None."""
-    if code not in {"workspace_binding_mismatch", "schema_mismatch"}:
-        return None
-    return {
-        "upgrade": "This store was made by another QuoteMem release or for another "
-                   "embedding model. It is never migrated in place; rebuild it from its "
-                   "own evidence into a new directory: `quotemem rebuild --from "
-                   "<this data dir> --to <new data dir>`. `quotemem export --data-dir "
-                   "<this data dir> --out <file>` writes a backup journal first.",
-    }
-
+    if code == "schema_mismatch":
+        return {
+            "upgrade": "This store was made by another QuoteMem release, so this one does "
+                       "not open it. Leave the folder as it is. Start with a new, empty one: "
+                       "move the old folder aside, or pass `--data-dir <new data dir>`. "
+                       "Then bring your chats in again with `quotemem import`. What you asked "
+                       "QuoteMem to forget is not carried over: ask again after the import.",
+        }
+    if code == "workspace_binding_mismatch":
+        return {
+            "upgrade": "This store uses different settings, such as its embedding model or "
+                       "review. Within the same release, "
+                       "rebuild it from its own evidence into a new directory: "
+                       "`quotemem rebuild --from <this data dir> --to <new data dir>`. "
+                       "`quotemem export --data-dir <this data dir> --out <file>` writes "
+                       "a backup journal first.",
+        }
+    return None

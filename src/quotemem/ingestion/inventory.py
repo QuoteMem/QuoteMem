@@ -8,7 +8,7 @@ the returned fixed keys and current authorization at the actual transaction.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
@@ -27,16 +27,16 @@ from quotemem.core.identity import (
     base64url,
     canonical_json,
 )
-from quotemem.core.ingestion_limits import MAX_ADD_MESSAGES
+from quotemem.core.ingestion_limits import MAX_ADD_MESSAGES, MAX_ADD_SOURCE_PARTS
 from quotemem.core.query import ScopeV1
 from quotemem.core.run_inputs import (
-    MAX_ADD_SOURCE_PARTS,
     SessionInventoryDurableRunInputV2,
     SourceInventoryV1,
 )
 from quotemem.core.semantic import ScopeKind, ShortText
 from quotemem.core.source_boundary import EvidenceBoundaryProof, MessageBoundaryProof
 from quotemem.core.technical_types import ExternalId, NonNegativeInt, RequestProgressV1
+from quotemem.core.work import FinalizeSourceHeaderV1
 from quotemem.ingestion.receipts import inspect_ledger
 from quotemem.store.domain import EvidenceRowV1, SessionTargetRunRowV1, TenantId
 from quotemem.store.indexed import EvidenceRows, IndexedReader, RunRows
@@ -321,6 +321,23 @@ class _Read:
         return value
 
 
+def _family_pages(
+    reader: IndexedReader, family: str, read: Sequence[Mapping[str, Any]] | None,
+) -> Iterator[Sequence[Mapping[str, Any]]]:
+    """One request's receipt Runs a page at a time: its own pages, or the complete
+    family its caller read with other requests' (``RunFamilies``)."""
+    if read is not None:
+        yield read
+        return
+    query = RunRows(run_kind="session_ingestion", idempotency_key=family)
+    after = None
+    while page := reader.page(query, after=after):
+        yield page
+        if len(page) < 128:
+            return
+        after = page[-1]["object_id"]
+
+
 def _receipt(
     read: _Read,
     reader: IndexedReader,
@@ -329,14 +346,13 @@ def _receipt(
     request_id: str,
     request_key: ContentBindingDigest,
     classification: RequestProgressV1,
+    family_runs: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[SessionInventoryDurableRunInputV2, ReceiptBinding]:
     family = session_request_family(scope, session_id, request_id)
-    query = RunRows(run_kind="session_ingestion", idempotency_key=family)
-    after = None
     selected: tuple[int, SessionInventoryDurableRunInputV2, ReceiptBinding] | None = None
     expected_payload = None
     expected_principal = None
-    while page := reader.page(query, after=after):
+    for page in _family_pages(reader, family, family_runs):
         for raw in page:
             run = SessionTargetRunRowV1.model_validate(read.row("run", raw["object_id"]))
             if (
@@ -383,9 +399,6 @@ def _receipt(
             )
             if selected is None or run.run_generation > selected[0]:
                 selected = run.run_generation, body, binding
-        if len(page) < 128:
-            break
-        after = page[-1]["object_id"]
     if selected is None:
         raise QuoteMemError("parity_mismatch", "Accepted request has no surviving attached receipt")
     return selected[1], selected[2]
@@ -637,14 +650,40 @@ class MetadataRequestInventories:
 _METADATA_INVENTORIES = TypeAdapter(MetadataRequestInventories)
 
 
+@dataclass(frozen=True, slots=True)
+class RequestHeaderReading:
+    """What a request's caller already read of it, after ``token``.
+
+    Attributes:
+        token: The admission token read before the caller's reads.
+        headers: The request's parts, projected from the caller's complete scope
+            header scan.
+        family: The request's complete receipt Run family, read in one statement with
+            other requests' families; None when the request pages its own.
+    """
+
+    token: int
+    headers: Sequence[FinalizeSourceHeaderV1]
+    family: Sequence[Mapping[str, Any]] | None = None
+
+
+def _coordinate_rows(
+    reader: IndexedReader, scope: ScopeV1, session_id: str, request_id: str,
+) -> Iterator[dict[str, Any]]:
+    after = None
+    while page := reader.session_source_coordinates(scope, session_id, request_id, after=after):
+        yield from page
+        after = page[-1]["object_id"]
+
+
 def _request_coordinates(
     read: _Read, reader: IndexedReader, scope: ScopeV1, session_id: str,
     request_id: str, key: ContentBindingDigest, classification: RequestProgressV1,
-    input_high_watermark: int | None,
+    input_high_watermark: int | None, *, observed: RequestHeaderReading | None = None,
 ) -> MetadataRequestInventories:
-    """Load one classified request without copying the caller's shared ledger proof."""
+    """Prove one classified request, using the caller's borrowed headers if present."""
     writer = read.writer
-    token = writer.storage_epoch
+    token = writer.storage_epoch if observed is None else observed.token
     memo = writer.scan_memo()
     memo_key = ("request-coordinates", scope.scope_kind, scope.scope_id,
                 session_id, request_id, canonical_json(classification))
@@ -663,6 +702,7 @@ def _request_coordinates(
         request_read = _Read(writer, scope)
         receipt, binding = _receipt(
             request_read, reader, scope, session_id, request_id, key, classification,
+            None if observed is None else observed.family,
         )
         read.dependencies.update(request_read.dependencies)
         dependencies = tuple(request_read.dependencies[k] for k in sorted(
@@ -674,35 +714,36 @@ def _request_coordinates(
             return MetadataRequestInventories((), (), dependencies, ())
         rows: list[SourceCoordinateV1] = []
         coordinate_dependencies: list[SourceCoordinateDependency] = []
-        after = None
-        while page := reader.session_source_coordinates(
-            scope, session_id, request_id, after=after,
-        ):
-            for raw in page:
-                if len(rows) == MAX_SOURCE_PARTS:
-                    raise QuoteMemError("parity_mismatch", "Stored request exceeds its Add bound")
-                row = SourceCoordinateV1.model_validate(raw)
-                if (row.tenant_id, row.scope_kind, row.scope_id, row.session_id,
-                    row.request_id, row.ingested_commit_seq) != (
-                    writer.tenant_id, scope.scope_kind, scope.scope_id, session_id,
-                    request_id, receipt.visibility_commit_seq,
-                ):
-                    raise QuoteMemError("parity_mismatch", "Source metadata changed its receipt")
-                rows.append(row)
-                coordinate_dependencies.append(SourceCoordinateDependency(
-                    row.object_id, writer.bind_content("source-coordinate", raw),
-                ))
-            after = page[-1]["object_id"]
-        observed = freeze_source_coordinates(
+        if observed is None:
+            coordinates = _coordinate_rows(reader, scope, session_id, request_id)
+        else:
+            fields = set(SourceCoordinateV1.model_fields)
+            coordinates = (header.model_dump(mode="json", include=fields)
+                           for header in observed.headers)
+        for raw in coordinates:
+            if len(rows) == MAX_SOURCE_PARTS:
+                raise QuoteMemError("parity_mismatch", "Stored request exceeds its Add bound")
+            row = SourceCoordinateV1.model_validate(raw)
+            if (row.tenant_id, row.scope_kind, row.scope_id, row.session_id,
+                row.request_id, row.ingested_commit_seq) != (
+                writer.tenant_id, scope.scope_kind, scope.scope_id, session_id,
+                request_id, receipt.visibility_commit_seq,
+            ):
+                raise QuoteMemError("parity_mismatch", "Source metadata changed its receipt")
+            rows.append(row)
+            coordinate_dependencies.append(SourceCoordinateDependency(
+                row.object_id, writer.bind_content("source-coordinate", raw),
+            ))
+        observed_inventory = freeze_source_coordinates(
             rows, message_count=receipt.message_count, bind=writer.bind_content,
         )
-        if observed != receipt.source_inventory:
+        if observed_inventory != receipt.source_inventory:
             raise QuoteMemError("parity_mismatch", "Source inventory lost or replaced a part")
         result = MetadataRequestInventories(
             ((request_id, tuple(sorted(
                 rows, key=lambda row: (row.ordinal, row.part_no, row.object_id),
             ))),), (binding,), dependencies, tuple(coordinate_dependencies),
-            _boundaries(rows, receipt.message_count, binding, observed.digest),
+            _boundaries(rows, receipt.message_count, binding, observed_inventory.digest),
         )
         memo.store(memo_key, token, (
             MEMBERSHIP_ANY, membership_family("evidence"), membership_family("run"),

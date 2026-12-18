@@ -418,6 +418,8 @@ export function createStage(container, opts = {}) {
   renderer.info.autoReset = false; // one reset per frame, so stats count every pass
   const canvas = renderer.domElement;
   canvas.classList.add("stage-canvas");
+  // The stage sizes the canvas, even before its stylesheet takes effect.
+  canvas.style.position = "absolute";
   container.appendChild(canvas);
 
   const scene = new THREE.Scene();

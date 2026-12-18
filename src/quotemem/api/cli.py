@@ -32,7 +32,7 @@ from starlette.types import ASGIApp
 
 from quotemem import __version__
 from quotemem.adapters.http.auth import HTTPCredentials
-from quotemem.agent.cli import add_agent_commands, run_agent_command
+from quotemem.agent.cli import FORGET_COMMAND, PLACE_COMMAND, add_agent_commands, run_agent_command
 from quotemem.api.bench import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from quotemem.api.interactive_search import SEARCH_PROFILES, InteractiveSearch
 from quotemem.api.job_cli import add_job_commands, run_job_command
@@ -58,6 +58,7 @@ from quotemem.providers.adapters import EXTRACT_REQUEST_EFFORT_ENV, extract_requ
 from quotemem.providers.config import DEFAULT_ADD_MODE, AddTiersV1, ProviderConfig
 from quotemem.providers.deadline_transport import AsyncClientFactory
 from quotemem.service.forget import ForgetService
+from quotemem.service.forget_answers import nobody_answers
 from quotemem.service.heap_policy import (
     arena_override,
     freeze_started_heap,
@@ -198,7 +199,7 @@ async def serve_bench(
     wrap_app: Callable[[ASGIApp], ASGIApp] | None = None,
     on_failure: Callable[[BaseException], None] | None = None,
     listener: UvicornListener | None = None,
-    before_drain: Callable[[], Awaitable[None]] | None = None,
+    before_drain: Callable[[bool], Awaitable[None]] | None = None,
 ) -> int:
     """Own signals and the event loop until the real runtime acknowledges closure.
 
@@ -213,9 +214,13 @@ async def serve_bench(
     worker thread so that listener keeps answering, and the listener is attached
     instead of binding a new one. None binds after the start, as ``quotemem bench serve`` does.
 
-    ``before_drain`` is awaited once after the stop signal of a service that was serving and
-    before the first drain (the agent profile halts its cloud copy); never after a startup
-    failure. A failure of it is noted and the stop continues.
+    ``before_drain`` closes admission on every exit, including a failed start. Its argument
+    is true only for an orderly stop after activation, when the store can still be used.
+    A failure of the hook is noted and the stop continues.
+
+    The drain is a process stop's (``BenchRuntime.stop_work``): it cancels the Add
+    owners' work, the model calls in flight included, and leaves each durable owner
+    for the next start, so no model call or saved backlog holds the stop.
 
     A timed-out drain keeps the workspace owned and unavailable. A failed
     service gets a bounded final drain window; expiry terminates this process
@@ -231,6 +236,7 @@ async def serve_bench(
     attached = False
     bound = listener is not None
     stage = "signal_setup"
+    clean_stop = False
 
     def request_stop(_signum: int, _frame: FrameType | None) -> None:
         loop.call_soon_threadsafe(stop.set)
@@ -274,29 +280,36 @@ async def serve_bench(
                            asyncio.create_task(_runtime_failed(runtime))]
                 await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
                 failed = failed or not stop.is_set()
-                if before_drain is not None and stop.is_set() and not failed:
-                    stage = "before_drain"
-                    try:
-                        await before_drain()
-                    except Exception as error:  # noqa: BLE001 - the stop always continues
-                        _notice({"status": "before_drain_failed",
-                                 "error": type(error).__name__})
+                clean_stop = not failed
     except BaseException as error:
         failed = True
         _service_failure(error, stage)
         if on_failure is not None:
             on_failure(error)
 
+    # A stop never waits for Add work: each owner is durable and the next start resumes
+    # it, so the drain cancels the owners' work, model calls included (`stop_work`).
+    runtime.stop_work()
+    if before_drain is not None:
+        try:
+            await before_drain(clean_stop)
+        except BaseException as error:
+            _notice({"status": "before_drain_failed", "error": type(error).__name__})
+            failed = failed or not isinstance(error, Exception)
+
     # This code intentionally sits outside an exception handler: a long drain
     # must not retain a bootstrap/request traceback in sys.exception().
     previous_notice: tuple[object, ...] | None = None
     termination: asyncio.TimerHandle | None = None
+    closing = False
     while True:
-        if (runtime.failed or failed) and termination is None:
+        if (runtime.failed or failed or closing) and termination is None:
             # This is process ownership, not a worker cancellation or a storage
             # close. A blocking worker cannot keep a failed foreground process
             # alive indefinitely. Startup, listener and close failures also
-            # enter this same bounded window. Keep it across cancelled drains.
+            # enter this same bounded window, and so does a close still under
+            # way after its first attempt: one that never returns cannot keep
+            # the process alive either. Keep it across cancelled drains.
             termination = loop.call_later(_FAILED_DRAIN_SECONDS, os._exit, 1)
         stage = "runtime"
         attempt_failed = False
@@ -311,7 +324,9 @@ async def serve_bench(
                     if termination is not None:
                         termination.cancel()
                     break
-                attempt_failed = True
+                # The same disposal is still running (a loaded disk, a scanner): that
+                # is progress, not a failure; the next attempt joins it.
+                closing = True
         except BaseException:
             attempt_failed = True
         failed = failed or attempt_failed
@@ -568,7 +583,9 @@ def _serve(
             interactive=_interactive_search(options),
             concurrency=cast(Concurrency, options.concurrency),
         )
-        service_exit = asyncio.run(serve_bench(runtime, host=options.host, port=options.port))
+        with nobody_answers():
+            service_exit = asyncio.run(serve_bench(
+                runtime, host=options.host, port=options.port))
         return service_exit
     finally:
         if client is not None:
@@ -740,7 +757,25 @@ def main(
             "--add-tier-fast-from-source-bytes", type=int, default=None,
             help="The cumulative source bytes of a user from which the fast tier runs",
         )
-    options = parser.parse_args()
+    args = sys.argv[1:]
+    if args[:1] == [PLACE_COMMAND]:
+        from quotemem.agent.places.local import build_args
+
+        args = build_args(args)
+    elif args[:1] == [FORGET_COMMAND] and "--conversation" in args:
+        # A base64url handle can begin with a dash. Bind it to its option before
+        # argparse interprets it as another flag. Leave real flags alone.
+        from quotemem.core.identity import ContentBindingDigest
+
+        index = args.index("--conversation")
+        if index + 1 < len(args) and args[index + 1].startswith("-"):
+            try:
+                handle = ContentBindingDigest(args[index + 1])
+            except QuoteMemError:
+                pass
+            else:
+                args[index:index + 2] = [f"--conversation={handle}"]
+    options = parser.parse_args(args)
     agent_result = run_agent_command(options)
     if agent_result is not None:
         return agent_result

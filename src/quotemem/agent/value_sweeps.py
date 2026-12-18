@@ -63,6 +63,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from quotemem.agent.cut_values import SHOWN_RUN, CutPiece, CutValues
 from quotemem.agent.exact_values import ExactValues, closure
 from quotemem.agent.secret_registry import (
     OPEN_STATES,
@@ -190,6 +191,10 @@ class ValueSweeps:
         """Rows planned before this time were left by an earlier run (`resume`)."""
         self.resumed = False
         self._lock = threading.Lock()
+        """Guards `_unplanned` and `_running` only. No call is made while it is held, so a
+        thread that takes it (the event loop included) never waits for a sweep."""
+        self._running: set[str] = set()
+        """The users whose sweep step runs now (`run_due`)."""
         self._hidden: dict[str | None, tuple[int, int, SecretMatcher | None]] = {}
         self._watching: dict[str, float] = {}
         """The planned sweeps whose forget runs now, and since when (monotonic)."""
@@ -540,7 +545,7 @@ class ValueSweeps:
                              next_ms=self.clock_ms() + int(pause * 1000))
             registry.sweep_put(done)
             return done
-        hidden = registry.matcher(row.user_id, forgotten=True)
+        hidden = registry.matcher(row.user_id, forgotten=True, pieces=True)
         listed = list((row.counts or {}).get("also_forgotten", []))
         known = {str(item.get("memory_id")) for item in listed}
         for memory_id, statement in result.forgotten:
@@ -597,18 +602,31 @@ class ValueSweeps:
         return done
 
     def run_due(self, stopped: threading.Event | None = None) -> int:
-        """Run every due sweep once; how many ran."""
+        """Run every due sweep once; how many ran.
+
+        A step runs with no lock held: it calls models, takes Writer turns and waits for
+        other Adds. Its user is claimed for the step instead, so two steps never run over
+        one user's values at once; a pass that finds the user claimed leaves the row due."""
         ran = 0
         for row in self.due():
             if stopped is not None and stopped.is_set():
                 break
             with self._lock:
+                claimed = row.user_id not in self._running
+                if claimed:
+                    self._running.add(row.user_id)
+            if not claimed:
+                continue
+            try:
                 current = self._row(row.sweep_id)
                 if current is None or current.state not in OPEN_STATES:
                     continue
                 if current.state == "planned":
                     continue
                 self.run(current)
+            finally:
+                with self._lock:
+                    self._running.discard(row.user_id)
             ran += 1
         return ran
 
@@ -630,6 +648,10 @@ class ValueSweeps:
                     time.monotonic() >= deadline):
                 break
             await asyncio.sleep(0.2)
+        # The registry and the verdict hooks read files under their own locks: off the loop.
+        return await asyncio.to_thread(self._reported, user_id, rows)
+
+    def _reported(self, user_id: str, rows: Sequence[SweepRow]) -> SweepReport | None:
         marked = [row for row in rows if row.state in {"marked", "done", "incomplete"}]
         if not marked:
             return None
@@ -702,8 +724,11 @@ class ValueSweeps:
             (user, digest) for user, found in planned.items() for digest in found}
         exact: list[str] = []
         digests: dict[str, bool] = {}
+        pieces: list[CutPiece] = []
         for user in sorted({*marks, *planned}):
             known = registry.user_values(user)
+            exact.extend(known.long_pieces({*marks.get(user, {}), *planned.get(user, ())}))
+            pieces.extend(known.short_pieces({digest for of, digest in running if of == user}))
             by_digest = {kept.digest: (value, kept) for value, kept in known.values.items()}
             for digest in sorted({*marks.get(user, {}), *planned.get(user, ())}):
                 if digest in by_digest:
@@ -716,7 +741,8 @@ class ValueSweeps:
                     digests[digest] = True
         if not exact and not digests:
             return None
-        return SecretMatcher(registry.key, digests, ExactValues.of(exact) or None, detect=False)
+        return SecretMatcher(registry.key, digests, ExactValues.of(exact) or None, detect=False,
+                             pieces=(*pieces, CutValues(tuple(exact), SHOWN_RUN)))
 
 
 def _planned_digests(row: SweepRow) -> set[str]:

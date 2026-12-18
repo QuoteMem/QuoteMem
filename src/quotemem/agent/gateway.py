@@ -6,10 +6,9 @@ routes over it (`PUBLIC_ROUTES`): ``POST /memory/add``, ``/memory/search``,
 routes ``/add``, ``/search``, ``/memory/history``, ``/memory/why`` and
 ``/memory/add-items`` with the same request and response bodies. Forget is one pair
 (`forget_route`): ``POST /memory/forget/prepare`` names its target with exactly one of
-``statement`` (the user's words: forget by statement) or ``memory_id`` (one memory by
-id), and ``POST /memory/forget/confirm`` takes the prepare's ``confirmation`` exactly as
-returned (a by-id one carries ``memory_id``, a statement plan ``plan_binding``). A body
-naming both or neither is answered 422 ``invalid_request``. The bench routes' own names
+``statement``, ``conversation``, ``memory_id`` or ``memory_ids``. ``POST /memory/forget/confirm``
+takes the prepare's ``confirmation`` exactly as returned. A missing or ambiguous target
+is answered 422 ``invalid_request``. The bench routes' own names
 (``/add``, ``/search``, ``/memory/why``, ``/memory/add-items``, ``/memory/forget``,
 ``/memory/forget/statement`` and ``/memory/forget/statement/prepare``) are not served
 here (422 ``invalid_request``, as any unknown route); the bench server (``quotemem bench serve``)
@@ -17,7 +16,13 @@ keeps them.
 
 Before the bench application exists (providers unreachable, store opening) it answers
 the memory routes and ``/health`` with 503 and ``Retry-After``, so a plugin treats the
-turn as having no memory and carries on. It always answers:
+turn as having no memory and carries on. Once the service is stopping it answers every
+request but a ``GET`` 503 ``service_stopping`` with ``Retry-After``: nothing new is
+accepted (no Add is acknowledged 202) and the client keeps the request to send again.
+The gateway's own records of an Add (its utterance rows, `agent.utterances`, and an
+acknowledged Add's source stamp) are written before its answer leaves, so a stop that
+cuts a request never leaves a client holding an answer those records lack. It always
+answers:
 
 - ``GET /agent/ready``: unauthenticated and content-free, 200 once serving;
 - ``GET /agent/listener`` with ``x-quotemem-challenge: <32 to 128 hex digits>``:
@@ -68,7 +73,11 @@ the memories quoting it, and says ``pending_forget`` while a forget withholds ev
 session id a tool sent) gives one conversation's messages, for the console's original-text
 view (``quotemem.api.memory_source``). Both are masked inside the read by the stored-text rule
 of the answers' projection and carry the view mark they were read under (``view_mark``),
-never the session id a tool sent.
+never the session id a tool sent. ``POST /memory/neighbourhood`` ``{"schema_version": 1,
+"user_id": X, "memory_id": M}`` gives one memory's subjects and the memories quoting the same
+message, sharing a subject or linked to it, read and masked as a conversation page
+(``quotemem.api.memory_neighbourhood``): 400 ``invalid_request`` for a body it does not accept,
+404 ``memory_not_found`` for an id naming no listed memory of the user.
 
 With a cloud copy (``cloud``, ``quotemem.cloud.service.CloudService``) it also answers
 ``/agent/cloud/<action>`` (``quotemem.cloud.routes``): authenticated with the token and only
@@ -151,12 +160,11 @@ bench profile itself is unchanged):
   method, route, a keyed hash of the user, status, duration and counts. Never content,
   ids or credentials.
 
-Every Add body is normalized first (``quotemem.agent.ingest.normalize_add``). In a store
-whose Add mode is ``agent`` (the default; self-identity rule ``user-role-v1``) a user
-message there is the authenticated user's own words: its ``speaker`` and
-``source_participant`` are dropped and counted (``dropped_user_speakers`` in the request
-line's counts and in ``/agent/status`` ``ingest``), so "I" in it is the user. A ``full``
-or ``lean-local`` store receives the speaker metadata of every message as sent.
+Every Add body is normalized first (``quotemem.agent.ingest.normalize_add``).
+All modes keep versioned speaker names and their participant ids. In agent
+mode a user turn with only an unversioned label or a participant without a
+name retains an attribution flag. Such a turn cannot issue a personal forget.
+Only these omitted labels count towards ``dropped_user_speakers``.
 
 Privacy data (``quotemem.agent.secrets``). One setting (``QUOTEMEM_PRIVACY_DATA``,
 ``--privacy-data``, ``POST /agent/privacy``, the console's switch) decides whether the
@@ -175,7 +183,7 @@ the Search's ``recall`` row keeps them (``ingest.SearchQueries``), and refuses a
 too large to read the same way.
 
 Every answer passes one projection at its delivery (``quotemem.agent.privacy_projection``,
-`_delivered`), under one snapshot of the setting (`privacy_view`): with the setting off it
+`delivered`), under one snapshot of the setting (`privacy_view`): with the setting off it
 hides every email address and phone number and, in a folder that kept privacy data, every
 kept secret value; whatever the setting, the values a forget has not settled. With the
 setting off every answer is read whole first, and an answer too large to hold is refused
@@ -206,7 +214,8 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -247,9 +256,12 @@ from quotemem.agent.secrets import (
     SecretMatcher,
     SecretsSetting,
 )
+from quotemem.agent.utterances import Admission, Utterances, turns_header
 from quotemem.agent.value_sweeps import SweepReport, client_digests, client_windows
+from quotemem.core.add_outcome import AddOutcomeV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import SelfIdentityRule
+from quotemem.core.outcome_table import OUTCOME_TABLE
 from quotemem.service.forget_hooks import HOOKS, VerdictInput, verdict
 
 if TYPE_CHECKING:
@@ -257,14 +269,23 @@ if TYPE_CHECKING:
     from quotemem.agent.console.app import ConsoleApp
     from quotemem.agent.history_import import HistoryImports
     from quotemem.agent.photos import SubjectPhotos
+    from quotemem.agent.place_models import PlaceModels
     from quotemem.agent.secret_registry import KeptSecrets
     from quotemem.agent.sources import MemorySources, Pending
     from quotemem.agent.spend import SpendGuard
     from quotemem.agent.value_sweeps import ValueSweeps
+    from quotemem.api.memory_neighbourhood import MemoryNeighbourhoodRequestV1
+    from quotemem.api.memory_source import (
+        HeldRequest,
+        MemoryMessagesRequestV1,
+        MemorySessionsRequestV1,
+        SourceAnswer,
+    )
     from quotemem.cloud.service import CloudService
 
 type Phase = Literal["probing", "opening", "serving", "stopping"]
 OPENING: Phase = "opening"
+STOPPING: Phase = "stopping"
 
 MAX_NORMALIZED_BODY = 4 * 1_048_576
 """Bodies above this are forwarded untouched; the strict contract refuses them anyway."""
@@ -277,9 +298,12 @@ MAX_ADAPTED_RESPONSE = 16 * 1_048_576
 """Responses above this are passed through unadapted."""
 INLINE_MASK_BYTES = 65_536
 """An answer of a folder that never kept privacy data up to this size is projected on the
-event loop (`AgentGateway._delivered`); a longer one on a worker thread."""
+event loop (`AgentGateway.delivered`); a longer one on a worker thread."""
 FORGETS_HEADER = b"x-quotemem-forgets"
 """The Search answer's header that says whether its user has a forget on record."""
+GENERATION_HEADER = b"x-quotemem-history-generation"
+"""A forget's answer header: its user's history generation after the forget
+(`AgentStore.history_generation`), the same id ``/agent/history`` answers with."""
 PUBLIC_ROUTES: Mapping[str, str] = {
     "/memory/add": "/add",
     "/memory/search": "/search",
@@ -291,11 +315,14 @@ PUBLIC_ROUTES: Mapping[str, str] = {
 """Each public memory route and the bench application route that serves it."""
 FORGET_PREPARE = "/memory/forget/prepare"
 FORGET_CONFIRM = "/memory/forget/confirm"
-_FORGET_TARGETS: Mapping[str, tuple[tuple[str, str], tuple[str, str]]] = {
-    # (the field naming a statement forget, its route), (the by-id field, its route)
+_FORGET_TARGETS: Mapping[str, tuple[tuple[str, str], ...]] = {
+    # Field naming a forget and the route that accepts it.
     FORGET_PREPARE: (("statement", "/memory/forget/statement/prepare"),
+                     ("conversation", "/memory/forget/statement/prepare"),
+                     ("memory_ids", "/memory/forget/prepare"),
                      ("memory_id", "/memory/forget/prepare")),
     FORGET_CONFIRM: (("plan_binding", "/memory/forget/statement"),
+                     ("memory_ids", "/memory/forget"),
                      ("memory_id", "/memory/forget")),
 }
 _FORGET_CONFIRMS = frozenset({"/memory/forget", "/memory/forget/statement"})
@@ -312,11 +339,14 @@ SYSTEM_ROUTES = frozenset({"/memory/system/tables", "/memory/system/rows", "/mem
 """The system data view's reads (``quotemem.api.memory_system``)."""
 SESSIONS_ROUTE = "/memory/sessions"
 MESSAGES_ROUTE = "/memory/messages"
-SOURCE_ROUTES = frozenset({SESSIONS_ROUTE, MESSAGES_ROUTE})
-"""The original-text view's reads (``quotemem.api.memory_source``)."""
+HELD_ROUTE = "/memory/add-held"
+REVIEW_ROUTE = "/memory/add-review"
+SOURCE_ROUTES = frozenset({SESSIONS_ROUTE, MESSAGES_ROUTE, HELD_ROUTE})
+NEIGHBOURHOOD_ROUTE = "/memory/neighbourhood"
 HISTORY_ROUTE = "/agent/history"
 _STORE_READS = frozenset({HISTORY_ROUTE, "/memory/list", GRAPH_ROUTE, GRAPH_MARK_ROUTE,
-                          *SYSTEM_ROUTES, *SOURCE_ROUTES})
+                          *SYSTEM_ROUTES, *SOURCE_ROUTES, REVIEW_ROUTE,
+                          NEIGHBOURHOOD_ROUTE})
 """Routes the gateway answers from the store itself, authenticated by the service token."""
 PRIVACY_ROUTE = "/agent/privacy"
 """Changes the privacy-data setting (`AgentGateway.change_privacy`), authenticated by the
@@ -337,8 +367,6 @@ _FORGET_PREPARES = frozenset({"/memory/forget/prepare", "/memory/forget/statemen
 _HIDDEN_QUERIES = frozenset({"/search", "/memory/forget/statement/prepare",
                              "/memory/forget/statement/read"})
 """Bench routes whose query or statement the service hides before it runs them."""
-_KEPT_ADAPTED = _FORGET_ROUTES | {"/memory/add-items"}
-"""Bench routes whose answers a folder that keeps or kept secrets also adapts."""
 type _Planned = tuple[str | None, Mapping[str, str]]
 """A forget confirmation's planned sweep and the ids its rows are found by
 (`AgentGateway._planned`)."""
@@ -369,6 +397,10 @@ LISTENER_ROUTE = "/agent/listener"
 CLOUD_PREFIX = "/agent/cloud/"
 """The cloud copy's token routes (``quotemem.cloud.routes``), logged as ``/agent/cloud``."""
 IMPORT_PREFIX = "/agent/import/"
+PLACE_MODEL_PATH = "/agent/place-models/"
+"""``quotemem place model``'s token routes: ``/agent/place-models/<console route>`` runs the
+console's place-model route of the same name (``agent.place_models.routes``), logged as
+``/agent/place-models`` with no body or answer."""
 """The past-history import's token routes (``quotemem.agent.import_routes``), logged as
 ``/agent/import``."""
 _CHALLENGE = re.compile(r"[0-9a-f]{32,128}")
@@ -420,7 +452,7 @@ def write_line(document: dict[str, object]) -> None:
 @dataclass
 class RequestLog:
     """What one request's log line reports (counts only), and what its client tracking
-    needs (``user_id``, ``session_id``, ``outcome``: never logged)."""
+    needs (``user_id``, ``session_id``, ``outcome``, ``reasons``: never logged)."""
 
     method: str
     route: str
@@ -430,11 +462,15 @@ class RequestLog:
     user_id: str | None = None
     session_id: str | None = None
     outcome: str | None = None
+    reasons: dict[str, int] | None = None
     received: int | None = None
     """An Add's receipt stamp (``MemorySources.stamp``), with memory sources."""
     forgot: str | None = None
     """The user whose sources to settle once the answer is sent (a forget ran)."""
     photo_check: PhotoCheck | None = None
+    derived_request_id: bool = False
+    already_saved: int = 0
+    """The messages of an Add left out as delivered before (``agent.utterances``)."""
 
 
 def _version() -> str:
@@ -699,7 +735,7 @@ def _sweeps(path: str, document: Mapping[str, object]) -> bool:
             return False
         if outcome.get("outcome") == "left_readable" and outcome.get("memory_id") is None:
             left = True
-        elif outcome.get("outcome") not in {"verified", "forgotten_earlier"}:
+        elif outcome.get("outcome") not in {"verified", "taken_whole", "forgotten_earlier"}:
             return False
     return left
 
@@ -785,11 +821,8 @@ def forget_route(path: str, body: bytes) -> str | None:
         body: The complete request body.
 
     Returns:
-        For a prepare, the statement forget route when the body names ``statement``
-        and the by-id route when it names ``memory_id``; for a confirm, the statement
-        route when the echoed confirmation carries ``plan_binding`` and the by-id route
-        when it carries ``memory_id``. None for a body that is not a JSON object or
-        names both fields or neither.
+        Statements and conversations use the statement route. Individual and grouped
+        ids use the by-id route. Reject missing or ambiguous forms.
     """
     try:
         fields = _object(json.loads(body))
@@ -820,13 +853,17 @@ def _count(value: object) -> int:
 _UNSETTLED = ("rejected", "unresolved")
 """The categories of an add-item that wrote no memory."""
 
+_UNSETTLED_CODES = {code for code, rule in OUTCOME_TABLE.items() if rule.category in _UNSETTLED}
+"""Closed Add dispositions. HeldItem also reports a hold before extraction."""
+
 
 def _reasons(items: Sequence[Mapping[str, object]]) -> dict[str, int]:
     """The reason codes of the rejected and unresolved items, with their counts."""
     reasons: dict[str, int] = {}
     for item in items:
         code = item.get("reason_code")
-        if item.get("category") in _UNSETTLED and isinstance(code, str):
+        if (item.get("category") in _UNSETTLED and isinstance(code, str)
+                and (code in _UNSETTLED_CODES or code == "possible_restatement")):
             reasons[code] = reasons.get(code, 0) + 1
     return dict(sorted(reasons.items()))
 
@@ -885,7 +922,8 @@ def add_report(
           values could not be hidden first: say it again), ``forgotten`` (memories),
           ``withheld_spans`` (the sentences restating the fact that it withheld besides the
           forgotten memories' own quotes, which are withheld with them and not counted here),
-          ``bundled``, and ``earlier``; empty when none. No forgotten memory's text is ever
+          ``bundled``, ``earlier``, and ``part_only`` on a ``which_one`` that asked for only
+          a part of what a memory says; empty when none. No forgotten memory's text is ever
           included.
         - For several requests, ``forget_status`` is ``verified`` only when each request
           finished as ``forgotten``. The Add's own status describes storage separately.
@@ -1049,6 +1087,26 @@ def listener_proof(secret: str, address: str, port: int, challenge: str) -> str:
     return hmac.new(secret.encode("ascii"), message, hashlib.sha256).hexdigest()
 
 
+async def _finished[T](operation: Awaitable[T]) -> T:
+    """Await ``operation`` to its end even when this task is cancelled meanwhile.
+
+    A stop's graceful timeout cancels the requests still running. A write of the answer's
+    records the gateway started is never cut, and the cancellation is absorbed: the
+    answer those records settled is then sent, so the request ends as an answered one
+    rather than a 500 for a decided Add. A cancel scope still in force cancels again at
+    the next await.
+    """
+    task = asyncio.ensure_future(operation)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None:
+                current.uncancel()
+    return task.result()
+
+
 async def _respond(
     send: Send, status: int, document: dict[str, Any],
     headers: list[tuple[bytes, bytes]] | None = None,
@@ -1059,6 +1117,24 @@ async def _respond(
         *(headers or []),
     ]})
     await send({"type": "http.response.body", "body": body})
+
+
+def _loopback_call(scope: Scope) -> bool:
+    server = cast(tuple[str, int] | None, scope.get("server"))
+    client = cast(tuple[str, int] | None, scope.get("client"))
+    return server is not None and client is not None and is_loopback(server[0]) \
+        and is_loopback(client[0])
+
+
+async def _json_body(receive: Receive, limit: int) -> dict[str, object] | None:
+    body, _, complete = await _read_body(receive, limit)
+    if not complete or len(body) > limit:
+        return None
+    try:
+        request = cast(object, json.loads(body or b"{}"))
+    except ValueError:
+        return None
+    return cast(dict[str, object], request) if isinstance(request, dict) else None
 
 
 async def _unopened(send: Send) -> None:
@@ -1144,10 +1220,16 @@ class AgentGateway:
         forgotten values follow it (``serve.compose``)."""
         self.console = console
         self.sources = sources
+        self.utterances: Utterances | None = None
+        """The messages each user's tools delivered (``agent.utterances``): an Add forwards
+        only the ones not delivered before; set by the service."""
         self.photo_forgets = PhotoForgets()
         self.photos: SubjectPhotos | None = None
         """The subject photos (``agent.photos.SubjectPhotos``): settled with the memory sources
         after every forget, shredded with a deleted user; set by the service."""
+        self.place_models: PlaceModels | None = None
+        """The place models (``agent.place_models``): their photos, models and builds, removed
+        with a deleted user; set by the service."""
         self.credentials = credentials
         self.state = state
         self.default_user_id = default_user_id
@@ -1210,7 +1292,7 @@ class AgentGateway:
 
         def stored_of(user_id: str | None) -> SecretMatcher:
             if user_id not in stored:
-                stored[user_id] = secrets.matcher(user_id, forgotten=True)
+                stored[user_id] = secrets.matcher(user_id, forgotten=True, pieces=True)
             return stored[user_id]
 
         def withheld_of(user_id: str | None) -> SecretMatcher | None:
@@ -1221,7 +1303,7 @@ class AgentGateway:
         return PrivacySnapshot(keep=setting.keep, hidden=setting.hidden, stored=stored_of,
                                withheld=withheld_of, pii=not setting.keep)
 
-    def _delivered(self, scope: Scope, send: Send) -> Send:
+    def delivered(self, scope: Scope, send: Send) -> Send:
         """``send`` with the answer projected at its delivery (`privacy_projection`).
 
         The answer is held whole, then projected under a snapshot taken once it is complete
@@ -1233,7 +1315,8 @@ class AgentGateway:
         (`MAX_ADAPTED_RESPONSE`) is refused (500 ``response_too_large``) when the projection
         could change it, else streamed as it comes. The console's own reads through the
         gateway (``CONSOLE_SCOPE``) are projected once, as the console's answer. The
-        console's files are sent as they come.
+        console's files, and a binary route's file (``Disclosure.BINARY``), are sent as they
+        come.
         """
         route = privacy_projection.egress(cast(str, scope["path"]))
         if scope.get(CONSOLE_SCOPE) or route.disclosure is Disclosure.STATIC:
@@ -1253,6 +1336,11 @@ class AgentGateway:
                     b"content-type", b"")
                 if route.events or kind.startswith(b"text/event-stream"):
                     events = True
+                    await send(message)
+                elif (route.disclosure is Disclosure.BINARY
+                      and not kind.startswith(b"application/json")):
+                    # A model file is sent as written (`privacy_projection.file_body`).
+                    streaming = True
                     await send(message)
                 return
             if message["type"] != "http.response.body" or streaming:
@@ -1440,7 +1528,8 @@ class AgentGateway:
             return
         await _respond(send, 200, answer)
 
-    async def _admin(self, path: str, receive: Receive, send: Send, record: RequestLog,
+    async def _admin(self, scope: Scope, path: str, receive: Receive, send: Send,
+                     record: RequestLog,
                      ) -> None:
         store = self.store
         if store is None or self.inner is None or not store.open:
@@ -1469,14 +1558,21 @@ class AgentGateway:
                         "message": "Repeat the user id in confirm to erase that user",
                     })
                     return
-                registry = None if self.secrets is None else self.secrets.registry()
+                registry = None if self.secrets is None else await asyncio.to_thread(
+                    self.secrets.registry)
                 sources = self.sources
                 sweeps = self.sweeps
                 photos = self.photos
+                place_models = self.place_models
                 removed: dict[str, int] = {"photos_removed": 0, "models_removed": 0}
 
                 def side_files() -> None:
                     # Inside the store's deletion: a cloud copy waits until these are gone.
+                    from quotemem.agent.users import remove_plugin_forgets
+
+                    server = cast(tuple[str, int] | None, scope.get("server"))
+                    if server and is_loopback(server[0]):
+                        remove_plugin_forgets(user_id, server[1])
                     if registry is not None:
                         registry.delete_user(user_id)
                     if sweeps is not None:
@@ -1484,6 +1580,16 @@ class AgentGateway:
                     if photos is not None:
                         # Never best effort: a photo of a deleted user must not stay.
                         removed.update(photos.delete_user(user_id))
+                    if place_models is not None:
+                        # Never best effort either: the user's place photos and models.
+                        removed["place_models_removed"] = place_models.delete_user(
+                            user_id)["models"]
+                    if self.utterances is not None:
+                        try:
+                            self.utterances.drop_user(user_id)
+                        except Exception as error:  # noqa: BLE001 - a convenience file
+                            write_line({"event": "utterances_failed",
+                                        "error": type(error).__name__})
                     if sources is not None:
                         try:
                             sources.drop_user(user_id)
@@ -1540,11 +1646,68 @@ class AgentGateway:
         record.user = self.user_hash(user)
         record.user_id = user
         try:
-            ranges = await asyncio.to_thread(store.history_ranges, user, cast(list[str], texts))
+            answer = await asyncio.to_thread(store.history_ranges, user, cast(list[str], texts))
         except Exception as error:
             await _refused(send, error)
             return
-        await _respond(send, 200, {"ranges": ranges})
+        await _respond(send, 200, {"ranges": answer.ranges, "generation": answer.generation,
+                                   "complete": answer.complete})
+
+    async def _review(self, scope: Scope, receive: Receive, send: Send, record: RequestLog,
+                      ) -> None:
+        """Confirm a held Add through normal reception, or drop it without publishing it."""
+        store = self._open_store()
+        if store is None:
+            await _unopened(send)
+            return
+        body, _, complete = await _read_body(receive, MAX_LIST_BODY)
+        try:
+            request = _object(json.loads(body)) if complete and len(body) <= MAX_LIST_BODY else None
+        except (ValueError, RecursionError):
+            request = None
+        fields = request or {}
+        user, ref, action = fields.get("user_id"), fields.get("item_ref"), fields.get("action")
+        if (not isinstance(user, str) or not user or not isinstance(action, str)
+                or action not in ("confirm", "drop") or len(fields) != 3):
+            await _refuse(send, "invalid_request")
+            return
+        record.user_id, record.user = user, self.user_hash(user)
+        try:
+            if action == "drop" and "item_refs" in fields:
+                refs = fields["item_refs"]
+                if not isinstance(refs, list):
+                    raise QuoteMemError("invalid_request", "Expected item references")
+                selected = cast(list[object], refs)
+                dropped = await asyncio.to_thread(store.drop_held, user, selected)
+                await _respond(send, 200, {"status": "dropped", "dropped": dropped,
+                                           "unavailable": len(selected) - dropped})
+                return
+            if not isinstance(ref, str):
+                raise QuoteMemError("invalid_request", "Expected one item reference")
+            confirmation = await asyncio.to_thread(
+                store.held_add, user, ref, drop=action == "drop")
+        except Exception as error:
+            await _refused(send, error)
+            return
+        if confirmation is None:
+            await _respond(send, 200, {"status": "dropped"})
+            return
+        quote, request_id = confirmation
+        # Only the original source is reasserted. Never submit the extracted statement,
+        # the surrounding message or any words from the tombstone.
+        data = json.dumps({"user_id": user, "session_id": "held-" + ref,
+                           "request_id": request_id, "messages": [
+            {"role": "user", "content": quote, "timestamp": time.time()}]}).encode()
+        headers = [(key, value) for key, value in scope["headers"]
+                   if key.lower() != b"content-length"]
+        headers.append((b"content-length", str(len(data)).encode()))
+        pending: list[Message] = [{"type": "http.request", "body": data, "more_body": False}]
+
+        async def replay() -> Message:
+            return pending.pop() if pending else await receive()
+
+        await self._dispatch({**scope, "path": "/memory/add", "raw_path": b"/memory/add",
+                              "headers": headers}, replay, send, record)
 
     async def _list(self, scope: Scope, receive: Receive, send: Send, record: RequestLog,
                     ) -> None:
@@ -1745,8 +1908,8 @@ class AgentGateway:
         then changes nothing more (a marker is never read as a value).
         """
         from quotemem.api.memory_source import (
-            MemorySessionsRequestV1,
-            SourceAnswer,
+            HeldRequest,
+            parse_held_request,
             parse_messages_request,
             parse_sessions_request,
         )
@@ -1760,35 +1923,14 @@ class AgentGateway:
         try:
             if not complete:
                 raise QuoteMemError("invalid_request", "Conversation request is invalid")
-            request = parse_sessions_request(body) if sessions else parse_messages_request(body)
+            request = (parse_sessions_request(body) if sessions else
+                       parse_held_request(body) if scope["path"] == HELD_ROUTE else
+                       parse_messages_request(body))
             user_id = record.user_id = request.user_id
             record.user = self.user_hash(user_id)
-            if sessions:
+            if sessions or isinstance(request, HeldRequest):
                 await self._resolve_pending(scope, user_id)
-            tools = self._tools_of(user_id)
-
-            def state() -> tuple[int, int | None, SecretMatcher | None]:
-                registry = None if self.secrets is None else self.secrets.registry()
-                return (self.privacy_epoch, None if registry is None else registry.generation,
-                        None if self.sweeps is None else self.sweeps.hidden_values(None))
-
-            def read() -> SourceAnswer:
-                for _ in range(_SOURCE_ATTEMPTS):
-                    before, view = state(), self.privacy_view()
-                    masks = view.masks(Disclosure.STORED, None)
-                    mask = None if masks is None else masks[0]
-                    if isinstance(request, MemorySessionsRequestV1):
-                        answer = store.source_sessions(request, mask, tools,
-                                                       hidden=not view.keep)
-                    else:
-                        answer = store.source_messages(
-                            request, mask, words=view.word_mask(Disclosure.STORED, None),
-                            hidden=not view.keep)
-                    if state() == before and store.source_current(user_id, answer):
-                        return answer
-                raise QuoteMemError("delivery_busy", "Forgets kept changing the answer")
-
-            answer = await asyncio.to_thread(read)
+            answer = await asyncio.to_thread(self._source_answer, store, request)
         except Exception as error:
             await _refused(send, error)
             return
@@ -1796,6 +1938,87 @@ class AgentGateway:
         if sessions:
             # After the answer, as for the memory list: the rows of forgotten memories go.
             await self._settle(record.user_id)
+
+    async def _neighbourhood(self, scope: Scope, receive: Receive, send: Send,
+                             record: RequestLog) -> None:
+        """``POST /memory/neighbourhood``: one memory's subjects, the memories quoting the same
+        message, sharing a subject or linked to it, and its conversation
+        (``api.memory_neighbourhood``). It is read, masked and delivered as a conversation page
+        (`_source`, `_source_answer`), so it shows only what the original-text view and the
+        memory list show. A body it does not accept is answered 400 ``invalid_request``, and
+        an id naming no listed memory of the user 404 ``memory_not_found``."""
+        from quotemem.api.memory_neighbourhood import NOT_FOUND, parse_neighbourhood_request
+
+        store = self._open_store()
+        if store is None:
+            await _unopened(send)
+            return
+        body, _, complete = await _read_body(receive, MAX_LIST_BODY)
+        try:
+            if not complete:
+                raise QuoteMemError("invalid_request", "Memory neighbourhood request is invalid")
+            request = parse_neighbourhood_request(body)
+        except QuoteMemError as error:
+            await _respond(send, 400, {"code": error.code, "retryable": False,
+                                       "message": "Memory neighbourhood request is invalid"})
+            return
+        user_id = record.user_id = request.user_id
+        record.user = self.user_hash(user_id)
+        try:
+            answer = await asyncio.to_thread(self._source_answer, store, request)
+        except QuoteMemError as error:
+            if error.code != NOT_FOUND:
+                await _refused(send, error)
+                return
+            await _respond(send, 404, {"code": NOT_FOUND, "retryable": False,
+                                       "detail": NOT_FOUND, "message": NOT_A_MEMORY})
+            return
+        except Exception as error:
+            await _refused(send, error)
+            return
+        await _answer(send, answer.body)
+
+    def _source_answer(
+        self, store: AgentStore, request: HeldRequest | MemorySessionsRequestV1 |
+        MemoryMessagesRequestV1 | MemoryNeighbourhoodRequestV1,
+        origin: tuple[str, str] | None = None,
+    ) -> SourceAnswer:
+        """Use the same pinned origin and delivery checks for Add, the held list and a
+        memory's neighbourhood."""
+        from quotemem.api.memory_neighbourhood import MemoryNeighbourhoodRequestV1
+        from quotemem.api.memory_source import HeldRequest, MemorySessionsRequestV1
+
+        user_id = request.user_id
+        tools = self._tools_of(user_id)
+
+        def state() -> tuple[int, int | None, SecretMatcher | None]:
+            registry = None if self.secrets is None else self.secrets.registry()
+            return (self.privacy_epoch, None if registry is None else registry.generation,
+                    None if self.sweeps is None else self.sweeps.hidden_values(None))
+
+        for _ in range(_SOURCE_ATTEMPTS):
+            before, view = state(), self.privacy_view()
+            masks = view.masks(Disclosure.STORED, None)
+            mask = None if masks is None else masks[0]
+            if isinstance(request, HeldRequest):
+                answer = store.held_items(request, mask, origin)
+            elif isinstance(request, MemorySessionsRequestV1):
+                answer = store.source_sessions(request, mask, tools,
+                                               hidden=not view.keep)
+            elif isinstance(request, MemoryNeighbourhoodRequestV1):
+                # A subject's name also goes when it shows a value its statements' mask found
+                # (as the memory list drops it), so both masks share what they find.
+                pair = view.read_masks(Disclosure.STORED, None)
+                answer = store.source_neighbourhood(
+                    request, None if pair is None else pair[0],
+                    words=None if pair is None else pair[1], hidden=not view.keep)
+            else:
+                answer = store.source_messages(
+                    request, mask, words=view.word_mask(Disclosure.STORED, None),
+                    hidden=not view.keep)
+            if state() == before and store.source_current(user_id, answer):
+                return answer
+        raise QuoteMemError("delivery_busy", "Forgets kept changing the answer")
 
     def _tools_of(self, user_id: str) -> Callable[[Sequence[str]], Mapping[str, str]] | None:
         """The tool (client) that saved each of some of the user's memories, read from the
@@ -1854,6 +2077,43 @@ class AgentGateway:
                 })
                 return True
         return False
+
+    async def _admitted(self, utterances: Utterances, scope: Scope, body: bytes,
+                        ) -> Admission | None:
+        """The messages of one authenticated, normalized Add not delivered before
+        (`Utterances.admit`); None forwards the Add unchanged, also when the file fails."""
+        client = self._client(scope)[0]
+        headers = cast(list[tuple[bytes, bytes]], scope["headers"])
+
+        def admit() -> Admission | None:
+            try:
+                count = len(cast(list[object], cast(dict[str, object], json.loads(body))
+                                 .get("messages") or []))
+            except (ValueError, AttributeError, TypeError, RecursionError):
+                return None
+            return utterances.admit(body, client=client, turns=turns_header(headers, count))
+
+        try:
+            return await asyncio.to_thread(admit)
+        except Exception as error:  # noqa: BLE001 - never fails an Add: it is forwarded whole
+            write_line({"event": "utterances_failed", "error": type(error).__name__})
+            return None
+
+    async def _already_saved(self, send: Send, body: bytes, admission: Admission,
+                             record: RequestLog) -> None:
+        """Answer an Add whose every message was delivered before, without the store: 200,
+        the request's ids, zero counts, and ``agent.already_saved``."""
+        ids = add_request(body)
+        user_id, session_id, request_id = ids if ids is not None else ("", "", "")
+        record.already_saved = admission.left_out
+        record.outcome = "stored"
+        await _respond(send, 200, {
+            "success": True, "request_id": request_id, "user_id": user_id,
+            "session_id": session_id, "outcome": AddOutcomeV1().model_dump(),
+            "agent": {"status": "stored", "unresolved": 0, "rejected": 0, "reasons": {},
+                      "items": [], "added": 0, "forgets": [],
+                      "already_saved": admission.left_out},
+        })
 
     def serving(self, app: ASGIApp) -> ASGIApp:
         """Put ``app`` behind this gateway and report the serving phase."""
@@ -1967,6 +2227,52 @@ class AgentGateway:
             answer, imports, action, cast(dict[str, Any], request))
         await _respond(send, status, document, [(b"cache-control", b"no-store")])
 
+    async def _place_models(self, scope: Scope, receive: Receive, send: Send, route: str,
+                            method: str) -> None:
+        """``/agent/place-models/<route>``: the command line's place-model calls, from this
+        computer only, with the token."""
+        from quotemem.agent.place_models import routes
+
+        models = self.place_models
+        known = route in routes.ROUTES or route == routes.GLB_ROUTE
+        if models is None or not known or not _loopback_call(scope):
+            await _respond(send, 404, {"code": "not_found", "message": "Not found"})
+        elif method != "POST":
+            await _respond(send, 405, {"code": "method_not_allowed",
+                                       "message": "Method not allowed"})
+        elif not self.authenticated(scope):
+            await _respond(send, 401, {"code": "authentication_failed",
+                                       "message": "Authentication failed"})
+        else:
+            request = await _json_body(receive, routes.BODY_LIMIT)
+            if request is None:
+                await _respond(send, 400, {"code": "invalid_request",
+                                           "message": "The body is one JSON object"})
+                return
+            user = self.main_user or self.default_user_id
+            await self._place_model_answer(send, models, user, route, request)
+
+    async def _place_model_answer(self, send: Send, models: PlaceModels, user: str,
+                                  route: str, request: dict[str, object]) -> None:
+        from quotemem.agent.place_models import routes
+        from quotemem.agent.place_models.vault import VaultError
+
+        if route == routes.GLB_ROUTE:
+            model = request.get("model_id")
+            try:
+                data, _rev = await asyncio.to_thread(models.glb, user, str(model))
+            except VaultError as error:
+                await _respond(send, routes.ERROR_STATUS.get(error.code, 503),
+                               routes.error_body(error))
+                return
+            await send({"type": "http.response.start", "status": 200, "headers": [
+                (b"content-type", b"model/gltf-binary"),
+                (b"content-length", str(len(data)).encode()), (b"cache-control", b"no-store")]})
+            await send({"type": "http.response.body", "body": data})
+            return
+        status, document = await asyncio.to_thread(routes.answer, models, user, route, request)
+        await _respond(send, status, document, [(b"cache-control", b"no-store")])
+
     @property
     def tracker(self) -> ClientTracker | None:
         """The console's client tracker; None without a console."""
@@ -1990,7 +2296,7 @@ class AgentGateway:
         try:
             tracker.identify(call, user_id=record.user_id, session_id=record.session_id)
             tracker.end(call, record.status if record.status is not None else 500,
-                        record.outcome)
+                        record.outcome, record.reasons)
             if tracker.flush_due():
                 await asyncio.to_thread(tracker.flush)
         except Exception as error:  # noqa: BLE001 - tracking never fails a request
@@ -2007,6 +2313,21 @@ class AgentGateway:
         """The tool and version a request names (``console`` only for the console's own)."""
         return parse_client(cast(list[tuple[bytes, bytes]], scope["headers"]),
                             internal=scope.get(CONSOLE_SCOPE) is True)
+
+    async def _answered(self, admission: Admission | None, utterances: Utterances | None,
+                        sources: MemorySources | None,
+                        request: tuple[str, str, str] | None,
+                        record: RequestLog, scope: Scope, status: int) -> None:
+        """Write what an answer of ``status`` settles, before the answer leaves: the
+        utterance rows of the forwarded Add (`Utterances.settle`) and, for an Add
+        acknowledged 202, its tool and receipt stamp until its result is read."""
+        if admission is not None and utterances is not None:
+            await self._guarded(lambda: utterances.settle(admission, status))
+        if sources is not None and request is not None and status == 202:
+            client, client_version = self._client(scope)
+            received = record.received
+            await self._guarded(lambda: sources.accepted(request, client, client_version,
+                                                         received=received))
 
     @staticmethod
     async def _guarded[T](operation: Callable[[], T]) -> T | None:
@@ -2124,7 +2445,7 @@ class AgentGateway:
             if inner is not None:
                 await inner(scope, receive, send)
             return
-        send = self._delivered(scope, send)
+        send = self.delivered(scope, send)
         path, method = cast(str, scope["path"]), cast(str, scope["method"])
         if path == "/agent/ready" and method == "GET":
             ready = self.inner is not None and self.state.phase == "serving"
@@ -2146,7 +2467,9 @@ class AgentGateway:
             scope, receive, send = routed
         record = RequestLog(method, path if path in LOGGED_ROUTES else
                             "/agent/cloud" if path.startswith(CLOUD_PREFIX) else
-                            "/agent/import" if path.startswith(IMPORT_PREFIX) else "other")
+                            "/agent/import" if path.startswith(IMPORT_PREFIX) else
+                            "/agent/place-models" if path.startswith(PLACE_MODEL_PATH)
+                            else "other")
         started = time.monotonic()
 
         async def observed(message: Message) -> None:
@@ -2237,6 +2560,14 @@ class AgentGateway:
     ) -> None:
         inner = self.inner
         path, method = cast(str, scope["path"]), cast(str, scope["method"])
+        if method != "GET" and self.state.phase == STOPPING:
+            # No new work once the stop began: an Add is never acknowledged 202 that the
+            # stopping store could not complete, and the client keeps it to send again.
+            await _respond(send, 503, {
+                "code": "service_stopping", "phase": STOPPING, "retryable": True,
+                "message": "Memory is stopping; send this again once it has started",
+            }, [(b"retry-after", b"5")])
+            return
         if self.keep_secrets and (path == "/agent/status" or path in _MARKED_ROUTES):
             send = self._marked(send)
         if path in {"/agent/status", "/agent/admin/delete-user", "/agent/admin/repair"}:
@@ -2249,9 +2580,14 @@ class AgentGateway:
                                            "message": "Authentication failed"})
                 return
             if path == "/agent/status":
-                await _respond(send, 200, await self.status_document())
+                # A host starting its tool server needs only the privacy header.
+                # Avoid queuing the history check behind a full store inventory.
+                if secret_reads.header(scope, b"x-quotemem-status") == b"headers":
+                    await _respond(send, 200, {})
+                else:
+                    await _respond(send, 200, await self.status_document())
             else:
-                await self._admin(path, receive, send, record)
+                await self._admin(scope, path, receive, send, record)
             return
         if path == PRIVACY_ROUTE:
             await self._privacy(scope, receive, send, method)
@@ -2261,6 +2597,10 @@ class AgentGateway:
             return
         if path.startswith(IMPORT_PREFIX):
             await self._imports(scope, receive, send, path[len(IMPORT_PREFIX):], method)
+            return
+        if path.startswith(PLACE_MODEL_PATH):
+            await self._place_models(scope, receive, send, path[len(PLACE_MODEL_PATH):],
+                                     method)
             return
         if path in _STORE_READS:
             if method != "POST":
@@ -2272,10 +2612,13 @@ class AgentGateway:
                                                     "authentication_failed"))
                 await _respond(send, mapped.status_code, mapped.body.model_dump(mode="json"))
                 return
-            reader = (self._history if path == HISTORY_ROUTE else
+            reader = (self._review if path == REVIEW_ROUTE else
+                      self._history if path == HISTORY_ROUTE else
                       self._list if path == "/memory/list" else self._graph
                       if path == GRAPH_ROUTE else self._system if path in SYSTEM_ROUTES
-                      else self._source if path in SOURCE_ROUTES else self._graph_mark)
+                      else self._source if path in SOURCE_ROUTES
+                      else self._neighbourhood if path == NEIGHBOURHOOD_ROUTE
+                      else self._graph_mark)
             await reader(scope, receive, send, record)
             return
         if path in BENCH_ROUTES:
@@ -2306,6 +2649,7 @@ class AgentGateway:
                 return
         else:
             routed = PUBLIC_ROUTES[path]
+        send = self._stamped(send, record, routed)
         photos, store = self.photos, self._open_store()
         if routed in _FORGET_CONFIRMS and photos and store and self.authenticated(scope):
             owner = _user_of(body, self.default_user_id)
@@ -2332,6 +2676,34 @@ class AgentGateway:
             return
         await self._forward(scope, receive, send, record, inner, routed, body, messages, complete)
 
+    def _stamped(self, send: Send, record: RequestLog, path: str) -> Send:
+        """``send`` with the user's history generation on a forget's answer.
+
+        A 200 of a forget confirmation, or of an Add whose answer reports an in-chat forget,
+        carries `GENERATION_HEADER`: the generation read once the forget is done, before
+        the answer leaves. A plugin that keeps history ranges learns from it that ranges
+        it took earlier may miss what this forget withholds. Other answers pass unchanged,
+        and so does one whose generation cannot be read.
+        """
+        async def stamped(message: Message) -> None:
+            store = self._open_store()
+            user = record.forgot or record.user_id
+            if (message["type"] == "http.response.start" and message["status"] == 200
+                    and (path in _FORGET_CONFIRMS or path == "/add" and record.forgot)
+                    and user is not None and store is not None):
+                try:
+                    generation = await asyncio.to_thread(store.history_generation, user)
+                except Exception as error:  # noqa: BLE001 - the answer is sent without it
+                    write_line({"event": "history_generation_failed",
+                                "error": type(error).__name__})
+                else:
+                    message = {**message, "headers": [
+                        *cast(list[tuple[bytes, bytes]], message.get("headers", [])),
+                        (GENERATION_HEADER, generation.encode("ascii"))]}
+            await send(message)
+
+        return stamped
+
     async def _forward(self, scope: Scope, receive: Receive, send: Send, record: RequestLog,
                        inner: ASGIApp, path: str, body: bytes, messages: list[Message],
                        complete: bool) -> None:
@@ -2344,6 +2716,8 @@ class AgentGateway:
                    if complete and path == "/add" and (
                        self.kept_store or declared or self._arrivals.last) else None)
         shielded = False
+        admission: Admission | None = None
+        utterances = self.utterances
         try:
             if complete:
                 imported = path == "/add" and self._client(scope)[0].startswith("import:")
@@ -2358,6 +2732,14 @@ class AgentGateway:
                                             imported=imported)
                 if path == "/add" and await self._refuse_add(scope, body, send):
                     return
+                if path == "/add" and utterances is not None and self.authenticated(scope):
+                    admission = await self._admitted(utterances, scope, body)
+                    if admission is not None and admission.nothing_new:
+                        await self._already_saved(send, body, admission, record)
+                        return
+                    if admission is not None:
+                        body = admission.body
+                        record.already_saved = admission.left_out
                 replay: list[Message] = [
                     {"type": "http.request", "body": body, "more_body": False}]
                 scope = {**scope, "headers": [
@@ -2387,16 +2769,11 @@ class AgentGateway:
             counted = {"/add": "add", "/search": "search"}.get(path)
             status: list[int] = []
 
-            async def observed(message: Message) -> None:
-                if message["type"] == "http.response.start":
-                    status.append(cast(int, message["status"]))
-                await send(message)
+            replying = ExitStack()
 
-            adapted = (path in {"/search", "/add", "/memory/history", "/memory/why"}
-                       or self.kept_store and path in _KEPT_ADAPTED
-                       or record.photo_check is not None
-                       or self.photos is not None and path in _FORGET_PREPARES
-                       and not scope.get(CONSOLE_SCOPE))
+            adapted = (path in {"/search", "/add", "/memory/history", "/memory/why",
+                                "/memory/add-items"}
+                       or path in _FORGET_ROUTES or record.photo_check is not None)
             planned: _Planned = _NOT_PLANNED
             if self.kept_store and complete and path in _FORGET_CONFIRMS:
                 try:
@@ -2417,15 +2794,41 @@ class AgentGateway:
             if sources is not None and request is not None:
                 # Stamped before the store sees it: a user's Adds run in the order received.
                 record.received = sources.stamp()
+        except BaseException:
+            if admission is not None and utterances is not None:
+                # Never forwarded: nothing of it is stored.
+                utterances.settle(admission, 500)
+            raise
         finally:
             # Handed on, or answered without the store: the user's next Add may follow.
             if arrival is not None:
                 arrival.leave()
+        settled = False
+
+        async def observed(message: Message) -> None:
+            nonlocal settled
+            if message["type"] == "http.response.start":
+                replying.close()
+                answered = cast(int, message["status"])
+                status.append(answered)
+                # The answer is the commit point of the gateway's own records: the
+                # utterance ledger and an acknowledged Add's source stamp are written
+                # before it leaves, so a client never holds an answer they lack.
+                settled = True
+                await _finished(self._answered(admission, utterances, sources, request,
+                                               record, scope, answered))
+            await send(message)
+
         # A resend of an Add acknowledged 202 is already counted in flight.
         started = counted == "add" and not self.state.in_background(request)
         if started:
             self.state.add_started()
         try:
+            # The agent still needs the Writer to project a completed Add.
+            # Release the handoff before network backpressure can stall it.
+            if (request is not None and self.authenticated(scope)
+                    and (opened := self._open_store()) is not None):
+                replying.enter_context(opened.replying_to_add(request[0]))
             if adapted:
                 await self._adapted(scope, replayed, observed, path, record,
                                     body if complete else None, planned=planned,
@@ -2433,6 +2836,7 @@ class AgentGateway:
             else:
                 await inner(scope, replayed, observed)
         finally:
+            replying.close()
             if started:
                 self.state.add_finished()
             if request is not None and status and status[0] == 202:
@@ -2441,12 +2845,10 @@ class AgentGateway:
                 self.state.adds_settled((request,))
             if status and counted is not None:
                 self.state.responded(counted, status[0])
-        if sources is not None and request is not None and status and status[0] == 202:
-            # The tool and receipt stamp of an Add acknowledged early, until its result is read.
-            client, client_version = self._client(scope)
-            accepted, received = request, record.received
-            await self._guarded(lambda: sources.accepted(accepted, client, client_version,
-                                                         received=received))
+            if not settled and admission is not None and utterances is not None:
+                # No answer left: an unknown answer keeps the rows (`Utterances.settle`).
+                unanswered = admission
+                await _finished(self._guarded(lambda: utterances.settle(unanswered, None)))
         if path in _FORGET_CONFIRMS:
             record.forgot = record.user_id
         if record.forgot is not None:
@@ -2481,10 +2883,13 @@ class AgentGateway:
                                         self_identity=self.self_identity,
                                         secrets=add_secrets, registered=registered,
                                         pii=not setting.keep, imported=imported)
+            record.derived_request_id = notes.derived_request_id
             if registered:
                 ids = add_request(body)
                 self._register(_user_of(body, self.default_user_id), registered,
                                None if ids is None else ids[1], None if ids is None else ids[2])
+            if setting.keep:
+                self._read_parts(body, imported=imported)
             self.state.normalized(notes)
             record.counts.update({
                 "dropped_messages": notes.dropped_messages,
@@ -2533,6 +2938,25 @@ class AgentGateway:
         except Exception as error:  # noqa: BLE001 - the Add goes on; the detector still masks
             write_line({"event": "secret_registry_unwritten", "error": type(error).__name__})
 
+    def _read_parts(self, body: bytes, *, imported: bool) -> None:
+        """Register what the parts of an Add's messages will hold of a value their boundary
+        cuts, before the Add goes on (``KeptSecrets.read_add``). When the Add registered a
+        value, the user's stored messages are read for it too; those of an import, which
+        registers many, at the next start. A failure costs only masking (`_register`)."""
+        secrets, request = self.secrets, _object(json.loads(body))
+        if secrets is None or request is None:
+            return
+        user_id = _user_of(body, self.default_user_id)
+        texts = [content for message in cast(list[object], request.get("messages") or [])
+                 if (fields := _object(message)) is not None
+                 and isinstance(content := fields.get("content"), str)]
+        try:
+            secrets.read_add(user_id, texts)
+            if not imported and self.store is not None:
+                secrets.read_stored(self.store.cut_messages, (user_id,))
+        except Exception as error:  # noqa: BLE001 - as `_register`
+            write_line({"event": "secret_registry_unwritten", "error": type(error).__name__})
+
     async def _targets(self, body: bytes) -> tuple[str, set[str], dict[str, list[object]]] | None:
         """A forget confirmation's user, the kept values its targets hold and those that
         stand in its sentences (each read in its whole message), read before it runs, and
@@ -2556,7 +2980,8 @@ class AgentGateway:
                 fields.get("expected_revision_id"), str):
             targets.append((cast(str, fields["memory_id"]),
                             cast(str, fields["expected_revision_id"])))
-        for target in cast(list[object], fields.get("targets") or []):
+        entries = fields.get("memory_ids", fields.get("targets"))
+        for target in cast(list[object], entries) if isinstance(entries, list) else []:
             row = _object(target)
             if row is not None and isinstance(row.get("memory_id"), str) and isinstance(
                     row.get("expected_revision_id"), str):
@@ -2572,7 +2997,8 @@ class AgentGateway:
             values = await asyncio.to_thread(store.secret_values, user,
                                              [revision for _, revision in targets], spans, kept)
             preread: dict[str, list[object]] = {}
-            registry = self.secrets.registry() if self.secrets is not None else None
+            registry = (await asyncio.to_thread(self.secrets.registry)
+                        if self.secrets is not None else None)
             for memory, revision in targets:
                 held = await asyncio.to_thread(store.memory_values, user, revision, kept)
                 preread[memory] = [revision, sorted(
@@ -2623,7 +3049,8 @@ class AgentGateway:
         _, values, preread = found
         try:
             marks = await asyncio.to_thread(sweeps.listing, user, values)
-            registry = self.secrets.registry() if self.secrets is not None else None
+            registry = (await asyncio.to_thread(self.secrets.registry)
+                        if self.secrets is not None else None)
             holders = await asyncio.to_thread(
                 store.value_holders, user, marks, None if registry is None else registry.key)
         except Exception as error:  # noqa: BLE001 - the prepare is answered without the list
@@ -2672,9 +3099,12 @@ class AgentGateway:
         report = await sweeps.report(user, ids)
         if report is None:
             return document
-        if report.swept and (HOOKS.verdict_veto or HOOKS.verdict_authority) and not verdict(
-                VerdictInput("agent_swept", "statement", None, None, ()), True).clear:
-            report = replace(report, swept=False)
+        if report.swept and (HOOKS.verdict_veto or HOOKS.verdict_authority):
+            def sweep_clear() -> bool:
+                return verdict(VerdictInput("agent_swept", "statement", None, None, ()), True).clear
+
+            if not await asyncio.to_thread(sweep_clear):
+                report = replace(report, swept=False)
         return self._with_report(scope, document, report)
 
     async def _adapted(
@@ -2742,6 +3172,11 @@ class AgentGateway:
             )
             if path == "/add" and status == 200 and request is not None:
                 headers, body = await self._reported(scope, request, headers, body, record)
+            if path in {"/add", "/memory/add-items"} and status in (200, 202) and record.user_id:
+                body = await asyncio.to_thread(self._receipt_labels, body, record.user_id,
+                                               record.derived_request_id)
+                headers = [(k, v) for k, v in headers if k.lower() != b"content-length"] + [
+                    (b"content-length", str(len(body)).encode())]
             if path == "/search" and status == 200 and request is not None:
                 headers = await self._with_forgets(request, headers)
             if kept:
@@ -2767,8 +3202,8 @@ class AgentGateway:
                         # a second confirm. Its receipt has the same settlement rule.
                         await asyncio.to_thread(photos.recover, user, store)
                     elif document and document.get("confirmation") and not scope.get(CONSOLE_SCOPE):
-                        document["photo_fates"] = await self.photo_forgets.prepare(
-                            photos, store, user, document, console=False)
+                        document.update(await self.photo_forgets.prepare(
+                            photos, store, user, document, console=False))
                     if document:
                         document.update(await self.photo_notice())
                         headers, body = _with_body(headers, document)
@@ -2781,6 +3216,13 @@ class AgentGateway:
                     else:
                         await _refuse(send, "service_unhealthy")
                     return
+            if (status == 200 and user and store and (path == "/add" or path in _FORGET_ROUTES)
+                    and b'"remains"' in body):
+                from quotemem.agent.forget_mentions import with_mentions
+
+                enriched = await self._guarded(lambda: with_mentions(store, user, body))
+                if enriched:
+                    headers, body = _with_body(headers, enriched)
             await send({**start, "status": status, "headers": headers})
             await send({"type": "http.response.body", "body": body, "more_body": False})
 
@@ -2891,8 +3333,54 @@ class AgentGateway:
         outcomes: list[object] = [
             outcome for outcome in cast(list[object], document.get("outcomes") or [])
             if (row := _object(outcome)) is None or row.get("outcome") != "left_readable"]
-        return {**document, "status": "verified", "outcomes": outcomes,
-                "scope_state": again.get("scope_state", document.get("scope_state"))}
+        # Keep the original write ids and the sweep fields. Retire the
+        # superseded witnesses exactly as the stored replay does.
+        answer = {**document, "status": again["status"], "outcomes": outcomes,
+                  "scope_state": again.get("scope_state", document.get("scope_state"))}
+        answer.pop("remains", None)
+        return answer
+
+    def session_labels(self, user: str) -> Callable[[str], str | None]:
+        """Project a receipt or preview under this user's forgets and privacy setting."""
+        if self.store is None:
+            # A standalone adapter has no stored history. A closed store is different.
+            return lambda label: label
+        store = self._open_store()
+        if store is None:
+            return lambda _: None
+        try:
+            labels = store.session_labels(user)
+            word = self.privacy_view().word_mask(Disclosure.STORED, user)
+        except QuoteMemError:
+            return lambda _: None
+        return lambda text: None if word and word(text) != text else labels(text)
+
+    def _receipt_labels(self, body: bytes, user: str, derived: bool) -> bytes:
+        """A plugin or import can copy the session title into its request ID too."""
+        try:
+            document = _object(json.loads(body))
+        except (ValueError, RecursionError):
+            return body
+        if not document:
+            return body
+        receipt = _object(document.get("data")) or document
+        session = receipt.get("session_id")
+        if not isinstance(session, str):
+            return body
+        labels = self.session_labels(user)
+        report = _object(receipt.get("agent")) or {}
+        items = report.get("items")
+        held = isinstance(items, list) and any(
+            (_object(item) or {}).get("reason_code") == "possible_restatement"
+            for item in cast(list[object], items))
+        if held or labels(session) is None:
+            receipt.pop("session_id")
+        request = receipt.get("request_id")
+        # An ID generated by normalize_add is an opaque digest. Keep it for retries.
+        if not derived and isinstance(request, str) and (
+                labels(request) is None or held and session in request):
+            receipt.pop("request_id")
+        return json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()
 
     async def _reported(
         self, scope: Scope, request: bytes, headers: list[tuple[bytes, bytes]], body: bytes,
@@ -2939,10 +3427,17 @@ class AgentGateway:
                 count = {"photos_removed": removed} if removed else {}
                 forgets = [{**forgets[0], **count, **notice}, *forgets[1:]]
         report = add_report(receipt, items, forgets)
+        # A sentence held before extraction has no rejected Add item.
+        # Only a scope with tombstones can have such a decision.
+        if ids and store and (report["rejected"] or (mark and mark[1])):
+            await asyncio.to_thread(self._add_origins, store, ids, report, self._client(scope)[0])
         if refused:
             report.update(status="partial", refused_units=refused)
+        if record.already_saved:
+            report["already_saved"] = record.already_saved
         record.outcome = cast(str, report["status"])
         if report["status"] == "partial":
+            record.reasons = cast(dict[str, int] | None, report["reasons"])
             self.state.partial_add()
         if sources is not None and ids is not None and items is not None:
             client, client_version = self._client(scope)
@@ -2956,6 +3451,30 @@ class AgentGateway:
             # the answer is sent.
             record.forgot = ids[0]
         return _with_body(headers, {**receipt, "agent": report})
+
+    def _add_origins(self, store: AgentStore, ids: tuple[str, str, str],
+                     report: dict[str, object], client: str) -> None:
+        """Give only the refused spans of this Add the same origin as in the owner's list."""
+        from quotemem.api.memory_source import HeldPage, HeldRequest
+
+        try:
+            user, session, request = ids
+            if not report["rejected"] and not store.projected_review(*ids):
+                return
+            answer = self._source_answer(store, HeldRequest(user_id=user), (session, request))
+            holds = HeldPage.model_validate_json(answer.body).items
+            if not holds:
+                return
+            items = cast(list[dict[str, object]], report["items"] or [])
+            for item in holds:
+                tool = store.review_tool(user, item.item_ref, client)
+                items.append({**item.model_dump(), "tool": tool, "category": "unresolved",
+                              "memory_ids": [], "target_memory_ids": []})
+            report.update(status="partial", items=items, reasons=_reasons(items),
+                          rejected=max(0, _count(report["rejected"]) - len(holds)),
+                          unresolved=_count(report["unresolved"]) + len(holds))
+        except Exception as error:  # noqa: BLE001 - the Add receipt still stands
+            write_line({"event": "held_origin_unread", "error": type(error).__name__})
 
     async def _forgets(self, request: bytes) -> list[dict[str, object]]:
         """The Add's in-chat forget report (``AgentState.add_forgets``); empty on failure."""

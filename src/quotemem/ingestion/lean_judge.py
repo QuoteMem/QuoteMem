@@ -22,9 +22,10 @@ answers each judge-batch-v8 request locally and deterministically:
   of the member's (token Jaccard at least ``SAME_JACCARD``) is ``same``;
 - when the member states an explicit correction (``judge_structure.explicit_correction``:
   the extraction wrote its ``corrects_text``, or its statement says "<new>, not <old>"), a
-  current, non-naming memory its ``revises`` names said strictly before the member's latest
-  quote is ``update``, with that quote as ``change_span``: the newer value ends the stale
-  memory, which stays in its history, instead of standing beside it as a current fact. Its
+  current memory that gives no proper name, named by its ``revises`` and said strictly
+  before the member's latest quote, is ``update``, with that quote as ``change_span``: the
+  newer value ends the stale memory, which stays in its history, instead of standing beside
+  it as a current fact. Its
   ``supersedes`` link records the explicit correction, so forgetting the correction also
   forgets the value it ended and both are tombstoned, as after a ``correct``. A
   bare ``revises`` hint stays ``independent``: updating on it ended memories that still
@@ -59,6 +60,7 @@ from quotemem.core.judge_output import (
     JudgeBatchOutputV8,
     JudgeBatchReplyItemV8,
     JudgeBatchRequestV8,
+    JudgeEntityEntryV8,
     JudgeEntityVerdictV8,
     JudgeForgottenEntryV8,
     JudgeMemberV8,
@@ -71,6 +73,7 @@ from quotemem.core.judge_output import (
 )
 from quotemem.core.judge_structure import NO_CONSTRAINTS, MemberConstraintsV1, explicit_correction
 from quotemem.core.statement import token_seq
+from quotemem.core.written_names import name_words
 from quotemem.providers.bindings import LEAN_JUDGE_MODEL
 from quotemem.providers.contracts import InferenceRequest, InferenceResult
 
@@ -134,12 +137,30 @@ def _revised(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8],
              said_at: str) -> frozenset[str]:
     """The issued current memories the member's ``revises`` names, said before ``said_at``.
 
-    A naming memory is left out: it changes only through a naming fact of its entity,
-    which the lean judge does not decide.
+    A memory that gives a proper name is left out (`_gives_name`): it changes only through a
+    naming fact of its entity, which the lean judge does not decide.
     """
     return frozenset(handle for handle in member.revises if handle in member.targets
                      and isinstance(entry := catalog[handle], JudgeMemoryEntryV8)
-                     and not entry.naming and entry.said_at < said_at)
+                     and not (entry.naming and _gives_name(member, catalog, entry))
+                     and entry.said_at < said_at)
+
+
+def _gives_name(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8],
+                entry: JudgeMemoryEntryV8) -> bool:
+    """Whether a naming memory may give a proper name, or the member does.
+
+    Its annotation can also only describe what it is about: "the fish in the user's pond" of
+    "The fish in the user's pond are goldfish.", which "... are koi, not goldfish." repeats. The
+    rename route takes no member without a proper name, so the old value would stay current.
+    A member and an entity entry list proper names only. The catalog may not show every entity
+    the memory is about: a name in its statement that the correction doesn't repeat counts too.
+    """
+    entities = [shown for handle in entry.about
+                if isinstance(shown := catalog.get(handle), JudgeEntityEntryV8)
+                and shown.binding != "self"]
+    return (not entities or bool(member.naming) or any(shown.names for shown in entities)
+            or not set(name_words(entry.statement)) <= set(name_words(member.statement)))
 
 
 def _entity(anchor: JudgeAnchorV8) -> JudgeEntityVerdictV8:

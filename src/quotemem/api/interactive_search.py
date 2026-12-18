@@ -48,8 +48,8 @@ Each memory hit carries a ``Status:`` line read from the whole store
 (``core/recall_agent.Status``): ``current`` (nothing in the store ends or questions it; a
 past event that stays true, such as a move last week, is current), ``past`` (replaced,
 corrected or retracted by the Add judge, or a state whose validity ended) or
-``possibly_outdated`` (a later memory or user message conflicts with it, but nothing
-replaced it).
+``possibly_outdated`` (a later memory conflicts with it, or a later user message that no
+memory holds says it changed, but nothing replaced it).
 
 An ``as_of`` read (``{"mode": "world" | "knowledge", "at": <epoch ms>}``) ranks the same
 way, with each memory's status read at that instant. A ``world`` read shows what held at
@@ -204,12 +204,16 @@ def _clip(text: str) -> str:
     return text if len(text) <= MAX_EVIDENCE_CHARS else text[:MAX_EVIDENCE_CHARS] + " [...]"
 
 
-def _memory_body(projection: DeliveryProjection, status: Status | None) -> str:
+def _memory_body(projection: DeliveryProjection, status: Status | None,
+                 whole: Mapping[str, str]) -> str:
     memory = projection.memory
     assert memory is not None
-    if not memory.quotes.lines:
-        raise QuoteMemError("delivery_stale", "Memory rendering requires a readable quote")
-    head = memory.statement if memory.as_of is None else (
+    # A later acknowledgement and the original report can support the same
+    # statement. In that case the dates belong beside their respective words.
+    voices = {(line.role, line.speaker) for line in memory.quotes.lines}
+    separate = len(voices) > 1 and any(
+        line.source_date != memory.as_of for line in memory.quotes.lines)
+    head = memory.statement if separate or memory.as_of is None else (
         f"{memory.statement} (said on {memory.as_of})")
     lines = [head] if status is None else [head, f"Status: {status}"]
     passages: list[tuple[str, list[str]]] = []
@@ -217,12 +221,16 @@ def _memory_body(projection: DeliveryProjection, status: Status | None) -> str:
         if line.continues:
             passages[-1][1].append(line.quote)
         elif len(passages) < MAX_QUOTES:
-            passages.append((line.speaker or line.role or "unknown", [line.quote]))
+            who = line.speaker or line.role or "unknown"
+            if separate and line.source_date is not None:
+                who = f"{who}, {line.source_date}"
+            # A part riding with this memory is shown instead of its quote.
+            passages.append((who, [whole.get(line.evidence_id, line.quote)]))
         else:
             break
     for who, pieces in passages:
         quote = "".join(pieces)
-        if quote != memory.statement:
+        if separate or quote != memory.statement:
             lines.append(f'- {who}: "{quote}"')
     return "\n".join(lines)
 
@@ -238,10 +246,13 @@ def _part_body(source: SourceRowV2, scope: ScopeV1) -> str:
         raise QuoteMemError("scope_denied", "Evidence rendering crossed its scope")
     said = format_date(said_time(source), source.time_granularity)
     when = "" if source.source_observed_at is None else f", {said}"
-    # A part delivered by its remainder shows blanks where its withheld bytes were.
-    text = " ".join(source.text.split()) if source.withheld_spans else source.text
     warning = TOOL_WARNING if untrusted_tool(source) else ""
-    return f"{warning}{source.role or 'unknown'}{when}: {_clip(text)}"
+    return f"{warning}{source.role or 'unknown'}{when}: {_part_text(source)}"
+
+
+def _part_text(source: SourceRowV2) -> str:
+    # A part delivered by its remainder shows blanks where its withheld bytes were.
+    return _clip(" ".join(source.text.split()) if source.withheld_spans else source.text)
 
 
 def render_compact(
@@ -254,11 +265,13 @@ def render_compact(
     statuses: Mapping[str, Status] | None = None,
     early: Sequence[EarlyHit] = (),
     possible: frozenset[str] = frozenset(),
+    riding: Mapping[str, str] | None = None,
 ) -> SearchResult:
     """Render the interactive profile's compact hits from mode-checked projections.
 
     Each hit is one ``<memory untrusted="true">`` block: a memory's statement (with the
-    day it was said) and at most `MAX_QUOTES` quoted lines that differ from it, each
+    day it was said, or the dates beside each quote for a reply on a different day) and at
+    most `MAX_QUOTES` quotations, omitting identical text on a shared date, each
     with its speaker or role; or an Evidence part's role, source date and text, cut at
     `MAX_EVIDENCE_CHARS`. The first hit opens with the untrusted-content notice, then
     `LEXICAL_ONLY_NOTE` for a keyword-only ranking, then the deterministic notes of the
@@ -283,6 +296,12 @@ def render_compact(
         lexical_only: Whether the ranking used the keyword routes only.
         statuses: Each ranked memory's status; None (a bench ranking) shows none.
         early: The delivered parts not stored yet, with their places among all hits.
+        possible: The memories delivered as a possible match of a name.
+        riding: The parts shown with a memory quoting them, by part id with the memory's
+            id (``InteractiveRanking.riding``). Such a part is no hit of its own: the
+            memory shows its text, cut at `MAX_EVIDENCE_CHARS`, in place of the quote. One
+            whose memory is not delivered, or whose quote the memory does not show, is
+            left out.
 
     Returns:
         The compact hits, in rank order.
@@ -298,6 +317,15 @@ def render_compact(
         delivered_interval(query, projections),
         standing_note([Stated(item.text, item.user) for item in said], query),
     ) if line is not None]
+    riding = riding or {}
+    whole: dict[str, dict[str, str]] = {}
+    for projection in projections:
+        memory_id = riding.get(projection.target.object_id)
+        if memory_id is not None and projection.source is not None:
+            _part_body(projection.source, scope)
+            if not untrusted_tool(projection.source):
+                whole.setdefault(memory_id, {})[projection.target.object_id] = _part_text(
+                    projection.source)
     hits: list[SearchHit] = []
     seen: set[str] = set()
     places = {hit.rank: hit for hit in early}
@@ -325,9 +353,11 @@ def render_compact(
         if target.object_id in seen or target.rank != rank:
             raise QuoteMemError("service_unhealthy", "Search result order is inconsistent")
         seen.add(target.object_id)
+        if target.object_id in riding:
+            continue
         if projection.memory is not None and target.kind == "memory":
             body = _memory_body(projection, None if statuses is None else statuses.get(
-                target.object_id, "current"))
+                target.object_id, "current"), whole.get(target.object_id, {}))
             if target.object_id in possible:
                 body = "Possible match. This may be a different person or pet.\n" + body
             timestamp = projection.memory.created_at

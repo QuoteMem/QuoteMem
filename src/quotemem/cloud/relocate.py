@@ -20,6 +20,7 @@ from typing import Any, Final, cast
 from heavenbase.utils.registry.codec import _RegistryCodec  # pyright: ignore[reportPrivateUsage]
 
 from quotemem.cloud.formats import CloudError
+from quotemem.core.platform_files import local_uri, sqlite_uri
 
 REGISTRY_ID: Final = "system-workspaces"
 MAX_REGISTRY_BYTES: Final = 4_194_304
@@ -33,7 +34,7 @@ def _codec() -> Any:
 
 def registry_route(workspace: Path) -> str:
     """The database route the registry of ``workspace`` records."""
-    uri = f"{(workspace / 'hb-system.db').as_uri()}?mode=ro&immutable=1"
+    uri = sqlite_uri(workspace / "hb-system.db", "mode=ro&immutable=1")
     connection = sqlite3.connect(uri, uri=True)
     try:
         _, state, _ = _read(connection)
@@ -74,8 +75,8 @@ def relocate(workspace: Path, workspace_id: object) -> bool:
             or when a log file is left beside the database.
     """
     database = workspace / "hb-system.db"
-    target = (workspace / "memory.db").as_uri()
-    connection = sqlite3.connect(database, isolation_level=None)
+    target = local_uri(workspace / "memory.db")
+    connection = sqlite3.connect(sqlite_uri(database), uri=True, isolation_level=None)
     try:
         row, state, codec = _read(connection)
         items = cast(dict[str, Any], state.items)

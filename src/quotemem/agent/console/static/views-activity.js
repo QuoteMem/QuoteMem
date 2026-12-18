@@ -73,6 +73,16 @@
       outcome ? QM.chip(outcome, e.outcome === "partial" ? "warn" : "ok") : null);
   }
 
+  /* Why part of an Add made no memory, in plain words; the event carries the reason codes with
+     their counts, never what was said. Nothing when it carries none. */
+  function whyNode(e, spec) {
+    var reasons = e.reasons && typeof e.reasons === "object" ? Object.keys(e.reasons) : [];
+    if (e.kind !== "add" || !reasons.length) { return null; }
+    return el(spec, { text: t("activity.not_kept", { reasons: reasons.map(function (code) {
+      return QM.reasonText(code) + (e.reasons[code] > 1 ? " × " + QM.number(e.reasons[code]) : "");
+    }).join(" · ") }) });
+  }
+
   function kindText(kind) { return QM.i18n.has("kind." + kind) ? t("kind." + kind) : String(kind || "other"); }
   function ms(v) { return typeof v === "number" ? (v < 1000 ? Math.round(v) + " ms" : (v / 1000).toFixed(1) + " s") : "–"; }
 
@@ -93,7 +103,7 @@
         cards.appendChild(el("div.act-card", QM.avatar(e.client, true),
           el("div.act-main", { text: QM.agentName(e.client) + " · " + kindText(e.kind) }),
           statusNode(e),
-          el("div.act-sub", QM.timeEl(e.at_ms), el("span", { text: (e.user_id ? " · " + e.user_id : "") + " · " + ms(e.duration_ms) }))));
+          el("div.act-sub", QM.timeEl(e.at_ms), el("span", { text: (e.user_id ? " · " + e.user_id : "") + " · " + ms(e.duration_ms) })), whyNode(e, "div.act-sub")));
       });
       box.appendChild(cards);
       return;
@@ -105,7 +115,7 @@
         el("td", el("span.cell-agent", QM.avatar(e.client, true), el("span", { text: QM.agentName(e.client) }))),
         el("td", { text: kindText(e.kind) }),
         el("td.break", { text: e.user_id ? String(e.user_id) : "–" }),
-        el("td", statusNode(e)),
+        el("td", statusNode(e), whyNode(e, "div.act-why")),
         el("td.num", { text: ms(e.duration_ms) }));
       tbody.appendChild(tr);
     });

@@ -22,13 +22,48 @@ forget judge finds it does not state the forgotten fact. Anything else is taken 
 
 from __future__ import annotations
 
+import calendar
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final
 
-from quotemem.core.forget_match import HONORIFIC, told_tie
-from quotemem.core.statement import canonical_statement, own_token, token_contained, token_seq
+from quotemem.core.entities import QuoteSpanV1
+from quotemem.core.forget_detail import (
+    COLOURS,
+    DetailRequest,
+    detail_request,
+    detail_reworded,
+    quote_ranges,
+)
+from quotemem.core.forget_detail import (
+    detail_values as attribute_values,
+)
+from quotemem.core.forget_match import (
+    HONORIFIC,
+    asked_by,
+    asks_name,
+    chain_ties,
+    command_body,
+    direct_user_tie,
+    name_only,
+    quote_tie_conflict,
+    tied_name,
+    ties,
+    told_tie,
+    words_exclusion,
+)
+from quotemem.core.forget_parts import current_parts
+from quotemem.core.recall_agent import name_question_rest
+from quotemem.core.statement import (
+    canonical_statement,
+    entity_handle_spans,
+    folded,
+    own_token,
+    token_contained,
+    token_seq,
+    token_spans,
+)
 
 MAX_REWORDINGS: Final = 16
 """The most memories one forget rewords; the others are taken as before."""
@@ -143,18 +178,14 @@ _KINDS: Final = (
     ("学院", "college"), ("学校", "school"), ("医院", "hospital"), ("诊所", "clinic"),
     ("体育馆", "sports hall"), ("健身房", "gym"), ("银行", "bank"), ("餐厅", "restaurant"),
     ("餐馆", "restaurant"), ("酒店", "hotel"), ("公司", "company"), ("科技", "company"),
-    ("集团", "company"), ("Elementary School", "elementary school"),
-    ("Primary School", "primary school"), ("Middle School", "middle school"),
-    ("High School", "high school"), ("School", "school"), ("Primary", "primary school"),
-    ("Elementary", "elementary school"), ("Academy", "school"), ("Preschool", "preschool"),
-    ("Kindergarten", "kindergarten"), ("University", "university"),
-    ("College", "college"), ("Hospital", "hospital"), ("Clinic", "clinic"), ("Bank", "bank"),
-    ("Restaurant", "restaurant"), ("Hotel", "hotel"), ("Inc", "company"),
-    ("Corporation", "company"), ("Corp", "company"), ("Company", "company"), ("Ltd", "company"),
-    ("面包店", "bakery"), ("咖啡馆", "cafe"), ("咖啡店", "cafe"), ("工作室", "studio"),
-    ("理发店", "salon"), ("商店", "shop"), ("Bakery", "bakery"), ("Café", "cafe"),
-    ("Cafe", "cafe"), ("Shop", "shop"), ("Store", "store"), ("Studio", "studio"),
-    ("Salon", "salon"),
+    ("集团", "company"), ("Inc", "company"), ("Corp", "company"), ("Ltd", "company"),
+    ("Corporation", "company"), ("Academy", "school"), ("Primary", "primary school"),
+    ("Elementary", "elementary school"), ("面包店", "bakery"), ("商店", "shop"), ("Café", "cafe"),
+    ("咖啡馆", "cafe"), ("咖啡店", "cafe"), ("理发店", "salon"), ("工作室", "studio"),
+    *((kind.title(), kind) for kind in (
+        "elementary school", "primary school", "middle school", "high school", "school",
+        "preschool", "kindergarten", "university", "college", "hospital", "clinic", "bank",
+        "restaurant", "hotel", "company", "bakery", "cafe", "shop", "store", "studio", "salon")),
 )
 """The word a place's or an organisation's name ends with, and the kind it names."""
 _LATIN_RUN: Final = re.compile(r"(?<![\w'’-])[A-Z][\w-]*(?: [A-Z][\w-]*)*")
@@ -165,16 +196,36 @@ _STARTS: Final = frozenset({"the", "a", "an", "this", "that", "my"})
 
 _ASKED_KINDS: Final = (
     (("school", "university", "college", "kindergarten"),
-     ("学校", "小学", "中学", "大学", "学院", "幼儿园", "school", "university", "college",
-      "kindergarten")),
-    (("company",), ("公司", "单位", "company", "employer", "firm", "workplace")),
-    (("hospital", "clinic"), ("医院", "诊所", "hospital", "clinic")),
-    (("sports hall", "gym"), ("体育馆", "健身房", "球馆", "gym", "sports hall")),
-    (("restaurant",), ("餐厅", "餐馆", "饭店", "restaurant")),
-    (("bank",), ("银行", "bank")),
-    (("hotel",), ("酒店", "宾馆", "hotel")),
+     ("学校", "小学", "中学", "大学", "学院", "幼儿园")),
+    (("company",), ("公司", "单位", "employer", "firm", "workplace")),
+    (("hospital", "clinic"), ("医院", "诊所")),
+    (("sports hall", "gym"), ("体育馆", "健身房", "球馆")),
+    (("restaurant",), ("餐厅", "餐馆", "饭店")),
+    (("bank",), ("银行",)), (("hotel",), ("酒店", "宾馆")),
 )
 """The kinds a request may ask a name of, and the words it asks them by ("学校" for 晨光小学)."""
+
+
+def names_bearer(request: str, word: str) -> bool:
+    """The request directly names this bearer or describes it by this noun.
+
+    A place at the end of a longer description may locate somebody else. Require
+    the whole object after "name of" or the last link of a possessive chain.
+    """
+    text = folded(command_body(request) or request)
+    if _NAME_ASKED.search(text) is None:
+        return False
+    if asked_by(request, word, word, whole=True):
+        return True
+    matches = list(value_pattern(word).finditer(text))
+    if len(matches) != 1:
+        return False
+    (match,) = matches
+    owner, tail = text[:match.start()], text[match.end():]
+    if not (asks_name(tail, whole=True) or (
+            _NAME_ASKED.search(tail) and not name_question_rest(tail))):
+        return False
+    return not owner or bool(_OWNER_BEFORE.fullmatch(owner)) or bool(direct_user_tie(owner))
 
 
 def asked_kinds(request: str) -> frozenset[str]:
@@ -183,7 +234,11 @@ def asked_kinds(request: str) -> frozenset[str]:
     than the request does."""
     text = request.casefold()
     return frozenset(name for names, words in _ASKED_KINDS for name in names
-                     if any(word in text for word in words))
+                     if any(word in text for word in (*names, *words)))
+
+
+def _asks_for_name(request: str) -> bool:
+    return _NAME_ASKED.search(request) is not None
 
 
 def asked_sources(request: str, statements: Sequence[str]) -> list[str]:
@@ -196,7 +251,7 @@ def asked_sources(request: str, statements: Sequence[str]) -> list[str]:
     "Ruby is the user's daughter." only tells whose school it is."""
     found = [request]
     kinds = {statement: asked_values(statement, request) for statement in statements
-             } if _NAME_ASKED.search(request) is not None else dict[str, list[str]]()
+             } if _asks_for_name(request) else dict[str, list[str]]()
     shown = any(kinds.values())
     for statement in statements:
         asked = [run for run in _runs(statement) if token_contained(run, request)]
@@ -225,19 +280,18 @@ def detail_values(statement: str, request: str) -> list[str]:
         statement, re.IGNORECASE)]
 
 
-def asked_values(statement: str, request: str) -> list[str]:
+def asked_values(statement: str, request: str, *, naming: bool = False) -> list[str]:
     """The names of places or organisations a statement shows whose kind (`kind_of`) the
     request asks a name of: "晨光小学" of "The user's daughter attends 晨光小学." for "忘掉我女儿
     学校的名字", whatever annotations the extraction gave."""
-    text = request.casefold()
-    found: list[str] = []
-    for run in _runs(statement):
-        kind = kind_of(run)
-        if kind is not None and any(
-                kind.endswith(name) and any(word in text for word in words)
-                for names, words in _ASKED_KINDS for name in names):
-            found.append(run)
-    return found
+    # A search may offer related kinds. To take a name the requested noun must
+    # describe this place itself, or its broader kind (a primary school is a school).
+    if naming:
+        kinds = tuple(" " + kind for word, kind in _KINDS if word.casefold() in request.casefold()
+                      and names_bearer(request, word))
+    else:
+        kinds = tuple(asked_kinds(request))
+    return [run for run in _runs(statement) if (kind := kind_of(run)) and kind.endswith(kinds)]
 
 
 _SHORT_TITLES: Final = frozenset(
@@ -246,12 +300,22 @@ _SHORT_TITLES: Final = frozenset(
 their own, so forgetting one person's name never cuts another's title ("Prof. Marchetti")."""
 
 
+def _word_boundaries(statement: str) -> str:
+    """Leave offsets intact and keep each unspaced character apart from Latin words."""
+    if statement.isascii():
+        return statement
+    return "".join("." if own_token(c) else c for c in statement)
+
+
 def _runs(statement: str) -> list[str]:
     """The capitalized Latin runs of a statement, the sentence case of a leading article
     left out, and its runs of two or more Han characters. A short title before its period
     ("Dr" of "Dr. Okafor", `_SHORT_TITLES`) is no run."""
     runs: list[str] = []
-    for match in _LATIN_RUN.finditer(statement):
+    # Keep token boundaries across scripts. Otherwise a name written
+    # against Han text loses its first word and only its ending is
+    # considered forgotten, including in an unrelated replacement.
+    for match in _LATIN_RUN.finditer(_word_boundaries(statement)):
         run = match.group()
         if run.casefold() in _SHORT_TITLES and statement[match.end():match.end() + 1] == ".":
             continue
@@ -260,6 +324,23 @@ def _runs(statement: str) -> list[str]:
         if len(run) > 1 and run.casefold() not in _LIGHT:
             runs.append(run)
     return [*runs, *(match.group() for match in _HAN_RUN.finditer(statement))]
+
+
+def _named_tie(text: str) -> tuple[str, str] | None:
+    """The complete assertion, excluding appositions with more facts."""
+    for pattern in _TIES:
+        if match := pattern.fullmatch(text):
+            description = match["description"]
+            if role := match.groupdict().get("role"):
+                description = f"{description}'s {role}"
+            return match["name"].strip(), description
+    return None
+
+
+def repeats_tie(statement: str, other: str) -> bool:
+    """Compare the full name and relationship in two naming assertions."""
+    tie = _named_tie(statement)
+    return tie is not None and tie[1] not in _NOT_TIES and tie == _named_tie(other)
 
 
 def tie_descriptions(statements: Sequence[str]) -> dict[str, str]:
@@ -272,16 +353,10 @@ def tie_descriptions(statements: Sequence[str]) -> dict[str, str]:
         # A gloss in parentheses after the tie is no part of it ("志强 is the user's older male
         # cousin (表哥).").
         text = re.sub(r"\s*[(（][^)）]{1,32}[)）](?=\.$)", "", statement.strip())
-        for pattern in _TIES:
-            match = pattern.fullmatch(text)
-            if match is None:
-                continue
-            description = match["description"]
-            if "role" in match.groupdict() and match["role"]:
-                description = f"{description}'s {match['role']}"
+        if tie := _named_tie(text):
+            name, description = tie
             if description not in _NOT_TIES:
-                found.setdefault(match["name"].strip(), set()).add(description)
-            break
+                found.setdefault(name, set()).add(description)
         else:
             # "The user's wife is Sofia." says who the wife is by her name alone.
             told = told_tie(statement)
@@ -365,6 +440,14 @@ def _titled_alike(run: str, statement: str, source: str) -> bool:
     return not theirs or bool(theirs & (own | {None}))
 
 
+HAN_CONTRAST: Final = re.compile(
+    r"(?:不|没|非|以前|原来|原先|之前|曾经|代替|取代|替代)[^,;，；、。！？!?\n]*")
+"""A Chinese clause's part from a word that says what is not, or no longer, the case: the
+"not 14 Oak Street" of "I live at 27 Pine Lane now, not 14 Oak Street" said in Chinese, or a
+"no longer at" a company. A word that names the new value ("switched to", "renamed") is
+none."""
+
+
 _CONTRAST_LEAD: Final = (
     r"(?:,\s+(?:not|no\s+longer|formerly|previously)|"
     r",?\s+(?:instead\s+of|rather\s+than|in\s+place\s+of|replacing|(?:and|but)\s+not))\s+")
@@ -376,6 +459,15 @@ _NOT_TAIL: Final = re.compile(
 "..., not 14 Oak Street.", "..., not Dr. Okafor.", "..., no longer 4471.", "..., not 3K728
 anymore." (the value without "anymore"), "... rather than Arkwright Media.", "... BA1170 now
 and not BA2490."."""
+HAN_VOID: Final = re.compile(
+    "(?:^|(?<=[,;\uff0c\uff1b\u3001\u3002\uff01\uff1f!?\n]))"
+    "(?P<lead>[^,;\uff0c\uff1b\u3001\u3002\uff01\uff1f!?\n]*?)"
+    "(?:\u4e0d(?:\u518d)?(?:\u80fd)?(?:\u4f7f)?\u7528\u4e86|\u6ca1\u7528\u4e86|\u4f5c\u5e9f"
+    "|\u5931\u6548|\u8fc7\u671f|\u6ce8\u9500|\u505c\u7528|\u4e0d\u7b97\u6570|\u4e0d\u4f5c\u6570"
+    "|\u65e0\u6548)")
+"""A Chinese clause naming a value before the words saying it no longer holds: "旧的 818256
+不用了" of "借书证换了新号 18256，旧的 818256 不用了。" (不用了, 不能用了, 作废, 失效, 过期, 注销,
+停用, 无效; `_han_void` reads which value)."""
 _VOID_TAIL: Final = re.compile(
     r"(?P<tail>(?:,\s*|;\s*|\s+(?=(?:and|so|but|while)\s))(?:(?:and|so|but|while)\s+)?"
     r"(?P<value>[^\s,;，；][^,;，；]{0,63}?)\s+(?:is|was|are|were|has\s+been|have\s+been)\s+"
@@ -385,7 +477,7 @@ _VOID_TAIL: Final = re.compile(
 """A last clause saying a value is no longer valid, after a comma, a semicolon or "and", "so",
 "but": ", so 1745 is no longer valid" of "The user's door code is 2960, so 1745 is no longer
 valid.", ", and the old badge 365102 is cancelled" (`_void_values` reads its value)."""
-_CODE: Final = re.compile(
+CODE_RUN: Final = re.compile(
     r"[0-9A-Za-z]*[0-9][0-9A-Za-z]*(?:[ -][0-9A-Za-z]*[0-9][0-9A-Za-z]*)*")
 """A number or a code: runs of Latin letters and digits, each with a digit, joined by single
 spaces or hyphens ("3K728", "07700 900 123", "555-0142")."""
@@ -415,7 +507,7 @@ _CODE_CONTRAST: Final = re.compile(
 
 @dataclass(frozen=True)
 class _Code:
-    """One number or code of a text (`_CODE`), read without its spaces and hyphens."""
+    """One number or code of a text (`CODE_RUN`), read without its spaces and hyphens."""
 
     key: str
     """With the capital letters before it when its own characters are fewer than four ("ba249"
@@ -468,10 +560,10 @@ def _letters(text: str, start: int) -> int | None:
 
 
 def _codes(text: str) -> list[_Code]:
-    """The numbers and codes of a text of four characters or more (`_CODE`), with the capital
+    """The numbers and codes of a text of four characters or more (`CODE_RUN`), with the capital
     letters a number opens with (`_LETTERS`: "BA 249")."""
     found: list[_Code] = []
-    for match in _CODE.finditer(text):
+    for match in CODE_RUN.finditer(text):
         key = _code_key(match.group())
         plate = (match.group()[:1].isalpha() and len(key) - 1 in (5, 6)
                  and _plate_at(text, match.start()))
@@ -571,7 +663,7 @@ def _code_matches(value: str, text: str, *, ending: bool = False,
 def code_forms(value: str, text: str, *, ending: bool = False,
                contrast: bool = False) -> list[str]:
     """The numbers and codes ``text`` shows that are one of ``value``'s, each as ``text``
-    writes it. A number or code (`_CODE`, read without its spaces and hyphens, with the
+    writes it. A number or code (`CODE_RUN`, read without its spaces and hyphens, with the
     capital letters before it: "BA 2490" is "BA2490") of four characters or more is one when
     it is the same ("07700900123" of "07700 900 123"); when it is shorter, as two or more of
     the value's last groups ("900 123" of "07700 900 123"), as a plate's part after its
@@ -599,12 +691,99 @@ def code_spans(value: str, text: str, *, contrast: bool = False) -> list[tuple[i
     return [(start, end) for _, start, end in _code_matches(value, text, contrast=contrast)]
 
 
+_YEAR: Final = re.compile(r"(?:19|20)\d\d|2100")
+"""A number a year may be (1900 to 2100)."""
+_MONTH: Final = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?"
+                 r"|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
+_SEASON: Final = r"(?:spring|summer|autumn|fall|winter)"
+_YEAR_BEFORE: Final = re.compile(
+    r"(?:\b(?:in|since|from|until|till|by|of|during|around|circa|before|after|between|and|to"
+    rf"|through|year|class\s+of|{_MONTH}\.?|{_SEASON}(?:\s+of)?)"
+    r"|\u5728|\u4e8e|\u4ece|\u5230|\u81ea)\s*$", re.IGNORECASE)
+"""The words a year follows ("in 2019", "from 2019 to 2022", "June 2019", "spring 2018", the
+Han "in" and "from")."""
+MONTH_YEAR: Final = re.compile(rf"\b(?:{_MONTH}\.?|{_SEASON})\s+(?:of\s+)?(?:19|20)\d\d",
+                                re.IGNORECASE)
+"""A month or a season with its year ("June 2019", "Sept. 2015", "spring 2018"): a time that
+other facts share, no value of its own."""
+_OWNER_BEFORE: Final = re.compile(r"\b(?:a|an|the|my|his|her|their|our|your)\s+$",
+                                  re.IGNORECASE)
+"""An article or a possessive before a year that names what it dates ("a 2019 Golf")."""
+WRITTEN_DAY: Final = re.compile(
+    r"(?<!\d)(?<!\d[/.-])(?P<y1>\d{4})\s*[-/.\u5e74]\s*(?P<m1>\d{1,2})\s*[-/.\u6708]\s*"
+    r"(?P<d1>\d{1,2})[\u65e5\u53f7]?(?!\d|[/.-]\d)"
+    r"|(?<!\d)(?<!\d[/.-])(?P<a2>\d{1,2})\s*[-/.]\s*(?P<b2>\d{1,2})\s*[-/.]\s*"
+    r"(?P<y2>\d{4}|\d{2})(?!\d|[/.-]\d)"
+    r"|(?:(?P<y4>\d{4})\s*\u5e74\s*)?(?P<m4>\d{1,2})\s*\u6708\s*(?P<d4>\d{1,2})\s*"
+    r"[\u65e5\u53f7]"
+    rf"|\b(?P<d5>\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?(?P<m5>{_MONTH})\b\.?"
+    r"(?:,?\s+(?P<y5>\d{4}))?"
+    rf"|\b(?P<m6>{_MONTH})\.?\s+(?P<d6>\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(?P<y6>\d{{4}}))?",
+    re.IGNORECASE)
+"""A date of a day, written with its year or with its month's name: "3/11/2015",
+"2015-11-03", "14.09.2019", "3 November 2015", "November 3rd", the Han year, month and day.
+Two numbers alone are none ("24/7", "9-5", "1/2")."""
+
+
+def year_at(text: str, start: int, end: int) -> bool:
+    """Whether the number at ``text[start:end]`` is given as a year: a number of 1900 to 2100
+    after the words a year follows ("in 2019", "from 2019 to 2022", "June 2019", "spring
+    2018"), in a date ("4 March 2016", "May 3rd, 2018"), before the Han "year"
+    or as decades ("1990s"), or between an article or a possessive and what it dates ("a 2019
+    Golf"); never one a code or PIN gives ("is 1930")."""
+    if _YEAR.fullmatch(text[start:end]) is None:
+        return False
+    after = text[end:]
+    return (after.startswith("\u5e74") or re.match(r"s\b", after) is not None
+            or _YEAR_BEFORE.search(text[:start]) is not None
+            or (_OWNER_BEFORE.search(text[:start]) is not None
+                and re.match(r"\s+[A-Za-z]", after) is not None)
+            or any(day.start() <= start and end <= day.end() for day in WRITTEN_DAY.finditer(text)))
+
+
+_NUMBER_GROUPS: Final = re.compile(r"\d+(?:[ .-]\d+)*")
+"""A number with its groups, as a phone or a card number is written: "020 7946 0471"."""
+
+
+def in_longer_number(text: str, start: int, end: int) -> bool | None:
+    """Whether the digits at ``text[start:end]`` are only a group of a longer number: "0471" of
+    "020 7946 0471" or "555-0471". Digits alone decide. A letter or a label beside them is no
+    part of a number ("Pin0471", "b0471", "0471号").
+
+    None leaves the boundary unsettled. A possible copy blocks verification,
+    but cannot establish a second occurrence for automatic withholding.
+    """
+    run = next((match for match in _NUMBER_GROUPS.finditer(text)
+                if match.start() <= start and end <= match.end()), None)
+    if run is None or run.span() == (start, end):
+        return False
+    date = _DATE.fullmatch(run.group())
+    if date is not None and _calendar(date):
+        return False
+    # Independent codes have their own boundaries even if their widths differ.
+    groups = run.group().split(" ")
+    if all(group.isdecimal() for group in groups):
+        if all(map(is_code, groups)):
+            return False
+        before, after = text[run.start():start], text[end:run.end()]
+        if (before + after).strip().isdecimal():
+            return None
+    # The sign belongs to the whole run unless the prefix can be a calling code.
+    prefix = text[run.start():start]
+    country = prefix[:-1]
+    if (text[:run.start()].endswith("+") and end == run.end()
+            and country.isdecimal() and len(country) <= _COUNTRY_CODE
+            and int(country[0]) != 0 and not prefix[-1].isdecimal()):
+        return None
+    return True
+
+
 _OPENING_LETTERS: Final = re.compile(r"[A-Z]{1,3} (?=[0-9])")
 """The capital letters a code opens with and their space ("BA " of "BA 249", `_LETTERS`)."""
 
 
 def is_code(value: str) -> bool:
-    """Whether a value is one number or code (`_CODE`) of four characters or more, a shorter
+    """Whether a value is one number or code (`CODE_RUN`) of four characters or more, a shorter
     number with the capital letters before it ("BA 249", `_LETTERS`), or a plate
     ("浙A3K728"), which a text shows only as a whole number or code or one of its forms
     (`code_forms`): "0471" is no part of "020 7946 0471"."""
@@ -614,16 +793,16 @@ def is_code(value: str) -> bool:
     letters = _OPENING_LETTERS.match(text)
     if letters is not None:
         number = text[letters.end():]
-        return (_CODE.fullmatch(number) is not None and len(_code_key(number)) < 4
+        return (CODE_RUN.fullmatch(number) is not None and len(_code_key(number)) < 4
                 and len(_code_key(text)) >= 4)
-    return _CODE.fullmatch(text) is not None and len(_code_key(text)) >= 4
+    return CODE_RUN.fullmatch(text) is not None and len(_code_key(text)) >= 4
 
 
 def codes_of(text: str) -> list[str]:
     """The codes of a text that mix letters and digits, four characters or more without their
-    spaces and hyphens (`_CODE`): "B7Q2K9" of "粤B7Q2K9", "A7731"."""
+    spaces and hyphens (`CODE_RUN`): "B7Q2K9" of "粤B7Q2K9", "A7731"."""
     return list(dict.fromkeys(
-        code for code in _CODE.findall(text) if len(_code_key(code)) >= 4
+        code for code in CODE_RUN.findall(text) if len(_code_key(code)) >= 4
         and any(char.isalpha() for char in code)))
 
 
@@ -680,10 +859,72 @@ def _retirements(text: str) -> list[re.Match[str]]:
     return list(_VOID_TAIL.finditer(text))
 
 
+def reports_retirement(text: str) -> bool:
+    """A final clause reports the old value going out of use."""
+    return bool(_retirements(text) or HAN_VOID.search(text))
+
+
 def change_parts(source: str) -> tuple[str, str]:
     """Clauses on either side of a comma in a quoted change of value."""
     before, _, after = source.replace("，", ",").partition(",")
     return before, after
+
+
+_DENIED_LIST: Final = re.compile(
+    r"(?P<first>[^,;]+?)(?P<more>(?:,\s+[^,;]+?)*)(?P<join>,?\s+(?:and|or|nor)\s+)(?P<last>[^,;]+)",
+    re.IGNORECASE)
+"""Several things after one contrast: "Thai, Mexican, and vegetarian restaurants" of "..., not
+Thai, Mexican, and vegetarian restaurants"."""
+
+
+@dataclass(frozen=True, slots=True)
+class DeniedList:
+    """A contrast that denies several things at once (`denied_list`)."""
+
+    start: int
+    """Where the contrast starts in the statement, its comma or "and" included."""
+    end: int
+    members: tuple[str, ...]
+
+    def asked_of(self, said: Sequence[str]) -> tuple[str, ...]:
+        """The members one of the texts ``said`` names."""
+        return tuple(member for member in self.members
+                     if any(token_contained(member, text) for text in said))
+
+
+def denied_list(statement: str) -> DeniedList | None:
+    """The several things a statement's contrast denies: one "not" holds for all of them, so
+    none can lose it. ", and walks the dog" after a single value is a clause, and so is what
+    opens with a preposition ("not Leeds, with Ana and Bo")."""
+    for match in _contrasts(statement):
+        tail = re.split("[;\uff1b]", statement[match.start("value"):], maxsplit=1)[0]
+        body = tail.rstrip(" .!?\u3002")
+        found = _DENIED_LIST.fullmatch(body)
+        if found is None or not found["more"] and "," in found["join"] and (
+                found["join"].strip(" ,").casefold() == "and"):
+            continue
+        members = [re.sub(r"^(?:the|an?)\s+", "", part.strip(), flags=re.IGNORECASE) for part in (
+            found["first"], *found["more"].split(","), found["last"]) if part.strip()]
+        if not any((token_seq(member) or ("the",))[0] in _LIGHT for member in members):
+            return DeniedList(match.start(), match.start("value") + len(body), tuple(members))
+    return None
+
+
+def without_denied(statement: str, denied: DeniedList) -> str:
+    """The statement without the whole contrast."""
+    return canonical_statement(statement[:denied.start].rstrip() + statement[denied.end:])
+
+
+def _undenied(statement: str, result: str) -> bool:
+    """Whether a rewording says as true what the statement denies: "The user likes tea, cocoa,
+    and juice." of "The user likes tea, not coffee, cocoa, and juice."."""
+    denied = denied_list(statement)
+    if denied is None:
+        return False
+    head = statement[:denied.start]
+    still = next((result[match.start():] for match in _contrasts(result)), "")
+    return any(shows(result, member) and not shows(head, member) and not shows(still, member)
+               for member in denied.members)
 
 
 def contrast_tail(statement: str) -> tuple[str, str] | None:
@@ -694,16 +935,279 @@ def contrast_tail(statement: str) -> tuple[str, str] | None:
     return None
 
 
+_FIELD_OWNER: Final = "The user's "
+_NEW_FIELD: Final = "new "
+_OLD_FIELD: Final = "old "
+_ASSIGNS: Final = " is "
+_NEW_ASSIGNMENT: Final = _FIELD_OWNER + _NEW_FIELD
+
+
+def _without_stop(text: str) -> str:
+    """Use the same terminal punctuation for a command and its complete object."""
+    return text.rstrip(" .。!！")
+
+
+def _request_object(text: str) -> str:
+    """The same list can arrive with or without its request verb."""
+    return text.casefold().rstrip(" .。").removeprefix("forget ").removeprefix("忘掉")
+
+
+def _assignment(text: str) -> tuple[str, str, str] | None:
+    """A single personal field, its value and the value it replaced, if recorded."""
+    head, prior = contrast_tail(text) or (text, "")
+    subject, sep, current = head.removesuffix(".").partition(_ASSIGNS)
+    if not sep or not subject.startswith(_FIELD_OWNER):
+        return None
+    field = subject[len(_FIELD_OWNER):]
+    if not field or "'s " in field or "’s " in field:
+        return None
+    return field, current, prior
+
+
+def assigns_only(text: str, value: str) -> bool:
+    """Whether a personal field assigns exactly this value with no prior value."""
+    assignment = _assignment(text)
+    return bool(assignment and not assignment[2] and token_seq(assignment[1]) == token_seq(value))
+
+
+def _field_prefixes(label: str) -> tuple[str, str]:
+    return label + _ASSIGNS, label + "是"
+
+
+def _ending(source: str) -> tuple[int, str, bool]:
+    """Where a possible correction ends, its old value and whether it is a Han clause."""
+    for match in _contrasts(source):
+        if match.end() == len(source):
+            return match.start(), match["value"].strip(), False
+    at = max(source.rfind(","), source.rfind("，"))
+    last = source[at + 1:].strip().rstrip(".。")
+    return at, last, HAN_CONTRAST.fullmatch(last) is not None
+
+
+def corrected_field(
+    request: str, prior: str, correction: str, keywords: Sequence[str],
+    source: str, revised: str,
+) -> bool:
+    """Bind the complete requested field across two versions and their source language.
+
+    The two values may be translated. Require an identical predicate in the stored
+    versions and the exact requested label in both quotes. The correction must
+    retire the preceding value in both tracks, with no other clause.
+    """
+    changed = _assignment(correction)
+    if not request or not changed:
+        return False
+    label, new, old = changed
+    if (not old or new == old or _assignment(prior) != (label, old, "")
+            or not {label, new, old}.issubset(keywords)):
+        return False
+    source = folded(source).rstrip(".。")
+    boundary, retired, cited = _ending(revised)
+    if boundary <= 0 or not cited and not contrast_tail(revised):
+        return False
+    current = folded(revised[:boundary].rstrip())
+    for prefix in _field_prefixes(folded(request)):
+        if not source.startswith(prefix) or not current.startswith(prefix):
+            continue
+        previous = source[len(prefix):]
+        if cited:
+            if not folded(retired).endswith(source[len(folded(request)):]):
+                return False
+        elif folded(retired) != previous:
+            return False
+        value = current[len(prefix):]
+        return value != previous and all(
+            v and "".join(token_seq(v)) == folded(v).replace(" ", "")
+            for v in (value, previous, new, old))
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class ValueList:
+    """An enumeration in the request, independent of the classifier's role votes."""
+
+    label: str
+    values: frozenset[str]
+    inclusive: bool = False
+
+    def selects(self, text: str, quotes: Sequence[str]) -> str | None:
+        """An explicit field with examples includes the other values of that field."""
+        assignment = _assignment(text)
+        if assignment is None:
+            return self.label if self.quoted(text, whole=True) else None
+        field, current, prior = assignment
+        for value in (current, prior):
+            if not value or value.casefold() in self.values:
+                continue
+            if not self.inclusive or any(
+                    item.endswith(_kept_value(value.casefold())) for item in self.values):
+                return None
+        if not self.label:
+            return field if prior else None
+        if self.label.startswith("my "):
+            return field if self.label == "my " + field.casefold() else None
+        if self.inclusive and any(
+                token_contained(self.label + "是" + current, quote) for quote in quotes):
+            return field
+        if (current.casefold() not in self.values and prior.casefold() not in self.values
+                and not self._said(quotes)):
+            return None
+        return field if any(self.quoted(q) for q in quotes) else None
+
+    def covers(self, text: str, quotes: Sequence[str]) -> bool:
+        """Only the values the assignment itself states can establish full coverage."""
+        assignment = _assignment(text)
+        if assignment is None:
+            return self.quoted(text, whole=True)
+        return all(
+            value.casefold() in self.values for value in assignment[1:] if value
+        ) and self.selects(text, quotes) is not None
+
+    def _said(self, quotes: Sequence[str]) -> bool:
+        """Whether every quote gives the labeled field a listed value."""
+        return bool(quotes) and all(self.quoted(quote) for quote in quotes)
+
+    def quoted(self, text: str, *, whole: bool = False) -> bool:
+        """A listed value qualified by the complete requested field.
+
+        A mention can block verification. To select the memory itself,
+        the field and its value must exhaust the stored assertion.
+        """
+        if not self.label:
+            return False
+        forms = (prefix + value for value in self.values
+                 for prefix in _field_prefixes(self.label))
+        if whole:
+            return _without_stop(folded(text)) in forms
+        return any(token_contained(form, text) for form in forms)
+
+    def visible(self, text: str, fields: Collection[str]) -> bool:
+        """A remaining assignment needs only one listed value to block verification."""
+        if self.quoted(text):
+            return True
+        if assignment := _assignment(text):
+            field, current, prior = assignment
+            if field in fields or self.label == "my " + field.casefold():
+                return any(value.casefold() in self.values for value in (current, prior))
+        return any(token_contained(owner + field + _ASSIGNS + value, text)
+                   for field in fields for owner in (_FIELD_OWNER, "my ") for value in self.values)
+
+
+def _kept_value(value: str) -> tuple[str, ...]:
+    """The other side of a correction is explicitly outside the request."""
+    return "not " + value, "keep " + value, "不是" + value, "保留" + value
+
+
+def possessive_reference(words: str) -> bool:
+    """Whether an appended description refers back to a bearer, as in their details."""
+    return bool(_TOGETHER.search(words) and _POSSESSED.search(words + " "))
+
+
+def command_object(words: str) -> str:
+    """A directly named object, before an explicit exception or keep clause."""
+    body = command_body(_without_stop(words))
+    if not body or body.endswith(("?", "？")):
+        return ""
+    before, rest = change_parts(body)
+    if rest and not rest.strip().casefold().startswith(_kept_value("")):
+        return ""
+    return before.strip()
+
+
+def selected_value(request: str, statements: Sequence[str]) -> str:
+    """Keep an explicit exception out of the forget when a correction proves both sides."""
+    requested, rest = change_parts(_request_object(request))
+    if not rest:
+        return request
+    for text in statements:
+        assignment = _assignment(text)
+        if assignment is None:
+            continue
+        _, current, prior = assignment
+        if prior and prior.casefold() == requested.strip():
+            value = current.casefold()
+            if rest.strip() in _kept_value(value):
+                return prior
+    return request
+
+
+def correction_pair(request: str, prior: str, correction: str, retained: str) -> bool:
+    """The request drops one assignment and explicitly keeps its successor."""
+    changed = _assignment(correction)
+    if changed is None:
+        return False
+    field, new, old = changed
+    return bool(old and new and old.casefold() != new.casefold()
+                and _assignment(prior) == (field, old, "")
+                and _assignment(retained) == (field, new, "")
+                and selected_value(request, [correction]) == old
+                and request != old)
+
+
+LIST_JOINS: Final = ("and", "和", "与")
+"""The word before the last member of a list."""
+
+
+def listed_values(request: str, *, require_personal_label: bool = True) -> ValueList | None:
+    """Read a positive enumeration, leaving an exception or a replacement intact."""
+    text = _request_object(request)
+    before, join, last = max((text.rpartition(f" {word} " if word.isascii() else word)
+                              for word in LIST_JOINS), key=lambda cut: bool(cut[1]))
+    if not join or not before or not last:
+        return None
+    before = before.replace("，", ",").replace("、", ",").rstrip(" ,")
+    label, start, items = before.partition("including " if join.isascii() else "包括")
+    if not start:
+        label, items = "", before
+        if items.startswith(("my ", "我")) and "," in items:
+            label, _, items = items.partition(",")
+    label = label.rstrip(" ,")
+    values = frozenset(x.strip() for x in [*items.split(","), last])
+    if "" in values or len(values) < 2 or (
+            require_personal_label and label and not label.startswith(("my ", "我"))):
+        return None
+    # An exception or a following clause is not an example of the field.
+    inclusive = bool(start and label and not change_parts(last)[1])
+    return ValueList(label, values, inclusive)
+
+
+def field_list_request(text: str) -> bool:
+    """Only a direct request for a field can scope the names in its list."""
+    listing = listed_values(text)
+    return bool(listing and listing.label and not text.casefold().startswith(listing.label))
+
+
+def numbered_change(statement: str, request: str) -> bool:
+    """An existing numeric field and exactly one different number in the request."""
+    assignment = _assignment(statement)
+    if assignment is None:
+        return False
+    field, current, prior = assignment
+    values = [word for word in token_seq(request) if word.isdecimal()]
+    old = [word for word in token_seq(current) if word.isdecimal()]
+    return (not prior and len(values) == len(set(values)) == 2
+            and token_contained(field, request) and len(old) == 1 and old[0] in values)
+
+
+def new_numbered_assignment(statement: str, before: str, after: str) -> bool:
+    """A numbered field whose entire new value occurs in the second quote alone."""
+    label, sep, value = statement.removesuffix(".").partition(_ASSIGNS)
+    return bool(sep and label.casefold().startswith(_NEW_ASSIGNMENT.casefold())
+                and any(c.isdecimal() for c in value)
+                and value in after and token_contained(value, after)
+                and not token_contained(value, before))
+
+
 def separate_assignments(current: str, retired: str, before: str, after: str) -> bool:
     """A new value and a distinct old one, each supported by its own clause.
 
     The old field may be abbreviated to its last words, or to "the old one".
     Require whole literals on opposite sides even when one ends in the other.
     """
-    subject, sep, new = current.removesuffix(".").partition(" is ")
-    label = subject.removeprefix("The user's ").removeprefix("new ")
+    subject, sep, new = current.removesuffix(".").partition(_ASSIGNS)
+    label = subject.removeprefix(_FIELD_OWNER).removeprefix(_NEW_FIELD)
     new = new.removeprefix("now ")
-    if not sep or not subject.startswith("The user's ") or not label or not new:
+    if not sep or not subject.startswith(_FIELD_OWNER) or not label or not new:
         return False
     if not token_contained(new, before) or token_contained(new, after):
         return False
@@ -716,7 +1220,7 @@ def separate_assignments(current: str, retired: str, before: str, after: str) ->
             break
     value = value.removeprefix("and ")
     field = value.removeprefix("The ").removeprefix("the ").removeprefix("user's ")
-    old_field = field.removeprefix("old ")
+    old_field = field.removeprefix(_OLD_FIELD)
     if old_field == field:
         return False
     for index in range(len(label.split()) + 1):
@@ -728,9 +1232,33 @@ def separate_assignments(current: str, retired: str, before: str, after: str) ->
     return False
 
 
+def number_replacement(statement: str, target: str, source: str) -> bool:
+    """One field with two numbers, the retired number on the nominated head.
+
+    Preserve both sides in Evidence so a later forget can account for the
+    old number in the second clause. A contrast is not another event.
+    """
+    pair = contrast_tail(statement)
+    if pair is None:
+        return False
+    head, contrast = pair
+    subject, _, new = head.removesuffix(".").partition(_ASSIGNS)
+    prior, _, old = target.removesuffix(".").partition(_ASSIGNS)
+    if not (subject.startswith(_FIELD_OWNER) and prior.startswith(_FIELD_OWNER)
+            and new.isdecimal() and old.isdecimal() and old != new):
+        return False
+    label = subject.removeprefix(_FIELD_OWNER).removeprefix(_NEW_FIELD)
+    if (not label or prior.removeprefix(_FIELD_OWNER).removeprefix(_OLD_FIELD) != label
+            or contrast.removeprefix(_OLD_FIELD) != old):
+        return False
+    before, after = change_parts(source)
+    return (token_contained(new, before) and not token_contained(new, after)
+            and token_contained(old, after) and not token_contained(old, before))
+
+
 def retired_assignment(statement: str, source: str, *, revises: bool = False) -> str | None:
     """Keep just the grounded new assignment for the normal admission checks."""
-    if not revises and not statement.startswith("The user's new "):
+    if not revises and not statement.startswith(_NEW_ASSIGNMENT):
         return None
     before, after = change_parts(source)
     if after:
@@ -740,7 +1268,7 @@ def retired_assignment(statement: str, source: str, *, revises: bool = False) ->
                     current, match["value"], before, after):
                 return current
         head, separator, tail = statement.replace(";", ",").rpartition(",")
-        if separator and " is " in tail and separate_assignments(
+        if separator and _ASSIGNS in tail and separate_assignments(
                 head, tail.strip(), before, after):
             return head.rstrip() + "."
     return None
@@ -778,9 +1306,8 @@ def replaced_values(statement: str, sources: Sequence[str], *,
     found = list(contrasted_values(statement, sources))
     for value in forgotten_values(statement, sources):
         escaped = _escaped(value)
-        if re.search(_ENDED_AND.format(value=escaped), statement, re.IGNORECASE) or (
-                departures and re.search(_FROM_TO.format(value=escaped), statement,
-                                         re.IGNORECASE)):
+        if _value_form(_ENDED_AND, escaped).search(statement) or (
+                departures and _value_form(_FROM_TO, escaped).search(statement)):
             found.append(value)
     return list(dict.fromkeys(found))
 
@@ -873,7 +1400,8 @@ def keeps_predicate(statement: str, reworded: str, tie: str | None = None,
     morning."; "The user's son walks every morning." does not, nor does "The user went
     hiking on Sunday." keep "The user went hiking with Tom and Lucas on Sunday." when only
     Tom is removed."""
-    if reworded == existence_of(statement):
+    if reworded in (existence_of(statement), thing_named(statement),
+                    owner_has(statement, statement.partition(" is ")[0])):
         return True
     gone = left_out(statement, reworded) if removed is None else removed
     removed = {token for run in gone for token in token_seq(run)}
@@ -886,14 +1414,10 @@ def keeps_predicate(statement: str, reworded: str, tie: str | None = None,
              for token in token_seq(kind)}
     if tie is not None and not token_contained(tie, reworded):
         return False
-    contrast = {token for run in gone for match in re.finditer(
-        _CONTRAST.format(value=_escaped(run)), statement, re.IGNORECASE)
-        for token in token_seq(match.group())}
-    # A clause naming a removed value as no longer the case leaves whole, its verb with it,
-    # and so does a last clause naming it as no longer valid (`_VOID_TAIL`).
-    contrast |= {token for run in gone for match in re.finditer(
-        _ENDED_AND.format(value=_escaped(run)), statement, re.IGNORECASE)
-        for token in token_seq(match.group())}
+    # Both contrast forms leave as a unit, as does a last clause declaring a value void.
+    contrast = {token for run in gone for form in (_CONTRAST, _ENDED_AND)
+                for match in _value_form(form, _escaped(run)).finditer(statement)
+                for token in token_seq(match.group())}
     contrast |= {token for match in _retirements(statement)
                  if any(value_pattern(run).search(match["value"]) or code_spans(
                      run, match["value"]) for run in gone)
@@ -916,9 +1440,15 @@ def value_pattern(value: str) -> re.Pattern[str]:
     """Where a text shows ``value``: a Han value anywhere, a Latin one as whole words in any
     case, even right beside Han characters ("叫Biscuit，")."""
     escaped = r"\s+".join(re.escape(part) for part in value.split())
-    if all(own_token(token) for token in token_seq(value)):
-        return re.compile(escaped)
-    return re.compile(rf"(?<![0-9A-Za-z_-]){escaped}(?![0-9A-Za-z_-])", re.IGNORECASE)
+    whole = not all(own_token(token) for token in token_seq(value))
+    if whole:
+        escaped = rf"(?<![0-9A-Za-z_-]){escaped}(?![0-9A-Za-z_-])"
+    return re.compile(escaped, re.IGNORECASE if whole else 0)
+
+
+def _joined(words: Sequence[str]) -> bool:
+    """Whether a description joins more than one bearer or relationship."""
+    return bool({"and", "or"}.intersection(words))
 
 
 def _bearer(words: str, description: str) -> bool:
@@ -926,7 +1456,7 @@ def _bearer(words: str, description: str) -> bool:
     of the tie ``description``: the same head noun, and nothing but its modifiers before it."""
     found, tie = words.casefold().split(), description.casefold().split()
     return bool(found) and found[-1] == tie[-1] and len(found) <= len(tie) + 2 and not (
-        set(found) & {"and", "or", "with", "to", "of", "is", "was", "has", "had"})
+        _joined(found) or set(found) & {"with", "to", "of", "is", "was", "has", "had"})
 
 
 _KIN: Final = frozenset({
@@ -969,6 +1499,82 @@ _EXISTENCE: Final = (_TIES[0], _TIES[3], _TIES[4])
 "The user has a cat named Bob.", "Bob is the user's cat."."""
 
 
+def tie_named(statement: str, names: Collection[str] | None = None) -> str | None:
+    """What a statement that only names a thing of the user's calls it, as it reads after "the
+    user's": "sister's dog" of "The user's sister's dog is named Biscuit."."""
+    text = statement.strip().replace("’", "'")
+    # The store reads nested owner links separately. Its lookup drops
+    # parenthetical glosses, which a surviving assertion must preserve.
+    if names is not None and (given := tied_name(text)) is not None:
+        description, name = given
+        _, stated, after = text.partition(description)
+        if (stated and description not in _NOT_TIES and not _PARENTHESIS.match(after)
+                and any(token_seq(n) == token_seq(name) for n in names)):
+            return description
+    match = next((match for pattern in _TIES[:5]
+                  if (match := pattern.fullmatch(text)) is not None), None)
+    if match is None or match["description"] in _NOT_TIES:
+        return None
+    if names is not None and not any(
+            token_seq(name) == token_seq(match["name"]) for name in names):
+        return None
+    return match["description"]
+
+
+def _owner_and_thing(description: str) -> tuple[str, str]:
+    """Separate the full owner chain before the relation, keeping its qualifier intact."""
+    qualifier = re.search(_SIDE, description)
+    end = qualifier.start() if qualifier else len(description)
+    owner, _, thing = description[:end].rpartition("'s ")
+    return owner, thing + description[end:]
+
+
+def thing_named(statement: str, names: Collection[str] | None = None) -> str | None:
+    """What a statement that only names a thing of the user's says besides the name: "The user
+    has a band." of "The user's band is named 铁皮青蛙.".
+
+    For a memory whose stored naming fact gives the name, so the words before it are what
+    bears it, whatever kind of thing that is. None when the statement says more, or is about
+    no thing of the user's ("A person is named 婷婷.", "The user's nickname is Bobo.").
+    """
+    tie = tie_named(statement, names)
+    if tie is None:
+        return None
+    owner, thing = _owner_and_thing(tie)
+    had = f"The user's {owner}" if owner else "The user"
+    return f"{had} has {_article(thing)} {thing}."
+
+
+def owned_by(statement: str, name: str) -> tuple[str, str] | None:
+    """Whose a statement says the bearer of a stored ``name`` is, and what that is: ("the user",
+    "older male cousin (表哥)") of "志强 is the user's older male cousin (表哥).", ("Ben", "wife")
+    of "Sarah is Ben's wife.".
+
+    The stored name tells where the words begin, so no word has to be known as a tie. None when
+    the statement says more ("Ben's wife and a teacher"), or of no owner ("a teacher").
+    """
+    told = statement.strip().replace("’", "'")
+    if not told.startswith(f"{name} is ") or not told.endswith("."):
+        return None
+    whose, thing = _owner_and_thing(told[len(name) + len(" is "):-1])
+    user = _FIELD_OWNER.partition("'s ")[0].lower()
+    if not thing or not whose or whose[0].islower() and not whose.startswith(user):
+        return None
+    if "," in whose + thing or _joined(whose.split() + thing.split()):
+        return None
+    return whose, thing
+
+
+def owner_has(statement: str, name: str) -> str | None:
+    """What a statement that only says whose the bearer of ``name`` is says besides the name
+    (`owned_by`): "Ben has a wife." of "Sarah is Ben's wife."."""
+    owned = owned_by(statement, name)
+    if owned is None:
+        return None
+    whose, thing = owned
+    return f"{whose[0].upper()}{whose[1:]} has {_article(thing)} {thing}."
+
+
 def existence_of(statement: str) -> str | None:
     """What a statement tying a name to a person, animal or plant of the user's says besides
     the name ("The user has a cat." of "The user's cat is named Bob.", "The user's daughter
@@ -999,6 +1605,15 @@ def _parenthesis_of(statement: str, value: str, form: str) -> bool:
                for match in value_pattern(value).finditer(statement))
 
 
+def _join_apposition(before: str, gap: str, after: str) -> str | None:
+    """Take the name and its matching punctuation, leaving the role in place."""
+    if "," in gap:
+        if not after.startswith(","):
+            return None
+        after = after[1:]
+    return before[:-len(gap)] + after
+
+
 def _without_name(text: str, name: str, description: str) -> tuple[str, set[str]] | None:
     """``text`` with every occurrence of a forgotten name taken out, with a parenthesis of
     another form of it right after it ("李伟 (Li Wei)"): dropped after a possessive
@@ -1019,10 +1634,9 @@ def _without_name(text: str, name: str, description: str) -> tuple[str, set[str]
             return None
         if tied != text:
             found = tied
-        elif re.search(_FIRST_OF_TWO.format(value=escaped), text, re.IGNORECASE):
-            found = re.sub(_FIRST_OF_TWO.format(value=escaped), r"\1", text,
-                           flags=re.IGNORECASE)
-        elif re.search(_LAST_OF_TWO.format(value=escaped), text, re.IGNORECASE):
+        elif _value_form(_FIRST_OF_TWO, escaped).search(text):
+            found = _value_form(_FIRST_OF_TWO, escaped).sub(r"\1", text)
+        elif _value_form(_LAST_OF_TWO, escaped).search(text):
             found = _one_of_two(text, escaped)
             if found is None:
                 return None
@@ -1057,12 +1671,11 @@ def _without_name(text: str, name: str, description: str) -> tuple[str, set[str]
             possessed = None  # the name is an object: "the user's son walks Biscuit"
         if possessed is not None:
             gap = possessed["gap"]
-            if "," in gap:
-                if not after.startswith(","):
-                    return None
-                after = after[1:]
+            rest = _join_apposition(before, gap, after)
+            if rest is None:
+                return None
             ties.add(possessed.group()[:-len(gap)].strip().lower())
-            text = before[:len(before) - len(gap)] + after
+            text = rest
             continue
         phrase = f"the user's {description}"
         owner = description.rpartition("'s ")[0]
@@ -1320,7 +1933,7 @@ def _one_of_two(text: str, escaped: str) -> str | None:
     no list of people names (`_without_member`): one of a counted plural, of a plural tie's
     complement ("The user's colleague is 小王."), or of two things ("the dog and Max"). None
     when the rules cannot make what is left agree."""
-    match = re.search(_LAST_OF_TWO.format(value=escaped), text, re.IGNORECASE)
+    match = _value_form(_LAST_OF_TWO, escaped).search(text)
     if match is None:
         return text
     before, after = text[:match.start()], text[match.end():]
@@ -1373,6 +1986,20 @@ Hangzhou, not Shanghai", "is a blue 卡罗拉, not a 思域", "is 8836 now, no l
 statement says what it says besides."""
 
 
+def _value_form(form: str, escaped: str) -> re.Pattern[str]:
+    """Use the same case-insensitive value pattern for a cut and its predicate check."""
+    return re.compile(form.format(value=escaped), re.IGNORECASE)
+
+
+def _as_kind(text: str, value: str, kind: str) -> str:
+    """Replace the name and its optional gloss with its kind."""
+    found = value_pattern(value).pattern + r"(?:\s*[(（][^)）]{1,64}[)）])?"
+    # An appositive kind goes with it: "the company 青柠科技" is "a company".
+    head = re.escape(kind.split()[-1])
+    return re.sub(rf"(?:\b(?:the|a|an)\s+)?(?:{head}\s+)?" + found, kind, text,
+                  flags=re.IGNORECASE)
+
+
 def _without_value(text: str, value: str, *, keep_kind: bool = False,
                    apposed: bool = False) -> str | None:
     """``text`` without the phrase carrying a forgotten value, with a parenthesis of another
@@ -1386,21 +2013,24 @@ def _without_value(text: str, value: str, *, keep_kind: bool = False,
     request asks the name of its kind) it stands as its kind in its phrase too: "attends
     second grade at a primary school"."""
     escaped = _escaped(value)
-    text = re.sub(_CONTRAST.format(value=escaped), "", text, flags=re.IGNORECASE)
+    text = _value_form(_CONTRAST, escaped).sub("", text)
     # So does a last clause naming it as no longer valid: "The user's door code is 2960." of
     # "..., so 1745 is no longer valid.".
     text = _without_void(text, value)
     # A clause naming it as no longer the case leaves before the one saying what holds now:
     # "The user's son has transferred to Lanwan Kindergarten." of "... no longer attends
     # Qiming Kindergarten and has transferred to Lanwan Kindergarten.".
-    text = re.sub(_ENDED_AND.format(value=escaped), "", text, flags=re.IGNORECASE)
+    text = _value_form(_ENDED_AND, escaped).sub("", text)
     # A noun the value names leaves its name only: "works at a company named 青柠科技" says
     # "works at a company".
-    text = re.sub(_NAMED_NOUN.format(value=escaped), r"\1", text, flags=re.IGNORECASE)
+    text = _value_form(_NAMED_NOUN, escaped).sub(r"\1", text)
     if _NEGATION.search(text) or any(_NAMING_VERB.search(text[:match.start()])
                                      for match in value_pattern(value).finditer(text)):
         return None  # "is not friends with Sofia"; "A company is named 青柠科技."
-    found = _without_member(text, value)
+    # A name identifying the user's only companion can leave its tie in
+    # place. The subject is still plural, even with a reciprocal verb.
+    companion = apposed and [value] in listed_names(text)
+    found = text if companion else _without_member(text, value)
     if found is None:
         return None
     text = found
@@ -1413,21 +2043,19 @@ def _without_value(text: str, value: str, *, keep_kind: bool = False,
         possessed = _POSSESSED.search(text[:match.start()])
         if possessed is not None and _kin_word(possessed["words"].split()[-1]) and not (
                 _NAMING_VERB.search(text[:match.start()])):
-            gap, after = possessed["gap"], text[match.end():]
-            if "," in gap:
-                if not after.startswith(","):
-                    return None
-                after = after[1:]
-            text = text[:match.start() - len(gap)] + after
+            rest = _join_apposition(text[:match.start()], possessed["gap"], text[match.end():])
+            if rest is None:
+                return None
+            text = rest
     for form, keep in ((_FROM_TO, ""), (_LEFT_AND, ""), (_FIRST_OF_TWO, r"\1")):
-        text = re.sub(form.format(value=escaped), keep, text, flags=re.IGNORECASE)
+        text = _value_form(form, escaped).sub(keep, text)
     found = _one_of_two(text, escaped)
     if found is None:
         return None
     text = found
     kind = kind_of(value)
     phrases: list[re.Match[str]] = [] if keep_kind and kind is not None else list(
-        re.finditer(_PHRASE.format(value=escaped), text, re.IGNORECASE))
+        _value_form(_PHRASE, escaped).finditer(text))
     for match in reversed(phrases):
         if _BARE.search(text[:match.start()]) and not re.match(r"\s+as\b",
                                                                text[match.end():]):
@@ -1437,11 +2065,7 @@ def _without_value(text: str, value: str, *, keep_kind: bool = False,
             continue  # it stands as its kind below
         text = text[:match.start()] + " " + text[match.end():]
     if kind is not None:
-        found = value_pattern(value).pattern + r"(?:\s*[(（][^)）]{1,64}[)）])?"
-        # An appositive kind goes with it: "the company 青柠科技" is "a company".
-        head = re.escape(kind.split()[-1])
-        text = re.sub(rf"(?:\b(?:the|a|an)\s+)?(?:{head}\s+)?" + found, kind, text,
-                      flags=re.IGNORECASE)
+        text = _as_kind(text, value, kind)
     return None if value_pattern(value).search(text) else text
 
 
@@ -1464,8 +2088,7 @@ def reworded_statement(statement: str, *, names: Mapping[str, str],
         bearer in it ("the user's wife"), or None when it names none; None when no safe
         rewording exists or two descriptions would stand for names.
     """
-    if any(pattern.fullmatch(statement.strip()) for pattern in _TIES) or (
-            told_tie(statement) is not None):
+    if _named_tie(statement.strip()) is not None or told_tie(statement) is not None:
         return None
     text = statement
     ties: set[str] = set()
@@ -1495,6 +2118,13 @@ def reworded_statement(statement: str, *, names: Mapping[str, str],
             _WHAT_THE_USER_IS.fullmatch(result)):
         return None
     result = result[:1].upper() + result[1:]
+    # Admission already resolved references. A description cannot introduce
+    # a new local handle here. An original room or visa code may still stand.
+    if any(match.group() not in {old.group() for old in entity_handle_spans(statement)}
+           for match in entity_handle_spans(result)):
+        return None
+    if _undenied(statement, result):
+        return None
     tie = next(iter(ties), None)
     forms = [form for form in left_out(statement, result)
              if any(shows(form, value) or shows(value, form) or _parenthesis_of(
@@ -1502,3 +2132,533 @@ def reworded_statement(statement: str, *, names: Mapping[str, str],
     if not keeps_predicate(statement, result, tie, removed=[*names, *values, *forms]):
         return None
     return result, tie
+
+
+@dataclass(frozen=True)
+class Projection:
+    """A deletion with its original source and statement coordinates."""
+
+    value: str
+    statement: str
+    removed: QuoteSpanV1
+    support: tuple[QuoteSpanV1, ...]
+    bearers: tuple[str, ...]
+    role: str = ""
+    more: tuple[QuoteSpanV1, ...] = ()
+    """The other clauses of the quote that tell the value (`linked_projection`)."""
+
+    @property
+    def cuts(self) -> tuple[QuoteSpanV1, ...]:
+        """Every part of the quote that goes."""
+        return self.removed, *self.more
+
+    def told_by(self, text: str) -> bool:
+        """Read the value in its original relation, including an inherited modifier."""
+        if not self.bearers:
+            if not shows(text, self.value):
+                return False
+            # A bare mention still needs checking. Only a different bearer
+            # in the same text clears a namesake.
+            if not self.role or shows(text, self.role) or ties(text) & ties(self.role):
+                return True
+            positions = list(value_pattern(self.value).finditer(text))
+            if len(positions) != 1:
+                return True
+            tie = tied_name(text)
+            if tie and tie[1] == self.value and chain_ties(tie[0]):
+                return False
+            prefix = text[:positions[0].start()]
+            possessed = _POSSESSED.search(prefix)
+            return not (quote_tie_conflict([text], self.value, self.role)
+                        or direct_user_tie(prefix)
+                        or possessed and chain_ties(possessed["words"].strip()))
+        return any(shows(text, bearer) and attribute_values(
+            text, DetailRequest("colour", name=bearer, claimed=(self.value,)))
+            for bearer in self.bearers)
+
+    def claim(self, request: str) -> str:
+        """Keep the bearer and relation of the question together with its answer."""
+        return canonical_statement(f"{request} — {self.value}")
+
+
+def _apposed_name(request: str, statement: str, value: str, text: str) -> tuple[str, str] | None:
+    """Read the role and the rest of a fact identifying its bearer in place.
+
+    A label next to the name in a translated quote can identify a role
+    missing from the tie vocabulary. Never infer one from a namesake.
+    """
+    before, _, tail = statement.partition(value)
+    if not before and tail.startswith(", "):
+        role, comma, after = tail[2:].partition(", ")
+        if not comma:
+            return None
+        before, tail = role[:1].upper() + role[1:] + " ", " " + after
+    match = _POSSESSED.search(before)
+    if match is None:
+        return None
+    role = match["words"].strip()
+    if quote_tie_conflict([text], value, role):
+        return None
+    if not shows(request, role):
+        if request.isascii():
+            return None
+        label = request.removeprefix("我").removeprefix("的")
+        label = label.removesuffix("名字").removesuffix("的")
+        left, _, right = text.partition(value)
+        if not label or not (left.endswith(label) or right.lstrip("，我的").startswith(label)):
+            return None
+    if not set(token_seq(before[:match.start()] + tail)) - _LIGHT:
+        return None
+    # Normalize a leading apposition to the ordinary role-first form.
+    # Apply the same predicate and naming checks as for a stored tie.
+    rendered = reworded_statement(before + value + tail, names={value: role}, values=[])
+    if not rendered or rendered[0] != _join_apposition(before, match["gap"], tail):
+        return None
+    return role, rendered[0]
+
+
+def _retired_value(tail: str, prior: str, kept: str) -> str:
+    """Find a complete suffix repeated from the prior assertion but absent now."""
+    tokens = token_spans(tail, original=True)
+    if not tokens:
+        return ""
+    end = tokens[-1][2]
+    for _, start, _ in tokens:
+        value = tail[start:end]
+        if token_contained(value, prior):
+            return "" if token_contained(value, kept) else value
+    return ""
+
+
+def _replacement(statement: str) -> tuple[str, str] | None:
+    """Split a final contrast or a separate clause that explicitly ends a value."""
+    from quotemem.core.judge_structure import ended_parts
+    from quotemem.core.privacy import clause_pieces
+
+    if contrast := contrast_tail(statement):
+        return contrast
+    clauses = clause_pieces(statement)
+    if len(clauses) != 2:
+        return None
+    raw = statement.encode()
+    tail = raw[clauses[1][0]:].decode()
+    if not ended_parts(tail):
+        return None
+    current = raw[:clauses[0][1]].decode().rstrip()
+    return current + tail[len(tail.rstrip(".。")):], tail
+
+
+def linked_projection(
+    prior: str, source: str, statement: str, spans: Sequence[QuoteSpanV1], texts: Sequence[str],
+) -> Projection | None:
+    """Exactly one quote must support both sides of the replacement."""
+    cuts = [cut for span, text in zip(spans, texts, strict=True)
+            if (cut := _linked_clause(prior, source, statement, span, text))]
+    return cuts[0] if len(cuts) == 1 else None
+
+
+def _linked_clause(
+    prior: str, source: str, statement: str, span: QuoteSpanV1, text: str,
+) -> Projection | None:
+    """Bind a superseded row to its contrast in each language independently: the statement's
+    final one, and every clause of the quote that tells the old value."""
+    replacement = _replacement(statement)
+    if not replacement or len(text.encode()) != span.byte_end - span.byte_start:
+        return None
+    current, tail = replacement
+    if not _retired_value(tail, prior, current):
+        return None
+    # A statement that only tells an ending ("After moving, the user no longer ...") has no
+    # current value of its own to keep.
+    told = telling_clauses(source, text, kept=current) if contrast_tail(statement) else None
+    boundary, retired, cited = _ending(text)
+    kept = text[:boundary]
+    if ((told is None or len(told[1]) < 2) and boundary > 0 and token_seq(kept)
+            and (cited or contrast_tail(text))
+            and (value := _retired_value(retired, source, kept))):
+        return _projection(value, current, span, text, boundary, len(text), (), "")
+    if told is None:
+        return None
+    value, ranges = told
+    cuts = [_projection(value, current, span, text, low, high, (), "") for low, high in ranges]
+    parts: list[QuoteSpanV1] = []
+    for low, high in zip([0, *(high for _, high in ranges)],
+                         [*(low for low, _ in ranges), len(text)], strict=True):
+        if token_seq(text[low:high]):
+            parts.append(span.model_copy(update={
+                "byte_start": span.byte_start + len(text[:low].encode()),
+                "byte_end": span.byte_start + len(text[:high].encode())}))
+    removed = [cut.removed for cut in cuts if cut is not None]
+    if not parts or len(removed) != len(ranges):
+        return None
+    return Projection(value, current, removed[0], tuple(parts), (), more=tuple(removed[1:]))
+
+
+def telling_clauses(
+    source: str, text: str, *, kept: str = "",
+) -> tuple[str, list[tuple[int, int]]] | None:
+    """The clauses of a quote that tell the value ``source`` told, wherever they stand.
+
+    One of them says the value is no longer the case. What it repeats from ``source`` is the
+    value, less the words at its ends that a clause telling something else says too: "地下室"
+    of "不停在地下室了" beside "停在院子里". Every clause holding it goes with the mark that
+    joins it. None when nothing marks one, or when no other clause is left.
+    """
+    from quotemem.core.judge_structure import ended_parts
+    from quotemem.core.privacy import clause_pieces
+
+    raw = text.encode()
+    clauses = [(len(raw[:low].decode()), len(raw[:high].decode()))
+               for low, high in clause_pieces(text)]
+    marked = [bool(HAN_CONTRAST.search(text[low:high]) or ended_parts(text[low:high])
+                   or contrast_tail("It is so, " + text[low:high]))
+              for low, high in clauses]
+    best: tuple[str, set[int]] | None = None
+    for at, (low, high) in enumerate(clauses):
+        if not marked[at]:
+            continue
+        run = _common_run(text[low:high], source)
+        for beside, (start, stop) in enumerate(clauses):
+            if marked[beside]:
+                continue
+            said = set(token_seq(text[start:stop]))
+            tokens = token_spans(run, original=True)
+            while tokens and tokens[0][0] in said:
+                tokens.pop(0)
+            while tokens and tokens[-1][0] in said:
+                tokens.pop()
+            if not {token for token, _, _ in tokens} - _LIGHT:
+                continue
+            value = run[tokens[0][1]:tokens[-1][2]]
+            if len(value) == 1:
+                value = run  # One character is no value of its own ("九" of "九点").
+            told = {index for index, (first, last) in enumerate(clauses)
+                    if token_contained(value, text[first:last])}
+            if at in told and len(told) < len(clauses) and (
+                    best is None or len(told) > len(best[1])):
+                best = value, told
+    if best is None:
+        return None
+    # A closing contrast can share a clause with the new fact. When it names the
+    # old value by itself, a longer match in the opening words belongs to both facts.
+    boundary, retired, cited = _ending(text)
+    if (boundary > 0 and (cited or contrast_tail(text))
+            and token_contained(best[0], text[:boundary])
+            and (value := _retired_value(retired, source, text[:boundary]))
+            # Only extend the cut to a shorter repeat when a separate assertion
+            # survives and does not itself use those words.
+            and not (kept and token_contained(best[0], value)
+                     and not token_contained(best[0], kept))):
+        return value, [(boundary, len(text))]
+    ranges: list[tuple[int, int]] = []
+    for index in sorted(best[1]):
+        low = clauses[index - 1][1] if index else 0
+        high = len(text) if index == len(clauses) - 1 else clauses[index + 1][0]
+        if ranges and ranges[-1][1] >= low:
+            ranges[-1] = ranges[-1][0], high
+        else:
+            ranges.append((low, high))
+    return best[0], ranges
+
+
+def _common_run(text: str, source: str) -> str:
+    """The longest run of whole words ``text`` repeats from ``source``."""
+    tokens = token_spans(text, original=True)
+    found = ""
+    size = 0
+    for first in range(len(tokens)):
+        for last in range(first + size, len(tokens)):
+            run = text[tokens[first][1]:tokens[last][2]]
+            if not token_contained(run, source):
+                break
+            found, size = run, last - first + 1
+    return found
+
+
+def ended_projection(
+    request: str, statement: str, span: QuoteSpanV1, text: str,
+) -> Projection | None:
+    """Bind a correction's final, explicitly superseded clause in both tracks.
+
+    A translated value may have a different spelling. In that case only
+    the complete value in the user's quote can authorize its removal.
+    Neither the current assertion nor any other clause can be a source.
+    """
+    from quotemem.core.ended_parts import ended_clause
+    from quotemem.core.judge_structure import ended_parts
+
+    if not text or not request or len(text.encode()) != span.byte_end - span.byte_start:
+        return None
+    closing = ended_clause(text)
+    if closing is None:
+        return None
+    boundary, tail, cited = closing
+    kept = text[:boundary].rstrip()
+    asked, _ = change_parts(command_body(request) or request)
+    asked = asked.strip().rstrip(".。")
+    corrected = contrast_tail(statement)
+    if corrected and ended_parts(statement):
+        current, old = corrected
+    else:
+        stop, previous, marked = _ending(statement)
+        old = asked
+        if stop <= 0 or not marked or not previous.endswith(old):
+            return None
+        current = statement[:stop].rstrip() + "。"
+    if not old or not token_seq(current) or token_contained(old, current):
+        return None
+    value = old
+    if not token_contained(old, tail):
+        value = asked
+        if not cited or not token_contained(value, tail):
+            return None
+    if not token_contained(value, asked):
+        # A spelling correction can change a single token of the name.
+        prior = token_seq(value)
+        suffix = token_seq(current)[-len(prior):]
+        changed = [a for a, b in zip(prior, suffix, strict=False) if a != b]
+        if (len(prior) < 2 or len(suffix) != len(prior) or len(changed) != 1
+                or not token_contained(changed[0], asked)
+                or token_contained(changed[0], current)):
+            return None
+    tokens = token_seq(value)
+    if (not tokens or token_contained(value, kept) or token_contained(current, request)
+            or token_seq(tail)[-len(tokens):] != tokens):
+        return None
+    if not cited and not any(token_contained(value, part) for part in ended_parts(text)):
+        return None
+    return _projection(value, current, span, text, boundary, len(text), (), "")
+
+
+def project(request: str, statement: str, span: QuoteSpanV1, text: str, *,
+            colour: bool, literal: bool = False) -> Projection | None:
+    """Require one removable value and its unique occurrence in the user's own quote."""
+    if not text or len(text.encode()) != span.byte_end - span.byte_start:
+        return None
+    bearers: tuple[str, ...] = ()
+    role = ""
+    asking_name = name_only(request)
+    options: list[tuple[str, str, list[tuple[int, int]]]] = []
+    if literal:
+        # The answer to a detail question names its entire value. Only
+        # remove a uniquely cited occurrence whose omission preserves the
+        # predicate. No insertion, paraphrase or replacement is admissible.
+        if not request or any(line.count(request) != 1 or not token_contained(request, line)
+                              for line in (statement, text)):
+            return None
+        rendered = reworded_statement(statement, names={}, values=[request])
+        before, _, after = statement.partition(request)
+        if (not rendered or rendered[1] or not rendered[0].endswith(after)
+                or not before.startswith(rendered[0].removesuffix(after))):
+            return None
+        start = text.index(request)
+        end = start + len(request)
+        # Trim a connector only if both tracks independently have the
+        # identical phrase at the exact boundary selected by the renderer.
+        connector = before[len(rendered[0].removesuffix(after)):].lstrip()
+        if connector and text[:start].endswith(connector):
+            start -= len(connector)
+        return _projection(request, rendered[0], span, text, start, end, (), "")
+    groups = listed_names(statement)
+    for members in groups:
+        names = [name for name in members if shows(request, name)]
+        if len(names) == 1 and (cut := coordinated_remainder(statement, names[0])):
+            options.append((names[0], cut.statement, [
+                match.span() for match in value_pattern(names[0]).finditer(text)]))
+    if colour:
+        detail = detail_request(request) or DetailRequest("colour", request)
+        for forms, chinese in COLOURS:
+            for value in forms:
+                _, present, after = statement.partition(f" {value} ")
+                if not present or not token_seq(after):
+                    continue
+                ranges = quote_ranges(text, [value], detail)
+                noun = token_seq(after)[0]
+                # A translated pet noun may have its short form in the source
+                # and its full form in the question. Require both to agree.
+                if not ranges and detail.thing == noun:
+                    for form in chinese:
+                        left, mark, right = text.partition(form)
+                        if mark and right and form not in right and right[0] + "子" in request:
+                            ranges.append((len(left), len(left) + len(form)))
+                if len(ranges) != 1:
+                    continue
+                # The noun immediately following the colour must be the one
+                # asked for, either in the statement or in its original quote.
+                tail = text[ranges[0][1]:]
+                original = tuple(tail[i:i + 2] for i in range(min(3, len(tail) - 1))
+                                 if own_token(tail[i]) and shows(request, tail[i:i + 2]))
+                if not original and not shows(request, noun) and detail.thing != noun:
+                    continue
+                rest = detail_reworded(statement, detail, [value])
+                if rest:
+                    bearers = (noun, *original)
+                    options.append((value, rest, ranges))
+    else:
+        kinds = asked_values(statement, request)
+        candidates = detail_values(statement, request)
+        label = request.rpartition("的")[2]
+        where = token_contained("where", request) or len(label) == 2 and "地" in label
+        for value in _runs(statement):
+            if is_code(value) or any(value in group and len(group) > 1 for group in groups):
+                continue
+            before, _, tail = statement.partition(value)
+            # A name supplied in the question or identifying an accompanying
+            # person can be left out of an apposition without losing the tie.
+            given = shows(request, value)
+            named = given and _asks_for_name(request)
+            companion = not given and (
+                token_contained("who", request) or request.startswith("谁"))
+            if not given and asking_name and (
+                    apposition := _apposed_name(request, statement, value, text)):
+                role, rest = apposition
+                rendered = rest, None
+            elif named or companion:
+                rendered = reworded_statement(statement, names={}, values=[value], apposed=True)
+                if not rendered or rendered[0] != before.rstrip() + tail:
+                    continue
+            elif not given and (value in candidates and (
+                    value in kinds or token_contained(value.split()[-1], request)
+                    or not value.isascii() and value[-2:] in request)
+                    or where and before.endswith(" at ")
+                    or not value.isascii() and value[-2:] in request and before.endswith(" at ")):
+                rendered = reworded_statement(statement, names={}, values=[value])
+            elif not given and (before.endswith(" on ") or before.endswith(" to ")):
+                base, _, preposition = before.rstrip().rpartition(" ")
+                bare, negated = _BARE.search(base), _NEGATION.search(statement)
+                if negated:
+                    continue
+                if before.endswith(" on "):
+                    # Keep the activity. Cut its day with the preposition
+                    # only if the same phrase occurs once in the quote.
+                    if (bare or value not in candidates or not token_contained("day", request)
+                            or value.removesuffix("s") not in calendar.day_name):
+                        continue
+                    value = preposition + " " + value
+                elif not (where and " to " in tail and bare):
+                    # The second infinitive supplies the purpose of the trip.
+                    continue
+                rest = base + tail
+                if not keeps_predicate(statement, rest, removed=[value]):
+                    continue
+                rendered = rest, None
+            else:
+                continue
+            if (not rendered or rendered[1] or shows(rendered[0], value)
+                    or set(token_seq(rendered[0])) - set(token_seq(statement))):
+                continue
+            options.append((value, rendered[0], [
+                match.span() for match in value_pattern(value).finditer(text)]))
+    if len(options) != 1:
+        return None
+    value, result, positions = options[0]
+    if len(positions) != 1 or shows(result, value):
+        return None
+    start, end = positions[0]
+    return _projection(value, result, span, text, start, end, bearers, role)
+
+
+def _projection(
+    value: str, result: str, span: QuoteSpanV1, text: str, start: int, end: int,
+    bearers: tuple[str, ...], role: str,
+) -> Projection | None:
+    """Remove exactly one grounded occurrence and keep both sides as support."""
+    low = span.byte_start + len(text[:start].encode())
+    high = span.byte_start + len(text[:end].encode())
+    removed = span.model_copy(update={"byte_start": low, "byte_end": high})
+    support = tuple(span.model_copy(update={"byte_start": left, "byte_end": right})
+                    for left, right, piece in ((span.byte_start, low, text[:start]),
+                                               (high, span.byte_end, text[end:]))
+                    if token_seq(piece))
+    return Projection(value, result, removed, support, bearers, role) if support else None
+
+
+def quoted_apposition(
+    request: str, statement: str, value: str, quote: str,
+) -> tuple[str, str | None] | None:
+    """Omit a requested name when this head quotes the full surviving predicate."""
+    if not _asks_for_name(request) or not shows(request, value) or statement.count(value) != 1:
+        return None
+    before, _, predicate = statement.partition(value)
+    if (not token_seq(quote) or predicate.strip().rstrip(".。") != quote.strip().rstrip(".。")
+            or shows(quote, value)):
+        return None
+    rest = reworded_statement(statement, names={}, values=[value], apposed=True)
+    return rest if rest and rest[0] == before.rstrip() + predicate else None
+
+
+def quoted_projections(
+    request: str,
+    rows: Mapping[str, tuple[str, Sequence[QuoteSpanV1], Sequence[str]]],
+    *, colour: bool, literal: bool = False,
+) -> dict[str, Projection]:
+    """Bind a repeated modifier to its unique earlier source in the same message.
+
+    The later quote supports the activity. Only a direct cut can supply the
+    attribute, never another inferred link. Both must survive Writer admission.
+    """
+    cuts: dict[str, Projection] = {}
+    for key, (statement, spans, texts) in rows.items():
+        if not spans or len({span.evidence_id for span in spans}) != 1:
+            continue
+        if literal and len(spans) > 1:
+            # A companion can have a second citation inside the sentence.
+            # It must survive intact in one side of the cut.
+            outer = max(range(len(spans)), key=lambda i: spans[i].byte_end - spans[i].byte_start)
+            cut = project(request, statement, spans[outer], texts[outer], colour=colour,
+                          literal=True)
+            if cut and all(i == outer or any(
+                    left.byte_start <= span.byte_start and span.byte_end <= left.byte_end
+                    for left in cut.support) for i, span in enumerate(spans)):
+                cuts[key] = cut
+            continue
+        cut = None if literal or len(spans) != 1 else ended_projection(
+            request, statement, spans[0], texts[0])
+        if cut is None:
+            cut = project(request, statement, spans[0], texts[0], colour=colour, literal=literal)
+        if (not literal and cut is None and len(spans) == 1
+                and (reading := current_parts()) is not None):
+            from quotemem.core.forget_cut import projection
+
+            wish, bound_rows = reading
+            cut = projection(bound_rows, wish, statement, spans[0], texts[0])
+        if cut is None:
+            continue
+        # A later quote in the same support group may supply the predicate.
+        if len(spans) > 1:
+            if not colour or any(span.byte_start < spans[0].byte_end or not text.strip()
+                                 or quote_ranges(text, [cut.value], DetailRequest("colour"))
+                                 for span, text in zip(spans[1:], texts[1:], strict=True)):
+                continue
+            cut = replace(cut, support=(*cut.support, *spans[1:]))
+        cuts[key] = cut
+    if not cuts:
+        return cuts
+    direct = dict(cuts)
+    for key, (statement, spans, texts) in rows.items():
+        if key in direct or len(spans) != 1 or not texts[0].strip():
+            continue
+        span, = spans
+        candidates = {cut.removed.byte_start: cut for source, cut in direct.items()
+                      if cut.removed.evidence_id == span.evidence_id
+                      and rows[source][1][0].byte_end <= span.byte_start
+                      and words_exclusion(rows[source][0], statement) is None
+                      and cut.told_by(statement)
+                      and (cut.bearers or all(line.partition(cut.value)[0].endswith(" at ")
+                                              for line in (rows[source][0], statement)))}
+        if len(candidates) != 1:
+            continue
+        origin, = candidates.values()
+        if colour and origin.bearers:
+            detail = detail_request(request) or DetailRequest("colour", origin.bearers[0])
+            if quote_ranges(texts[0], [origin.value], detail):
+                continue
+            rest = detail_reworded(statement, detail, [origin.value])
+        else:
+            if shows(texts[0], origin.value):
+                continue
+            rendered = reworded_statement(statement, names={}, values=[origin.value])
+            rest = rendered[0] if rendered and not rendered[1] else None
+        if rest and not origin.told_by(rest) and not shows(rest, origin.value):
+            cuts[key] = replace(origin, statement=rest, support=(span,))
+    return cuts

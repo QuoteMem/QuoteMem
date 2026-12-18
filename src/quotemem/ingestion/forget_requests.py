@@ -83,12 +83,13 @@ from itertools import groupby
 from typing import Final, Literal
 
 from quotemem.core import privacy_epoch
-from quotemem.core.forget_match import TIES
+from quotemem.core.forget_match import TIES, command_body, negated, prohibits_forget
 from quotemem.core.forget_pick import MAX_FORGET_STATEMENT_CHARS
-from quotemem.core.forget_reword import title_before
+from quotemem.core.forget_reword import change_parts, code_ranges, reports_retirement, title_before
 from quotemem.core.recall_agent import CALENDAR, SENTENCE, request_sentences
 from quotemem.core.run_inputs import InputMessageV1
 from quotemem.core.sensitivity_rules import classify
+from quotemem.ingestion.temporal_lexicon import DAYS, PERIODS
 
 MAX_CHAT_FORGETS: Final = 16
 """The requests one Add carries out at most, in message order; later ones are left."""
@@ -108,8 +109,8 @@ _REMEMBER = re.compile(
 _RECORD = re.compile(
     rf"^\W*{_OPENER}{_POLITE}(?P<verb>(?:(?:do not|don't|dont|never) "
     rf"(?:keep|store|save|record|retain))|stop (?:keeping|storing|saving|recording)|"
-    rf"remove|delete|erase|wipe|clear|drop|purge)\s+(?P<object>.+?)\s+"
-    rf"(?:in|into|to|from|out of) {_MEMORY}\b\W*(?P<rest>.*)$",
+    rf"remove|delete|erase|wipe|clear|drop|purge)\s+(?:(?P<object>.+?)\s+"
+    rf"(?:in|into|to|from|out of) {_MEMORY}\b\W*(?P<rest>.*)|{_MEMORY} from (?P<speech>.+))$",
     re.IGNORECASE | re.DOTALL)
 _ZH = re.compile(
     r"^\W*(?:请|麻烦|能不能|可以)?(?:你)?(?:帮我)?(?:(?P<verb>忘记|忘掉|(?:不要|别|不用)(?:再)?"
@@ -120,7 +121,7 @@ _END: Final = r"[^\w+#%]*$"
 punctuation, never the symbols that end a word ("C++", "C#", "100%")."""
 _ZH_COMPLETE = re.compile(
     r"^\W*(?:请|麻烦|能不能|可以)?(?:你)?(?:帮我)?(?:把(?P<object>.+?)(?:给)?"
-    r"(?P<baverb>忘掉|忘了|忘记|删掉|删除|去掉)(?:吧|了|啊|呀)*|(?:不要|别|不用)(?:再)?"
+    r"(?P<baverb>忘[掉了记]|删[掉除了]|去掉)(?:吧|了|啊|呀)*|(?:不要|别|不用)(?:再)?"
     r"记(?![住得录错混反岔乱])(?P<bare>.+?))" + _END, re.DOTALL)
 # The agent mode's forms (``complete``). They follow the plugins' own reading of a request
 # (``integrations/core/forget.mjs``, ``detectForget``), so the statement a plugin sends and the
@@ -186,7 +187,7 @@ _SAID_HEAD = re.compile(
     r"^(?:(?:the|that|this|those|these|all|our|your|my)\s+){0,2}(?:(?:previous|prior|earlier|"
     r"last|old|whole|entire|little|other)\s+)*(?:stuff|things?|conversations?|chats?|"
     r"discussions?|sessions?|talks?|everything)\b", re.IGNORECASE)
-_CONVERSING = re.compile(r"\b(?:we|we've|we'd|us|our|you|your)\b", re.IGNORECASE)
+CONVERSING = re.compile(r"\b(?:we|we've|we'd|us|our|you|your)\b", re.IGNORECASE)
 """Starting the work over, not a fact: "forget the stuff we discussed", "... the things from
 our last session" (`_SAID_HEAD` with "we", "our" or "you" and no "I", "me" or "my" after it);
 "forget the conversation we had about my divorce" is a request."""
@@ -280,17 +281,16 @@ _TRAILING_AGENT = re.compile(r"(?:[\s,]+(?:pls|plz|thx))+\W*$", re.IGNORECASE)
 _SAID_BACK = re.compile(
     r"^i (?:just |ever |also )?(?:said|told you|mentioned|wrote|typed)(?:\s+(?:that|it|this|those|"
     r"these|so|earlier|before|just now|anything))*$", re.IGNORECASE)
-_SAID = (r"i (?:just |have |'ve |had )?(?:said|told you|mentioned|shared|wrote|typed|sent)"
-         r"(?: (?:earlier|before|just now))?")
 _BACK = re.compile(
-    rf"^(?:(?:it|this|that|those|these)(?: information| detail| details)?|(?:what|everything|all|"
-    rf"anything|whatever) (?:that )?{_SAID}|(?:the |my )?(?:last|previous) (?:thing|things|"
-    rf"sentence|message)s? (?:that )?{_SAID}|my (?:last|previous) (?:message|sentence))\W*$",
-    re.IGNORECASE)
-"""A reference back only the plugins read ("forget I said it", "forget my last message"): the
-in-chat forget reads no such request."""
+    r"^(?:(?P<point>(?P<idiom>it)|this|that|those|these)(?: information| detail| details)?|"
+    r"my (?:last|previous) (?:message|sentence)|(?:(?P<what>what|everything|all|anything|"
+    r"whatever)|(?:the |my )?(?:last|previous) (?:thing|things|sentence|message)s?) "
+    r"(?:that )?i (?:just |have |'ve |had )?(?:(?P<spoken>said|told you|mentioned|shared|"
+    r"wrote|typed)|sent)(?: (?:earlier|before|just now))?)\W*$", re.IGNORECASE)
+"""In-chat references point back directly or recall what the user said. Only the
+plugins also read a previous message or what was sent."""
 _ZH_BACK = re.compile(
-    r"^我?(?:刚才|刚刚|之前|前面|上面|方才)?(?:(?:说|讲|提|写|告诉你)(?:过)?的(?:话|内容|那些|这些|事|东西|"
+    r"^我?(?:刚才|刚刚|之前|前面|上面|方才)?(?:(?:(?:跟你)?[说讲]|提|写|告诉你)(?:过)?的(?:话|内容|那些|这些|事|东西|"
     r"那句话?|这句话?)?|(?:问|提问)(?:过)?(?:你)?的(?:话|问题|那个问题|这个问题|事|东西|那些|这些)?)$")
 _ASKS_THAT = re.compile(r"^that\s+(?:i|i'm|i've|i'd|i'll|my|we|we're|we've|our)\b", re.IGNORECASE)
 _CLOSING = re.compile(r"\b(?:please|pls|plz|thanks|thank you|thx)\W*$", re.IGNORECASE)
@@ -453,11 +453,6 @@ _TRAILING = re.compile(r"(?:[\s,]+(?:please|for me|thanks|thank you))*" + _END,
 _DISMISSAL = re.compile(r"^(?:about )?(?:it|this|that|them|everything)\b(?:\W*$|\s*[,—–-].*$)",
                         re.IGNORECASE | re.DOTALL)
 _RETRACTION = re.compile(r"^(?:that |what )?i (?:just |ever )?asked\b", re.IGNORECASE)
-_REFERENCE = re.compile(
-    r"^(?:(?:it|this|that|those|these)(?: information| detail| details)?|"
-    r"(?:what|everything|all|anything|whatever) (?:that )?i (?:just |have |'ve |had )?"
-    r"(?:said|told you|mentioned|shared|wrote|typed)(?: (?:earlier|before|just now))?)\W*$",
-    re.IGNORECASE)
 _TOLD = re.compile(
     r"^(?:the|that|this|any|all|those|these)\s+(?:detail|details|fact|facts|information|info|"
     r"preference|preferences|memory|memories|thing|things|part|stuff|bit)\s+"
@@ -635,6 +630,22 @@ def _separate(kept: str, rest: str, *, zh: bool) -> bool:
                 and _NOW_CLAUSE.match(rest))
 
 
+def _before_reset(target: str, *, zh: bool) -> str | None:
+    """A closing after a personal fact ends the target. A withdrawal cancels it."""
+    cut, opening, continues = ((_ZH_CUT, _ZH_RESET, _ZH_RESET_GOES_ON) if zh
+                               else (_CLAUSE, _RESET, _RESET_GOES_ON))
+    back = (_ZH_BACK,) if zh else (_SAID_BACK, _BACK, _RETRACTION)
+    for boundary in cut.finditer(target):
+        rest = target[boundary.end():]
+        if (reset := opening.match(rest)) is None:
+            continue
+        before = target[:boundary.start()].strip()
+        if withdrawn(rest) or not _personal(before) or any(rule.match(before) for rule in back):
+            return None
+        return target if continues.search(rest[reset.end():]) else before
+    return target
+
+
 def _english(sentence: str, *, assistant: bool, complete: bool = False,
              explicit: bool = False) -> _Found | None:
     """The object of an English request sentence, else None (``complete``: the ``agent``
@@ -652,7 +663,7 @@ def _english(sentence: str, *, assistant: bool, complete: bool = False,
         verb = "forget"
     elif (match := _REMEMBER.match(text)) is not None:
         verb = "remember"
-    elif (match := _RECORD.match(text)) is not None:
+    elif (match := _RECORD.match(text)) is not None and match["speech"] is None:
         verb = "record"
     else:
         return None
@@ -690,28 +701,22 @@ def _english(sentence: str, *, assistant: bool, complete: bool = False,
             return None
     full = target
     if complete:
-        for boundary in _CLAUSE.finditer(target):
-            rest = target[boundary.end():]
-            if (reset := _RESET.match(rest)) is None:
-                continue
-            before = target[:boundary.start()].strip()
-            if _NEVERMIND.match(rest) or not _personal(before) or any(
-                    rule.match(before) for rule in (_SAID_BACK, _BACK, _REFERENCE, _RETRACTION)):
-                return None  # "Forget what I just said, let's start over.": a dismissal.
-            if not _RESET_GOES_ON.search(rest[reset.end():]):
-                target = before  # "Please forget that I'm pregnant, let's move on.": it closes.
-            break
+        kept = _before_reset(target, zh=False)
+        if kept is None:
+            return None
+        target = kept
     if complete and (head := _SAID_HEAD.match(target)) is not None and not _SPEAKER.search(
-            target[head.end():]) and _CONVERSING.search(target):
+            target[head.end():]) and CONVERSING.search(target):
         return None
     if _RETRACTION.match(target) or (complete and _SAID_BACK.match(target)):
         return None
     if verb == "forget" and not names_memory and _DISMISSAL.match(target):
         return None
-    if _REFERENCE.match(target):
-        return _Found("", "", back=True)
-    if complete and _BACK.match(target):
-        return None
+    if back := _BACK.match(target):
+        if back["point"] or (back["what"] and back["spoken"]):
+            return _Found("", "", back=True)
+        if complete:
+            return None
     clause, *after = _CLAUSE.split(target)
     work = _WORK_HEAD.match(target) if complete else None
     if work is not None and (_WORK_TAIL.match(target[work.end():])
@@ -775,16 +780,10 @@ def _chinese(sentence: str, *, assistant: bool, complete: bool = False) -> _Foun
         return None
     full = target
     if complete:
-        for boundary in _ZH_CUT.finditer(target):
-            rest = target[boundary.end():]
-            if (reset := _ZH_RESET.match(rest)) is None:
-                continue
-            before = target[:boundary.start()].strip()
-            if _ZH_NEVERMIND.match(rest) or not _personal(before) or _ZH_BACK.match(before):
-                return None
-            if not _ZH_RESET_GOES_ON.search(rest[reset.end():]):
-                target = before  # "忘掉我怀孕了，说点别的吧": the closing is no part of it.
-            break
+        kept = _before_reset(target, zh=True)
+        if kept is None:
+            return None
+        target = kept
     if complete and (_ZH_NOT_A_FACT.match(target)
                      or _ZH_SAID_RESET.match(_ZH_PARTICLES.sub("", target))
                      or any(_ZH_INSTEAD.match(part) for part in re.split("[，,；;]", target)[1:])):
@@ -877,8 +876,7 @@ def forget_requests(
             continue
         before = ""
         speaker = _speaker(message)
-        label = _LABEL.match(message.content)
-        content = message.content if label is None else message.content[label.end():]
+        content = unlabelled(message.content)
         if complete and _COMMAND.match(content):
             previous = content
             continue
@@ -894,8 +892,7 @@ def forget_requests(
                     _RESET.match(following) or _ZH_RESET.match(following)):
                 # "Forget my phone number. Never mind.", "Forget the stuff about the movie.
                 # Let's talk about work.": a dismissal; after a fact of the user's it closes.
-                if hit.back or not _personal(hit.kept) or _NEVERMIND.match(following) or (
-                        _ZH_NEVERMIND.match(following)):
+                if hit.back or not _personal(hit.kept) or withdrawn(following):
                     hit = None
             statement: str | None
             if hit is None:
@@ -935,12 +932,62 @@ _WHOLE_ZH = re.compile(
 _WHOLE_NAME_EN = re.compile(r"^[A-Z][a-z]+(?: [A-Z][a-z]+)?$")
 _WHOLE_TITLE_EN = re.compile(
     r"^(?:(?:[Pp]rof|[Dd]r|[Mm]rs?|[Mm][sx])\.?|[Pp]rofessor|[Dd]octor|[Aa]unt|[Uu]ncle|[Cc]oach|"
-    r"[Cc]aptain)\s+(?P<name>[A-Z][a-z]+(?: [A-Z][a-z]+)?)$")
+    r"[Cc]aptain)\s+(?P<name>"
+    r"[A-Z][a-z]*(?:['\u2019-]?[A-Z][a-z]+)*(?: [A-Z][a-z]*(?:['\u2019-]?[A-Z][a-z]+)*)?)$")
 _ZH_FULL_NAME = re.compile(
     rf"^(?:欧阳|上官|司马|诸葛|慕容|东方|皇甫|令狐|宇文|尉迟|夏侯|南宫|司徒|公孙|端木|西门|"
     rf"[{_ZH_SURNAMES}乔柳温傅颜倪齐骆])[\u4e00-\u9fff]{{1,2}}$")
 _WHOLE_TIE_EN = re.compile(r"^(?:my|our)\s+(?P<tie>[a-z][a-z' -]*)$", re.IGNORECASE)
 _WHOLE_TIE_ZH = re.compile(r"^我们?的?(?P<tie>[\u4e00-\u9fff]{1,6})$")
+
+
+def unlabelled(text: str) -> str:
+    """A message without its speaker's leading label ("Mira: forget my locker code")."""
+    label = _LABEL.match(text)
+    return text if label is None else text[label.end():]
+
+
+def direct_object(text: str) -> str:
+    """The complete object of a direct command, without sentence punctuation."""
+    return _TRAILING.sub("", command_body(text))
+
+
+def _reference(text: str) -> bool:
+    back = _BACK.fullmatch(text)
+    return bool(back and (back["point"] or (back["what"] and back["spoken"])))
+
+
+def command_target(words: str, quote: str) -> bool:
+    """An object may include a final particle as part of the actual name."""
+    return quote == words or quote == _ZH_PARTICLES.sub("", words)
+
+
+def points_back(words: str) -> bool:
+    """A reference to another turn cannot be looked up as a stored name."""
+    return bool(_reference(words) or _ZH_BACK.match(words) or _RETRACTION.match(words))
+
+
+def withdrawn(text: str) -> bool:
+    """A conversational withdrawal cannot point back to a previous message."""
+    reference = _BACK.fullmatch(direct_object(text))
+    return bool(_NEVERMIND.match(text) or _ZH_NEVERMIND.match(text)
+                or reference and reference["idiom"] == reference[0])
+
+
+def reports_change(text: str) -> bool:
+    """A value reported as current or retired, with no separate request."""
+    before, after = change_parts(text)
+    if not code_ranges(text) or not (reports_retirement(text)
+                                     or _NOW_CLAUSE.match((after or before).strip())):
+        return False
+    return not any(direct_object(clause) or is_request(clause, complete=True)
+                   for clause in map(str.strip, (before, after)) if clause)
+
+
+def declines_forget(text: str, asked: tuple[str, ...]) -> bool:
+    """Keep a bare direct target, but never turn rejected speech back into one."""
+    return (withdrawn(text) or reports_change(text) or prohibits_forget(text)
+            or not asked and text.rstrip().endswith(("?", "？")) and whole_statement(text) == text)
 
 
 def _said_object(statement: str) -> str:
@@ -959,6 +1006,7 @@ def asks_email(statement: str) -> bool:
     return bool(words and (words[-1].startswith(_KINDS[1]) or set(words) & set(_KINDS[1])))
 
 
+@privacy_epoch.derived
 def old_value(statement: str, *, roles: bool = False) -> str | None:
     """The plain words of a request for an old value of the user's: "my old address" gives
     "my address" and "我以前那辆车" "我的车" (`StatementForget`'s old-value rule takes the
@@ -1029,6 +1077,18 @@ def whole_referent(statement: str) -> tuple[Literal["name", "tie"], str] | None:
     (`person_only`)."""
     found = _whole(statement)
     return None if found is None else (found[0], found[1])
+
+
+def asks_all_of(words: str, whole: bool) -> bool:
+    """Whether a request asks for all of somebody or something: the parse read it so
+    (``whole``, in any language), or its own words do (`whole_referent`)."""
+    return whole or whole_referent(words) is not None
+
+
+def bare_tie(words: str) -> str | None:
+    """Return the complete description in a possessive object, without its possessor."""
+    match = _WHOLE_TIE_EN.fullmatch(words) or _WHOLE_TIE_ZH.fullmatch(words)
+    return match["tie"] if match else None
 
 
 def whole_words(words: str, whole: bool) -> str:
@@ -1137,6 +1197,36 @@ def titled_as_asked(statement: str, asked: str) -> bool:
     return shown == {title_before(asked, len(asked) - len(without_title(asked)))}
 
 
+PAST_PERIODS: Final = tuple(day for day, shift in DAYS.items() if shift < 0) + tuple(
+    period for period, relation in PERIODS.items() if relation == PERIODS["last week"])
+"""Calendar names already understood by the resolver for prior days and weeks."""
+
+
+def speech_object(clause: str) -> str:
+    """A memory can be the verb's object with the source of speech after it."""
+    if match := _RECORD.fullmatch(clause):
+        return match["speech"] or ""
+    lead, comma, rest = clause.partition(",")
+    if comma and lead.isalpha() and not negated(lead):
+        match = _RECORD.fullmatch(rest.strip())
+        if match and match["polite"]:
+            return match["speech"] or ""
+    return ""
+
+
+def speech_reference(target: str) -> bool:
+    """Whether the complete object points back to the user's own words."""
+    if (back := _BACK.fullmatch(target)) and back["what"] and back["spoken"]:
+        return True
+    # In object-first requests the verb may switch languages before the result particle.
+    # Removing an embedded calendar word can leave a gap between Han
+    # subject and predicate. Match the complete clause, never a substring.
+    clause = "".join(target.replace(" forget ", "忘").split())
+    moved = _ZH_COMPLETE.fullmatch(clause)
+    return bool(_ZH_BACK.fullmatch((moved["object"] if moved else clause) or ""))
+
+
+@privacy_epoch.derived
 def is_request(text: str, *, complete: bool = False) -> bool:
     """Whether a text, read as one user message, makes a forget request: it records a request.
 

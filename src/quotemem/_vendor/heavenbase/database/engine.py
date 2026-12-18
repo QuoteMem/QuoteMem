@@ -8,6 +8,7 @@ import random
 import re
 import time
 from os.path import isabs, realpath
+from urllib.parse import quote
 
 from sqlalchemy import create_engine, event
 
@@ -153,6 +154,16 @@ def _open_resolved_file(engine: Any, spec: DBSpec) -> None:
             before = original_params.get(key)
             if before != after and cparams.get(key) == before:
                 cparams[key] = after
+
+    # SQLAlchemy hands SQLite a native name. Its default Windows VFS
+    # still has a separate UTF-8 length limit on extended drive paths.
+    @event.listens_for(engine, "do_connect")
+    def _connect_extended(
+        dialect: Any, record: Any, args: list[Any], params: dict[str, Any],
+    ) -> None:
+        if args and isinstance(args[0], str) and args[0].startswith("\\\\?\\"):
+            args[0] = "file:" + quote(args[0], safe="") + "?vfs=win32-longpath"
+            params["uri"] = True
 
 
 def _register_mysql_transactions(engine: Any) -> None:

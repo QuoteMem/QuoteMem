@@ -57,6 +57,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
 
+from quotemem.core.calibration import calibration
 from quotemem.core.forget_match import TIES, exclusion, named_ties, negated, ties
 from quotemem.core.recall_agent import CALENDAR, GENERIC, STOP, content_terms, sentences
 from quotemem.core.session_rollup import RESTATED_SHARE
@@ -413,7 +414,8 @@ def says(statement: Told, fact: str, vector: Sequence[float] = (), space: str = 
     if not any(vector):
         return False
     unit = unit_vector(vector)
-    return any(own == space and any(raw) and cosine(unit, unit_vector(raw)) >= RESTATE_COSINE
+    floor = calibration(space).cross(RESTATE_COSINE)
+    return any(own == space and any(raw) and cosine(unit, unit_vector(raw)) >= floor
                for raw, own in statement.vectors)
 
 
@@ -449,6 +451,23 @@ def _said(text: str) -> frozenset[str]:
     tie a person or animal word of theirs names alone (`named_ties`: "猫" names "cat";
     "pet" names none)."""
     return _terms(text) | _singles(text) | named_ties(text)
+
+
+def separate_assertions(text: str, asserts: Asserts) -> Iterable[tuple[int, str]]:
+    """Offsets and words of independent assertions beside a non-assertion.
+
+    A quotation does not assert its words in the speaker's own voice.
+    """
+    first = 0
+    quoted = [match.span() for match in _QUOTE.finditer(text)]
+    for clauses in _sentence_clauses(text):
+        mixed = len(clauses) > 1 and not all(map(asserts, clauses))
+        for clause in clauses:
+            low = text.index(clause, first)
+            first = low + len(clause)
+            if (mixed and asserts(clause) and content_terms(clause)
+                    and not any(start < first and low < end for start, end in quoted)):
+                yield low, clause
 
 
 def _sentence_clauses(text: str) -> list[list[str]]:
@@ -644,6 +663,12 @@ def _owns(own: str, clause: str) -> bool:
     return mention is not None and _OWNED_BY.search(clause[:mention]) is not None
 
 
+def other_person(head: str, words: Iterable[str]) -> bool:
+    """Check the subject and its folded words for another person's pronoun or possession."""
+    return bool(_OTHER_PERSON.intersection(words) or _HAN_PRONOUN.search(head)
+                or _SOMEONES.search(head))
+
+
 def _users(own: str, clause: str) -> bool:
     """Whether the clause has the user as the subject of the statement ``own``, from the words
     before the first one it claims (`_head`), discourse words and a name the clause opens on
@@ -668,13 +693,10 @@ def _users(own: str, clause: str) -> bool:
     head = _HAN_DISCOURSE.sub(" ", _head(clause, claimed))
     cut = _CONTRACTED.sub(" ", head)
     words = list(_LATIN_WORD.finditer(cut))
-    if _OTHER_PERSON.intersection(word.group().casefold() for word in words) or (
-            _HAN_PRONOUN.search(head) or _SOMEONES.search(head)):
+    if other_person(head, (word.group().casefold() for word in words)) or any(
+            not found & named for _, _, found in _beings(head)):
         return False
-    if any(not found & named for _, _, found in _beings(head)):
-        return False
-    first = next((word for word in words if word.group().casefold() in _FIRST_PERSON), None)
-    at = first.start() if first is not None else cut.find("我")
+    at = next((m.start() for m in words if m[0].casefold() in _FIRST_PERSON), cut.find("我"))
     if at < 0 or not _opening(cut[:at]):
         return False
     after = cut[at:]

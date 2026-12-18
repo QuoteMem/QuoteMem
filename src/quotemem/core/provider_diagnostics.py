@@ -139,6 +139,8 @@ class ProviderAttemptV1(StrictModel):
     outcome: ProviderErrorClass | Literal["response"]
     timeout_phase: TimeoutPhase | None = None
     status_code: Annotated[int, Field(ge=100, le=599)] | None = None
+    unreached: bool = Field(default=False, exclude_if=lambda value: not value)
+    """No connection to the host was made: its name, the connection itself or its timeout."""
     decision: Literal["retry", "exhausted", "budget_exhausted", "not_retryable", "response"]
     backoff_ms: Annotated[int, Field(ge=0, le=2**63 - 1)] = 0
     attempt_wall_ms: Annotated[int, Field(ge=1, le=MAX_EXTRACTION_ATTEMPT_MS)] | None = Field(
@@ -172,6 +174,9 @@ class ProviderAttemptV1(StrictModel):
             raise ValueError("Extended timeout diagnostics require the actual call budget")
         if (self.outcome == "timeout") != (self.timeout_phase is not None):
             raise ValueError("Timeout observations require their actual phase")
+        if self.unreached and (self.status_code is not None or not (
+                self.outcome == "unavailable" or self.timeout_phase == "connect")):
+            raise ValueError("A host that was not reached sends no status")
         if (self.outcome == "response") != (self.decision == "response"):
             raise ValueError("Only accepted transport responses have a response decision")
         if self.backoff_ms and self.decision not in {"retry", "budget_exhausted"}:
@@ -231,27 +236,33 @@ nothing about the unit or member it carried. It ends when the key works again
 
 
 def access_refused(detail: ProviderFailureDetailV1 | None) -> bool:
-    """Tell whether a failed call's final send was refused for its key's access or quota.
+    """Tell whether a failed call's final send was refused for its key's access or quota, or
+    never reached the provider: an outage, which says nothing of the request either way.
 
     Args:
         detail: The failed call's bounded HTTP diagnostics, when it has them.
 
     Returns:
-        bool: True when the call's final physical send answered 401, 403 or 429.
+        bool: True when the call's final physical send answered 401, 403 or 429, or when no
+            connection was made for it.
     """
-    return detail is not None and detail.attempts[-1].status_code in ACCESS_REFUSAL_STATUSES
+    return detail is not None and _unread(detail.attempts[-1])
+
+
+def _unread(attempt: ProviderAttemptV1) -> bool:
+    return attempt.unreached or attempt.status_code in ACCESS_REFUSAL_STATUSES
 
 
 def access_refused_sends(detail: ProviderFailureDetailV1 | None) -> int:
-    """Count a failed call's physical sends the provider refused for access or quota.
+    """Count a failed call's physical sends the provider refused for access or quota or never got.
 
     Args:
         detail: The failed call's bounded HTTP diagnostics, when it has them.
 
     Returns:
-        int: The sends that answered 401, 403 or 429; 0 without diagnostics.
+        int: The sends that answered 401, 403 or 429 or made no connection; 0 without
+            diagnostics.
     """
     if detail is None:
         return 0
-    return sum(1 for attempt in detail.attempts
-               if attempt.status_code in ACCESS_REFUSAL_STATUSES)
+    return sum(1 for attempt in detail.attempts if _unread(attempt))

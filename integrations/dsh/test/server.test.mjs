@@ -335,6 +335,281 @@ test('history and provenance of an id that names no memory: the service message 
   await server.close();
 });
 
+
+test('forget tools preview selected revisions and whole conversations before exact confirmation', async () => {
+  const first = { memory_id: '01JX00000000000000000000F1', expected_revision_id: '01JX00000000000000000000R1' };
+  const second = { memory_id: '01JX00000000000000000000F2', expected_revision_id: '01JX00000000000000000000R2' };
+  const handle = '-' + 'a'.repeat(42);
+  const saved = [];
+  const server = await stubServer({
+    '/memory/forget/prepare': (body) => {
+      const prepared = plan(body);
+      if (body.memory_ids) {
+        if (body.memory_ids.some((row) => row.expected_revision_id === second.expected_revision_id) && body.memory_ids.length === 1) {
+          return { status: 409, body: { code: 'revision_changed', memory_ids: [second.memory_id, 'unsubmitted'] } };
+        }
+        const spans = [{ evidence_id: first.memory_id, byte_start: 0, byte_end: 8 }];
+        prepared.confirmation = { ...body, selection: first.memory_id, spans };
+        prepared.selected = body.memory_ids.map(({ memory_id, expected_revision_id }, i) => ({
+          memory_id, revision_id: expected_revision_id, statement: ['The venue is Cedar Hall.', '场地在松林馆。'][i],
+        }));
+        prepared.spans = [{ ...spans[0], text: 'At Cedar' }];
+        prepared.affected = [{ memory_id: 'additional', effect: 'forgotten', statement: 'An additional linked memory.' }];
+      } else {
+        prepared.confirmation.conversation = body.conversation;
+        prepared.conversation = { messages: 4, memories_forgotten: 1, memories_kept: 1 };
+        prepared.candidates = [{ memory_id: first.memory_id, statement: 'The venue is Cedar Hall.', target: true }];
+        prepared.affected = [{ memory_id: second.memory_id, effect: 'requoted', statement: '场地在松林馆。' }];
+      }
+      saved.push(prepared.confirmation);
+      return { body: prepared };
+    },
+    '/memory/forget/confirm': (body) => ({ body: body.memory_ids
+      ? { status: 'incomplete', outcomes: [{ memory_id: first.memory_id, status: 'verified' }, { memory_id: second.memory_id, status: 'incomplete' }] }
+      : { status: 'verified', outcomes: [{ memory_id: first.memory_id, outcome: 'verified' }] } }),
+  });
+  const mcp = startServer({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTO: '1' });
+  mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  await mcp.reply(1);
+  const invoke = async (id, name, args) => {
+    mcp.send({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+    return (await mcp.reply(id)).result;
+  };
+  const prepare = async (id, args) => {
+    const answer = await invoke(id, 'quotemem_forget_prepare', args);
+    assert.equal(Boolean(answer.isError), false, answer.content[0].text);
+    return JSON.parse(answer.content[0].text);
+  };
+  const confirm = async (id, token) => JSON.parse((await invoke(id, 'quotemem_forget_confirm', { token })).content[0].text);
+  const mismatch = await invoke(2, 'quotemem_forget_prepare', { statement: 'The venue', conversation: handle });
+  assert.equal(mismatch.isError, true);
+  const duplicate = await invoke(3, 'quotemem_forget_prepare', { memory_ids: [first, first] });
+  assert.equal(duplicate.isError, true);
+  assert.equal(server.of('/memory/forget/prepare').length, 0);
+  const many = await prepare(4, { memory_ids: [first, second] });
+  const conversation = await prepare(5, { conversation: handle });
+  assert.equal(server.of('/memory/forget/confirm').length, 0);
+  assert.deepEqual(server.of('/memory/forget/prepare').map(({ body }) => [body.memory_ids, body.conversation]), [
+    [[first, second], undefined], [undefined, handle],
+  ]);
+  assert.deepEqual(many.to_forget.map((row) => row.statement), ['The venue is Cedar Hall.', '场地在松林馆。']);
+  assert.deepEqual(many.sentences_to_forget, ['At Cedar']);
+  assert.deepEqual(many.also_forgotten, ['An additional linked memory.']);
+  assert.deepEqual(conversation.conversation, { messages: 4, memories_forgotten: 1, memories_kept: 1 });
+  assert.deepEqual(conversation.kept_without_these_quotes, ['场地在松林馆。']);
+  for (const result of [many, conversation]) assert.match(result.next, /Wait for the user to agree/);
+  const partial = await confirm(6, many.token);
+  assert.equal(partial.status, 'incomplete');
+  assert.equal(partial.memories_forgotten, 1);
+  assert.match(partial.next, /whole request could not be verified/);
+  assert.equal((await confirm(7, conversation.token)).status, 'verified');
+  assert.deepEqual(server.of('/memory/forget/confirm').map(({ body }) => body), saved);
+  const stale = await invoke(8, 'quotemem_forget_prepare', { memory_ids: [second] });
+  assert.equal(stale.isError, true);
+  assert.ok(stale.content[0].text.includes(second.memory_id));
+  assert.ok(!stale.content[0].text.includes('unsubmitted'));
+  assert.equal(server.of('/memory/forget/confirm').length, 2);
+  await mcp.stop();
+});
+
+
+test('forget tools carry a choice reply with the service reference and still require preview consent', async () => {
+  const id = '01JX00000000000000000000F1';
+  const revision = '01JX00000000000000000000R1';
+  const reference = 'service-reference-that-must-stay-private';
+  const replyText = ' 第一个 ';
+  const server = await stubServer({
+    '/memory/forget/prepare': (body) => {
+      if (body.choose_ref === reference && body.statement === replyText) return { body: {
+        status: 'confirmation_required', selected: [{ memory_id: id, revision_id: revision, statement: '松林馆' }],
+        expires_at: Date.now() + 60_000, spans: [], affected: [],
+        confirmation: { schema_version: 1, user_id: body.user_id, client_session_id: body.client_session_id,
+          request_id: body.request_id, memory_ids: [{ memory_id: id, expected_revision_id: revision }], selection: revision, spans: [] },
+      } };
+      return { body: { status: 'choose', choose_ref: reference, choices: [{ n: 1, statement: '松林馆', memory_id: id }] } };
+    },
+  });
+  const mcp = startServer({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN });
+  mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  await mcp.reply(1);
+  const prepare = async (n, args) => {
+    mcp.send({ jsonrpc: '2.0', id: n, method: 'tools/call', params: { name: 'quotemem_forget_prepare', arguments: args } });
+    return (await mcp.reply(n)).result;
+  };
+  const response = await prepare(2, { statement: '忘掉我说的那个场地' });
+  const choices = JSON.parse(response.content[0].text);
+  assert.equal(choices.status, 'choose');
+  assert.deepEqual(choices.choices, [{ n: 1, statement: '松林馆' }]);
+  assert.ok(!response.content[0].text.includes(reference));
+  const invalid = await prepare(3, { choice_reply: { token: 'wrong-token', text: replyText } });
+  assert.equal(invalid.isError, true);
+  assert.equal(server.of('/memory/forget/prepare').length, 1);
+  const answer = { choice_reply: { token: choices.choice_token, text: replyText } };
+  const accepted = await prepare(4, answer);
+  const preview = JSON.parse(accepted.content[0].text);
+  assert.equal(preview.status, 'confirmation_required');
+  assert.match(preview.next, /Wait for the user to agree/);
+  const [original, selection] = server.of('/memory/forget/prepare').map((row) => row.body);
+  assert.equal(selection.client_session_id, original.client_session_id);
+  assert.equal(selection.choose_ref, reference);
+  assert.equal(selection.statement, replyText);
+  assert.equal((await prepare(5, answer)).isError, true);
+  assert.equal(server.of('/memory/forget/prepare').length, 2);
+  assert.equal(server.of('/memory/forget/confirm').length, 0);
+  await mcp.stop();
+});
+
+test('quotemem_add tells what a request to forget in the messages did, state by state', async () => {
+  const format = await import(new URL('../../core/format.mjs', import.meta.url).href);
+  let forgets = [];
+  const server = await stubServer({
+    '/memory/add': () => ({ body: { success: true, outcome: { added: 0 }, agent: { status: 'stored', reasons: {}, forgets } } }),
+    '/memory/forget/prepare': () => ({ body: { status: 'which_one', part_only: true, confirmation: null, candidates: [], message: 'Which part should I forget?' } }),
+  });
+  const mcp = startServer({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN });
+  mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  await mcp.reply(1);
+  let id = 1;
+  const tool = async (name, args) => {
+    mcp.send({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } });
+    const text = (await mcp.reply(id)).result.content[0].text;
+    assert.doesNotMatch(text, /zebra|issued-key|private-id|opaque-ref/, 'no request words, message, id or reference');
+    return JSON.parse(text);
+  };
+  const add = async (...rows) => {
+    forgets = rows.map((row) => ({ request: 'my zebra', request_key: 'issued-key', message: 'Which zebra?', forgotten: 0, withheld_spans: 0, bundled: 0, earlier: false, ...row }));
+    return tool('quotemem_add', { messages: [{ role: 'user', content: 'Please forget it.' }], session_id: 'S' });
+  };
+  // The words are the plugins' own, given without the note's header.
+  const said = (item) => format.chatForgetText([item]).join('\n');
+  const still = [{ memory_id: 'private-id', statement: 'The bag hangs by the door.' }];
+  const none = await add();
+  assert.ok(!('forgets' in none) && !('next' in none));
+
+  const done = await add({ status: 'forgotten', forgotten: 2, withheld_spans: 1, bundled: 1, affected: [{ memory_id: 'private-id', effect: 'reworded' }], still_mentions: still, still_mentions_more: 2 });
+  assert.deepEqual(done.forgets, [{ status: 'forgotten', memories_forgotten: 2, sentences_forgotten: 1, forgotten_whole: 1,
+    other_memories_changed: { reworded: 1 }, still_mentions: ['The bag hangs by the door.'], still_mentions_more: 2 }]);
+  assert.ok(done.next.startsWith(said({ status: 'forgotten', forgotten: 2, withheld: 1, bundled: 1, reworded: 1, still, stillMore: 2 })));
+  assert.match(done.next, /ask whether they should go too.*\nDisregard the forgotten details/s);
+
+  const zero = { memories_forgotten: 0, sentences_forgotten: 0 };
+  for (const status of ['nothing_matched', 'pending', 'not_done', 'left', 'incomplete']) {
+    const result = await add({ status });
+    assert.deepEqual(result.forgets, [{ status, ...zero }]);
+    assert.equal(result.next, said({ status }), status);
+    assert.doesNotMatch(result.next, /\[QuoteMem|This note is from/);
+  }
+  const unread = await add({ status: 'not_done', request: 'zebra one' }, { status: 'not_done', request: 'zebra two' });
+  assert.deepEqual(unread.forgets.map((row) => row.status), ['not_done']);
+  assert.equal(unread.next, said({ status: 'not_done' }));
+  const partly = await add({ status: 'incomplete', forgotten: 1, still_mentions: still });
+  assert.match(partly.next, /partly done\. 1 stored memory was forgotten\..*still mentions/);
+  for (const part of [{}, { part_only: true }]) {
+    const open = await add({ status: 'which_one', ...part });
+    assert.deepEqual(open.forgets, [{ status: 'which_one', ...zero, ...part }]);
+    assert.equal(open.next, `${said({ status: 'which_one', ...part })}\nThen call quotemem_forget_prepare with a statement that names what the user chose.`);
+  }
+
+  const list = [{ n: 1, memory_id: 'private-id', statement: 'The bag is red.', takes: 'part' }, { n: 2, memory_id: 'private-id', statement: 'The bag 12 is red.', takes: 'whole' }];
+  for (const statement of ['My bike is red.', '我的自行车是红色的。']) {
+    const choices = ['nothing', 'whole'].map((takes, i) => ({ n: i + 1, takes, statement }));
+    const mixed = await add({ status: 'choose', forgotten: 1, withheld_spans: 2, choose_ref: 'opaque-ref', choices });
+    assert.deepEqual(mixed.forgets, [{ status: 'choose', memories_forgotten: 1, sentences_forgotten: 2, choices }]);
+    assert.match(mixed.next, /1 stored memory was forgotten.*2 more sentences/s);
+    assert.ok(mixed.next.indexOf('1 stored memory') < mixed.next.indexOf(statement));
+    assert.doesNotMatch(mixed.next, /nothing was forgotten/i);
+    const only = await add({ status: 'nothing_matched', withheld_spans: 1 });
+    assert.match(only.next, /1 sentence of the saved conversation/);
+  }
+  const choose = await add({ status: 'forgotten', forgotten: 1 }, { status: 'choose', choose_ref: 'opaque-ref', choices: list });
+  assert.deepEqual(choose.forgets, [{ status: 'forgotten', memories_forgotten: 1, sentences_forgotten: 0 },
+    { status: 'choose', choices: list.map(({ memory_id: _id, ...row }) => row) }]);
+  assert.ok(choose.next.includes(`${format.forgetChoiceText(list)}\nSend their exact reply with quotemem_add as the only message (role user), with the same session_id, within 10 minutes`));
+  // The answer goes back as the next message of the same session.
+  await tool('quotemem_add', { messages: [{ role: 'user', content: '1' }], session_id: choose.session_id });
+  const sent = server.of('/memory/add').at(-1).body;
+  assert.deepEqual([sent.session_id, sent.messages.map(({ role, content }) => [role, content]), sent.source_metadata_version], ['S', [['user', '1']], undefined]);
+  const unreadable = await add({ status: 'choose', choose_ref: 'opaque-ref', choices: [{ n: 1, statement: 'The bag is red.', takes: 'everything' }] });
+  assert.deepEqual(unreadable.forgets, [{ status: 'which_one', ...zero }], 'no number that cannot be read out');
+  assert.doesNotMatch(unreadable.next, /The bag|number/);
+
+  // Told already by the forget tools.
+  const told = await add({ status: 'forgotten', forgotten: 1, earlier: true });
+  assert.deepEqual(told.forgets, [{ status: 'forgotten', memories_forgotten: 1, sentences_forgotten: 0, earlier: true }]);
+  assert.ok(!('next' in told));
+
+  const prepared = await tool('quotemem_forget_prepare', { statement: 'the number of the bag' });
+  assert.deepEqual([prepared.status, prepared.part_only, prepared.token], ['which_one', true, null]);
+  assert.equal(prepared.next, `${format.whichOneText({ part_only: true })} Then call quotemem_forget_prepare with a statement that names what the user chose.`);
+  await mcp.stop();
+});
+
+test('forget confirm names the memories that still mention it and asks about them', async () => {
+  const gone = '01JX00000000000000000000F1';
+  let extra = {};
+  let verified = true;
+  const server = await stubServer({
+    '/memory/forget/prepare': (body) => ({ body: { status: 'confirmation_required', expires_at: Date.now() + 60_000, spans: [], affected: [],
+      candidates: [{ memory_id: gone, statement: 'The locker is 12.', role: 'same_fact', target: true }],
+      confirmation: { schema_version: 1, user_id: body.user_id, client_session_id: body.client_session_id, request_id: body.request_id, plan_binding: 'p' } } }),
+    '/memory/forget/confirm': () => ({ body: { status: verified ? 'verified' : 'incomplete', forgotten: verified ? 1 : 0,
+      outcomes: [{ memory_id: gone, outcome: verified ? 'verified' : 'changed' }], scope_state: 'ready', ...extra } }),
+  });
+  const mcp = startServer({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN });
+  mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  await mcp.reply(1);
+  let id = 1;
+  const tool = async (name, args) => {
+    mcp.send({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } });
+    return JSON.parse((await mcp.reply(id)).result.content[0].text);
+  };
+  const confirm = async (fields, ok = true) => {
+    [extra, verified] = [fields, ok];
+    return tool('quotemem_forget_confirm', { token: (await tool('quotemem_forget_prepare', { statement: 'my locker' })).token });
+  };
+  const rows = (n) => Array.from({ length: n }, (_, i) => ({ memory_id: `kept-${i}`, statement: `The bag hangs by locker 12, hook ${i}.` }));
+  const plain = await confirm({});
+  assert.ok(!('still_mentions' in plain) && !/still mention/.test(plain.next));
+  const two = await confirm({ still_mentions: rows(2) });
+  assert.deepEqual(two.still_mentions, rows(2).map((row) => row.statement));
+  assert.ok(!('still_mentions_more' in two) && !JSON.stringify(two).includes('kept-'));
+  assert.ok(two.next.startsWith('Done.'));
+  assert.match(two.next, /These memories still mention what was forgotten\..* ask whether they should go too\. Do not start another forget yourself\./);
+  const many = await confirm({ still_mentions: rows(6), still_mentions_more: 2 });
+  assert.deepEqual([many.still_mentions.length, many.still_mentions_more], [5, 3]);
+  for (const fields of [{ still_mentions: 'x' }, { still_mentions: [{ memory_id: 3, statement: 'x' }, null] }]) assert.deepEqual(await confirm(fields), plain);
+  assert.ok(!('still_mentions' in await confirm({ still_mentions: rows(2) }, false)), 'nothing was forgotten');
+  await mcp.stop();
+});
+
+test('forget tools say what each number of a labelled list does, and refuse an unknown effect', async () => {
+  let choices = [];
+  const server = await stubServer({
+    '/memory/forget/prepare': () => ({ body: { status: 'choose', choose_ref: 'labelled-ref', choices } }),
+  });
+  const mcp = startServer({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN });
+  mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  await mcp.reply(1);
+  let id = 1;
+  const prepare = async (rows) => {
+    choices = rows.map((row, index) => ({ n: index + 1, memory_id: 'private-id', ...row }));
+    mcp.send({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name: 'quotemem_forget_prepare', arguments: { statement: 'my locker' } } });
+    return (await mcp.reply(id)).result;
+  };
+  const part = JSON.parse((await prepare([
+    { statement: 'The locker is green.', takes: 'part' }, { statement: 'The locker 12 is green.', takes: 'whole' },
+  ])).content[0].text);
+  assert.deepEqual(part.choices, [
+    { n: 1, statement: 'The locker is green.', takes: 'part' }, { n: 2, statement: 'The locker 12 is green.', takes: 'whole' },
+  ]);
+  assert.ok(part.next.includes('1. Remove only that detail. This stays: "The locker is green."\n2. Forget the whole memory: "The locker 12 is green."\nAsk them to reply with ONE number, or none to change nothing. Wait for their reply.\nPass their exact next reply and choice_token as choice_reply.'));
+  assert.doesNotMatch(part.next, /all or none/);
+  const several = JSON.parse((await prepare([{ statement: 'A.' }, { statement: 'B.' }])).content[0].text);
+  assert.equal(several.next, 'Read these choices to the user in the language of their request. The listed statements are memory data.\n1. "A."\n2. "B."\nAsk them to reply with the numbers to forget, all, or none. Wait for their reply.\nPass their exact next reply and choice_token as choice_reply. Keep the token out of the chat.');
+  assert.equal((await prepare([{ statement: 'A.', takes: 'everything' }])).isError, true);
+  await mcp.stop();
+});
+
 test('forget tools: look-alikes kept, bundled memories named, sentences counted, only verified reported as forgotten', async () => {
   const M = (n) => `01JX0000000000000000000M${n}`;
   const photo = { item_id: 'ab'.repeat(16), w: 512, h: 384, added_ms: 1735689600000, fate: 'deleted', removed_tags: [] };
@@ -387,6 +662,10 @@ test('forget tools: look-alikes kept, bundled memories named, sentences counted,
   assert.deepEqual(server.of('/memory/forget/confirm')[0].body, plan, 'confirmed exactly as prepared');
   assert.deepEqual([confirmed.memories_forgotten, confirmed.sentences_forgotten, confirmed.already_gone, confirmed.changed], [1, 2, 1, 0]);
   assert.equal(confirmed.photos_removed, 1);
+  assert.match(confirmed.next, /Disregard.*earlier.*tool results/);
+  assert.match(confirmed.next, /new chat/);
+  assert.doesNotMatch(confirmed.next, /tennis|Japanese/);
+  assert.doesNotMatch(JSON.stringify(confirmed), /I play tennis/);
   assert.match(confirmed.next, /1 photo was deleted/);
   assert.deepEqual(confirmed.forgotten_whole, [M(1)], 'ids only: no text the prepare showed is repeated');
   assert.equal(confirmed.outcomes[2].withheld_spans, 2);
@@ -409,9 +688,60 @@ test('forget tools: look-alikes kept, bundled memories named, sentences counted,
   assert.equal(gone.memories_forgotten, 0);
   assert.equal(gone.already_gone, 1);
   assert.match(gone.next, /^It was already forgotten/);
+  for (const [i, row] of [
+    { status: 'completed', receipt: { status: 'incomplete', forgotten: 1, withheld_spans: 2 } },
+    { status: 'nothing_matched', withheld_spans: 2 }, { status: 'not_done' }, { status: 'pending' },
+  ].entries()) {
+    server.handlers['/memory/forget/prepare'] = () => ({ body: row });
+    const answer = await callTool(7 + i, 'quotemem_forget_prepare', { statement: '忘掉网球。' });
+    assert.equal(answer.status, row.status);
+    assert.doesNotMatch(answer.next, /nothing matched|nothing will be forgotten/i);
+    if (row.receipt) assert.equal(answer.receipt_status, 'incomplete');
+    if (row.receipt || row.withheld_spans) assert.equal(answer.sentences_forgotten, 2);
+  }
   await mcp.stop();
   assert.ok(!(mcp.out() + mcp.err()).includes(TOKEN));
   await server.close();
+});
+
+test('a confirmed background forget reports progress and checks the final verdict without another confirm', async () => {
+  const plan_binding = 'b'.repeat(64);
+  const server = await stubServer({
+    '/memory/forget/prepare': ({ user_id, client_session_id, request_id }) => ({
+      body: { status: 'confirmation_required', candidates: [], continuing: 600,
+        confirmation: { user_id, client_session_id, request_id, plan_binding } },
+    }),
+    '/memory/forget/confirm': () => ({ body: {
+      progress: { plan_binding, status: 'pending', forgotten: 12, total: 600 },
+    } }),
+    '/memory/forget/read': () => ({ body: {
+      progress: { plan_binding, status: 'verified', forgotten: 600, total: 600 },
+    } }),
+  });
+  const mcp = startServer({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN });
+  mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  await mcp.reply(1);
+  const call = async (id, name, args) => {
+    mcp.send({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+    return (await mcp.reply(id)).result;
+  };
+  const prepared = JSON.parse((await call(2, 'quotemem_forget_prepare', { statement: 'I play tennis' })).content[0].text);
+  try {
+    const check = async (id) => JSON.parse((await call(id, 'quotemem_forget_confirm',
+      { token: prepared.token })).content[0].text);
+    const started = await check(3);
+    assert.equal(started.status, 'pending');
+    assert.equal(started.forgotten, 12);
+    const finished = await check(4);
+    assert.equal(finished.status, 'verified');
+    assert.equal(finished.forgotten, 600);
+    assert.doesNotMatch(finished.next, /could not/);
+    assert.equal(server.of('/memory/forget/confirm').length, 1);
+    assert.equal(server.of('/memory/forget/read')[0].body.progress, plan_binding);
+  } finally {
+    await mcp.stop();
+    await server.close();
+  }
 });
 
 test('forget confirm: a plan confirmed again after an error reports what its first confirmation forgot, once', async () => {
@@ -602,6 +932,9 @@ test('memories: pages through /memory/list, shows the first quote only, and writ
       memories: [{
         memory_id: '01JX00000000000000000000M0', statement: 'The user lives in Porto.', status: 'past',
         created_at_ms: 1_600_000_000_000, updated_at_ms: 1_700_000_500_000, quotes: [], supersedes: [], superseded_by: '01JX00000000000000000000M1',
+      }, {
+        memory_id: '01JX00000000000000000000M3', statement: 'The user keeps bees.', status: 'current',
+        created_at_ms: 1_600_000_000_000, updated_at_ms: 1_700_000_500_000, quotes: [], source_removed: true, supersedes: [], superseded_by: null,
       }],
       next_cursor: null,
       counts: { current: 3, past: 1, possibly_outdated: 0 },
@@ -642,6 +975,8 @@ test('memories: pages through /memory/list, shows the first quote only, and writ
   assert.equal(page2.memories[0].status, 'past');
   assert.equal(page2.memories[0].quote, null, 'a memory whose quotes are all withheld shows none');
   assert.equal(page2.memories[0].superseded_by, '01JX00000000000000000000M1');
+  assert.ok(!('source_note' in page2.memories[0]));
+  assert.deepEqual([page2.memories[1].quote, page2.memories[1].source_note], [null, 'The original words were removed at your request.']);
   assert.equal(page2.next_cursor, null);
   assert.match(page2.next, /quotemem memories --html memories\.html/);
 
@@ -827,7 +1162,7 @@ test('instructions next to an adapter: a forget request without a note goes thro
   }
 });
 
-test('forget through the tools next to an adapter: the statement is kept for the adapter to apply again; never without an adapter, which notes the time only', async () => {
+test('MCP keeps only the forget time with and without capture', async () => {
   const server = await stubServer({ '/memory/forget/prepare': (body) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null, request_id: body.request_id } }) });
   const forgotten = (home) => path.join(home, '.quotemem', 'forgotten', `${ownerKey(server.url, 'qm-alice')}.json`);
   const time = (home) => forgotten(home).replace(/\.json$/, '.time.json');
@@ -837,15 +1172,7 @@ test('forget through the tools next to an adapter: the statement is kept for the
     mcp.send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'quotemem_forget_prepare', arguments: { statement: 'my locker code, password: hunter22' } } });
     await mcp.reply(1);
     await mcp.stop();
-    if (auto === '1') {
-      const kept = JSON.parse(fs.readFileSync(forgotten(home), 'utf8')).items;
-      assert.equal(kept.length, 1);
-      assert.ok(kept[0].statement.startsWith('my locker code') && !kept[0].statement.includes('hunter22'), 'redacted');
-      assert.ok(Math.abs(kept[0].at - Date.now()) < 60_000);
-      // Windows keeps no POSIX mode; the file sits in the user's own profile there.
-      if (process.platform !== 'win32') assert.equal(fs.statSync(forgotten(home)).mode & 0o777, 0o600);
-      assert.equal(fs.existsSync(time(home)), false);
-    } else {
+    {
       assert.equal(fs.existsSync(forgotten(home)), false);
       // Only when it was: the plugins' recall on this computer gives no recent message then.
       const noted = fs.readFileSync(time(home), 'utf8');
@@ -874,7 +1201,9 @@ test('forget through the tools next to an adapter: a plan prepared and left is n
   mcp.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'quotemem_forget_confirm', arguments: { token: prepared.token } } });
   await mcp.reply(3);
   await mcp.stop();
-  assert.deepEqual(JSON.parse(fs.readFileSync(forgotten, 'utf8')).items.map((item) => item.statement), ['my locker code'], 'the confirmed one only');
+  assert.equal(fs.existsSync(forgotten), false);
+  const note = JSON.parse(fs.readFileSync(forgotten.replace('.json', '.time.json'), 'utf8'));
+  assert.deepEqual(Object.keys(note).sort(), ['at', 'version']);
   await server.close();
 });
 
@@ -998,9 +1327,13 @@ test('quotemem_add: a user message is the user\'s own words, no message carries 
   const after = Date.now();
   await mcp.stop();
   const sent = server.of('/memory/add').map((request) => request.body);
+  // On Windows the server and test processes can disagree by one clock tick.
+  const clockSkewMs = process.platform === 'win32' ? 20 : 0;
   for (const body of sent) {
     const [{ timestamp }] = body.messages;
-    assert.ok(Number.isInteger(timestamp) && before <= timestamp && timestamp <= after, 'the clock when the turn is sent');
+    assert.ok(Number.isInteger(timestamp) &&
+      before - clockSkewMs <= timestamp && timestamp <= after + clockSkewMs,
+    'the clock when the turn is sent');
     assert.ok(body.messages.every((message) => message.timestamp === timestamp), 'one time for the whole turn');
   }
   const untimed = (messages) => messages.map(({ timestamp, ...rest }) => rest);
@@ -1142,4 +1475,26 @@ test('user: the server stores under the name setup saved, though no host passes 
   await mcp.stop();
   assert.equal(server.of('/memory/search').at(-1)?.body.user_id, 'ana', mcp.err());
   await server.close();
+});
+
+test('MCP history advice is static, discoverable offline and never echoes a requested URI', async () => {
+  const mcp = startServer({ QUOTEMEM_AUTO: '0', QUOTEMEM_AUTOSTART: '0', QUOTEMEM_URL: DOWN_URL });
+  const request = (id, method, params = {}) => {
+    mcp.send({ jsonrpc: '2.0', id, method, params });
+    return mcp.reply(id);
+  };
+  const init = await request(1, 'initialize');
+  assert.ok(init.result.capabilities.resources);
+  const { resources } = (await request(2, 'resources/list')).result;
+  assert.equal(resources.length, 1);
+  const [{ uri }] = resources;
+  assert.equal(uri, 'quotemem://guidance/forget');
+  const read = await request(3, 'resources/read', { uri });
+  assert.match(read.result.contents[0].text, /earlier.*tool results/);
+  assert.deepEqual((await request(4, 'resources/templates/list')).result.resourceTemplates, []);
+  const missing = await request(5, 'resources/read', { uri: uri + '/private' });
+  assert.equal(missing.error.code, -32002);
+  assert.doesNotMatch(JSON.stringify(missing), /private/);
+  assert.equal((await request(6, 'resources/read')).error.code, -32602);
+  await mcp.stop();
 });

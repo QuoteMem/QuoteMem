@@ -15,7 +15,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
-import { WINDOWS_ENV, tempDir } from '../../core/test/helpers.mjs';
+import { WINDOWS_ENV, stopChild, tempDir, waitFor } from '../../core/test/helpers.mjs';
 
 const INTEGRATIONS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI = path.join(INTEGRATIONS, 'cli', 'quotemem.mjs');
@@ -32,7 +32,7 @@ delete process.env.CODEBUDDY_CONFIG_DIR;
 for (const name of Object.keys(process.env)) if (/^(QUOTEMEM_(CHAT|EMBED)_|DASHSCOPE_API_KEY$|QUOTEMEM_REVIEW$)/.test(name)) delete process.env[name];
 
 const { WORKBUDDY_RULE, workbuddyRuleFile } = await import('../install.mjs');
-const { NO_WINDOW, checkOutcome, cmdSetupUi, formValues, pageState, saveSetup, startSetupServer } = await import('../setup-ui.mjs');
+const { NO_WINDOW, checkOutcome, cmdSetupUi, formValues, pageState, runCheck, saveSetup, startSetupServer } = await import('../setup-ui.mjs');
 const desktop = await import('../desktop.mjs');
 
 // Not secret-shaped (no sk- prefix): the public-tree leak check would flag it.
@@ -80,6 +80,13 @@ test('formValues: custom endpoints are checked; the embedding side takes the cha
   });
   const other = formValues({ preset: 'custom', chatUrl: 'https://a.example.com/v1', chatModel: 'm', embedUrl: 'https://b.example.com/v1', embedModel: 'e', chatKey: KEY }, {});
   assert.deepEqual(other.problems, [{ field: 'embedKey', code: 'missing' }], 'another host needs its own key');
+  const one = { preset: 'custom', chatUrl: 'https://api.example.com/v1', chatModel: 'm', embedModel: 'e' };
+  for (const embedUrl of ['', 'https://api.example.com/v1/embed']) {
+    assert.deepEqual(formValues({ ...one, embedUrl }, {}).problems, [{ field: 'chatKey', code: 'missing' }], 'one key serves both: only the chat key is asked for');
+    assert.deepEqual(formValues({ ...one, embedUrl, chatKey: 'two words' }, {}).problems, [{ field: 'chatKey', code: 'invalid' }]);
+  }
+  assert.deepEqual(formValues({ ...one, chatKey: KEY, embedKey: 'two words' }, {}).problems, [{ field: 'embedKey', code: 'invalid' }]);
+  assert.deepEqual(formValues({ ...one, embedUrl: 'https://b.example.com/v1' }, {}).problems.map((p) => p.field), ['chatKey', 'embedKey'], 'two hosts: two keys');
 });
 
 test('checkOutcome: the provider\'s refusal, an overdue account and a rate limit are told apart', () => {
@@ -89,6 +96,9 @@ test('checkOutcome: the provider\'s refusal, an overdue account and a rate limit
   assert.equal(checkOutcome({ role: 'embedding', code: 'http_400', provider_code: 'Arrearage' }, 1, 'fast').kind, 'arrears');
   assert.equal(checkOutcome({ role: 'chat', code: 'http_429' }, 1, 'fast').kind, 'rate');
   assert.equal(checkOutcome({ status: 'failed', code: 'bad_config', message: 'no' }, 2, null).kind, 'config');
+  assert.equal(checkOutcome({ status: 'failed', code: 'provider_unavailable', message: 'no' }, 1, null).kind, 'unavailable');
+  for (const report of [{ code: 'http_403' }, { code: 'http_400', provider_code: 'AccessDenied' }]) assert.equal(checkOutcome({ role: 'chat', ...report }, 1, 'fast').kind, 'access');
+  assert.equal(checkOutcome({ role: 'chat', code: 'http_403', provider_code: 'InvalidApiKey' }, 1, 'fast').kind, 'key');
   assert.equal(checkOutcome(null, 7, null).what, 'exit 7');
 });
 
@@ -237,6 +247,102 @@ test('the page stops on Close and after the idle time; closing without saving su
 });
 
 // ------------------------------------------------------------- autostart
+
+test('a check that outlasts the idle time keeps the page, also when the page reloads meanwhile; idle time counts from its answer', async () => {
+  let begin;
+  const begun = new Promise((resolve) => { begin = resolve; });
+  const page = await startSetupServer({
+    release: 'test', autostart: { launcher: null }, idleMs: 1500,
+    check: async () => { begin(); await new Promise((resolve) => { setTimeout(resolve, 3500); }); return { ok: true }; },
+  });
+  let stopped = false;
+  void page.done.then(() => { stopped = true; });
+  page.session = (await call(page, '/api/state')).json().session;
+  const answer = call(page, '/api/check', { body: { form: { preset: 'fast', key: KEY } } });
+  await begun;
+  assert.equal((await call(page, '/api/state')).status, 200);
+  assert.deepEqual((await answer).json(), { ok: true }, 'a local model may download for longer than the idle time');
+  assert.equal(stopped, false);
+  assert.deepEqual(await page.done, { saved: false, uninstalled: false }, 'idle time counts again after the answer');
+});
+
+// A check as uvx runs it: the program started hands the work to one of its own, which keeps the
+// output open and writes its pid to `file`. `ends`: the first one ends by itself with this code.
+function nestedCheck(name, { ends = null, says = '' } = {}) {
+  const file = path.join(root, `${name}.pid`);
+  const worker = `process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(file)}, String(process.pid)); setTimeout(() => {}, 120000);`;
+  const first = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { stdio: 'inherit' });`
+    + (ends === null ? '' : ` const fs = require('node:fs'); const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(file)})) { clearInterval(wait); console.log(${JSON.stringify(says)}); process.exitCode = ${ends}; process.stdout.write('', () => process.exit()); } }, 20);`);
+  return { file, launcher: { kind: 'runtime', command: process.execPath, args: ['-e', first] }, pid: () => Number(fs.readFileSync(file, 'utf8')) };
+}
+const running = (pid) => {
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
+};
+const started = (nested) => waitFor(() => fs.existsSync(nested.file) && fs.readFileSync(nested.file, 'utf8') !== '', 20_000, 'the nested process');
+
+test('a key check ends at its limit with every process it started, and nothing else', async () => {
+  const nested = nestedCheck('limit');
+  const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' });
+  try {
+    const before = Date.now();
+    const result = await runCheck({}, { env: { ...process.env }, timeoutMs: 4000, launcher: nested.launcher });
+    const took = Date.now() - before;
+    assert.deepEqual([result.ok, result.kind, result.what], [false, 'other', 'timeout']);
+    assert.ok(took >= 3900 && took < 8000, `answered after ${took} ms`);
+    await started(nested);
+    await waitFor(() => !running(nested.pid()), 40_000, 'the end of the nested process');
+    assert.equal(running(bystander.pid), true, 'a process this check did not start keeps running');
+  } finally {
+    stopChild(bystander);
+  }
+});
+
+test('a key check that ended answers although a process it started keeps the output open', async () => {
+  const nested = nestedCheck('left', { ends: 1, says: JSON.stringify({ ok: false, role: 'chat', code: 'http_401', provider_code: 'InvalidApiKey' }) });
+  const result = await runCheck({}, { env: { ...process.env }, timeoutMs: 60_000, launcher: nested.launcher });
+  try {
+    assert.deepEqual([result.kind, result.model, result.what], ['key', 'chat', 'HTTP 401 InvalidApiKey']);
+  } finally {
+    // Windows ends it with the process that started it.
+    if (running(nested.pid())) process.kill(nested.pid(), 'SIGKILL');
+  }
+});
+
+test('Close stops the page while a check runs, and the check with it', async () => {
+  const nested = nestedCheck('close');
+  const page = await startSetupServer({
+    release: 'test', autostart: { launcher: null },
+    check: (values, options) => runCheck(values, { ...options, launcher: nested.launcher }),
+  });
+  page.session = (await call(page, '/api/state')).json().session;
+  const answer = call(page, '/api/check', { body: { form: { preset: 'fast', key: KEY } } }).catch((error) => error);
+  await started(nested);
+  assert.equal((await call(page, '/api/save', { body: {} })).status, 409, 'one step at a time');
+  assert.equal((await call(page, '/api/close', { body: {} })).status, 200);
+  assert.deepEqual(await page.done, { saved: false, uninstalled: false });
+  await answer;
+  await waitFor(() => !running(nested.pid()), 40_000, 'the end of the nested process');
+});
+
+test('Close stops the page while the service starts; the start goes on', async () => {
+  const home = path.join(root, 'closing');
+  fs.mkdirSync(home);
+  let begin;
+  const begun = new Promise((resolve) => { begin = resolve; });
+  let finish;
+  const page = await startSetupServer({
+    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home }, release: 'test', autostart: { launcher: null },
+    start: () => new Promise((resolve) => { finish = () => resolve(0); begin(); }),
+  });
+  page.session = (await call(page, '/api/state')).json().session;
+  const answer = call(page, '/api/save', { body: { form: { preset: 'fast', key: KEY } } }).catch((error) => error);
+  await begun;
+  assert.equal((await call(page, '/api/close', { body: {} })).status, 200);
+  await page.done;
+  await answer;
+  finish();
+  assert.match(fs.readFileSync(path.join(home, '.quotemem', 'service.env'), 'utf8'), /QUOTEMEM_CHAT_API_KEY=/);
+});
 
 test('saving Settings keeps an enabled sign-in item and points it to this copy', async () => {
   const script = fs.readFileSync(path.join(INTEGRATIONS, 'cli', 'setup-ui', 'setup.js'), 'utf8');
@@ -561,6 +667,7 @@ test('the page files: the Uninstall section starts hidden; both languages have t
   const html = fs.readFileSync(path.join(INTEGRATIONS, 'cli', 'setup-ui', 'index.html'), 'utf8');
   assert.match(html, /<section id="uninstallBox" hidden>/);
   for (const id of ['uninstall', 'uninstallConfirm', 'uninstallGo', 'uninstallCancel', 'uninstallResult']) assert.match(html, new RegExp(`id="${id}"`));
+  assert.match(fs.readFileSync(path.join(INTEGRATIONS, 'cli', 'setup-ui', 'setup.css'), 'utf8'), /body \{[^}]*overflow-wrap: anywhere/, 'a long path never widens the page');
   const script = fs.readFileSync(path.join(INTEGRATIONS, 'cli', 'setup-ui', 'setup.js'), 'utf8');
   const browser = {
     location: { hash: '' }, history: { replaceState() {} }, navigator: { language: 'en' },
@@ -570,6 +677,241 @@ test('the page files: the Uninstall section starts hidden; both languages have t
   assert.deepEqual(Object.keys(TEXT.zh).sort(), Object.keys(TEXT.en).sort());
   for (const name of ['uninstallConfirm', 'uninstalled']) {
     for (const lang of ['en', 'zh']) assert.match(TEXT[lang][name], /\{settings\}.*\{data\}/, `${lang}.${name}`);
+  }
+});
+
+/**
+ * The page's script over its own index.html, without a browser: `$` finds an element by its id,
+ * and `answer(route, reply)` ends the request the page waits for.
+ */
+function pageScript(language = 'en') {
+  const read = (name) => fs.readFileSync(path.join(INTEGRATIONS, 'cli', 'setup-ui', name), 'utf8');
+  const all = new Set();
+  class Node {
+    constructor(tag, attrs = {}) {
+      Object.assign(this, { tag, id: attrs.id, dataset: attrs['data-t'] ? { t: attrs['data-t'] } : {}, disabled: 'disabled' in attrs, hidden: 'hidden' in attrs, value: '', checked: false, className: '', children: [], text: '' });
+      all.add(this);
+      const classes = () => new Set(this.className.split(' ').filter(Boolean));
+      this.classList = { add: (c) => { this.className = [...classes().add(c)].join(' '); }, remove: (c) => { this.className = [...classes()].filter((x) => x !== c).join(' '); } };
+    }
+    get textContent() { return this.text + this.children.map((n) => n.textContent ?? n).join('\n'); }
+    set textContent(value) { this.text = String(value); this.children = []; }
+    setAttribute(name, value) { this[name] = value; }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { for (const n of this.children) all.delete(n); this.text = ''; this.children = nodes; }
+    after(node) { this.next = node; }
+    remove() { all.delete(this); }
+    addEventListener() {}
+  }
+  for (const [, tag, attrs] of read('index.html').matchAll(/<(\w+)((?:\s[^<>]*)?)>/g)) new Node(tag, Object.fromEntries([...attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)].map(([, name, value]) => [name, value ?? ''])));
+  const find = {
+    '[data-t]': (n) => n.dataset.t, '.wrong': (n) => n.className.split(' ').includes('wrong'), '.why': (n) => n.className.split(' ').includes('why'),
+    'input, select, button': (n) => ['input', 'select', 'button'].includes(n.tag),
+  };
+  const $ = (id) => [...all].find((n) => n.id === id) ?? null;
+  const waiting = {};
+  const page = vm.runInNewContext(`${read('setup.js')}
+    api = wait; state = { apps: [], saved: {}, autostart: {}, uninstall: null };
+    ({ check, save, uninstall, translate, changePreset, language(name) { lang = name; translate(); } })`, {
+    location: { hash: '' }, history: { replaceState() {} }, navigator: { language }, URLSearchParams,
+    wait: (route) => new Promise((resolve, reject) => { waiting[route] = { resolve, reject }; }),
+    document: {
+      documentElement: {}, addEventListener() {}, getElementById: $, createElement: (tag) => new Node(tag),
+      querySelector: () => null, querySelectorAll: (selector) => [...all].filter(find[selector]),
+    },
+  });
+  page.translate();
+  const answer = async (route, reply) => {
+    waiting[route][reply instanceof Error ? 'reject' : 'resolve'](reply);
+    await new Promise((resolve) => { setImmediate(resolve); });
+  };
+  return { ...page, $, answer, red: () => [...all].filter(find['.wrong']).map((n) => n.id) };
+}
+
+/** The error of a request the page's server refused with `code` (setup.js api). */
+const refused = (code) => Object.assign(new Error(code), { known: true });
+
+test('the page: while a check or a save runs, nothing the server would refuse can be clicked, and Close can', async () => {
+  const page = pageScript();
+  const off = () => ['check', 'save', 'uninstall', 'uninstallGo', 'close'].filter((id) => page.$(id).disabled);
+  const busy = ['check', 'save', 'uninstall', 'uninstallGo'];
+  assert.deepEqual(off(), []);
+  page.check();
+  assert.deepEqual(off(), busy);
+  await page.answer('/api/check', { ok: true });
+  assert.deepEqual(off(), []);
+  for (const reply of [{ ok: false, problems: [] }, refused('busy'), { ok: true, envFile: 'f', apps: [], service: { code: 1, message: 'no' } }]) {
+    page.save();
+    assert.deepEqual(off(), busy);
+    await page.answer('/api/save', reply);
+    assert.deepEqual(off(), []);
+  }
+  page.save();
+  await page.answer('/api/save', { ok: true, envFile: 'f', apps: [], service: { code: 0, message: '' } });
+  assert.deepEqual(off(), busy, 'the console opens now');
+  for (const reply of [{ code: 1, message: 'no' }, refused('stopped')]) {
+    await page.answer('/api/open', reply);
+    assert.deepEqual(off(), [], 'the console did not open: the page stays usable');
+    page.save();
+    await page.answer('/api/save', { ok: true, envFile: 'f', apps: [], service: { code: 0, message: '' } });
+  }
+  await page.answer('/api/open', { code: 0, message: '' });
+  assert.deepEqual(off(), [...busy, 'close']);
+});
+
+test('the page: Close says "without saving" only while nothing was saved', async () => {
+  for (const [lang, unsaved, saved] of [['en', 'Close without saving', 'Close'], ['zh-CN', '不保存，关闭', '关闭']]) {
+    const page = pageScript(lang);
+    const close = page.$('close');
+    page.check();
+    assert.equal(close.textContent, unsaved);
+    await page.answer('/api/check', { ok: true });
+    page.save();
+    assert.equal(close.textContent, saved, 'the settings may be written already');
+    await page.answer('/api/save', { ok: false, problems: [{ field: 'key', code: 'missing' }] });
+    assert.equal(close.textContent, unsaved, 'a refused save wrote nothing');
+    page.save();
+    await page.answer('/api/save', { ok: true, envFile: 'f', apps: [], service: { code: 1, message: 'no' } });
+    assert.equal(close.textContent, saved);
+    page.translate();
+    assert.equal(close.textContent, saved);
+    page.save();
+    await page.answer('/api/save', { ok: false, problems: [{ field: 'key', code: 'missing' }] });
+    assert.equal(close.textContent, saved, 'the first save was written');
+  }
+});
+
+test('the page: each line of a save that says something failed is red, and no other', async () => {
+  const page = pageScript();
+  const lines = (cls) => page.$('result').children.filter((n) => n.className === cls).map((n) => n.textContent);
+  const red = () => lines('bad');
+  const apps = [{ tool: 'cursor', name: 'Cursor', done: 'connected', lines: [] }, { tool: 'workbuddy', name: 'WorkBuddy', done: 'failed', lines: ['read-only'] }];
+  page.save();
+  await page.answer('/api/save', { ok: true, envFile: 'f', apps, autostart: { ok: false, message: 'no sign-in entry' }, service: { code: 1, message: 'port taken' } });
+  assert.deepEqual(red(), ['WorkBuddy: not changed.', 'The start at sign-in could not be changed.', 'The memory service did not start.']);
+  assert.deepEqual(lines('raw'), ['read-only', 'no sign-in entry', 'port taken'], 'no code: the original text, smaller');
+  page.save();
+  await page.answer('/api/save', { ok: true, envFile: 'f', apps: apps.slice(0, 1), autostart: { ok: true, message: 'starts' }, service: { code: 0, message: '' } });
+  assert.deepEqual(red(), []);
+  await page.answer('/api/open', { code: 1, message: 'no window' });
+  assert.deepEqual(red(), ['The console did not open.']);
+  const last = () => page.$('result').children.at(-1).textContent;
+  assert.match(last(), /icon in the tray or menu bar, or run `quotemem open`/, 'what to do next');
+  page.language('zh');
+  assert.match(last(), /托盘或菜单栏里的 QuoteMem 图标，或在终端运行 `quotemem open`/);
+});
+
+test('the page: a message follows the language, and "fix the fields in red" goes with the last red field', async () => {
+  const page = pageScript();
+  const text = (id) => page.$(id).textContent;
+  const problems = [{ field: 'key', code: 'missing' }];
+  page.check();
+  page.language('zh');
+  assert.equal(text('checkResult'), '正在检查（每个模型调用一次）……');
+  await page.answer('/api/check', { ok: false, problems });
+  page.save();
+  await page.answer('/api/save', { ok: false, problems });
+  assert.deepEqual([text('checkResult'), text('result'), page.$('key').next.textContent], ['请修改标红的项目。', '请修改标红的项目。', '必填']);
+  page.language('en');
+  assert.deepEqual([text('checkResult'), text('result'), page.$('key').next.textContent], ['Please fix the fields marked in red.', 'Please fix the fields marked in red.', 'needed']);
+  assert.deepEqual(page.red(), ['key']);
+  page.changePreset();
+  assert.deepEqual([text('checkResult'), text('result'), page.red().length], ['', '', 0]);
+  page.save();
+  await page.answer('/api/save', { ok: false, problems });
+  page.check();
+  await page.answer('/api/check', { ok: false, kind: 'key', model: 'chat', what: 'HTTP 401', detail: 'why' });
+  assert.equal(text('result'), '', 'no field is red any more');
+  page.changePreset();
+  page.language('zh');
+  assert.match(text('checkResult'), /^Key 被拒绝。.*\(对话模型, HTTP 401\)$/, 'a known kind: no English detail');
+  page.save();
+  await page.answer('/api/save', { ok: true, envFile: 'f', apps: [{ tool: 'cursor', name: 'Cursor', done: 'connected', lines: [] }], service: { code: 1, message: 'no' } });
+  page.language('en');
+  assert.equal(text('result'), 'Settings saved to f.\nCursor: connected.\nThe memory service did not start.\nno\nRestart Cursor.');
+  page.check();
+  await page.answer('/api/check', refused('busy'));
+  page.language('zh');
+  assert.equal(text('checkResult'), '另一个步骤还在运行。请等它结束再试。');
+});
+
+test('the page words what the server reports by its code, in both languages; only an unknown code shows the original text', async () => {
+  const page = pageScript('zh-CN');
+  const lines = () => page.$('result').children.map((n) => [n.textContent, n.className]);
+  const reply = { ok: true, envFile: 'f', apps: [{ tool: 'cursor', name: 'Cursor', done: 'failed', code: 'not-json', lines: ['/x is not plain JSON'] }], autostart: { ok: true, code: 'off', message: 'QuoteMem no longer starts when you sign in.' } };
+  page.save();
+  await page.answer('/api/save', { ...reply, service: { code: 1, message: 'English', reason: { code: 'slow', seconds: 60, log: '/l/service.log', url: 'http://127.0.0.1:1' } } });
+  assert.deepEqual(lines(), [
+    ['设置已保存到 f。', ''], ['Cursor：未修改。这个文件不是标准 JSON，可能有注释或多余的逗号。', 'bad'], ['登录时不再自动启动 QuoteMem。', ''],
+    ['记忆服务没有启动。等了 60 秒，服务还没有响应，可能仍在启动。请等一分钟再试。日志：/l/service.log', 'bad'],
+  ]);
+  page.language('en');
+  assert.deepEqual(lines().at(-1), ['The memory service did not start. The service does not answer yet after 60 seconds. It may still be starting: wait a minute, then try again. Log: /l/service.log', 'bad']);
+  page.save();
+  await page.answer('/api/save', { ...reply, service: { code: 1, message: 'English', reason: { code: 'never-seen' } } });
+  assert.deepEqual(lines().slice(-2), [['The memory service did not start.', 'bad'], ['English', 'raw']]);
+  page.check();
+  await page.answer('/api/check', { ok: false, kind: 'other', model: null, what: 'exit 7', detail: 'its own words' });
+  assert.equal(page.$('checkResult').textContent, 'The check failed. (exit 7)its own words');
+  page.check();
+  await page.answer('/api/check', { ok: false, kind: 'other', model: null, what: 'timeout', detail: 'x' });
+  assert.equal(page.$('checkResult').textContent, 'The check took too long. Try again.');
+  page.check();
+  await page.answer('/api/check', new Error('a fault of the page'));
+  assert.equal(page.$('checkResult').textContent, 'Something went wrong.a fault of the page', 'not the server\'s');
+});
+
+test('every code the setup page can get has its words in both languages', async () => {
+  const read = (...name) => fs.readFileSync(path.join(INTEGRATIONS, ...name), 'utf8');
+  const { SERVICE_CODES } = await import('../open.mjs');
+  const { APP_CODES } = await import('../install.mjs');
+  const { TEXT, PAGE_CODES, STEP_TEXT } = vm.runInNewContext(`${read('cli', 'setup-ui', 'setup.js')}\n({ TEXT, PAGE_CODES, STEP_TEXT })`, {
+    location: { hash: '' }, history: { replaceState() {} }, navigator: { language: 'en' }, document: { addEventListener() {} }, URLSearchParams,
+  });
+  const found = (text, ...patterns) => [...new Set(patterns.flatMap((p) => [...text.matchAll(p)].map((m) => m[1])))].sort();
+  const worded = (name) => { for (const lang of ['en', 'zh']) assert.ok(TEXT[lang][name], `setup.js has no ${lang} text for ${name}`); };
+
+  // A code in the source that its list leaves out fails here; then each list is worded.
+  const openText = read('cli', 'open.mjs');
+  const used = found(openText, /fail\(\s*'([^']*)',/g, /\['([a-z-]+)', ['`]the memory/g, /reportOf\('([^']*)'/g, /'ELISTENER' \? '([a-z-]+)' :/g, /'ELISTENER' \? '[a-z-]+' : '([a-z-]+)'/g);
+  const bare = [...openText.matchAll(/\bfail\((?!code,|\s*'[a-z-]+',|stateCode\(|\.\.\.problem\)|error\?\.code)/g)];
+  assert.equal(bare.length, 0, 'every failure of start and open names its code');
+  // The states of ensureService that started nothing, as its contract lists them.
+  const states = found(/@returns \{\{state: ('remote'[^,]*), pid/.exec(read('core', 'autostart.mjs'))[1], /'([^']+)'/g).filter((s) => !['started', 'starting', 'backoff'].includes(s));
+  assert.deepEqual([...new Set([...used, ...states])].sort(), [...SERVICE_CODES].sort());
+  assert.deepEqual(found(read('cli', 'desktop.mjs'), /target: \w+, code: '([^']+)'/g), [...desktop.AUTOSTART_CODES].sort());
+  assert.deepEqual(found(read('cli', 'install.mjs'), /\bcode: '([^']+)', problem/g), [...APP_CODES].sort());
+  for (const [group, codes] of [['service', SERVICE_CODES], ['autostart', desktop.AUTOSTART_CODES], ['app', APP_CODES], ['page', [...Object.values(PAGE_CODES), 'fault']]]) {
+    for (const code of codes) worded(`${group}-${code}`);
+  }
+  // The steps of an uninstall.
+  for (const name of found(read('cli', 'desktop.mjs'), /\bstep\('([^']+)'/g, /\bstep: '([^']+)'/g)) {
+    assert.ok(STEP_TEXT[name], `setup.js does not name the step ${name}`);
+    worded(STEP_TEXT[name]);
+  }
+  // A known code shows no original text, so its facts are the ones a report carries.
+  for (const [name, text] of Object.entries({ ...TEXT.en, ...TEXT.zh })) {
+    if (name.startsWith('service-')) for (const [, fact] of text.matchAll(/\{(\w+)\}/g)) assert.ok(['url', 'log', 'seconds'].includes(fact), `${name}: ${fact}`);
+  }
+});
+
+test('a file the page cannot change is told by a code: on the app\'s card, and for an app ticked meanwhile', async () => {
+  const { detectApps, install } = await import('../install.mjs');
+  const file = path.join(workbuddyDir, 'mcp.json');
+  fs.mkdirSync(workbuddyDir, { recursive: true });
+  const before = fs.existsSync(file) ? fs.readFileSync(file) : null;
+  try {
+    for (const [text, code] of [['{ // a comment\n}', 'not-json'], ['[]', 'not-object'], ['{"mcpServers": []}', 'bad-servers']]) {
+      fs.writeFileSync(file, text);
+      const app = detectApps().apps.find((item) => item.tool === 'workbuddy');
+      assert.deepEqual([app.action, app.code], ['snippet', code]);
+      assert.equal(pageState(process.env, { autostart: { launcher: null } }).apps.find((item) => item.tool === 'workbuddy').problemCode, code);
+      for (const args of [{}, { remove: true }]) assert.deepEqual([install('workbuddy', { write: true, args }).ok, install('workbuddy', { write: true, args }).code], [false, code]);
+      assert.equal(fs.readFileSync(file, 'utf8'), text);
+    }
+  } finally {
+    if (before) fs.writeFileSync(file, before);
+    else fs.rmSync(file, { force: true });
   }
 });
 

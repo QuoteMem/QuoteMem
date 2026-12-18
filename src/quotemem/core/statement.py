@@ -329,17 +329,36 @@ def token_seq(text: str) -> list[str]:
     return _TOKEN.findall(folded(text))
 
 
-def token_spans(text: str) -> list[tuple[str, int, int]]:
+def _written_tokens(text: str) -> Iterator[re.Match[str]]:
+    """Token boundaries on the supplied text, before any folding."""
+    return _TOKEN.finditer(text)
+
+
+def entity_handle_spans(text: str) -> Iterator[re.Match[str]]:
+    """Yield possible local entity handles, as written, on the original token boundaries.
+
+    A match is only a handle if issued in the request. Never fold case, normalize
+    quote offsets or match a handle inside a longer token.
+    """
+    for match in _written_tokens(text):
+        word = match.group()
+        if word[0] in "ENPR" and word[1:].isascii() and word[1:].isdecimal():
+            yield match
+
+
+def token_spans(text: str, *, original: bool = False) -> list[tuple[str, int, int]]:
     """Return each `token_seq` token with its character span in the `folded` text.
 
     Args:
         text (str): Any text.
+        original: Tokenize before folding to keep character offsets in the original text.
 
     Returns:
-        list[tuple[str, int, int]]: ``(token, start, end)`` in token order; the
-            tokens are exactly ``token_seq(text)``.
+        list[tuple[str, int, int]]: ``(token, start, end)`` in token order.
     """
-    return [(match.group(), *match.span()) for match in _TOKEN.finditer(folded(text))]
+    source = text if original else folded(text)
+    return [(folded(match.group()) if original else match.group(), *match.span())
+            for match in _written_tokens(source)]
 
 
 def own_token(token: str) -> bool:
@@ -661,7 +680,7 @@ def _token_runs(text: str, max_tokens: int) -> Iterator[tuple[str, str]]:
     """
     normal = unicodedata.normalize("NFKC", text)
     tokens = token_seq(normal)
-    runs = [match.span() for match in _TOKEN.finditer(normal)]
+    runs = [match.span() for match in _written_tokens(normal)]
     written = [normal[start:end].casefold() for start, end in runs] == tokens
     unspaced = [_OWN_SEA.match(token) is not None for token in tokens]
     for start in range(len(tokens)):

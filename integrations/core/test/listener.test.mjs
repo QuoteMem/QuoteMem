@@ -76,6 +76,46 @@ const quiet = () => {
 };
 const add = { user_id: 'quei', messages: [{ role: 'user', content: 'My PIN is 4711.' }] };
 
+test('buffered replies keep every byte up to the limit and reject longer answers', async () => {
+  const server = http.createServer((_req, res) => {
+    res.write('part');
+    setImmediate(() => res.end('🙂'));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const url = 'http://127.0.0.1:' + server.address().port;
+    const reply = await core.requestOn(null, url, { maxBytes: 8 });
+    assert.equal(reply.body.toString('utf8'), 'part🙂');
+    await assert.rejects(core.requestOn(null, url, { maxBytes: 7 }), { code: 'ERESPONSE_TOO_LARGE' });
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('a resume after a slow recall uses the prepared socket once', async () => {
+  const { prepareHistory, postHistory } = await import(pathToFileURL(path.join(CORE, 'http.mjs')).href);
+  const sockets = [];
+  const listener = await program((req, port) => {
+    sockets.push(req.socket);
+    if (req.url === '/agent/listener') return proving('127.0.0.1')(req, port);
+    return { status: 200, body: { ranges: [[]] } };
+  });
+  const settings = await local(listener.url);
+  prepareHistory(settings);
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.deepEqual(listener.seen.map((r) => r.url), ['/agent/listener']);
+  for (let i = 0; i < 2; i++) {
+    const result = await postHistory(settings, ['older message'], AbortSignal.timeout(2000));
+    assert.equal(result.status, 200);
+  }
+  assert.deepEqual(listener.seen.map((r) => r.url),
+    ['/agent/listener', '/agent/history', '/agent/listener', '/agent/history']);
+  assert.equal(sockets[0], sockets[1]);
+  assert.notEqual(sockets[1], sockets[2]);
+  assert.equal(sockets[2], sockets[3]);
+});
+
 test('the hostname and the machine’s assigned addresses require a listener proof', async () => {
   const host = os.hostname();
   const listener = await program(() => ({ status: 200 }));

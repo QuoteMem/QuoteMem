@@ -166,7 +166,7 @@
 
   function choose(name) {
     if (name === "original_text" && document.getElementById("view-source")) {
-      if (QM.openSource) { QM.openSource({}); } else { location.hash = "#source"; }
+      location.hash = "#source";
       return;
     }
     s.store = name;

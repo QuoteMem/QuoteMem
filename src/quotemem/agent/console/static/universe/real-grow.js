@@ -127,11 +127,12 @@ export function createArrivals({ renderer, scene, camera, target, gone = () => f
   }
   return {
     work, picture, compile,
-    async bring(objects, rank = 0) {
+    async bring(objects, rank = 0, revealAfter) {
       const all = Array.isArray(objects) ? objects : [objects];
       all.forEach((o) => { o.visible = false; });
       await Promise.all(all.flatMap((o) => [...picturesOf(o)]).map((t) => picture(t, rank)));
       await compile(all, target(), rank);
+      if (revealAfter) { await revealAfter; }
       if (!gone()) { all.forEach((o) => { o.visible = true; }); }
     },
   };

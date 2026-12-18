@@ -14,6 +14,8 @@
 // same hooks or the background flusher's retry replays the same operation.
 // If the service's in-chat forget finished first, keyed prepare returns the
 // completed receipt for the plugin to report without confirming.
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 
 import { MAX_ID_CHARS } from './config.mjs';
@@ -21,9 +23,9 @@ import { SESSION_KEEP_MS, ownerKey, sha16 } from './capture.mjs';
 import { hitMemory } from './format.mjs';
 import { isCommand } from './gate.mjs';
 import { codeOf, errKind, postJson, retryAfterMs, retryable } from './http.mjs';
-import { readJson, withLock, writeFileAtomic } from './lock.mjs';
+import { namesIn } from './folders.mjs';
+import { readJson, releaseLock, stateKey, tryLock, writeFileAtomic } from './lock.mjs';
 import { homeDir } from './proc.mjs';
-import { redactText } from './redact.mjs';
 import { maskForgotten, redactFor } from './secrets.mjs';
 
 export const MAX_FORGET_STATEMENT_CHARS = 1000;
@@ -32,8 +34,12 @@ const fold = (text) => text.replace(/[’ʼ]/g, "'");
 
 // A statement as sent: white space folded, at most MAX_FORGET_STATEMENT_CHARS
 // (cut at a space when there is one).
+function wordsOf(text) {
+  return String(text).split(/\s+/).filter(Boolean);
+}
+
 function bounded(text) {
-  const t = String(text).split(/\s+/).filter(Boolean).join(' ');
+  const t = wordsOf(text).join(' ');
   if (t.length <= MAX_FORGET_STATEMENT_CHARS) return t;
   const cut = t.slice(0, MAX_FORGET_STATEMENT_CHARS);
   return cut.includes(' ') ? cut.slice(0, cut.lastIndexOf(' ')) : cut;
@@ -41,33 +47,13 @@ function bounded(text) {
 
 // --------------------------------------------------------------- the flow
 
-/** The deterministic request id of one forget. */
-// ------------------------------------------- forgets to apply again
-// What the user asked to forget, statements only (redacted of secrets, but
-// in the user's words), in ~/.quotemem/forgotten/<owner>.json (0600 in a
-// 0700 folder, one file per user and service): a forget a hook ran, and one
-// the model ran through the MCP tools, which run in another process. A
-// batch queued later that holds the user's words from before a forget gets
-// that forget again, right behind it (HookMemory.enqueue), so words said
-// before a forget and saved after it get that forget too: a turn read late from a
-// transcript, or a turn of this run that Cursor's CLI saves only when the run
-// ends. Kept as long as a turn said before it can still wait unsaved in a
-// session file: a week (SESSION_KEEP_MS); a session file older than that is
-// closed and its turns queued.
+// Only the time is retained for recent-message recall.
 export const FORGOTTEN_KEEP_MS = SESSION_KEEP_MS;
-const MAX_FORGOTTEN = 200;
 
 function homeOf(env) {
   return homeDir(env ?? {});
 }
 
-/**
- * The files of an owner's forgets to apply again: in QUOTEMEM_STATE_DIR when
- * the environment sets it, and in ~/.quotemem. A forget is kept in each, and
- * read from each: an MCP server given QUOTEMEM_STATE_DIR in its own config
- * and hooks without it (or the other way round) still share
- * ~/.quotemem/forgotten. Without QUOTEMEM_STATE_DIR there is one file.
- */
 export function forgottenFiles(env, { url, userId }) {
   const name = `${ownerKey(url, userId)}.json`;
   const home = path.join(homeOf(env), '.quotemem', 'forgotten', name);
@@ -82,41 +68,87 @@ export function forgottenFile(env, owner) {
   return forgottenFiles(env, owner)[0];
 }
 
-function keptIn(file) {
-  const items = readJson(file)?.items;
-  const since = Date.now() - FORGOTTEN_KEEP_MS;
-  return (Array.isArray(items) ? items : []).filter((item) => typeof item?.statement === 'string' && Number(item.at) > since);
+function localKey(dir, purpose) {
+  return createHmac('sha256', stateKey(dir)).update('quotemem:' + purpose).digest();
 }
 
-/** An owner's forgets of the last FORGOTTEN_KEEP_MS, from every file, oldest first: [{statement, at}]. */
-export function forgottenOf(env, owner) {
-  const seen = new Set();
-  const out = [];
-  for (const item of forgottenFiles(env, owner).flatMap(keptIn)) {
-    const key = JSON.stringify([item.statement, Number(item.at)]);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(item);
+// The metadata is bound to the owner and operation. A copy of ciphertext
+// alone cannot be opened. The local profile still holds the key.
+export function sealContext(dir, purpose, text) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', localKey(dir, purpose), iv);
+  return Buffer.concat([iv, cipher.update(text, 'utf8'), cipher.final(), cipher.getAuthTag()]).toString('base64');
+}
+
+export function openContext(dir, purpose, sealed) {
+  if (!sealed) return '';
+  try {
+    const data = Buffer.from(sealed, 'base64');
+    const cipher = createDecipheriv('aes-256-gcm', localKey(dir, purpose), data.subarray(0, 12));
+    cipher.setAuthTag(data.subarray(-16));
+    return Buffer.concat([cipher.update(data.subarray(12, -16)), cipher.final()]).toString('utf8');
+  } catch {
+    return '';
   }
-  return out.sort((a, b) => Number(a.at) - Number(b.at));
+}
+
+function keptIn(file, now = Date.now()) {
+  const items = readJson(file)?.items;
+  return (Array.isArray(items) ? items : []).filter((item) =>
+    Number.isFinite(item?.at) && item.at > now - FORGOTTEN_KEEP_MS);
+}
+
+// Use the matching words from the late message itself. Never substitute a
+// Drop any legacy replay material. Keep only the time for recent-message recall.
+export function pruneForgotten(env, owner, now = Date.now()) {
+  const current = new Set(forgottenFiles(env, owner));
+  const files = new Set(current);
+  // A switch of user or port must not leave a past owner's replay forever.
+  for (const dir of [...current].map((file) => path.dirname(file))) {
+    for (const name of namesIn(dir)) {
+      if (name.length === 21 && name.endsWith('.json')
+          && [...name.slice(0, 16)].every((c) => '0123456789abcdef'.includes(c))) files.add(path.join(dir, name));
+    }
+  }
+  for (const file of files) {
+    if (!fs.existsSync(file)) continue;
+    let lock;
+    try {
+      lock = tryLock(file + '.lock', { staleMs: 15_000 });
+      if (!lock) continue;
+      const items = keptIn(file, now);
+      if (!items.length) {
+        fs.rmSync(file, { force: true });
+        continue;
+      }
+      const text = JSON.stringify({ version: 1, items: items.map(({ at }) => ({ at })) });
+      if (fs.readFileSync(file, 'utf8') !== text) writeFileAtomic(file, text);
+    } catch {
+      // A busy or read-only folder is retried by the next hook.
+    } finally {
+      releaseLock(lock);
+    }
+  }
+}
+
+function trimEdges(text) {
+  return text.replace(/^[\s\p{P}]+|(?:\s|(?![#%])\p{P}|(?<![\p{L}\p{N}_#%])[#%])+$/gu, '');
+}
+
+// A request's words as requestKey compares them.
+function requestWords(words) {
+  return trimEdges(fold(String(words ?? '')).normalize('NFKC').toLowerCase().replace(/\s+/g, ' '));
 }
 
 /**
- * Keep a forget the user asked for, in every file of forgottenFiles: `at`,
- * when they asked (a batch with the user's words from before it gets the
- * forget again).
- * @param {object} owner - {url, userId}: the settings' service and user.
+ * Whether `sentence` is the request `words`, or holds them whole: an Add can report a
+ * sentence it could not read beside the outcome of the request in it.
  */
-export async function noteForgotten(env, owner, statement, at = Date.now()) {
-  const redacted = redactText(String(statement ?? ''));
-  const text = bounded(redacted.text);
-  if (redacted.secretOnly || !text || !Number.isFinite(at)) return;
-  for (const file of forgottenFiles(env, owner)) {
-    await withLock(`${file}.lock`, () => {
-      const kept = keptIn(file).filter((item) => !(item.statement === text && item.at === at));
-      writeFileAtomic(file, JSON.stringify({ version: 1, items: [...kept, { statement: text, at }].slice(-MAX_FORGOTTEN) }));
-    }, { timeoutMs: 2000, staleMs: 15_000 });
-  }
+export function holdsRequest(sentence, words) {
+  const [whole, part] = [requestWords(sentence), requestWords(words)];
+  if (!part) return false;
+  // Words of a script without spaces stand anywhere; others between spaces.
+  return ` ${whole} `.includes(` ${part} `) || (part >= '\u3400' && whole.includes(part));
 }
 
 /**
@@ -128,7 +160,7 @@ export async function noteForgotten(env, owner, statement, at = Date.now()) {
  * "C#" is not "C"); no word is kept. Null for no words.
  */
 export function requestKey(words) {
-  const text = fold(String(words ?? '')).normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').replace(/^[\s\p{P}]+|(?:\s|(?![#%])\p{P}|(?<![\p{L}\p{N}_#%])[#%])+$/gu, '');
+  const text = requestWords(words);
   return text ? sha16(['forget-request', text]) : null;
 }
 
@@ -142,7 +174,7 @@ export function forgetRequestId(sessionId, turnKey, statement) {
  * when the service keeps secrets, so it can match a value).
  * @returns {object|null} null when the statement is only a secret.
  */
-export function forgetBody(settings, sessionId, turnKey, statement, { requestKey: key = null } = {}) {
+export function forgetBody(settings, sessionId, turnKey, statement, { requestKey: key = null, choiceRef = null } = {}) {
   const redacted = redactFor(settings, statement);
   if (redacted.secretOnly) return null;
   const text = bounded(redacted.text);
@@ -156,7 +188,7 @@ export function forgetBody(settings, sessionId, turnKey, statement, { requestKey
     statement: text,
     // The service's key of a request its read found: the prepare reuses that read's parse,
     // and the turn's Add joins its own outcome of the request on it.
-    ...(typeof key === 'string' && key ? { request_key: key } : {}),
+    ...(typeof key === 'string' && key ? { request_key: key, ...(choiceRef ? { choose_ref: choiceRef } : {}) } : {}),
   };
 }
 
@@ -166,10 +198,9 @@ export function forgetBody(settings, sessionId, turnKey, statement, { requestKey
 // said") and the service's parse answers `yes` with its requests (each with the statement to
 // forget, the service's key of the request, whether it refers back and whether its sentence
 // also tells a new fact that is stored: keeps_rest), `no` (no request) or `unsure` (the parse
-// could not settle a sentence that may be one: the service keeps its facts out of recall
-// meanwhile, and the plugin forgets nothing on it). readForgetRequests names them `requests`,
-// `none` and `unsure`. `hide_until`: how long the service keeps the request's facts out of
-// recall; the plugin's own hold of the request ends with it.
+// could not settle a sentence that may be one: nothing is forgotten or hidden on it).
+// readForgetRequests names them `requests`, `none` and `unsure`. `unsettled`: whether a
+// sentence stayed unsettled, also beside the requests that were settled.
 
 /** The route of the service's reading of a message's forget requests. */
 export const FORGET_READ_ROUTE = '/memory/forget/read';
@@ -179,12 +210,45 @@ export const MAX_FORGET_READ_CHARS = 4000;
 // from one answer.
 const READ_STATUSES = new Map([['yes', 'requests'], ['no', 'none'], ['unsure', 'unsure']]);
 const MAX_READ_REQUESTS = 8;
+const MAX_FORGET_CHOICES = 5;
+// What choosing a row does, when the service says it (`takes`): `part` removes only the
+// asked detail and its statement is the text that stays, `whole` forgets a memory that
+// says more than was asked, `nothing` changes nothing. An ordinary list carries none.
+const CHOICE_TAKES = new Set(['part', 'whole', 'nothing']);
+export const CHOICE_TTL_MS = 10 * 60_000;
+
+/** The service's opaque choice handle. Deliver it only in the same session. */
+export function choiceReference(data) {
+  const ref = data?.choose_ref;
+  return data?.status === 'choose' && typeof ref === 'string' && ref.length > 0 && ref.length <= 256 ? ref : null;
+}
+
+/** Keep counts next to the question, never the request, its message or a memory id. */
+export function receiptCounts(row) {
+  const count = (value) => Number.isSafeInteger(value) && value > 0 ? value : 0;
+  const memories = count(row?.forgotten);
+  const sentences = count(row?.withheld_spans);
+  return memories || sentences ? { memories_forgotten: memories, sentences_forgotten: sentences } : undefined;
+}
+
+/** Only the approved ordinals, projected statements and known effects are offered to the assistant. */
+export function forgetChoiceOf(data) {
+  const reference = choiceReference(data);
+  if (!reference || !Array.isArray(data.choices) || data.choices.length === 0 || data.choices.length > MAX_FORGET_CHOICES) return null;
+  const choices = data.choices.map((row) => ({
+    n: row?.n, statement: row?.statement, ...(row?.takes == null ? {} : { takes: row.takes }),
+  }));
+  if (!choices.every(({ n, statement, takes }, index) => n === index + 1 && typeof statement === 'string' && statement.trim()
+    && (takes === undefined || CHOICE_TAKES.has(takes)))) return null;
+  const receipt = receiptCounts(data);
+  return { status: 'choose', reference, choices, ...(receipt ? { receipt } : {}) };
+}
 
 // A message as the read is sent it: redacted as it is stored (unless the
 // service keeps secrets), cut to MAX_FORGET_READ_CHARS; '' when it is only a secret.
 function readText(settings, text) {
   const redacted = redactFor(settings, String(text ?? '').slice(0, MAX_FORGET_READ_CHARS * 2));
-  return redacted.secretOnly ? '' : redacted.text.slice(0, MAX_FORGET_READ_CHARS).trim();
+  return redacted.secretOnly ? '' : redacted.text.slice(0, MAX_FORGET_READ_CHARS);
 }
 
 /** The deterministic id of one read of a message: by its session, its turn and its words. */
@@ -197,18 +261,19 @@ export function readRequestId(sessionId, turnKey, text) {
  * The body of a read of one user message, or null when it holds nothing to read.
  * @param {string} previous - the user's previous message ('' for none).
  */
-export function forgetReadBody(settings, sessionId, turnKey, text, previous = '') {
-  const said = readText(settings, text);
-  if (!said || isCommand(said)) return null;
-  const before = readText(settings, previous);
+export function forgetReadBody(settings, sessionId, turnKey, text, previous = '', choiceRef = null) {
+  const projected = readText(settings, text);
+  const said = projected.trim();
+  if (!said || (!choiceRef && isCommand(said))) return null;
+  const before = readText(settings, previous).trim();
   const session = String(sessionId).slice(0, MAX_ID_CHARS);
   return {
     schema_version: 1,
     user_id: settings.userId,
     client_session_id: session,
     turn_key: String(turnKey ?? '').slice(0, 256) || 'turn',
-    text: said,
-    ...(before ? { previous: before } : {}),
+    text: choiceRef ? projected : said,
+    ...(choiceRef ? { choose_ref: choiceRef } : before ? { previous: before } : {}),
   };
 }
 
@@ -217,13 +282,16 @@ function readRequest(entry) {
   const statement = typeof entry?.statement === 'string' ? bounded(entry.statement) : '';
   const key = typeof entry?.request_key === 'string' ? entry.request_key : '';
   if (!statement || !key) return null;
-  return { statement, requestKey: key, refersBack: entry.refers_back === true, keepsRest: entry.keeps_rest === true };
+  const choiceRef = typeof entry.choose_ref === 'string' && entry.choose_ref.length <= 256 ? entry.choose_ref : null;
+  return { statement, requestKey: key, refersBack: entry.refers_back === true, keepsRest: entry.keeps_rest === true,
+    ...(choiceRef ? { choiceRef } : {}) };
 }
 
 /**
  * Ask the service whether a message asks to forget, and what.
  * @returns {Promise<{status: 'requests'|'none'|'unsure', requests: {statement: string,
- *     requestKey: string, refersBack: boolean, keepsRest: boolean}[], hideUntil: number|null}
+ *     requestKey: string, refersBack: boolean, keepsRest: boolean, choiceRef?: string}[], unsettled: boolean}
+ *   | {status: 'choose', reference: string, choices: {n: number, statement: string, takes?: 'part'|'whole'|'nothing'}[]}
  *   | {status: 'absent'} | {status: 'retry', code: string, delay: number|null, held?: boolean, timeout?: boolean, sent?: boolean}
  *   | {status: 'auth'|'failed', code: string}>}
  *   `absent`: the service has no such route. `requests` lists only the requests to carry out;
@@ -242,19 +310,20 @@ export async function readForgetRequests(settings, body, { signal } = {}) {
     return failed.status === 'retry' ? failed : { status: failed.status, code: failed.code };
   }
   const data = answer.data;
+  if (data?.status === 'choose') return forgetChoiceOf(data) ?? { status: 'failed', code: 'unexpected_answer' };
   const status = READ_STATUSES.get(data?.status);
   if (!status) return { status: 'failed', code: 'unexpected_answer' };
-  const until = Date.parse(String(data.hide_until ?? ''));
-  const hideUntil = Number.isFinite(until) ? until : null;
-  if (status !== 'requests') return { status, requests: [], hideUntil };
+  const unsettled = data.unsettled === true;
+  if (status !== 'requests') return { status, requests: [], unsettled };
   const requests = [];
   for (const entry of Array.isArray(data.requests) ? data.requests : []) {
     const request = readRequest(entry);
+    if (request?.choiceRef && request.choiceRef !== body.choose_ref) continue;
     if (request && !requests.some((known) => known.statement === request.statement)) requests.push(request);
     if (requests.length >= MAX_READ_REQUESTS) break;
   }
   if (requests.length === 0) return { status: 'failed', code: 'unexpected_answer' };
-  return { status: 'requests', requests, hideUntil };
+  return { status: 'requests', requests, unsettled };
 }
 
 // Codes after which a plan must be prepared again: it expired, the scope
@@ -292,6 +361,27 @@ export function effectCounts(effects) {
     if (n > 0) out[field] = n;
   }
   return out;
+}
+
+const MAX_STILL = 5;
+
+/**
+ * The memories a finished forget kept although they mention the forgotten value
+ * (`still_mentions`, at most five readable ones, and `still_mentions_more`, how many others):
+ * the user did not ask to forget them. A malformed row is dropped; nothing is added without one.
+ * @returns {{still?: {key: string, statement: string}[], stillMore?: number}}
+ */
+export function stillOf(data) {
+  const rows = new Map();
+  for (const row of Array.isArray(data?.still_mentions) ? data.still_mentions : []) {
+    if (typeof row?.memory_id !== 'string' || !row.memory_id || typeof row.statement !== 'string' || !row.statement.trim()) continue;
+    const key = memoryKey(row.memory_id);
+    if (!rows.has(key)) rows.set(key, { key, statement: row.statement });
+  }
+  if (rows.size === 0) return {};
+  const named = Number.isSafeInteger(data.still_mentions_more) && data.still_mentions_more > 0 ? data.still_mentions_more : 0;
+  const more = named + Math.max(0, rows.size - MAX_STILL);
+  return { still: [...rows.values()].slice(0, MAX_STILL), ...(more > 0 ? { stillMore: more } : {}) };
 }
 
 /** A key of a memory id: it names a memory a forget affected, without the id. */
@@ -353,7 +443,7 @@ function readCandidates(prepared, sum) {
   return bundled;
 }
 
-// Add one confirmation's outcomes. Only `verified` counts as forgotten now:
+// Both `verified` and `taken_whole` count as forgotten now.
 // a memory outcome forgets that memory, and the outcome whose memory_id is
 // null (a fact only the user's sentences stated) forgets `withheld_spans`
 // sentences. `forgotten_earlier` was gone before; `changed` was kept.
@@ -369,7 +459,8 @@ function addOutcomes(sum, outcomes, plan, resent) {
   let memories = 0;
   let sentences = 0;
   for (const item of Array.isArray(outcomes) ? outcomes : []) {
-    const now = item?.outcome === 'verified' || (resent && item?.outcome === 'forgotten_earlier');
+    const now = item?.outcome === 'verified' || item?.outcome === 'taken_whole'
+      || (resent && item?.outcome === 'forgotten_earlier');
     if (now) {
       if (item.memory_id !== null) {
         memories += 1;
@@ -412,6 +503,10 @@ function addOutcomes(sum, outcomes, plan, resent) {
 // names targets and memories its cascade removes, which the outcomes and the
 // service's record count already.
 function addConfirmed(sum, data, plan, resent) {
+  // Only the latest answer says what still mentions it now.
+  delete sum.still;
+  delete sum.stillMore;
+  Object.assign(sum, stillOf(data));
   const own = addOutcomes(sum, data?.outcomes, plan, resent);
   const count = (value) => (Number.isInteger(value) && value >= 0 ? value : null);
   const spans = Number.isInteger(plan.spans) && plan.spans > 0 ? plan.spans : 0;
@@ -469,17 +564,24 @@ function addEarlier(sum, data) {
 /**
  * A retry's carry as it is written to the queue file: ids, counts and the
  * plan (the service's confirmation names memory ids and hashes, no words),
- * without the statements of bundled or kept memories, which only a note
+ * without the statements of bundled, kept or still mentioning memories, which only a note
  * given at once quotes. A forgotten-whole memory is then only counted
- * (`whole`). The stored statement a match is forgotten by (`matched`, its
- * request `body`) stays while the job waits: the retry prepares it again.
+ * (`whole`).
  */
 export function carryOnDisk(carry) {
   if (!carry || typeof carry !== 'object') return carry ?? null;
   const out = { ...carry };
-  if (carry.sum) out.sum = { ...carry.sum, whole: (Number(carry.sum.whole) || 0) + (carry.sum.bundled?.length ?? 0), bundled: [], excluded: [] };
+  if (carry.sum) out.sum = { ...carry.sum, still: undefined, stillMore: undefined, whole: (Number(carry.sum.whole) || 0) + (carry.sum.bundled?.length ?? 0), bundled: [], excluded: [] };
   if (carry.plan) out.plan = { ...carry.plan, bundled: (carry.plan.bundled ?? []).map(([id]) => [id, '']) };
   return out;
+}
+
+/**
+ * The mark of a question about a part of a memory, copied from a service answer or a
+ * kept outcome. Only the closed value passes; an answer without it carries nothing.
+ */
+export function partOnly(row) {
+  return row?.status === 'which_one' && row.part_only === true ? { part_only: true } : {};
 }
 
 // `dependents`, `unreadable` and `reworded` count `lost` by effect
@@ -518,6 +620,26 @@ function finished(sum, status) {
  */
 async function forgetOnce(settings, body, signal, carry = {}) {
   const sum = { ...tally(), ...(carry.sum ?? {}) };
+  if (carry.progress) {
+    const retry = { status: 'retry', code: 'delivery_busy', maybeDone: true, delay: 5000,
+      carry: { progress: carry.progress } };
+    let read;
+    try {
+      read = await postJson(settings, FORGET_READ_ROUTE, {
+        schema_version: 1, user_id: body.user_id, client_session_id: body.client_session_id,
+        turn_key: body.request_id, text: '', progress: carry.progress,
+      }, signal);
+    } catch { return retry; }
+    const state = read.data?.progress;
+    if (read.status !== 200 || state?.plan_binding !== carry.progress || state.status === 'pending') {
+      return { ...retry, progress: state };
+    }
+    sum.forgotten = state.forgotten;
+    if (state.status === 'verified' && state.total === state.forgotten) {
+      return { ...finished(sum, state.status), progress: state };
+    }
+    return { ...finished(sum, 'incomplete'), status: 'incomplete', progress: state };
+  }
   sum.bundled = [...(carry.sum?.bundled ?? [])];
   sum.excluded = [...(carry.sum?.excluded ?? [])];
   sum.lost = [...(carry.sum?.lost ?? [])];
@@ -545,6 +667,8 @@ async function forgetOnce(settings, body, signal, carry = {}) {
         }
         return failure(prepared, { carry: { sum } });
       }
+      const choice = choiceReference(prepared.data);
+      if (choice) return { status: 'choose', reference: choice };
       if (prepared.data?.status === 'completed') {
         const { receipt } = prepared.data;
         if (receipt?.status !== 'verified' && receipt?.status !== 'incomplete') {
@@ -566,9 +690,11 @@ async function forgetOnce(settings, body, signal, carry = {}) {
       const bundled = readCandidates(prepared.data, sum);
       notePrior(sum, prepared.data);
       if (prepared.data?.status === 'which_one') {
-        return { status: 'which_one', completed: true };
+        return { status: 'which_one', ...partOnly(prepared.data), completed: true };
       }
       if (prepared.data?.status === 'nothing_matched') {
+        // A terminal service explanation says this request authorized no forget.
+        if (prepared.data.message) return { ...finished(sum, 'verified'), status: 'none', completed: true };
         // Nothing left to forget: the in-chat forget of the request may have
         // carried it out first, and then it is already gone.
         addEarlier(sum, prepared.data);
@@ -579,7 +705,8 @@ async function forgetOnce(settings, body, signal, carry = {}) {
         return { status: 'failed', code: 'unexpected_answer' };
       }
       const spans = (Array.isArray(prepared.data?.spans) ? prepared.data.spans : []).filter((span) => span?.target === true).length;
-      plan = { confirmation, bundled, spans, affected: affectedOf(prepared.data?.affected) };
+      plan = { confirmation, bundled, spans: Array.isArray(prepared.data.selected) ? prepared.data.spans?.length ?? 0 : spans,
+        affected: affectedOf(prepared.data?.affected) };
       resent = false;
     }
     let confirmed;
@@ -609,7 +736,26 @@ async function forgetOnce(settings, body, signal, carry = {}) {
     if (confirmed.data?.photos_pending) {
       return { status: 'retry', code: 'photos_settling', delay: null, maybeDone: true, carry: { plan, sum } };
     }
+    const progress = confirmed.data?.progress;
+    if (progress?.status === 'pending') {
+      return { status: 'retry', code: 'delivery_busy', delay: 5000, maybeDone: true,
+        progress, carry: { progress: progress.plan_binding } };
+    }
+    if (progress) {
+      sum.forgotten = progress.forgotten;
+      if (progress.status === 'verified' && progress.total === progress.forgotten) {
+        return { ...finished(sum, progress.status), progress };
+      }
+      return { ...finished(sum, 'incomplete'), status: 'incomplete', progress };
+    }
     const changedBefore = sum.changed;
+    if (Array.isArray(plan.confirmation.memory_ids)) {
+      const outcomes = (confirmed.data?.outcomes ?? []).map(({ memory_id, status }) => ({ memory_id, outcome: status }));
+      addConfirmed(sum, { ...confirmed.data, outcomes }, plan, resent);
+      return confirmed.data?.status === 'verified'
+        ? finished(sum, 'verified')
+        : { ...finished(sum, 'incomplete'), status: 'incomplete' };
+    }
     addConfirmed(sum, confirmed.data, plan, resent);
     addEarlier(sum, confirmed.data);
     const stopped = remainKinds(confirmed.data);
@@ -637,16 +783,7 @@ async function forgetOnce(settings, body, signal, carry = {}) {
   }
 }
 
-// As many as recall asks for: a short list is not the head of a longer one.
-const FALLBACK_HITS = 10;
-const CLOSEST = 3;
 const ENTITIES = { '&lt;': '<', '&gt;': '>', '&amp;': '&' };
-const STOP = new Set(('a an the and or but of to in on at for from with by as is am are was were be been being it its this that these those '
-  + 'i me my mine myself we us our you your user user\'s users please forget remember about something thing things fact anything do does did '
-  + 'not no never any all some just also really very').split(' '));
-const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
-const CJK_FILLER = /我们|你们|咱们|这件事|那件事|这个|那个|用户|我|你|的|了|吧|呢|啊|请|把|给/gu;
-
 /**
  * The statements of /memory/search hits, in rank order: evidence hits are skipped.
  * Both hit renderings are read (hitMemory): the agent service's compact hit,
@@ -662,112 +799,17 @@ export function statementsOf(hits) {
   return out;
 }
 
-// The content terms of a text: Latin words without function words (a plural
-// or third-person "s" dropped), and the character pairs of CJK runs.
-function terms(text) {
-  const t = fold(String(text ?? '')).toLowerCase();
-  const out = new Set();
-  for (const word of t.replace(CJK, ' ').match(/[\p{L}\p{N}][\p{L}\p{N}'_-]*/gu) ?? []) {
-    if (STOP.has(word) || word.length < 2) continue;
-    out.add(word.length > 3 && word.endsWith('s') && !word.endsWith('ss') ? word.slice(0, -1) : word);
-  }
-  for (const run of t.match(CJK) ?? []) {
-    const chars = [...run.replace(CJK_FILLER, '')];
-    if (chars.length === 1) out.add(chars[0]);
-    for (let i = 0; i + 1 < chars.length; i += 1) out.add(chars[i] + chars[i + 1]);
-  }
-  return out;
-}
-
-const NEGATION = /\b(?:not|no|never|none|nor|without|cannot)\b|n't\b|[不没别未无]/iu;
-// People and animals: "my sister" and "the user's brother" are other facts,
-// however many other words they share.
-const ROLES_EN = new Set(('mother mom mum mommy father dad daddy parent wife husband spouse partner girlfriend boyfriend fiance fiancee '
-  + 'son daughter child children kid baby sister brother sibling twin grandmother grandma grandfather grandpa grandparent grandson '
-  + 'granddaughter aunt uncle cousin niece nephew friend roommate flatmate neighbor neighbour boss manager colleague coworker teacher '
-  + 'doctor dentist landlord landlady dog cat puppy kitten pet bird fish hamster rabbit horse parrot').split(' '));
-const ROLES_ZH = ['女朋友', '男朋友', '妈妈', '母亲', '爸爸', '父亲', '父母', '老婆', '妻子', '老公', '丈夫', '对象', '儿子', '女儿',
-  '孩子', '姐姐', '妹妹', '哥哥', '弟弟', '爷爷', '奶奶', '外公', '外婆', '姥姥', '姥爷', '叔叔', '阿姨', '舅舅', '姑姑', '表哥',
-  '表姐', '表弟', '表妹', '堂哥', '堂姐', '朋友', '室友', '邻居', '老板', '同事', '老师', '医生', '房东', '宠物', '狗', '猫'];
-
-function rolesOf(text) {
-  const out = new Set();
-  for (const term of terms(text)) if (ROLES_EN.has(term)) out.add(term);
-  let rest = String(text ?? '');
-  for (const role of ROLES_ZH) {
-    if (rest.includes(role)) {
-      out.add(role);
-      rest = rest.split(role).join(' ');
-    }
-  }
-  return [...out].sort().join(' ');
-}
-
-function covered(part, whole) {
-  let shared = 0;
-  for (const term of part) if (whole.has(term)) shared += 1;
-  return shared;
-}
-
 /**
- * Whether a stored statement says what the user's words name, and nothing
- * else. Both ways: at least 60% of the words' content terms (and at least
- * two, when there are two) appear in the statement, and at least 60% of the
- * statement's content terms appear in the words. Both name the same people
- * and animals, and both are negated or neither is. Deliberately strict: a
- * statement that only shares a topic, or says more, is left for the user to
- * choose.
- */
-export function sameFact(words, statement) {
-  const wanted = terms(words);
-  const have = terms(statement);
-  if (wanted.size === 0 || have.size === 0) return false;
-  if (NEGATION.test(fold(String(words))) !== NEGATION.test(fold(String(statement)))) return false;
-  if (rolesOf(words) !== rolesOf(statement)) return false;
-  const shared = covered(wanted, have);
-  return shared >= Math.min(2, wanted.size) && shared / wanted.size >= 0.6 && covered(have, wanted) / have.size >= 0.6;
-}
-
-// A result of the forget of a stored statement found by /memory/search: it says
-// which statement was forgotten, and what a retry carries keeps that
-// statement's own body, so a resumed or re-prepared plan is for the match,
-// never for the user's original words.
-function withMatched(result, matched, body) {
-  if (['forgotten', 'incomplete', 'already'].includes(result.status)) return { ...result, matched };
-  if (result.status === 'retry') return { ...result, carry: { ...(result.carry ?? {}), matched, body } };
-  return result;
-}
-
-// The forget body of a stored statement found for the user's words.
-function matchBodyOf(body, match) {
-  return { ...body, request_id: `${body.request_id.slice(0, MAX_ID_CHARS - 3)}:m1`, statement: bounded(match) };
-}
-
-/**
- * Carry out one forget: prepare the plan, then confirm it exactly as
- * prepared. A plan that expired or changed before the confirmation is
- * prepared once more. The user's own request is the consent.
- *
- * When the service finds nothing for the user's words (they were cut), the
- * words are looked up with /memory/search. A stored statement that says the
- * same thing (sameFact) is then forgotten by its own text; otherwise the
- * closest statements come back in `closest`, so the note can show them and
- * claims nothing. A memory is never forgotten because only its quoted message
- * shares words with the request: the service's own search and judge read the
- * quotes already, and a memory a request found only so states more than it named. A statement the
- * service kept because it is about another person or animal, or states the
- * opposite (`excluded`), is never forgotten in its place nor offered.
+ * Carry out only the request the service prepared. A lost reply can
+ * resume its own confirmation. A no-match never starts another request.
+ * @param {object} settings
  * @param {object} body - from forgetBody.
- * @param {{signal?: AbortSignal, substitute?: boolean, carry?: object}} options -
- *   `signal` aborts every call. `substitute: false` skips the lookup: an
- *   earlier attempt may have forgotten the statement already, so "nothing
- *   matched" then means done, and a neighbour must not be forgotten instead.
- *   `carry`: what a `retry` result carried, to resume its plan.
+ * @param {{signal?: AbortSignal, carry?: object}} options
  * @returns {Promise<{status: 'forgotten'|'incomplete'|'already'|'nothing', forgotten: number,
  *     sentences: number, earlier: number, earlierSentences: number, changed: number, bundled: string[],
  *     left?: boolean, dependents?: number, unreadable?: number, reworded?: number,
  *     affectedKeys?: [string, string][],
- *     excluded: {statement: string, why: string}[], matched?: string, closest?: string[]}
+ *     excluded: {statement: string, why: string}[]}
  *   | {status: 'retry', code: string, delay: number|null, maybeDone?: boolean, held?: boolean, carry: object}
  *   | {status: 'auth'|'failed', code: string}>}
  *   `forgotten` counts the memories the service verified forgotten now,
@@ -786,37 +828,8 @@ function matchBodyOf(body, match) {
  *   `already`: everything it named was gone before. `retry`: the service was
  *   busy or unreachable; try again later with `carry`.
  */
-export async function runForget(settings, body, { signal, substitute = true, carry = null } = {}) {
-  if (carry?.matched) {
-    // A forget of a stored statement found by /memory/search resumes as one: its
-    // plan, or else a new plan, is for that statement, never for the user's
-    // original words. (A carry written before the match's body was kept is
-    // given that body from the matched statement.)
-    const own = carry.body && typeof carry.body.statement === 'string' && typeof carry.body.request_id === 'string'
-      ? carry.body
-      : matchBodyOf(body, carry.matched);
-    const { completed: _completed, ...resumed } = await forgetOnce(settings, own, signal, carry);
-    return withMatched(resumed, carry.matched, own);
-  }
-  const { completed, ...first } = await forgetOnce(settings, body, signal, carry ?? {});
-  if (completed || first.status !== 'nothing' || !substitute) return first;
-  const kept = new Set(first.excluded.map((item) => item.statement));
-  let closest = [];
-  try {
-    const found = await postJson(settings, '/memory/search', { user_id: body.user_id, query: body.statement, top_k: FALLBACK_HITS }, signal);
-    if (found.status >= 200 && found.status < 300) {
-      const hits = Array.isArray(found.data?.data) ? found.data.data : [];
-      closest = statementsOf(hits).filter((statement) => !kept.has(statement));
-    }
-  } catch {
-    // the lookup is a best effort: the answer stays "nothing matched"
-  }
-  const match = closest.find((statement) => sameFact(body.statement, statement)) ?? null;
-  if (!match) return { ...first, closest: closest.slice(0, CLOSEST) };
-  const matchBody = matchBodyOf(body, match);
-  // The look-alikes the first prepare kept are carried into the match's
-  // counts, so they are still reported after a retry.
-  const { completed: matchCompleted, ...again } = await forgetOnce(settings, matchBody, signal, { sum: { excluded: first.excluded } });
-  if (!matchCompleted && again.status === 'nothing') return { ...first, closest: closest.slice(0, CLOSEST) };
-  return withMatched(again, match, matchBody);
+export async function runForget(settings, body, { signal, carry = null } = {}) {
+  // A queued substitute from an older plugin has no authority to run.
+  const { completed: _completed, ...result } = await forgetOnce(settings, body, signal, carry?.matched ? {} : carry ?? {});
+  return result;
 }

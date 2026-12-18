@@ -9,8 +9,8 @@ read back from that message, so a reply can name nothing the request did not iss
 
 The reply model checks only the envelope. Each member's result is parsed and
 accepted on its own, so one malformed member is resent alone while the others
-keep their verdicts. A duplicate or unknown member id makes the whole
-envelope unusable; a missing member is that member's fault only. Two slips keep
+keep their verdicts. An id must match exactly once. A reply with more
+entries than requested is unusable. Two slips keep
 the verdict: a ``confirm`` that names the slot's own nominee is stored with its
 choice null, and a reason over 400 characters is kept unreadable.
 
@@ -32,6 +32,7 @@ relational descriptor is stored as ``atomic``.
 from __future__ import annotations
 
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
@@ -51,6 +52,8 @@ from quotemem.core.extraction_output import (
     WireDate,
     WireText,
 )
+from quotemem.core.forget_match import other_script, tied_name
+from quotemem.core.forget_reword import number_replacement
 from quotemem.core.identity import canonical_json
 from quotemem.core.judge_structure import (
     NO_CONSTRAINTS,
@@ -64,6 +67,7 @@ from quotemem.core.judge_structure import (
     member_constraints,
     quote_context,
     quote_sentence,
+    repeated_predicate,
     self_report,
     settle_attribution,
     settle_relation,
@@ -140,6 +144,10 @@ Relation = Literal[
     "independent", "contradicts", "same", "supplement", "update", "correct", "retract",
     "unclear",
 ]
+_USER_ROLE: Final[SourceRole] = "user"
+_ASSISTANT_ROLE: Final[SourceRole] = "assistant"
+_SELF_BINDING: Final = "self"
+_CONFIRM: Final = "confirm"
 _SUPPORTED: Final[SupportVerdict] = "supported"
 _INSUFFICIENT: Final[SupportVerdict] = "insufficient"
 _COMPLETE: Final = "complete"
@@ -147,6 +155,7 @@ _INCOMPLETE: Final = "incomplete"
 _INDEPENDENT: Final[Relation] = "independent"
 Atomicity = Literal["atomic", "indivisible", "compound", "uncertain"]
 _ATOMIC: Final[Atomicity] = "atomic"
+_COMPOUND: Final[Atomicity] = "compound"
 _INDIVISIBLE: Final[Atomicity] = "indivisible"
 Attribution = Literal["direct", "inferred", "none"]
 JudgeFault = Literal[
@@ -162,7 +171,8 @@ ATTRIBUTIONS: tuple[str, ...] = get_args(Attribution)
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _RETIRED_TARGET_RELATIONS = frozenset({"independent", "same", "correct", "retract", "unclear"})
-_CHANGE_RELATIONS = frozenset({"update", "correct", "retract"})
+_REPLACEMENTS = frozenset({"update", "correct"})
+_CHANGE_RELATIONS = _REPLACEMENTS | {"retract"}
 _FOLD_RELATIONS = frozenset({"same", "supplement"})
 
 
@@ -564,7 +574,7 @@ def _user_quotes(
     quotes: list[StructureQuoteV1] = []
     for quote in member.quotes:
         source = catalog[quote.source]
-        if isinstance(source, JudgeMessageEntryV8) and source.role == "user":
+        if isinstance(source, JudgeMessageEntryV8) and source.role == _USER_ROLE:
             quotes.append(StructureQuoteV1(
                 quote.text, source.speaker,
                 quote_sentence(source.text, quote.text, excerpt=source.excerpt),
@@ -582,7 +592,8 @@ def _user_messages(
                              None if source.excerpt else source.text,
                              None if source.excerpt else "", source.order)
             for handle in sorted({*(quote.source for quote in member.quotes), *member.context})
-            if isinstance(source := catalog[handle], JudgeMessageEntryV8) and source.role == "user"]
+            if isinstance(source := catalog[handle], JudgeMessageEntryV8)
+            and source.role == _USER_ROLE]
 
 
 def request_constraints(request: JudgeBatchRequestV8) -> dict[str, MemberConstraintsV1]:
@@ -878,7 +889,7 @@ def _entities_fault(member: JudgeMemberV8, entries: Sequence[JudgeEntityVerdictV
         anchor = judged[entry.slot]
         if entry.verdict == "repick":
             allowed = entry.choice in anchor.candidates and entry.choice != anchor.entity
-        elif entry.verdict == "confirm":
+        elif entry.verdict == _CONFIRM:
             # Naming the nominee itself still confirms it.
             allowed = anchor.binding == "nominated" and entry.choice in (None, anchor.entity)
         else:
@@ -894,7 +905,7 @@ def _unjudged_dropped(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8:
     anchors = {anchor.slot: anchor for anchor in member.anchors}
     entries = [entry for entry in verdict.entities if not (
         (anchor := anchors.get(entry.slot)) is not None
-        and anchor.binding not in ("nominated", "open") and entry.verdict == "confirm"
+        and anchor.binding not in ("nominated", "open") and entry.verdict == _CONFIRM
         and entry.choice in (None, anchor.entity))]
     if entries == list(verdict.entities):
         return verdict
@@ -977,10 +988,10 @@ def _confirmed(verdict: JudgeV8) -> JudgeV8:
     Resolution reads a confirm only without a choice; any other verdict is returned
     as it is, so its stored bytes do not change.
     """
-    if all(entry.verdict != "confirm" or entry.choice is None for entry in verdict.entities):
+    if all(entry.verdict != _CONFIRM or entry.choice is None for entry in verdict.entities):
         return verdict
     return verdict.model_copy(update={"entities": [
-        entry.model_copy(update={"choice": None}) if entry.verdict == "confirm" else entry
+        entry.model_copy(update={"choice": None}) if entry.verdict == _CONFIRM else entry
         for entry in verdict.entities
     ]})
 
@@ -1006,6 +1017,38 @@ def _unasked_false_dropped(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8:
     return verdict.model_copy(update={"external_only": None})
 
 
+def _citation_kept(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8]) -> bool:
+    """Compare only the supported citation, with its speaker resolved by the judge."""
+    primary = member.anchors[0].entity
+    if primary is None or len(member.quotes) != 1 or member.naming:
+        return False
+    entity = catalog[primary]
+    quote = member.quotes[0]
+    source = catalog[quote.source]
+    if (not isinstance(entity, JudgeEntityEntryV8) or not isinstance(source, JudgeMessageEntryV8)
+            or source.excerpt or quote.text not in source.text):
+        return False
+    # A quote cut short inside its sentence might omit a condition or time.
+    sentence = quote_sentence(source.text, quote.text.rstrip(".!?"), excerpt=False)
+    if not sentence or token_seq(sentence) != token_seq(quote.text):
+        return False
+    if source.role == _USER_ROLE:
+        return entity.binding == _SELF_BINDING and repeated_predicate(
+            member.statement, quote.text, None, supported=True)
+    if source.role != _ASSISTANT_ROLE or entity.binding == _SELF_BINDING:
+        return False
+    names = [entry.name for entry in entity.names]
+    if not names:
+        # A descriptive label is not a stored name. The subject can
+        # still be named consistently in the primary's own statements.
+        lead, _, _ = member.statement.partition(" ")
+        if lead.istitle() and any(text.startswith(lead + " ") for text in entity.facts):
+            names.append(lead)
+    return any((source.speaker is None or source.speaker == name)
+               and repeated_predicate(member.statement, quote.text, name, supported=True)
+               for name in names)
+
+
 def _whole_kept(
     member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8], verdict: JudgeV8,
 ) -> JudgeV8:
@@ -1017,9 +1060,14 @@ def _whole_kept(
     Nopa with my parents." beside "The user had dinner at Nopa yesterday."), which refused the
     detail for good. Support, atomicity and every relation stay as the judge gave them.
     """
+    if verdict.fidelity != _INCOMPLETE:
+        return verdict
     quotes = _user_quotes(member, catalog)
-    if verdict.fidelity != _INCOMPLETE or len(quotes) != len(member.quotes) or not whole_report(
-            member.statement, quotes):
+    if len(quotes) == len(member.quotes) and whole_report(member.statement, quotes):
+        return verdict.model_copy(update={"fidelity": _COMPLETE})
+    if (verdict.support != _SUPPORTED or verdict.atomicity not in (_ATOMIC, _INDIVISIBLE)
+            or any(e.verdict != _CONFIRM for e in verdict.entities)
+            or not _citation_kept(member, catalog)):
         return verdict
     return verdict.model_copy(update={"fidelity": _COMPLETE})
 
@@ -1049,6 +1097,35 @@ def _nulls_answered(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8:
     return verdict
 
 
+def _number_change(
+    member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8], verdict: JudgeV8,
+) -> JudgeV8:
+    """A confirmed revision names one field, even when the judge counted both numbers.
+
+    Keep the complete quote. A later forget needs the part that retires
+    the old value. No identity, relation or tombstone verdict is inferred.
+    """
+    if (verdict.atomicity != _COMPOUND or verdict.support != _SUPPORTED
+            or verdict.fidelity != _COMPLETE or not member.correction_requested
+            or member.naming or member.sensitivity_classes or member.tombstones
+            or len(member.anchors) != 1 or member.anchors[0].binding != _SELF_BINDING
+            or len(member.quotes) != 1 or len(member.revises) != 1
+            or len(verdict.relations) != 1):
+        return verdict
+    relation = verdict.relations[0]
+    quote = member.quotes[0]
+    target = catalog[member.revises[0]]
+    source = catalog[quote.source]
+    if (relation.target == member.revises[0] and relation.relation in _REPLACEMENTS
+            and isinstance(target, JudgeMemoryEntryV8) and not target.naming
+            and member.anchors[0].entity in target.about
+            and isinstance(source, JudgeMessageEntryV8) and source.role == _USER_ROLE
+            and quote.text in source.text
+            and number_replacement(member.statement, target.statement, quote.text)):
+        return verdict.model_copy(update={"atomicity": _ATOMIC})
+    return verdict
+
+
 def _excluded(verdict: JudgeV8, constraints: MemberConstraintsV1) -> bool:
     """Whether a result uses a value its member's constraints exclude."""
     return (verdict.atomicity in constraints.atomicity
@@ -1064,6 +1141,36 @@ def renames_itself(naming: Sequence[JudgeNamingV8]) -> bool:
     named = {(entry.slot, entry.name) for entry in naming if entry.name_kind == NAME}
     return any(entry.name_kind == FORMER and any(
         slot == entry.slot and name != entry.name for slot, name in named) for entry in naming)
+
+
+def _quoted_name(
+    member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8], verdict: JudgeV8,
+) -> bool:
+    """One confirmed name for a described subject, repeated in the user's own words."""
+    primary = member.anchors[0].entity
+    if (primary is None or len(member.naming) != 1 or len(member.quotes) != 1
+            or member.sensitivity_classes or member.correction_requested or member.revises
+            or member.history or member.tombstones or verdict.support != _SUPPORTED
+            or verdict.fidelity != _COMPLETE or verdict.group_support != [_SUPPORTED]
+            or not any(e.slot == 0 and e.verdict == _CONFIRM for e in verdict.entities)):
+        return False
+    name = member.naming[0]
+    entity = catalog[primary]
+    tie = tied_name(member.statement)
+    if (name.slot != 0 or name.name_kind != NAME or tie is None or tie[1] != name.name
+            or not isinstance(entity, JudgeNewEntityEntryV8) or entity.proposed_name != name.name
+            or not folded(member.statement).startswith(folded(entity.descriptor) + " ")
+            or not folded(entity.descriptor).endswith(" " + folded(tie[0]))):
+        return False
+    quote = member.quotes[0]
+    source = catalog[quote.source]
+    return (isinstance(source, JudgeMessageEntryV8) and source.role == _USER_ROLE
+            and not source.excerpt and quote.text in source.text
+            and token_seq(source.text) == token_seq(quote.text)
+            and (repeated_predicate(member.statement, quote.text, None)
+                 or other_script(tie[0], quote.text.partition(name.name)[0])
+                 and quote.text.rstrip("\N{IDEOGRAPHIC FULL STOP}").endswith(name.name)
+                 and quote.text.count(name.name) == 1))
 
 
 def _quoted_activity(
@@ -1135,9 +1242,9 @@ def _settled(
                          else relation.model_copy(update={"relation": settled}))
     changes: dict[str, object] = {}
     quotes = _user_quotes(member, catalog)
-    if verdict.atomicity == "compound" and (
+    if verdict.atomicity == _COMPOUND and (
         identified_attribute(member.statement) or renames_itself(member.naming)
-        or _quoted_activity(member, catalog, quotes)
+        or _quoted_name(member, catalog, verdict) or _quoted_activity(member, catalog, quotes)
     ):
         changes["atomicity"] = "atomic"
     if any(new is not old for new, old in zip(relations, verdict.relations, strict=True)):
@@ -1289,8 +1396,9 @@ def accept_judge_batch(
 
     Returns:
         tuple[JudgeMemberAcceptanceV8, ...]: One outcome per member, in request
-            order. A duplicate or unknown member id makes every outcome
-            ``envelope``; an absent member is ``missing``; a result outside the
+            order. A surplus reply is refused as ``envelope``. Otherwise a
+            duplicate or unknown id leaves only members without a unique match
+            refused as ``envelope``. A plain omission is ``missing``; a result outside the
             closed vocabularies, or using a value its member's constraints exclude,
             is ``result_schema``; otherwise the first broken
             acceptance rule is named. A ``confirm`` of a slot that is not judged is dropped
@@ -1307,21 +1415,26 @@ def accept_judge_batch(
             false.
     """
     issued = [item.member_id for item in request.items]
-    received = [item.member_id for item in output.items]
-    if len(set(received)) != len(received) or not set(received) <= set(issued):
+    if len(output.items) > len(issued):
         return tuple(_refused(member_id, "envelope") for member_id in issued)
-    results = {item.member_id: item.result for item in output.items}
+    # Bind by the full digest alone. Never infer a missing id from order,
+    # edit distance or the other members, even with a single unmatched row.
+    counts = Counter(item.member_id for item in output.items)
+    results = {item.member_id: item.result for item in output.items
+               if counts[item.member_id] == 1}
+    malformed = len(results) != len(output.items) or not results.keys() <= set(issued)
     constraints = request_constraints(request)
     outcomes: list[JudgeMemberAcceptanceV8] = []
     for item in request.items:
         if item.member_id not in results:
-            outcomes.append(_refused(item.member_id, "missing"))
+            outcomes.append(_refused(item.member_id, "envelope" if malformed else "missing"))
             continue
         try:
             verdict = JudgeV8.model_validate(results[item.member_id])
         except ValidationError:
             outcomes.append(_refused(item.member_id, "result_schema"))
             continue
+        verdict = _number_change(item.member, request.catalog, verdict)
         if _excluded(verdict, constraints.get(item.member_id, NO_CONSTRAINTS)):
             outcomes.append(_refused(item.member_id, "result_schema"))
             continue

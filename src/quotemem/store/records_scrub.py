@@ -115,9 +115,10 @@ YIELD_SECONDS: Final = 120.0
 its reads compete with theirs, and an Add after a forget waited for a whole pass; past this it
 runs beside them, so Adds that never stop do not hold forgotten words at rest."""
 YIELD_CHECK_SECONDS: Final = 0.25
-"""How often the scrub looks for Adds under way."""
+"""How often the scrub looks for Adds under way, and how soon the runner first looks again at
+a scope that gave way (`RecordsScrubRunner._run`)."""
 IDLE_SECONDS: Final = 30.0
-"""How often the runner looks at the queue without being woken."""
+"""How often the runner looks at the queue without being woken, when no scope in it gave way."""
 FINISH_SECONDS: Final = 4.0
 """The most a clean stop spends on the queue (`RecordsScrubRunner.finish`), besides the one
 transaction under way then; what is left waits for the next start. The plugins' stop sends
@@ -1191,6 +1192,7 @@ class RecordsScrubRunner:
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._writer = writer
+        self._clock = clock
         self._finish_by: float | None = None
         self._yielding_since: float | None = None
         self._checked: tuple[float, bool] = (0.0, False)
@@ -1278,23 +1280,40 @@ class RecordsScrubRunner:
         return tuple(found)
 
     def _run(self) -> None:
+        """Drain the queue whenever something wakes the thread, and every `IDLE_SECONDS`.
+
+        A trigger wakes it while the forget or the Add that queued the scope still holds it, so
+        the pass gives way. Nothing wakes it when they end: it looks again after
+        `YIELD_CHECK_SECONDS`, then each time after twice as long, up to `IDLE_SECONDS`."""
+        pause, gave_way = IDLE_SECONDS, False
         while not self._stopped.is_set():
-            self._wake.wait(IDLE_SECONDS)
+            woken = self._wake.wait(pause)
             self._wake.clear()
             if self._stopped.is_set():
                 return
+            again = gave_way and not woken
             try:
                 self._scrub.drain(lambda: self._stopped.is_set() or self._yields())
+                gave_way = self._gave_way()
             except Exception:  # noqa: BLE001 - the thread outlives one failed pass
                 _LOG.exception("records scrub pass failed")
+                gave_way = False
+            pause = (IDLE_SECONDS if not gave_way
+                     else min(2 * pause, IDLE_SECONDS) if again else YIELD_CHECK_SECONDS)
 
+    def _gave_way(self) -> bool:
+        """Whether a scope is still queued that waits for something other than its retry time."""
+        now = self._clock()
+        return any(stored is None or ScrubPendingV1.model_validate(stored["value"]).retry_at <= now
+                   for stored in (self._writer.get_control(f"scrub:pending:{scope_id}")
+                                  for scope_id in queued_scopes(self._writer)))
 
     def _yields(self) -> bool:
         """Whether the background pass stops for Adds under way (finalize roots that have
         not ended). It competes with them for the store and the interpreter. It
         yields for `YIELD_SECONDS` at most since it first found them, so a run left for
-        attention holds it no longer; the runner looks again at its next wake
-        (`IDLE_SECONDS`). Checked at most every `YIELD_CHECK_SECONDS`."""
+        attention holds it no longer; the runner looks again soon (`_run`).
+        Checked at most every `YIELD_CHECK_SECONDS`."""
         now = time.monotonic()
         checked_at, busy = self._checked
         if now - checked_at >= YIELD_CHECK_SECONDS:

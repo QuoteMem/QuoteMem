@@ -40,7 +40,7 @@ import {
 } from "./web-kit.js";
 import { createDeepSky, skyTurn, createStarfield as createStillStars, entityHues, ownFromQuotes, phoneFrame } from "./common.js"; // the Universe's calm sky and still stars; the identity hues (the real skin's cards); the own-words rule; a narrow phone's free part of the view
 import { cue } from "./sound.js";
-import { onAssistant, panelOffset, panelSpace } from "./assist.js";
+import { clearAssistant, onAssistant, panelOffset, panelSpace } from "./assist.js";
 import { COMIC, PIXEL, REAL as REAL_LOOK } from "./skin.js";
 import { ISLES } from "./skin.js";
 import { createArrival } from "./gather.js";
@@ -1346,13 +1346,21 @@ export function create(container, state, opts = {}) {
   // The pixel skin looks from lower (20 degrees, 40 on a portrait screen), so the islands' cones and
   // the sky show; the layout keeps CAM_DIR.
   const ELV = THREE.MathUtils.degToRad(startSize.width < startSize.height ? 40 : 20);
-  const VIEW_DIR = PIXEL ? TOWARD.clone().multiplyScalar(Math.cos(ELV)).addScaledVector(UP, Math.sin(ELV)).normalize() : CAM_DIR;
+  const local = opts.choice?.site;
+  // Keep the layout's projection separate from the pedestrian's line of sight.
+  const slope = (3 - 1.65) / 24;
+  const VIEW_DIR = local ? TOWARD.clone().setY(-slope).normalize() : PIXEL ? TOWARD.clone().multiplyScalar(Math.cos(ELV)).addScaledVector(UP, Math.sin(ELV)).normalize() : CAM_DIR;
   // the Cloud Isles skin: on a portrait screen the figures and their props stand larger, so a person,
   // a pet and a building still read at a glance (isles.js reads it each frame)
   const isleFigK = () => { const { width, height } = stage.size(); return width < height ? ISLE_FIG_PHONE : 1; };
   if (ISLES) { stage.isleFigK = isleFigK; }
   // the mode: "3d" (the angled view, free orbit; the default) or "2d" (straight from above, pan and zoom);
   // mb blends them for the switch: 0 flat … 1 angled (eased with the camera)
+  if (local) {
+    state.webMode = "3d"; // enter at eye level without changing the saved mode
+    stage.camera.fov = 62;
+    stage.camera.updateProjectionMatrix();
+  }
   const FOV3 = stage.camera.fov;
   const MAX_DIST = stage.controls.maxDistance; // 3D; 2D allows the same frame through its long lens
   let mode = state.webMode === "2d" ? "2d" : "3d";
@@ -1751,6 +1759,7 @@ export function create(container, state, opts = {}) {
   if (!REAL) { [fabric, wakes, dust, arcs, bonds, nebula].forEach((f) => stage.scene.add(onLightLayer(f.object))); } // the real skin: its memory layer instead (real.js)
   // the real skin's world: the plaza, its subjects and the memory layer, at the layout's final places
   const world = REAL ? createRealWorld(stage, {
+    choice: opts.choice,
     positions: E.map((ent) => (finalFrame.present[ent.k] ? new THREE.Vector3(finalFrame.P[ent.k * 3], 0, finalFrame.P[ent.k * 3 + 2]) : null)),
     people: E.map((ent) => ({ id: ent.id, type: ent.e.type, first: ent.first })),
     toward: TOWARD,
@@ -1759,11 +1768,15 @@ export function create(container, state, opts = {}) {
     meet: (g) => state.emit("meet", g), // the group's hellos, once they stand together (sound.js gives them a voice)
     words: (id) => (state.figures ? state.figures.words(id) : undefined), // a woman or a man, where the user said so
     figure: (id, free) => (state.figures ? state.figures.of(id, free) : free),
+    closeCard: () => { if (state.selection) { state.select(null); } }, // a place model's card opens alone (real-models.js)
+    user: state.photoUser, // whose place models (the user the page shows)
     subject: (id) => ({ name: data.displayName(id), hue: entityHues(data).css.get(id) }), // a card's chips: names and identity hues
     rehover: () => { const h = hoverHit; if (h && h.card && h.card.rep && h.card.rep.m.id !== h.id) { setHover({ ...h, id: h.card.rep.m.id, point: h.card.world.clone() }); } },
   }) : null;
-  const REAL_AIM = REAL ? new THREE.Vector3(0, world.chestY, 0) : null; // the real skin looks at chest height, the sky above the skyline
+  const REAL_AIM = local ? TOWARD.clone().multiplyScalar(-5 * world.M).setY((1.65 + 5 * slope) * world.M)
+    : REAL ? new THREE.Vector3(0, world.chestY, 0) : null; // the real skin looks at chest height, the sky above the skyline
   if (REAL) { world.ready.then(() => { townReady = true; }); }
+  if (local) { world.env.twin.walkable.then(() => { lookDirty = true; labelsDirty = true; }); }
   if (REAL) { stage.controls.minDistance = Math.max(stage.controls.minDistance, world.minView); } // no face fills the frame: the real skin's faces hold up at a few metres, not at portrait distance
   if (REAL && state.options.debug) { window.__qm_real = world; } // #debug=1 only: a probe for the still shots (readiness, counts)
   // the Cloud Isles skin: no fabric, wakes, dust or glow round the islands; coins instead of arcs; the sun,
@@ -1933,7 +1946,7 @@ export function create(container, state, opts = {}) {
   // Where an entity is in the 2D layout at the shown moment (the 2D best view frames these).
   const flatP = new THREE.Vector3();
   function flatPos(ent) {
-    if (!ent.flat || (REAL && ent.e.type === "organization")) { return ent.pos; }
+    if (!ent.flat || local || (REAL && ent.e.type === "organization")) { return ent.pos; }
     ent.flat.curve.getPoint(pathU(ent.flat, shownAt), flatP);
     return (lay ? layTurn(flatP) : flatP).add(translationAt(shownAt, trans));
   }
@@ -3165,6 +3178,9 @@ export function create(container, state, opts = {}) {
   }
   // Project once the orbit and the open panels have moved the camera for this frame.
   if (PIXEL) { stage.onRender(updateHuds); }
+  stage.onRender(() => {
+    if (!orbit.glide && !stage.flying && !orbit.pointers.size) { clearAssistant(stage, planetList, orbit.best && !controls.autoRotate); }
+  });
   let cityStep = 0;
   if (REAL) {
     stage.onRender(() => {
@@ -3340,6 +3356,8 @@ export function create(container, state, opts = {}) {
     leave() { setHover(null); },
     click(x, y) {
       const hit = pick(x, y);
+      // the real skin: no subject and no card there, then a place model (its card), else nothing is selected
+      if (REAL && !hit) { if (world.models.click(x, y)) { return; } world.models.close(false); }
       // picks: a planet joins the picks (its colour, its number) and its card opens; again: it leaves
       if (hit && hit.kind === "entity") { if (state.clickPlanet(hit.id)) { state.setEntity(hit.id); } return; }
       if (PIXEL && hit && hit.slot && hit.slot.size > 1) { openBucket(hit, x, y); return; } // the pixel skin: a bucket of several memories lists them
@@ -3392,7 +3410,7 @@ export function create(container, state, opts = {}) {
   controls.maxPolarAngle = Math.PI;
   controls.autoRotateSpeed = 0; // the idle orbit turns here, carrying the camera's up
   const ORIGIN = new THREE.Vector3();
-  const orbit = { pending: new THREE.Vector2(), sign: 1, pointers: new Map(), glide: null };
+  const orbit = { pending: new THREE.Vector2(), sign: 1, pointers: new Map(), glide: null, best: true };
   const oOff = new THREE.Vector3();
   const oUp = new THREE.Vector3();
   const oAxis = new THREE.Vector3();
@@ -3455,6 +3473,7 @@ export function create(container, state, opts = {}) {
     orbit.sign = oUp.dot(UP) < -1e-3 ? -1 : 1; // upside down past a pole: across stays the way the hand moves
   }
   function onOrbitMove(ev) {
+    if (ev.buttons && !orbit.glide?.lock) { orbit.best = false; }
     const p = orbit.pointers.get(ev.pointerId);
     if (!p) { return; }
     if (ev.pointerType === "mouse" && !(ev.buttons & 1)) { orbit.pointers.delete(ev.pointerId); return; }
@@ -3467,7 +3486,7 @@ export function create(container, state, opts = {}) {
     p.y = ev.clientY;
   }
   function onOrbitUp(ev) { orbit.pointers.delete(ev.pointerId); }
-  function onOrbitWheel() { if (!(orbit.glide && orbit.glide.lock)) { orbit.glide = null; } }
+  function onOrbitWheel() { if (!(orbit.glide && orbit.glide.lock)) { orbit.glide = null; orbit.best = false; } }
   stage.canvas.addEventListener("pointerdown", onOrbitDown);
   stage.canvas.addEventListener("pointermove", onOrbitMove);
   stage.canvas.addEventListener("pointerup", onOrbitUp);
@@ -3492,9 +3511,9 @@ export function create(container, state, opts = {}) {
   }
   /* A narrow phone (phoneFrame): every best view fits the part of the view that is free of the look switch, the time
      card and the assistant's button, and the projection is moved up so that its middle is the picture's (applyOffset:
-     the centre of every turn stays where it is). Not the real skin's 3D view, which stands among its people. */
+     the centre of every turn stays where it is). A local square keeps its eye-level entrance. */
   const NAME_PX = 24; // a name below its body
-  const freeFrame = () => { const { width, height } = stage.size(); return REAL && mode === "3d" ? null : phoneFrame(width, height); };
+  const freeFrame = () => { const { width, height } = stage.size(); return local && mode === "3d" ? null : phoneFrame(width, height); };
   const underButton = (free, right, y, r) => right > free.button.x && y + r + NAME_PX > free.button.y && y - r < free.button.end; // a body (its right side, its middle, its radius, px) or its name
   // 2D's best view: straight above the web, every present planet (its ring system and its name below
   // it) inside the frame between the caption and the telemetry
@@ -3583,7 +3602,13 @@ export function create(container, state, opts = {}) {
   }
   function bestPose(m) {
     if (m === "2d") { const f = fitFlat(); return { q: Q2, d: f.d, fov: FOV_FLAT, target: f.target }; }
-    if (REAL) { return { q: Q3, d: world.frameDistance(REAL_AIM, CAM_DIR, fitDistance() * 0.55, FOV3), fov: FOV3, target: REAL_AIM }; } // the real skin: closer, among the people, nobody too near
+    if (local) { return { q: Q3, d: Math.hypot(5, 5 * slope) * world.M, fov: FOV3, target: REAL_AIM }; }
+    if (REAL) {
+      // On a narrow phone keep the full fit. Moving closer cuts off the outer people.
+      const distance = fitDistance();
+      const d = world.frameDistance(REAL_AIM, CAM_DIR, freeFrame() ? distance : distance * 0.55, FOV3);
+      return { q: Q3, d, fov: FOV3, target: REAL_AIM };
+    }
     if (ISLES) { const f = fitIsles(); return { q: Q3, d: f.d, fov: FOV3, target: f.target }; } // the islands: their own centre
     return { q: Q3, d: fitDistance(), fov: FOV3, target: layTarget() };
   }
@@ -3591,6 +3616,7 @@ export function create(container, state, opts = {}) {
   // the lens and the distance (a dolly zoom) and, between the modes, the wakes; a switch (lock) is
   // never cut short by a drag or the wheel
   function glideTo(pose, ms, lock = false) {
+    orbit.best = pose.q === Q2 || pose.q === Q3;
     orbit.pending.set(0, 0);
     // OrbitControls' damping would keep adding a drag's or a pan's remaining glide after this one ends
     // (2D: the best view landed off centre): settle it first, one frame's worth, then glide
@@ -3618,7 +3644,7 @@ export function create(container, state, opts = {}) {
     mode = m;
     offset.dirty = true;
     labelControls();
-    stage.setIdleDrift(mode === "3d"); // 2D holds still
+    stage.setIdleDrift(!local && mode === "3d"); // 2D holds still
     orbit.pointers.clear();
     if (mode === "3d") { liveHome(); }
     glideTo(bestPose(mode), MODE_MS, true);
@@ -3638,6 +3664,7 @@ export function create(container, state, opts = {}) {
   // the intro (and the arrival from the Universe) flies in to the mode's best view: along the angled view with
   // the world's up, or (2D) down onto the web from above
   function introTo(ms, far) {
+    orbit.best = true;
     orbit.glide = null;
     orbit.pending.set(0, 0);
     const pose = bestPose(mode);
@@ -3680,7 +3707,8 @@ export function create(container, state, opts = {}) {
   const bestText = document.createElement("span");
   bestText.className = "u-best-text";
   bestBtn.appendChild(bestText);
-  const places = REAL ? createPlaces(ctrl, stage, world.env) : null;
+  const places = REAL ? createPlaces(ctrl, stage, world.env, opts.choice, (choice) =>
+    state.replacePlace((section) => create(section, state, { choice }))) : null;
   ctrl.append(modeBtn, bestBtn);
   container.appendChild(ctrl);
   function labelControls() {
@@ -3851,6 +3879,7 @@ export function create(container, state, opts = {}) {
     state.on("moment", () => { moved = true; labelsDirty = true; }),
     state.on("select", (sel) => {
       admitForced();
+      if (REAL && sel) { world.models.close(false); } // one card at a time
       lookDirty = true; selDirty = true; labelsDirty = true; offset.dirty = true;
       if (hoverHit && sel && hoverHit.id === sel.id) { hover.hide(); }
       clearWant = null; // the pixel skin: a turn asked for an earlier choice is dropped (cleared or changed)
@@ -3907,7 +3936,7 @@ export function create(container, state, opts = {}) {
     stage.camera.position.fromArray(handed.position);
     stage.camera.up.fromArray(handed.up || [0, 1, 0]);
     stage.camera.lookAt(stage.controls.target);
-  } else if (state.options.intro === false) { // straight to the mode's best view
+  } else if (local || state.options.intro === false) { // straight to the mode's best view
     const pose = bestPose(mode);
     stage.controls.target.copy(pose.target);
     stage.camera.position.copy(pose.target).addScaledVector(mode === "3d" ? VIEW_DIR : UP, pose.d);
@@ -3915,7 +3944,7 @@ export function create(container, state, opts = {}) {
   } else {
     introTo(3200);
   }
-  stage.setIdleDrift(mode === "3d"); // 2D holds still
+  stage.setIdleDrift(!local && mode === "3d"); // 2D holds still
   stage.onFirstFrame(() => { state.markReady("web"); flatMay = true; makeFlatSoon(); });
   // the arrival after the real skin's easter egg (gather.js): the egg's world, still moving away, gives
   // way to the user's body while the camera goes on pulling back and the other planets gather in
@@ -4050,7 +4079,7 @@ export function create(container, state, opts = {}) {
       return { isles: out, covers, lay: lay && { th: Math.atan2(lay.sin, lay.cos), nudge: Object.fromEntries(E.filter((e) => e.layNudge).map((e) => [e.id.slice(-4), +e.layNudge.toFixed(2)])) } };
     };
     // where a planet is on screen (page coordinates), for the screenshot tool to point at
-    window.__qmu_probe = (kind, text) => {
+    stage.probe = (kind, text) => {
       if (kind !== "entity") { return null; }
       const k = entIndex.get(data.findEntity(text));
       if (k === undefined || !E[k].present) { return null; }
@@ -4111,8 +4140,22 @@ export function create(container, state, opts = {}) {
   function webVisibility() { world.env.setVisible(shown && !document.hidden); }
   if (REAL) { document.addEventListener("visibilitychange", webVisibility); }
 
+  /* Where a memory is drawn at the shown moment (its plank, coin, arc or card, as the selection marks
+     it), in page px; null when it is not drawn then or is off the picture (together.js). */
+  const memPoint = new THREE.Vector3();
+  const memScreen = {};
+  function memoryPoint(id) {
+    const mm = memById.get(id);
+    if (!mm || !mm.st) { return null; }
+    stage.project(pointOfMemory(mm, memPoint), memScreen);
+    if (!memScreen.visible) { return null; }
+    const r = stage.canvas.getBoundingClientRect();
+    return { x: memScreen.x + r.left, y: memScreen.y + r.top };
+  }
+
   return {
     stage,
+    memoryPoint,
     show(opts = {}) {
       shown = true;
       places?.show();

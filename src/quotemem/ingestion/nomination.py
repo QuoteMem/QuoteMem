@@ -79,6 +79,7 @@ from quotemem.core.add_read_view import (
     TombstoneRecord,
     VersionRecord,
 )
+from quotemem.core.calibration import calibration
 from quotemem.core.entities import (
     USER,
     EntityChoiceV1,
@@ -330,6 +331,22 @@ class NominationPolicyV1(StrictModel):
         if self.primary_top_k > self.primary_all_cap:
             raise ValueError("A truncated partition issues fewer heads than a complete one")
         return self
+
+    def for_space(self, space: str) -> NominationPolicyV1:
+        """Freeze model cutoffs once for nomination, replay and its commit fence."""
+        profile = calibration(space)
+        if not profile.fingerprint:
+            return self
+        return self.model_copy(update={
+            "scope_dense_floor": profile.same(self.scope_dense_floor),
+            "cross_sibling_floor": profile.same(self.cross_sibling_floor),
+            "tombstone_entity_floor": profile.person(self.tombstone_entity_floor),
+            "tombstone_scope_floor": profile.topic(self.tombstone_scope_floor),
+            "tombstone_cross_script_entity_floor": profile.cross(
+                self.tombstone_cross_script_entity_floor),
+            "tombstone_cross_script_scope_floor": profile.cross(
+                self.tombstone_cross_script_scope_floor),
+        })
 
     @property
     def digest(self) -> str:
@@ -820,6 +837,8 @@ class MemberV1:
     cue: CueV1 | None = None
     siblings: tuple[SiblingV1, ...] = ()
     declarations: tuple[DeclarationV1, ...] = ()
+    clause_start: int | None = None
+    """First sibling of the independently quoted split this member came from."""
 
     def __post_init__(self) -> None:
         """Check slot numbering, support groups, bounds and the siblings' canonical order."""
@@ -1581,7 +1600,7 @@ class NominationIndex:
                 pin, a quote cites Evidence outside the view, or a round-1
                 member is given targets to issue.
         """
-        return _NominationPass(self, member, policy, tuple(issued)).result()
+        return _NominationPass(self, member, policy.for_space(self.space), tuple(issued)).result()
 
 
 def nominate(view: AddReadView, member: MemberV1, policy: NominationPolicyV1, *,
@@ -2202,7 +2221,9 @@ class _NominationPass:
         index = self.index
         retrieval, participants = index.entity_retrieval, index.participants
         exact = frozenset(entity_id for text in texts for entity_id in retrieval.exact(text))
-        near = index.name_index.near(texts)
+        kind = slot.type_key(entity)
+        near = {key for key in index.name_index.near(texts)
+                if not kind or slot.type_key(index.entities[key]) == kind}
         # Compare whole new names and open mentions only. Do not reopen settled anchors
         # or offer an entity already named separately in the same fact.
         if entity is None and (name := slot.name or slot.mention):

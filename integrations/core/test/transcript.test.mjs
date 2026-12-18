@@ -228,21 +228,7 @@ test('alignTurns: the longest in-order match, the earliest where several fit', (
   assert.deepEqual(alignTurns([], ['A']), []);
 });
 
-test('forgets applied again are kept a week, as long as a session file: a turn said before one can still wait that long', async () => {
-  const { FORGOTTEN_KEEP_MS, forgottenFile, forgottenOf } = await import('../forget.mjs');
-  const { SESSION_KEEP_MS } = await import('../capture.mjs');
-  assert.equal(FORGOTTEN_KEEP_MS, SESSION_KEEP_MS);
-  assert.equal(FORGOTTEN_KEEP_MS, 7 * 86_400_000);
-  const home = tempDir('qm-forgotten-');
-  const owner = { url: 'http://127.0.0.1:9', userId: 'quei' };
-  const file = forgottenFile({ HOME: home, USERPROFILE: home }, owner);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const day = 86_400_000;
-  fs.writeFileSync(file, JSON.stringify({ version: 1, items: [{ statement: 'eight days ago', at: Date.now() - 8 * day }, { statement: 'three days ago', at: Date.now() - 3 * day }] }));
-  assert.deepEqual(forgottenOf({ HOME: home, USERPROFILE: home }, owner).map((item) => item.statement), ['three days ago']);
-});
-
-test('the forgets to apply again follow QUOTEMEM_STATE_DIR when it is set, and ~/.quotemem keeps them too', async () => {
+test('the time markers follow QUOTEMEM_STATE_DIR when it is set, and ~/.quotemem keeps them too', async () => {
   const { forgottenFile, forgottenFiles } = await import('../forget.mjs');
   const owner = { url: 'http://127.0.0.1:9', userId: 'quei' };
   const u = path.resolve('/home/u');
@@ -273,4 +259,19 @@ test('turnReply: one turn\'s reply from the transcript\'s tail, reading further 
   fs.appendFileSync(file, turn('My boat is green.', null));
   assert.equal(turnReply(file, promptHead('My boat is green.')), null);
   assert.equal(turnReply(path.join(dir, 'missing.jsonl'), promptHead('My bike is blue.')), null);
+});
+
+test('legacy replay data is discarded while recent messages stay protected', async () => {
+  const { forgottenFile, pruneForgotten } = await import('../forget.mjs');
+  const home = tempDir('qm-replay-');
+  const env = { HOME: home, USERPROFILE: home };
+  const owner = { url: 'http://127.0.0.1:9', userId: 'quei' };
+  const file = forgottenFile(env, owner);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const at = Date.now();
+  fs.writeFileSync(file, JSON.stringify({ items: [{ at, sealed: 'old', digest: 'old' }] }));
+  pruneForgotten(env, owner);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).items, [{ at }]);
+  pruneForgotten(env, owner, at + 8 * 86400000);
+  assert.equal(fs.existsSync(file), false);
 });

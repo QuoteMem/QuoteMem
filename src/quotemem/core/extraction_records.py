@@ -176,10 +176,14 @@ class ReadRequestSentenceV1(StrictModel):
     end: Annotated[int, Field(gt=0)]
     refuses: bool
     hidden: bool
+    asked: list[Annotated[list[int], Field(min_length=2, max_length=2)]] = Field(
+        default_factory=list[list[int]], exclude_if=lambda value: not value)
+    """What the request asks about, where another sentence of the source gives it."""
 
     @model_validator(mode="after")
     def range_holds(self) -> Self:
-        if self.start >= self.end or (self.refuses and self.hidden):
+        if (self.start >= self.end or (self.refuses and self.hidden)
+                or any(not 0 <= low < high for low, high in self.asked)):
             raise ValueError("A read sentence needs a nonempty range and one disposition")
         return self
 

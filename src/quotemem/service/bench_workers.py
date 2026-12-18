@@ -685,6 +685,25 @@ class BenchWorkPool:
             raise QuoteMemError("service_unhealthy", "Scope worker cancellation failed")
         self._wake()
 
+    def cancel_active(self) -> None:
+        """Cancel every active invocation and keep admission open (a process stop).
+
+        The stop calls ``abandon`` once nothing can submit any more; until then a
+        submission is still taken, and its invocation observes the stop itself.
+        """
+        with self._condition:
+            active = tuple(value.cancellation for value in self._active.values())
+        failed: BaseException | None = None
+        for cancellation in active:
+            try:
+                cancellation.cancel()
+            except BaseException as error:
+                failed = error
+        if failed is not None:
+            self._fail("abandon", failed)
+            raise QuoteMemError("service_unhealthy", "Worker cancellation failed during a stop")
+        self._wake()
+
     def abandon(self) -> None:
         """Seal admission, drop every queued descriptor and cancel every active invocation.
 

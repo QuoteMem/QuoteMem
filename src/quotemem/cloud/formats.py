@@ -87,8 +87,9 @@ COPIED_FILES: Final = ("workspace/memory.db", "workspace/hb-system.db",
 """The databases a copy holds, copied page by page; the last three only when present."""
 REQUIRED_FILES: Final = frozenset({"workspace/memory.db", "workspace/hb-system.db"})
 IDENTITY_FILES: Final = ("workspace/workspace.json", "workspace/tenant.key", "agent.json",
-                         "journal.key", "kept-secrets.json", "workspace/compacted.json")
-"""The small files a copy holds as bytes in its body; the last three only when present."""
+                         "journal.key", "kept-secrets.json", "workspace/compacted.json",
+                         "calibration.json")
+"""The small files a copy holds as bytes in its body; the last four only when present."""
 REQUIRED_IDENTITY: Final = frozenset({"workspace/workspace.json", "workspace/tenant.key",
                                       "agent.json"})
 

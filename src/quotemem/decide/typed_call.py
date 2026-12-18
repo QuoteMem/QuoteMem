@@ -170,6 +170,10 @@ class SendReply:
     resolved_model: str
 
 
+class RefusedReply(StrictModel):
+    """The output of a call the provider refused for good: an answer, and no reading."""
+
+
 type Send = Callable[[SendRequest], SendReply | None]
 """Send one call; None when it gave no reply (unavailable, timed out, refused)."""
 
@@ -239,6 +243,9 @@ class Decision:
     outcomes: Mapping[str, Outcome]
     record: DecisionRecordV1
     calls: int
+    refused: bool = False
+    """Whether the provider answered every call made now with a refusal or an invalid reply:
+    asking again changes nothing. False when any call met an outage."""
 
     @property
     def decision_id(self) -> str:
@@ -276,8 +283,9 @@ def _canonical(readings: Mapping[str, str]) -> str:
 
 
 def _ask(spec: Spec, inputs: Inputs, vote: Ballot, send: Send, bind: Bind,
-         keys: tuple[str, ...]) -> tuple[VoteV1, int]:
-    """Ask one vote, retrying once after an invalid reply."""
+         keys: tuple[str, ...]) -> tuple[VoteV1, int, bool]:
+    """Ask one vote, retrying once after an invalid reply. Also the calls made and whether
+    the provider refused: it answered, and gave no valid reply."""
     message = spec.render(inputs, vote)
     calls = 0
     for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -289,15 +297,17 @@ def _ask(spec: Spec, inputs: Inputs, vote: Ballot, send: Send, bind: Bind,
             timeout_ms=spec.timeout_ms, vote=vote.vote, attempt=attempt))
         if reply is None:
             # No reply is no answer: asking the same again would only repeat the outage.
-            return VoteV1(vote=vote.vote, order_seed=vote.seed, retried=attempt > 1), calls
+            return VoteV1(vote=vote.vote, order_seed=vote.seed, retried=attempt > 1), calls, False
+        if isinstance(reply.output, RefusedReply):
+            return VoteV1(vote=vote.vote, order_seed=vote.seed, retried=attempt > 1), calls, True
         readings = (spec.read(reply.output, vote, inputs)
                     if isinstance(reply.output, spec.reply) else None)
         if readings is not None and set(readings) == set(keys):
             return VoteV1(vote=vote.vote, order_seed=vote.seed, model=reply.resolved_model,
                           reply_digest=bind("decide-reply", _canonical(readings)),
                           readings=dict(sorted(readings.items())),
-                          retried=attempt > 1), calls
-    return VoteV1(vote=vote.vote, order_seed=vote.seed, retried=True), calls
+                          retried=attempt > 1), calls, False
+    return VoteV1(vote=vote.vote, order_seed=vote.seed, retried=True), calls, True
 
 
 def resume(record: DecisionRecordV1 | None, spec: Spec, inputs: Inputs,
@@ -348,7 +358,7 @@ def call(spec: Spec, inputs: Inputs, votes: Sequence[VoteV1] = (), *, send: Send
                                        and set(recorded.readings) != set(keys)):
             raise ValueError("A recorded vote does not fit its decision")
         asked.append(recorded)
-    calls = 0
+    calls, refusals = 0, list[bool]()
     while True:
         settled = {key: settle(spec.decision, [
             None if vote.readings is None else vote.readings[key] for vote in asked],
@@ -367,9 +377,10 @@ def call(spec: Spec, inputs: Inputs, votes: Sequence[VoteV1] = (), *, send: Send
                 futures = [pool.submit(contextvars.copy_context().run, _ask, spec, inputs,
                                        shown, send, bind, keys) for shown in ballots]
                 answers = [future.result() for future in futures]
-        for vote, made in answers:
+        for vote, made, refused in answers:
             asked.append(vote)
             calls += made
+            refusals.append(refused)
     outcomes = {key: Outcome(found.value, found.reason,
                              None if found.reason == "agreed" else SAFE_SIDE[spec.decision])
                 for key, found in settled.items()}
@@ -384,4 +395,4 @@ def call(spec: Spec, inputs: Inputs, votes: Sequence[VoteV1] = (), *, send: Send
                             safe_side=outcome.safe_side)
                   for key, outcome in outcomes.items()],
         created_ms=clock())
-    return Decision(outcomes, record, calls)
+    return Decision(outcomes, record, calls, refused=bool(refusals) and all(refusals))

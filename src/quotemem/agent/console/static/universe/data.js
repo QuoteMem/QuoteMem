@@ -134,6 +134,7 @@ export function adaptGraph(graph, options = {}) {
       recorded_at_ms: isTime(m.created_at_ms) ? m.created_at_ms : null,
       updated_at_ms: isTime(m.updated_at_ms) ? m.updated_at_ms : null,
       quotes: messages(m.quotes),
+      source_removed: m.source_removed === true, // a forget removed its original words
       entity_id: isText(m.entity_id) ? m.entity_id : "user",
       about_entity_ids: ids(m.about_entity_ids),
       supersedes: ids(m.supersedes),
@@ -156,11 +157,56 @@ export function adaptGraph(graph, options = {}) {
   };
 }
 
+/* The way back to the console ---------------------------------------------------- */
+
+/* The console opens this page over its memory drawer in a frame of this origin ("Open the
+   universe here", views-memories.js), and the console's own page refuses to be framed. So a
+   link back to the console from a framed page (the List tab, the brand, "Open in the table",
+   the sign-in and "Back to the console" links) is not followed in the frame: the console is
+   asked to close the frame and follow it (CONSOLE_LINK). The page on its own follows it. */
+export const CONSOLE_LINK = "quotemem.console.link";
+
+export function framedByConsole() {
+  try {
+    return window.parent !== window && window.parent.location.origin === window.location.origin;
+  } catch (e) { return false; } // a frame of another origin: not the console's
+}
+
+export function toConsole(href) {
+  const url = new URL(href, window.location.href).href;
+  if (framedByConsole()) {
+    window.parent.postMessage({ type: CONSOLE_LINK, href: url }, window.location.origin);
+  } else {
+    window.location.assign(url);
+  }
+}
+
+/* A plain click on a link to the console's page (../, any fragment), when framed: before any
+   other listener (the List tab's way back in history does not apply in a frame). */
+export function followConsoleLinks() {
+  if (!framedByConsole()) { return; }
+  const home = new URL("../", window.location.href).href;
+  document.addEventListener("click", (ev) => {
+    if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) { return; }
+    const a = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+    if (!a) { return; }
+    const url = new URL(a.getAttribute("href"), window.location.href);
+    if (url.origin + url.pathname + url.search !== home) { return; }
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    toConsole(url.href);
+  }, true);
+}
+
 /* Loader ------------------------------------------------------------------------- */
 
 export class LoadError extends Error {
   constructor(kind, status) { super(kind); this.kind = kind; this.status = status; } // kind: "session" or "data"
 }
+
+/* What to do when the service says that the console session is over, whichever read hears it. */
+let sessionOver = null;
+export function onSessionOver(fn) { sessionOver = fn; }
 
 function readStore(area, key) {
   try { return window[area].getItem(key); } catch (e) { return null; }
@@ -171,14 +217,35 @@ async function call(method, route, body, signal) {
   const key = readStore("sessionStorage", KEY_STORE);
   if (key) { headers["x-quotemem-console"] = key; }
   const init = { method, credentials: "same-origin", cache: "no-store", headers, signal };
+  if (route === "places") { init.redirect = "error"; }
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
   let res;
   try { res = await fetch(API + route, init); } catch (err) { throw new LoadError("data", 0); }
-  if (res.status === 401) { throw new LoadError("session", 401); }
-  if (!res.ok) { throw new LoadError("data", res.status); }
+  if (!res.ok) {
+    // Read a refusal's body to its end: one left unread stays open until the read's signal
+    // fires (readNeighbourhood's timeout), which cancels it as a second, aborted request.
+    const detail = await res.json().catch(() => null);
+    if (res.status === 401) {
+      if (sessionOver) { sessionOver(); }
+      throw new LoadError("session", 401);
+    }
+    const error = new LoadError("data", res.status);
+    if (route === "places" && method === "POST") {
+      error.code = detail?.code;
+      error.field = detail?.field;
+      error.retryAfter = detail?.retry_after_ms;
+    }
+    if (route.startsWith("place-model")) {
+      const body = await res.json().catch(() => null);
+      const detail = body?.error && typeof body.error === "object" ? body.error : body; // {code, message, ...}
+      error.code = typeof detail?.code === "string" ? detail.code : undefined;
+      error.detail = detail && typeof detail === "object" ? detail : null;
+    }
+    throw error;
+  }
   return res;
 }
 
@@ -187,9 +254,19 @@ export async function places(action, place) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const response = await call(action ? "POST" : "GET", "places", action ? { action, place } : undefined, controller.signal);
+    const body = action === "build" ? { action, build: place } : action ? { action, place } : undefined;
+    const response = await call(action ? "POST" : "GET", "places", body, controller.signal);
     return await response.json();
   } finally { clearTimeout(timer); }
+}
+
+/* A place model route (the models built from the user's photos). An error carries the service's
+   stable code and its body (error.detail). */
+export async function placeModel(route, body = {}, timeoutMs = 30000) {
+  // The shown user's models (without user_id the service would use its default user).
+  const request = shown?.user ? { user_id: shown.user, ...body } : body;
+  const response = await call("POST", route, request, AbortSignal.timeout(timeoutMs));
+  return { status: response.status, body: await response.json() };
 }
 
 /* The user the console tab shows; else the console's own pick (its saved choice, else the
@@ -279,8 +356,13 @@ export async function loadGraph() {
   const { graph, text } = await listing;
   let data;
   try { data = adaptGraph(graph); } catch (err) { throw new LoadError("data", 200); }
+  shown = { user, mark: data.forget_mark, memoryIds: data.memories.map((m) => m.id) };
   return { user, users: count, data, digest: await digest(text), figures };
 }
+
+/* The user, forget mark and memory ids of the graph this page loaded (null before it loads). */
+let shown = null;
+export function shownGraph() { return shown; }
 
 /* The digest of a fresh read of the same user's graph. */
 export async function graphDigest(user) {
@@ -301,6 +383,46 @@ export async function readMark(user) {
     const body = await res.json();
     return body && (typeof body.mark === "string" || body.mark === null) ? body.mark : undefined;
   } catch (err) { return undefined; }
+}
+
+/* What lies around one memory (the console's neighbourhood read): the other memories its message
+   formed, those about the same subjects, and its changes. One call per selection (together.js),
+   which drops an answer for an older selection or one read across a forget. */
+export async function readNeighbourhood(user, memoryId) {
+  const res = await call("POST", "neighbourhood", { user_id: user, memory_id: memoryId }, AbortSignal.timeout(8000));
+  return res.json();
+}
+
+/* Parallel City's place models: the list for one place, and one model's GLB. The bytes stay in this
+   page's memory only (call() asks for no-store); a body over `limit` bytes is refused before it is
+   all read. The user is the one the page shows, in the body as for every other route. */
+export async function placeModels(place, user, signal) {
+  return (await call("POST", "place-models", { place, ...(user ? { user_id: user } : {}) }, signal)).json();
+}
+
+export async function placeModelGlb(modelId, user, limit, signal) {
+  const res = await call("POST", "place-model/glb", { model_id: modelId, ...(user ? { user_id: user } : {}) }, signal);
+  const tooLarge = () => Object.assign(new Error("too_large"), { code: "too_large" });
+  if (Number(res.headers.get("content-length")) > limit) { await res.body?.cancel(); throw tooLarge(); }
+  if (!res.body || !res.body.getReader) {
+    const whole = await res.arrayBuffer();
+    if (whole.byteLength > limit) { throw tooLarge(); }
+    return whole;
+  }
+  const reader = res.body.getReader();
+  const parts = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) { break; }
+    size += value.byteLength;
+    if (size > limit) { await reader.cancel(); throw tooLarge(); }
+    parts.push(value);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const part of parts) { out.set(part, at); at += part.byteLength; }
+  return out.buffer;
 }
 
 /* Keep the graph independent of photo availability. Only an open card asks for pixels. */

@@ -189,7 +189,7 @@ h3 {
   background: var(--qm-card);
 }
 
-.command code { font-size: clamp(.78rem, 1.2vw, .97rem); line-height: 1.45; }
+.command code { white-space: pre-line; font-size: clamp(.78rem, 1.2vw, .97rem); line-height: 1.45; }
 .command button {
   flex: none;
   min-inline-size: 4.25rem;
@@ -283,7 +283,7 @@ h3 {
   box-decoration-break: clone;
 }
 
-.showcase, .assistant { padding-block-start: 0; }
+.showcase, .places, .assistant { padding-block-start: 0; }
 .clip-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; }
 
 .clip picture, .demo {
@@ -312,6 +312,14 @@ h3 {
 .look-grid figure { scroll-snap-align: start; }
 .look-grid img { border-radius: .75rem; border: 1px solid var(--qm-line); }
 .look-grid strong { display: block; font-size: 1rem; }
+
+.places .look-grid {
+  grid-auto-flow: row;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  overflow: visible;
+}
+.places figure a { display: block; border-radius: .75rem; }
+.places > p { margin-block-start: .75rem; color: var(--qm-muted); font-size: .875rem; }
 
 .assistant-demo { max-inline-size: 58rem; margin-inline: auto; }
 .demo video { display: block; inline-size: 100%; block-size: auto; }
@@ -484,6 +492,7 @@ h3 {
 }
 
 @media (max-width: 48rem) {
+  .places .look-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hero, .split, .story-grid, .quick-grid, .faq, .clip-grid { grid-template-columns: minmax(0, 1fr); }
   .hero { gap: 2rem; }
   .hero-mark { min-block-size: 13rem; }

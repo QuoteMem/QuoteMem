@@ -19,6 +19,7 @@ from quotemem.core.entities import (
     ActivationMode,
     CandidateStatus,
     EffectiveBasis,
+    EndedV1,
     EntityBindingV1,
     EntityRef,
     EntityState,
@@ -132,6 +133,8 @@ class SourceDescriptorV1(StrictModel):
     byte_range: ByteRangeV1 | None = _absent()
     utc_offset_minutes: UtcOffsetMinutes | None = _absent()
     clock_ahead_ms: Annotated[int, Field(gt=0)] | None = _absent()
+    reviews: list[str] | None = _absent()
+    """Authenticated refused user ranges attached only by journal replay."""
     forget_turn_binding: Annotated[ContentBindingDigest, OpaqueIdSpec("digest")] | None = _absent()
     """Workspace-keyed turn and source binding for matching an existing read."""
 
@@ -291,8 +294,10 @@ class MemoryRow(StrictModel):
     Content lives in the head revision's snapshot; the row keeps only what the
     indexes and lifecycle need. ``entity_id`` and ``statement_digest`` repeat the
     head's primary anchor and digest, and are empty and ``ERASED_DIGEST``
-    exactly when the head is erased. Only an active memory changes lifecycle,
-    and an erased one has an erased head. That the row agrees with its head and
+    exactly when the head is erased. Only a forget writes two fields: ``ended`` is when a
+    superseded memory ended, once the memory that replaced it is forgotten, and
+    ``history_from`` the first version its history still tells. Only an active memory changes
+    lifecycle, and an erased one has an erased head. That the row agrees with its head and
     changes lifecycle only as the lifecycle rules allow are Writer checks.
     """
 
@@ -313,6 +318,8 @@ class MemoryRow(StrictModel):
     activation_mode: ActivationMode
     commit_seq: Nonnegative
     retired_at: SystemTimestamp | None = None
+    ended: EndedV1 | None = None
+    history_from: Annotated[int, Field(ge=2)] | None = None
     created_at: SystemTimestamp
     updated_at: SystemTimestamp
 
@@ -328,6 +335,8 @@ class MemoryRow(StrictModel):
             raise ValueError("An erased Item has an erased head")
         if (self.retired_at is None) != (self.lifecycle_state == "active"):
             raise ValueError("retired_at is null exactly while the Item is active")
+        if self.ended is not None and self.lifecycle_state != "superseded":
+            raise ValueError("Only a superseded Item records its own end")
         if self.updated_at < self.created_at:
             raise ValueError("An Item is updated no earlier than it was created")
         return self
@@ -571,6 +580,10 @@ class CandidateRowV2(StrictModel):
         RefSpec("evidence", cardinality="many", scope_rule="same_scope"),
     ]
     hold_evidence: bool
+    held_evidence_ids: Annotated[
+        list[ULID], Field(min_length=1),
+        RefSpec("evidence", cardinality="many", scope_rule="same_scope"),
+    ] | None = None
     last_input_digest: Annotated[ContentBindingDigest, OpaqueIdSpec("digest")] | None = None
     last_wake_digest: Annotated[ContentBindingDigest, OpaqueIdSpec("digest")] | None = None
     reentry_count: Nonnegative
@@ -597,6 +610,10 @@ class CandidateRowV2(StrictModel):
             raise ValueError("A published candidate names the memory it wrote")
         if self.hold_evidence and self.status != "pending":
             raise ValueError("Only a pending candidate holds its Evidence")
+        held = self.held_evidence_ids
+        if held is not None and (not self.hold_evidence or held != sorted(set(held))
+                                 or not set(held) < set(self.evidence_ids)):
+            raise ValueError("A hold names its own parts only beside an earlier Add's")
         if self.evidence_ids != sorted(set(self.evidence_ids)) or (
             self.target_memory_ids != sorted(set(self.target_memory_ids))
         ):

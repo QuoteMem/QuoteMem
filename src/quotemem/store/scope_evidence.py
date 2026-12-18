@@ -22,16 +22,18 @@ from __future__ import annotations
 import threading
 from bisect import bisect_left
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from quotemem.core.query import ScopeV1
 from quotemem.core.work import FinalizeSourceHeaderV1
 from quotemem.store.indexed import IndexedReader, finalize_source_order
 from quotemem.store.row_cache import (
     MEMBERSHIP_ANY,
+    MISSING,
     RowCache,
+    ScanMemo,
     membership_family,
     membership_key,
     note_reads,
@@ -40,6 +42,8 @@ from quotemem.store.row_cache import (
 
 if TYPE_CHECKING:
     from quotemem.core.identity import ContentBindingDigest
+    from quotemem.store.domain import EvidenceRowV1
+    from quotemem.store.writer import Writer
 
 SCOPE_EVIDENCE_BYTES = 128 * 1024 * 1024
 """Approximate resident bytes of indexed headers before the least recent scopes go.
@@ -56,12 +60,41 @@ type RowElement = tuple[ContentBindingDigest, int]
 """A row's row-state digest and its evidence-set element (``finalize_heads``)."""
 
 
+type EvidenceBinding = tuple[str | None, ContentBindingDigest, int, int]
+"""Optional canonical body, row digest and byte bounds in the Writer's binding memo."""
+
+
+def memoize_evidence_binding(
+    writer: Writer, memo: ScanMemo, token: int, row: EvidenceRowV1,
+) -> EvidenceBinding:
+    """Bind the full row once. Rendering can serialize its body on demand.
+
+    A row mutation retires both the digest and any serialized body under this key.
+    ``token`` is the admission token the caller read before the row.
+    """
+    key = ("row-binding", row.object_id)
+    memoized = memo.lookup(key)
+    if memoized is not MISSING:
+        return cast(EvidenceBinding, memoized)
+    value: EvidenceBinding = (
+        None, writer.bind_content("row-state", row.model_dump(mode="json")),
+        row.byte_start, row.byte_end,
+    )
+    memo.store(key, token, (("evidence", row.object_id),), value)
+    return value
+
+
 def scope_keys(scope: ScopeV1) -> tuple[tuple[str, str], ...]:
     """The membership keys a complete scan of ``scope``'s Evidence enumerates."""
     return (
         MEMBERSHIP_ANY, membership_family("evidence"),
         membership_key("evidence", f"{scope.scope_kind}:{scope.scope_id}"),
     )
+
+
+def is_active_evidence(row: EvidenceRowV1 | FinalizeSourceHeaderV1) -> bool:
+    """Whether a stored source is active before scope, expiry and cutoff checks."""
+    return row.state == "active"
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +153,7 @@ class ScopeEvidence:
 
 def _build(token: int, headers: dict[str, FinalizeSourceHeaderV1]) -> ScopeEvidence:
     support = sorted(
-        (header for header in headers.values() if header.state == "active"),
+        (header for header in headers.values() if is_active_evidence(header)),
         key=finalize_source_order,
     )
     return ScopeEvidence(
@@ -149,7 +182,7 @@ def _apply(
         old = headers.get(identifier)
         if old is not None:
             olds.append(old)
-            if old.state == "active":
+            if is_active_evidence(old):
                 position = bisect_left(order, finalize_source_order(old))
                 if position == len(support) or support[position].object_id != identifier:
                     return _build(token, _rebuilt(previous.headers, changed))
@@ -165,7 +198,7 @@ def _apply(
                 last = identifier
         # An existing row keeps its place in the identity order.
         headers[identifier] = header
-        if header.state == "active":
+        if is_active_evidence(header):
             key = finalize_source_order(header)
             position = bisect_left(order, key)
             support.insert(position, header)
@@ -194,8 +227,9 @@ def _rebuilt(
 class ScopeEvidenceIndex:
     """The per-scope header snapshots and row elements of one Writer's process.
 
-    ``snapshot`` refreshes one scope under that scope's lock; scopes refresh
-    concurrently. Row elements are per-row values a consumer derived from the
+    Readers build snapshots without holding the index lock. A forget may
+    already hold the workspace exclusively when it asks for the same scope.
+    Row elements are per-row values a consumer derived from the
     complete row (``store_elements``); a row's element is dropped whenever its
     row is journaled, and is stored only while the ledger proves the row
     unchanged since the token its reader read before the row.
@@ -205,17 +239,9 @@ class ScopeEvidenceIndex:
         self._cache = cache
         self.budget = budget
         self._lock = threading.Lock()
-        self._locks: dict[ScopeKey, threading.Lock] = {}
         self._scopes: OrderedDict[ScopeKey, ScopeEvidence] = OrderedDict()
         self._elements: dict[ScopeKey, dict[str, RowElement]] = {}
         self._bytes = 0
-
-    def _scope_lock(self, key: ScopeKey) -> threading.Lock:
-        with self._lock:
-            lock = self._locks.get(key)
-            if lock is None:
-                lock = self._locks[key] = threading.Lock()
-            return lock
 
     def snapshot(
         self, reader: IndexedReader, scope: ScopeV1,
@@ -233,10 +259,10 @@ class ScopeEvidenceIndex:
             a consumer names what it used (``ScopeEvidence.note``).
         """
         key = (scope.scope_kind, scope.scope_id)
-        with self._scope_lock(key), suspended_reads():
+        with self._lock:
+            previous = self._scopes.get(key)
             token = self._cache.token
-            with self._lock:
-                previous = self._scopes.get(key)
+        with suspended_reads():
             retired = None if previous is None else self._cache.evidence_retired_since(
                 previous.token,
             )
@@ -251,7 +277,6 @@ class ScopeEvidenceIndex:
                     elif identifier in previous.headers:
                         changed[identifier] = None
                 current = _apply(token, previous, changed)
-                self._forget_elements(key, retired)
             else:
                 headers: dict[str, FinalizeSourceHeaderV1] = {}
                 after: str | None = None
@@ -261,9 +286,7 @@ class ScopeEvidenceIndex:
                         headers[header.object_id] = header
                     after = page[-1].object_id
                 current = _build(token, headers)
-                with self._lock:
-                    self._elements.pop(key, None)
-            self._keep(key, current)
+            self._keep(key, previous, current, retired)
             return current
 
     def _touch(self, key: ScopeKey, value: ScopeEvidence) -> None:
@@ -271,12 +294,29 @@ class ScopeEvidenceIndex:
             if self._scopes.get(key) is value:
                 self._scopes.move_to_end(key)
 
-    def _keep(self, key: ScopeKey, value: ScopeEvidence) -> None:
+    def _keep(
+        self, key: ScopeKey, previous: ScopeEvidence | None, value: ScopeEvidence,
+        retired: tuple[str, ...] | None,
+    ) -> None:
         size = _HEADER_BYTES * len(value.headers)
         with self._lock:
-            previous = self._scopes.pop(key, None)
+            # Never replace a concurrent refresh or drop its fresh elements.
+            if self._scopes.get(key) is not previous:
+                return
+            # A write during a scan need not waste the whole scan. Keep its
+            # original token as a base only if we can still name every change.
+            # The next snapshot must replay the journal or rebuild from scratch.
+            if (self._cache.token != value.token
+                    and self._cache.evidence_retired_since(value.token) is None):
+                return
             if previous is not None:
+                del self._scopes[key]
                 self._bytes -= _HEADER_BYTES * len(previous.headers)
+            if retired is None:
+                self._elements.pop(key, None)
+            elif elements := self._elements.get(key):
+                for identifier in retired:
+                    elements.pop(identifier, None)
             if size > self.budget:
                 self._elements.pop(key, None)
                 return
@@ -287,17 +327,16 @@ class ScopeEvidenceIndex:
             self._scopes[key] = value
             self._bytes += size
 
-    def _forget_elements(self, key: ScopeKey, identifiers: Iterable[str]) -> None:
-        with self._lock:
-            elements = self._elements.get(key)
-            if elements:
-                for identifier in identifiers:
-                    elements.pop(identifier, None)
-
     def elements(self, scope: ScopeV1) -> dict[str, RowElement]:
         """A copy of the scope's stored row elements by Evidence id."""
+        key = (scope.scope_kind, scope.scope_id)
         with self._lock:
-            return dict(self._elements.get((scope.scope_kind, scope.scope_id), {}))
+            # If a concurrent write prevented publication, the cached elements
+            # may still belong to the old headers. Recompute from rows then.
+            snapshot = self._scopes.get(key)
+            if snapshot is None or self._cache.evidence_retired_since(snapshot.token) != ():
+                return {}
+            return dict(self._elements.get(key, {}))
 
     def store_elements(
         self, scope: ScopeV1, token: int, values: Mapping[str, RowElement],
@@ -308,7 +347,7 @@ class ScopeEvidenceIndex:
         A row retired since is left out: its element may describe an older row.
         """
         key = (scope.scope_kind, scope.scope_id)
-        with self._scope_lock(key), self._lock:
+        with self._lock:
             if key not in self._scopes:
                 return
             elements = self._elements.setdefault(key, {})

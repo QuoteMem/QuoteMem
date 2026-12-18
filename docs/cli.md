@@ -52,8 +52,8 @@ quotemem open --no-window     # Python command only: print the one-time link ins
 
 The waterfront comes with QuoteMem. To use Place Bellecour in Lyon, choose
 **Place** in Parallel City and confirm the download, or run the install
-command. The download is 50 MB and uses 94 MB on disk. Map data comes
-from Métropole de Lyon, 2018 to 2023.
+command. The download is 50 MB and uses 97 MB on disk. Map data comes
+from Métropole de Lyon and IGN, 2018 to 2026.
 Listing places makes no network request.
 
 ```sh
@@ -64,14 +64,19 @@ quotemem place remove lyon-bellecour
 
 The service keeps downloading if you close the page. To resume after a
 network interruption, choose **Try again**. If this computer cannot reach
-GitHub, copy `lyon-bellecour-2-1.0.zip` from the
-[separate map release](https://github.com/QuoteMem/QuoteMem/releases/tag/lyon-bellecour-2-1.0)
+GitHub, copy `lyon-bellecour-2-2.0.zip` from the
+[separate map release](https://github.com/QuoteMem/QuoteMem/releases/tag/lyon-bellecour-2-2.0)
 to it. Leave the ZIP intact. QuoteMem unpacks it when you run
-`quotemem place install lyon-bellecour --file lyon-bellecour-2-1.0.zip`.
+`quotemem place install lyon-bellecour --file lyon-bellecour-2-2.0.zip`.
 Both routes check the ZIP size and SHA-256 before unpacking, then verify
 each file against the manifest. Allow room for the download and installed
 files together. `quotemem place list` reports both sizes in bytes and shows
 `ready` when the place is available.
+
+If you have an earlier map, `quotemem place list` shows **New version, 50 MB**.
+Run the install command again to replace it. QuoteMem keeps the old files
+until the new map passes verification. You can also remove the old map
+without downloading the new one.
 
 Use the service’s `--data-dir` on each command if it uses a custom folder.
 The pack and its credits, `ATTRIBUTION.md` and `SOURCES.json`, are under
@@ -79,6 +84,189 @@ The pack and its credits, `ATTRIBUTION.md` and `SOURCES.json`, are under
 computer, outside the memory workspace, cloud copies and journal backups.
 Removing the place clears the installed files and any partial download.
 Removing the whole data directory also removes the places.
+
+### Build your own place
+
+On a wide screen, you can also choose **Place → Build your own square**
+in Parallel City. Check the operator and privacy notice before choosing
+**Send and build**. The menu and command share the ten-second wait
+between requests for new builds. Only the command accepts a custom server.
+
+After the build finishes, open **Memory web → Parallel City → Place**
+on a wide screen. Choose the name you gave the square. If the menu was
+already open, close it and open it again. Use the same data directory
+for the build and the running service.
+
+Pick a point in an open square or street. Enter latitude, then longitude,
+in WGS84 degrees. The radius is half the side of a square, 40 to 350 metres.
+
+The interactive command offers automatic selection (`--operator auto`).
+Before you type `yes`, it names the first server it will try.
+Press Enter to cancel. To contact just one operator, choose
+`--operator geofabrik` for Geofabrik in Germany, `--operator vk` for
+VK Maps in Russia or `--operator coffee` for [Private.coffee](https://overpass.private.coffee/)
+in Austria. The dialog preselects VK Maps for a mainland China system
+time zone and Geofabrik elsewhere.
+
+Automatic selection checks one operator at a time without sending
+coordinates. A check reveals your IP address. Only an operator that
+answers the check receives a request for the rounded map area. If the
+request times out or returns a busy or unusable reply, the command names
+the next operator and its country and asks again. Press Enter to stop
+there. Each operator may log the area and IP address.
+Map requests follow the usual provider proxy settings. QuoteMem tries
+the last successful public operator first, otherwise Geofabrik. It saves
+only the operator ID in `<data-dir>/places/.operator` for this preference.
+
+With `--yes`, the command prints the notice and skips confirmation.
+`--yes` alone contacts only Geofabrik. Use `--yes --operator auto`
+to allow automatic switching without a prompt.
+[Geofabrik’s free Postpass service](https://postpass.geofabrik.de/)
+is for light use, so use your own Overpass server if you expect many builds.
+
+For an authorised custom server, use `--overpass https://HOST/api/interpreter`
+with a lowercase hostname and no credentials, port or query. The command
+shows the host and marks the country unknown. Check who runs it before
+agreeing.
+
+```sh
+quotemem place build --name "My square" --center 43.3192176,11.3303514 --radius 45
+quotemem place build --name - --center - --radius 100
+```
+
+The second form prompts privately. Otherwise your shell history and process
+list may show the arguments. Optionally set `--zone Europe/Rome` for local
+time (default UTC) and `--bearing 90` to look east or `--bearing 0` for north.
+Without a bearing, the command looks toward a visible mapped landmark
+within 120 m when possible and faces north otherwise. The view starts
+at eye level in daylight. **Light** offers local solar presets and the
+current time. The tab forgets the selection and light on reload.
+
+Each map query sends an HTTPS POST with the area rounded out to 0.001
+degrees. No account or key is needed. QuoteMem sends no label or exact
+anchor. It keeps both in the local pack, outside your memories, and prints
+an opaque ID. Use `quotemem place remove ID` to clear the pack. Repeating
+a build reuses the installed copy without a prompt or network request,
+even if you change the server. QuoteMem also keeps successful Postpass
+replies in the private `<data-dir>/places/.postpass/` folder. Changing
+the name or direction can reuse the same rounded area offline. Removing
+a square clears these replies, so the next build asks for a fresh map.
+
+Automatic selection tries each operator once within a shared two-minute
+limit. Waiting for your answer does not count. If none answers with a
+usable map, nothing is saved. Try again later or choose one operator. If
+your network blocks services abroad, use a proxy or VPN.
+
+When you choose a single server, QuoteMem retries an unusable response
+or HTTP 502, 503 or 504 on that server only.
+It makes up to two attempts ten seconds apart for Geofabrik or five
+attempts two seconds apart for Overpass. HTTP 429 ends attempts on that
+server. Wait ten seconds after the last request before a new build.
+For a dense area, try a smaller radius.
+
+The same request includes towers, monuments, gates and places of worship.
+Building parts can have their own lower and upper heights, colours and roofs.
+When heights are missing, QuoteMem uses storeys or estimates by building type.
+Churches use mapped colours, materials and roof shapes when available.
+Regional styles fill gaps in church fronts, mosque domes and minarets,
+and temple roofs. An unmarked cathedral may get a small bell tower within
+its estimated height. These details and civic clocks are illustrations.
+The map may omit a landmark or give only its outline.
+Streets are flat. The starting view may shift up to 16 m to clear a building,
+tree or fountain. Check `SOURCES.json` for the source and counts.
+Ground materials include [Brick Gravel](https://polyhaven.com/a/brick_gravel)
+from Poly Haven ([CC0](https://polyhaven.com/license)).
+Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
+under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
+Private use requires no publication. Before sharing, check for personal
+details and follow the licence's attribution and share-alike terms.
+
+## Build 3D models of places from your photos
+
+Take 20 to 200 overlapping photos of one real thing, such as a fountain,
+a statue or a facade, walking around it. A short video works too on a Mac.
+QuoteMem reconstructs a textured model on this computer and shows it in
+Parallel City where you place it. It only builds what your photos show.
+It never invents a model from a single picture.
+
+- **macOS** uses Apple Object Capture, built into the app. It needs
+  macOS 12 or later on Apple silicon. It also takes iPhone HEIC photos,
+  with their depth, and videos (MOV, MP4), from which it keeps sharp frames.
+- **Windows and Linux** use COLMAP and OpenMVS on the processor. The first
+  time, QuoteMem shows the size and the download source and asks before
+  downloading them once. Photos only (JPEG, PNG or WebP).
+  This needs a 64-bit Intel or AMD processor and at least 4 GB of memory.
+  Windows also needs the Microsoft Visual C++ Redistributable (x64).
+  Linux needs glibc 2.38 or later, as in Ubuntu 24.04, Debian 13 or
+  Fedora 39 and newer. The download is the pycolmap wheel from the
+  Python Package Index and the OpenMVS 2.4.0 release from GitHub: about
+  46 MB on Windows and 204 MB on Linux. The COLMAP release archive is
+  not needed. The wheel also comes from PyPI mirrors (Aliyun, Tsinghua,
+  Tencent) when PyPI is slow, and a download resumes where it stopped.
+  You can also fetch a file yourself and give it to QuoteMem
+  (`quotemem place model engine --file PATH`). Whatever the source, only
+  the pinned SHA-256 is accepted. QuoteMem keeps the files in
+  `<data-dir>/engines/colmap_openmvs/` and checks them again before
+  every build. With about 24 photos, a `preview` build takes a few
+  minutes, and a `medium` build takes from about two minutes on a
+  16-core PC to about a quarter of an hour on a 2-core machine.
+  A `preview` build uses 1.5 to 4 GB of memory; higher detail needs 6 to
+  8 GB. The model has no true size, so set its scale.
+- **Import** a model you already have: a GLB anywhere, or a USDZ from an
+  iPhone app on a Mac.
+
+Your photos, videos and models never leave this computer. QuoteMem reads
+where a photo was taken once, to suggest where the model stands, then keeps
+the photos without location data or camera details, encrypted in
+`<data-dir>/console/place_models.sqlite3`. The cloud copy
+and exports never include them. Deleting a model, its photos, the place or
+the user deletes them. A model built from memory photos is hidden while one
+of them waits for a forget, and deleted when one of them is removed or
+forgotten.
+
+```sh
+quotemem place model status
+quotemem place model build --place waterfront --name "Fountain" ~/Pictures/fountain --wait
+quotemem place model build --place ID --name "Statue" a.jpg b.jpg ... --at 45.7578,4.8327 --heading 90
+quotemem place model list
+quotemem place model progress JOB_ID --follow
+quotemem place model cancel JOB_ID
+quotemem place model place MODEL_ID --at 45.7578,4.8327 --heading 30 --scale 1.5
+quotemem place model export MODEL_ID statue.glb
+quotemem place model delete MODEL_ID
+quotemem place model engine --install
+quotemem place model engine --file ~/Downloads/OpenMVS_Windows_x64.zip
+```
+
+If the download is slow, the console and `quotemem place model engine` show
+each file's official address: download it yourself and give it to
+`--file` (or the console's file field). QuoteMem accepts it only when its size
+and SHA-256 match the pinned release.
+
+Builds run one at a time in the service. A build interrupted by a restart
+starts again by itself, at most twice. `--detail` is `preview` (fastest, the
+default), `reduced`, `medium` or `full`. Without `--at`, a model stands where
+the photos' GPS says, or at the centre of the place; set where it stands,
+which way it faces (`--heading`, degrees clockwise from north) and its size
+(`--scale`, metres per model unit). Photos without depth give no true size,
+so check the scale.
+
+The console uses the same routes under `/console/api/`, each a POST with
+a JSON body: `place-models`, `place-model/capture`, `place-model/photo/put`,
+`place-model/file/put` (videos and model files, in chunks of at most 4 MiB),
+`place-model/photo/add` (memory photos), `place-model/photo/remove`,
+`place-model/start`, `place-model/job`, `place-model/cancel`,
+`place-model/restart`, `place-model/glb` (the model as `model/gltf-binary`),
+`place-model/placement`, `place-model/rename`, `place-model/delete`,
+`place-model/engine`, `place-model/engine/install`,
+`place-model/engine/cancel` and `place-model/engine/file`. A job is `queued`,
+`running` (with `stage` and `percent`), then `done`, `failed` (with a stable `error.code`) or
+`cancelled`. The codes of a failed build are `reconstruction_failed`,
+`matching_failed`, `densify_failed`, `mesh_failed`, `texture_failed` (the step of
+COLMAP or OpenMVS that failed on Windows or Linux), `insufficient_memory`,
+`disk_full`, `helper_crashed`, `helper_missing`, `interrupted`, `timeout`,
+`model_too_large`, `model_invalid`, `photos_gone`, `place_gone`,
+`engine_not_ready` and `too_few_photos`.
 
 ## List the memories
 
@@ -172,6 +360,8 @@ exits 1.
 
 | Command | What it does |
 |---|---|
+| `quotemem cloud setup --invite CODE [--frequency MODE]` | Use a QuoteMem server. Use `--invite -` to enter the invitation privately. Keep the restore locator with your 24 words. |
+| `quotemem cloud restore --server 'LOCATOR' [--data-dir NEW] [--no-continue]` | Recover from a server. Unless you choose `--no-continue`, a successful restore removes the previous computer's access. |
 | `quotemem cloud enable --folder PATH [--frequency MODE]` | Checks the folder, shows your 24-word recovery key once, asks you to type two of the words back, and turns the copy on; the first copy starts at once |
 | `quotemem cloud status [--json]` | The state, folder and free space, frequency, last and next copy, key version and anything that needs attention; with the service stopped, what its settings say |
 | `quotemem cloud sync [--wait] [--wait-seconds N]` | Copies now (only what changed); while a forget, its cleanup or an Add is under way, the copy starts as soon as it ends. `--wait` follows the copy until it is up to date (at most an hour unless `--wait-seconds` says otherwise) and stops early when the folder is missing or the copy needs attention |
@@ -217,6 +407,22 @@ on this computer must use. When the service starts there, this computer takes
 the copy over and the old computer stops copying; `--no-continue` only tests
 the copy and leaves it with the old computer. `npx quotemem cloud ...` runs
 the same commands.
+
+## Export and rebuild within one release
+
+`quotemem export --data-dir <data dir> --out <file>` writes a journal of the
+stopped store's messages and forgets. `quotemem rebuild --from <data dir or
+journal> --to <new data dir>` replays a store or a journal into a new, empty
+folder, for example to change the Add mode, review or embedding model
+([Export and rebuild](architecture.md#export-rebuild-and-deleting-a-user)).
+
+Both work within the same release only. A journal records the release that
+wrote it, and a store its store contract. `rebuild` refuses a journal that
+another release wrote, and `export` and `rebuild` refuse a store that another
+release made, before they write anything. A new release starts with a new,
+empty folder: bring your agent histories back with `quotemem import <host>`.
+What you asked QuoteMem to forget is not carried over: ask again after the
+import.
 
 ## Reaching the service
 

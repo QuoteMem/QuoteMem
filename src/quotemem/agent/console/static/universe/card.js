@@ -15,7 +15,7 @@ import { strength, statusAt, typeColor, entityHues, ownAt } from "./common.js";
 import { openAssistant } from "./assist.js";
 import { ISLES, REAL } from "./skin.js";
 import { choose, chosen, lastChosen } from "./figure-choice.js";
-import { photoIndex, photoShape, photoThumbs } from "./data.js";
+import { photoIndex, photoShape, photoThumbs, toConsole } from "./data.js";
 
 // the Cloud Isles skin: the subjects' type icons on their chips, as on the name plates (isles-icons.js)
 const ISLE_ICONS = ISLES ? await import("./isles-icons.js") : null;
@@ -262,7 +262,27 @@ function memoryKey(state, m, at) {
   const next = m.superseded_by ? state.data.memory(m.superseded_by) : null;
   const bucket = isleBucketIds(state, m);
   return `m|${m.id}|${st ? st.status : "-"}|${said}|${events}|${next && next.created_at_ms <= at ? 1 : 0}`
-    + (bucket ? `|${bucket.ids.join(",")}` : "");
+    + (bucket ? `|${bucket.ids.join(",")}` : "") + `|tg:${togetherOf(state, m).join(",")}`;
+}
+
+/* The other memories the selected one's message formed, once its neighbourhood answer came
+   (together.js); none before, and none when the message formed only this one. */
+function togetherOf(state, m) {
+  const tg = state.together;
+  return tg && tg.id === m.id ? tg.ids.filter((id) => state.data.memory(id)) : [];
+}
+
+/* One line under the title: how many more memories the same message formed. A click moves the
+   card on to the next of them (round the message), through the card's back stack. */
+function togetherLine(panel, state, m) {
+  const n = togetherOf(state, m).length;
+  if (!n) { return; }
+  const p = el("p", "card-together");
+  p.appendChild(linkButton(tn("card.together", n), () => {
+    const id = state.together && state.together.id === m.id ? state.together.next() : null;
+    if (id) { go(state, { kind: "memory", id }); }
+  }, "together-link", "together"));
+  panel.appendChild(p);
 }
 
 function memoryCard(panel, state, m, onClose) {
@@ -279,6 +299,7 @@ function memoryCard(panel, state, m, onClose) {
   const h = el("h2", "card-title", m.statement);
   h.id = "card-heading";
   panel.appendChild(h);
+  togetherLine(panel, state, m);
   const bucket = isleBucketIds(state, m);
   if (bucket) { isleBucketList(panel, state, bucket, at); }
 
@@ -287,6 +308,7 @@ function memoryCard(panel, state, m, onClose) {
   const said = m.quotes.filter((q) => q.said_at_ms === null || q.said_at_ms <= at);
   const after = m.quotes.filter((q) => q.said_at_ms !== null && q.said_at_ms > at);
   said.forEach((q) => words.appendChild(quoteBlock(q, false)));
+  if (m.source_removed && !m.quotes.length) { words.appendChild(el("p", "card-note", t("card.source_removed"))); }
   // "Said N times" counts the user's own messages only (not the assistant's, not another speaker's).
   if (st && m.quotes.some(ownWords)) { words.appendChild(el("p", "card-note", tn("card.said", Math.max(1, said.filter(ownWords).length)))); }
   if (after.length) {
@@ -314,10 +336,11 @@ function memoryCard(panel, state, m, onClose) {
   anchors.forEach((id) => chips.appendChild(entityChip(state, id)));
   about.appendChild(chips);
 
-  // Back to the console's memory table, with this memory's detail open (same tab: the sign-in stays).
+  // Back to the console's memory table, with this memory's detail open (same tab: the sign-in stays;
+  // framed over the console, the console closes the frame and opens it, data.js toConsole).
   const actions = el("div", "card-actions");
   actions.appendChild(linkButton(t("card.open_table"), () => {
-    window.location.assign("../#memories?memory=" + encodeURIComponent(m.id));
+    toConsole("../#memories?memory=" + encodeURIComponent(m.id));
   }, "btn ghost", "table"));
   // Ask the assistant about this memory, here: its panel opens beside the view (assist.js).
   actions.appendChild(linkButton(t("card.ask"), () => {

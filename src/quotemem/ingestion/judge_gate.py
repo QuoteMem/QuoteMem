@@ -31,6 +31,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Final, Literal
 
+from quotemem.core.calibration import calibration
 from quotemem.core.entities import PositionKey
 from quotemem.core.extraction_policy import JudgeGateV1
 from quotemem.core.judge_output import (
@@ -39,6 +40,7 @@ from quotemem.core.judge_output import (
     JudgeMemoryEntryV8,
     JudgeSiblingEntryV8,
 )
+from quotemem.core.judge_structure import repeated_predicate
 from quotemem.core.review_rounds import RoundNo
 from quotemem.core.vector_score import cosine, unit_vector
 from quotemem.ingestion.judge import JudgedMemberV1, JudgeStage, ReviewMemberV1
@@ -96,19 +98,21 @@ def _shared_siblings(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8
 
 
 def _near(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8],
-          cosines: Mapping[str, float], entry_type: type[CatalogEntryV8], permille: int) -> bool:
+          cosines: Mapping[str, float], entry_type: type[CatalogEntryV8], permille: int,
+          space: str) -> bool:
     """Whether a target of this entry type is at cosine ``permille / 1000`` or more.
 
     Cosines carry nomination's six decimals, so the bar compares exact integers.
     """
+    floor = calibration(space).same(permille / 1000)
     return any(isinstance(catalog[handle], entry_type) and handle in cosines
-               and round(cosines[handle] * 1_000_000) >= permille * 1000
+               and round(cosines[handle] * 1_000_000) >= round(floor * 1_000_000)
                for handle in member.targets)
 
 
 def gate_reasons(
     member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8], cosines: Mapping[str, float],
-    gate: JudgeGateV1,
+    gate: JudgeGateV1, *, space: str = "",
 ) -> tuple[GateReason, ...]:
     """Return why the member goes to the model judge, in rule order; empty when it does not.
 
@@ -118,14 +122,16 @@ def gate_reasons(
         cosines: The cosine of each target handle to the member (`target_cosines`); a
             target without one is not near.
         gate: The policy's frozen gate.
+        space: The nominated member's embedding space.
 
     Returns:
         tuple[GateReason, ...]: Each rule that holds (see ``JudgeGateV1``).
     """
     found: list[GateReason] = []
-    if _near(member, catalog, cosines, JudgeMemoryEntryV8, gate.head_cosine_permille):
+    if _near(member, catalog, cosines, JudgeMemoryEntryV8, gate.head_cosine_permille, space):
         found.append("head_similar")
-    if _near(member, catalog, cosines, JudgeSiblingEntryV8, gate.sibling_cosine_permille):
+    if _near(member, catalog, cosines, JudgeSiblingEntryV8,
+             gate.sibling_cosine_permille, space):
         found.append("sibling_similar")
     if member.correction_requested or member.corrects_text is not None or member.revises:
         found.append("correction_flagged")
@@ -184,10 +190,18 @@ def gated(member: ReviewMemberV1, gate: JudgeGateV1) -> bool:
     confirms the nominee, decides whether it is that one.
     The relearned tombstones follow from the member's quotes and the pin, so the gate stays
     fixed across replay."""
+    if member.nomination.member.clause_start is not None:
+        # The local verdict assumes support. A paraphrase or translation
+        # needs an independent support check against just its own quote.
+        claim = member.input.member
+        if len(claim.quotes) != 1 or not repeated_predicate(
+                claim.statement, claim.quotes[0].text, None):
+            return True
     return bool(member.nomination.relearned) or any(
         candidate.source == "near_name" for found in member.nomination.slots
         for candidate in found.candidates) or bool(gate_reasons(
-        member.input.member, member.input.catalog, target_cosines(member), gate))
+        member.input.member, member.input.catalog, target_cosines(member), gate,
+        space=member.nomination.member.embedding_space))
 
 
 class TargetedJudgeStage:

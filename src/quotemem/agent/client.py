@@ -622,3 +622,20 @@ def service_token(url: str, data_dir: Path, environment: Mapping[str, str]) -> s
         raise QuoteMemError("authentication_failed", "No token for a service on another computer: "
                             "set QUOTEMEM_TOKEN_FILE to a private file holding its token")
     return read_token(data_dir, environment)
+
+
+def head_revision(document: dict[str, object] | None, memory_id: str) -> str | None:
+    """The newest readable version's revision id of ``memory_id`` in a History answer."""
+    data = None if document is None else document.get("data")
+    entries = cast(dict[str, object], data).get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return None
+    for entry in cast(list[object], entries):
+        if not isinstance(entry, dict):
+            continue
+        fields = cast(dict[str, object], entry)
+        revision = fields.get("revision_id")
+        if fields.get("memory_id") == memory_id and fields.get("redacted") is not True \
+                and isinstance(revision, str):
+            return revision
+    return None

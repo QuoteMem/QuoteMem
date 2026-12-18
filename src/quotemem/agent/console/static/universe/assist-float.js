@@ -57,6 +57,7 @@ export function windowBox(place, size, view, inset, want) {
    inset(): the room kept free now; onOpen(): a click. Returns {refresh(), box(want), dispose()}. */
 export function floatButton({ button, inset, onOpen }) {
   let place = placeOf(read());
+  let parked = null;
   let drag = null;
   let skipClick = false;
   const view = () => ({ w: document.documentElement.clientWidth, h: window.innerHeight });
@@ -67,6 +68,7 @@ export function floatButton({ button, inset, onOpen }) {
   }
   /* It glides only when it is let go or moved by key; a new page or window size puts it there at once. */
   function put(x, y, glide) {
+    parked = { x, y };
     button.style.transition = glide ? "" : "none";
     button.style.transform = `translate(${x}px, ${y}px)`;
   }
@@ -125,6 +127,10 @@ export function floatButton({ button, inset, onOpen }) {
   refresh();
   return {
     refresh,
+    // A scene may borrow another spot until the next refresh. Only a drag
+    // or a key changes the remembered place, and the hand always wins.
+    get parked() { return drag ? null : parked; },
+    stepAside(x, y, glide) { if (!drag) { put(x, y, glide); } },
     box: (want) => windowBox(place, size(), view(), inset(), want),
     dispose() {
       Object.keys(events).forEach((name) => button.removeEventListener(name, events[name]));

@@ -37,12 +37,15 @@ export const GRADE_GLSL = `
     return c + g * uLens.y * (0.6 + 0.4 * (1.0 - dot(c, vec3(0.333))));
   }`;
 
-const FINAL_FRAG = `
-  uniform sampler2D tScene; uniform sampler2D tAO; uniform sampler2D tBloom; uniform highp sampler2D tDepth;
-  uniform float uAO; uniform float uBloom; uniform vec2 uAOPx; uniform vec2 uNearFar; uniform float uExposure;
-  uniform vec2 uScenePx; uniform bool uEnlarge;
-  varying vec2 vUv;
-  ${GRADE_GLSL}
+// Keep the photographed sky's original grade. The square's ACES curve
+// takes the same metered linear light after the multisample resolve.
+const SQUARE_TONE = `
+  #include <tonemapping_pars_fragment>
+  vec3 qmTone(vec3 color) {
+    color *= uExposure;
+    return ACESFilmicToneMapping(color);
+  }`;
+const NEUTRAL_TONE = `
   // the near-identity tone curve of the photographed sky (three.js's neutral curve)
   vec3 qmTone(vec3 color) {
     const float S = 0.76; const float D = 0.15;
@@ -55,7 +58,14 @@ const FINAL_FRAG = `
     float np = 1.0 - d * d / (peak + d - S);
     color *= np / peak;
     return mix(color, vec3(np), 1.0 - 1.0 / (D * (peak - np) + 1.0));
-  }
+  }`;
+
+export const finalFragment = (local) => `
+  uniform sampler2D tScene; uniform sampler2D tAO; uniform sampler2D tBloom; uniform highp sampler2D tDepth;
+  uniform float uAO; uniform float uBloom; uniform vec2 uAOPx; uniform vec2 uNearFar; uniform float uExposure;
+  uniform vec2 uScenePx; uniform bool uEnlarge;
+  varying vec2 vUv;
+  ${GRADE_GLSL}${local ? SQUARE_TONE : NEUTRAL_TONE}
   float viewZ(float depth) { return uNearFar.x * uNearFar.y / (uNearFar.y - depth * (uNearFar.y - uNearFar.x)); }
   // the occlusion's four nearest half-size texels, each weighed by how near its depth is to this pixel's
   float occlusion(vec2 uv) {
@@ -183,7 +193,7 @@ function blurShader(sigma) {
   return BLUR_FRAG.replace("WEIGHT0", (w[0] / sum).toFixed(6)).replace("BLURS", body);
 }
 
-export function createRealPost({ stage, M, lut, lampsInView = () => true, arrivals, beforeScene = () => {}, afterScene = () => {}, placed = Promise.resolve() }) {
+export function createRealPost({ stage, M, lut, local = false, lampsInView = () => true, arrivals, beforeScene = () => {}, afterScene = () => {}, placed = Promise.resolve() }) {
   const { scene, camera, renderer, composer, bloom, lens } = stage;
   const own = [];
   const material = (name, fragmentShader, uniforms, defines = {}) => {
@@ -195,7 +205,9 @@ export function createRealPost({ stage, M, lut, lampsInView = () => true, arriva
   const target = (type, format, filter = THREE.LinearFilter) => new THREE.WebGLRenderTarget(2, 2, { type, format, depthBuffer: false, minFilter: filter, magFilter: filter });
 
   // the scene: packed high dynamic range colour (no alpha: nothing under it), and its depth to read
-  const sceneRT = new THREE.WebGLRenderTarget(2, 2, { type: THREE.UnsignedInt101111Type, format: THREE.RGBFormat, samples: 4 });
+  const sceneRT = new THREE.WebGLRenderTarget(2, 2, local
+    ? { type: THREE.HalfFloatType, samples: 4 }
+    : { type: THREE.UnsignedInt101111Type, format: THREE.RGBFormat, samples: 4 });
   sceneRT.depthTexture = new THREE.DepthTexture(2, 2, THREE.UnsignedIntType);
   const aoRT = [target(THREE.HalfFloatType, THREE.RGFormat, THREE.NearestFilter), target(THREE.HalfFloatType, THREE.RGFormat, THREE.NearestFilter)];
   aoRT[0].texture.minFilter = aoRT[0].texture.magFilter = THREE.LinearFilter;
@@ -215,16 +227,20 @@ export function createRealPost({ stage, M, lut, lampsInView = () => true, arriva
   };
   const aoMat = material("RealAO", AO_FRAG, {
     tDepth: depth, uPx: aoPx, uProj: { value: camera.projectionMatrix }, uProjInv: { value: camera.projectionMatrixInverse }, uNearFar: nearFar,
-    uRadius: { value: 0.55 * M }, uThick: { value: 1.2 * M }, uFade: fade,
+    uRadius: { value: (local ? 0.92 : 0.55) * M }, uThick: { value: 1.2 * M }, uFade: fade,
   }, { DIRS: 2, STEPS: 4 });
   const smoothMat = material("RealAOSmooth", AO_SMOOTH, { tAO: { value: aoRT[0].texture }, uPx: aoPx, uFade: fade });
   const brightMat = material("RealBright", BRIGHT_FRAG, { tScene: { value: sceneRT.texture }, uPx: scenePx, uThreshold: { value: 2.4 } });
   const blurMats = [3.3, 4.7, 6.0].map((s, i) => material("RealBlur" + i, blurShader(s), { tMap: { value: null }, uStep: { value: new THREE.Vector2() } }));
   const joinMat = material("RealBloom", JOIN_FRAG, { t0: { value: bright.texture }, t1: { value: blurs[0].b.texture }, t2: { value: blurs[1].b.texture }, t3: { value: blurs[2].b.texture } });
-  const finalMat = material("RealFinal", FINAL_FRAG, {
+  const finalMat = material("RealFinal", finalFragment(local), {
     tScene: { value: sceneRT.texture }, tAO: { value: aoRT[1].texture }, tBloom: { value: joined.texture }, tDepth: depth,
     uAO: { value: 0 }, uBloom: { value: 0 }, uAOPx: aoPx, uNearFar: nearFar, uExposure: { value: 1 }, uScenePx: scenePx, uEnlarge: { value: false }, ...grade,
   });
+  if (local) {
+    fade.value.set(42 * M, 65 * M);
+    finalMat.uniforms.toneMappingExposure = { value: 0.88 }; // leave headroom for sunlit plaster after metering
+  }
   const quad = new THREE.FullScreenQuad(finalMat);
   const overlays = [];
   let ready = false; let overlaysReady = false; let overlaysAsked = false;
@@ -279,7 +295,7 @@ export function createRealPost({ stage, M, lut, lampsInView = () => true, arriva
       draw(joinMat, joined);
     }
     const f = finalMat.uniforms;
-    f.uAO.value = aoOn ? 0.85 : 0; f.uBloom.value = bloomed ? 3 * bloom.strength : 0; f.uExposure.value = renderer.toneMappingExposure;
+    f.uAO.value = aoOn ? (local ? 1 : 0.85) : 0; f.uBloom.value = bloomed ? 3 * bloom.strength : 0; f.uExposure.value = renderer.toneMappingExposure;
     draw(finalMat, null);
     if (placedDrawn) { placedDrawn(); placedDrawn = null; }
     if (overlaysReady) { for (const s of overlays) { renderer.render(s, camera); } }

@@ -13,7 +13,7 @@
 // Gateway stops. Every handler swallows its own errors: a slow or missing
 // QuoteMem service only means a turn without memory. The MCP tools come from
 // the manifest (openclaw.plugin.json `mcpServers`).
-import { requestHistory } from './core/history.mjs';
+import { checkHistoryAhead, requestHistory } from './core/history.mjs';
 import path from 'node:path';
 
 import { FORGET_WAIT_MS, HookMemory, SERVICE_RELEASE, fileSink, homeDir, makeLog, resolveSettings, sha16 } from './core/index.mjs';
@@ -26,14 +26,6 @@ const MAX_USER_ID_CHARS = 256;
 export const MULTI_USER_NEEDED = 'userScope is sender, but the memory service keeps one user, so no sender\'s chat is sent to it: '
   + 'each would be merged into that user. Set QUOTEMEM_MULTI_USER=1 in ~/.quotemem/service.env (or start quotemem serve --multi-user) and restart the service; '
   + 'the chats kept on this computer are sent then.';
-
-let define = (entry) => entry;
-try {
-  ({ definePluginEntry: define } = await import('openclaw/plugin-sdk/plugin-entry'));
-} catch {
-  // Loaded outside OpenClaw (tests) or from a host without the helper: the
-  // plain entry object is what the helper returns.
-}
 
 /** The text parts of a message's content (string or content parts); reasoning is skipped. */
 export function textOf(content) {
@@ -161,6 +153,8 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
       }
       const result = await memory.prompt({ session, turn, text });
       memory.armIdle();
+      // After recall: the same check the model request would wait for.
+      if (Array.isArray(event?.messages)) checkHistoryAhead(memory.settings, async () => event.messages);
       return result.context ? { prependContext: result.context } : undefined;
     } catch {
       return undefined;
@@ -227,11 +221,12 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
   return { settings, memories, checked };
 }
 
-export default define({
+// OpenClaw loads this entry synchronously, including its imports.
+export default {
   id: 'quotemem',
   name: 'QuoteMem',
   description: 'Auditable long-term memory: silent capture, recall with source quotes, and forget on request.',
   register(api) {
     registerQuoteMem(api);
   },
-});
+};

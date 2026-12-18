@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import sys
-from collections.abc import Callable, Mapping
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from functools import cached_property
+from itertools import batched
+from typing import Any, NamedTuple, cast
 
 from pydantic import TypeAdapter
 
@@ -21,12 +24,14 @@ from quotemem.core.technical_types import RequestProgressV1
 from quotemem.core.work import FinalizeSourceHeaderV1
 from quotemem.ingestion.inventory import (
     MetadataRequestInventories,
+    RequestHeaderReading,
     _Read,  # pyright: ignore[reportPrivateUsage]
     _request_coordinates,  # pyright: ignore[reportPrivateUsage]
 )
 from quotemem.ingestion.receipts import inspect_ledger
+from quotemem.ingestion.request_order import RequestOrder
 from quotemem.store.domain import SessionTargetRunRowV1
-from quotemem.store.indexed import IndexedReader
+from quotemem.store.indexed import MAX_IN_VALUES, MAX_PAGE_SIZE, IndexedReader, RunFamilies
 from quotemem.store.row_cache import (
     MEMBERSHIP_ANY,
     MISSING,
@@ -52,6 +57,19 @@ class FinalizeReceiptPreparationChanged(QuoteMemError):
         super().__init__("reception_stale", "Finalize reception metadata changed before use")
 
 
+class ReceiptPart(NamedTuple):
+    """One original part of a receipt as immutable values: identity, position, byte
+    interval and receipt stamps (the fields of its ``FinalizeSourceHeaderV1``)."""
+
+    object_id: str
+    ordinal: int
+    part_no: int
+    byte_start: int
+    byte_end: int
+    source_observed_at: int | None
+    ingested_commit_seq: int
+
+
 @dataclass(frozen=True)
 class FinalizeReceipt:
     """One fixed request; shared ledger authority belongs to the parent census."""
@@ -72,13 +90,48 @@ class FinalizeReceipt:
         return tuple(FinalizeSourceHeaderV1.model_validate_json(value)
                      for value in self._header_json)
 
+    @cached_property
+    def parts(self) -> tuple[ReceiptPart, ...]:
+        """The receipt's parts as immutable values, decoded once per receipt.
+
+        An Add reads the parts of every earlier receipt of its scope several times: for
+        its message order, its completion split and its inventory. ``headers`` decodes
+        fresh models for each reader; these values are shared, so they are read-only.
+        """
+        return tuple(
+            ReceiptPart(header.object_id, header.ordinal, header.part_no, header.byte_start,
+                        header.byte_end, header.source_observed_at, header.ingested_commit_seq)
+            for header in self.headers
+        )
+
+    @cached_property
+    def visibility(self) -> tuple[int, ...]:
+        """The visibility commit of each receipt binding of the request's inventory, decoded
+        once per receipt; one binding for a request the census admitted."""
+        return tuple(binding.visibility_commit_seq for binding in self.inventory.receipts)
+
+    def request_order(self) -> RequestOrder:
+        """Read chronology from the same headers the census proved against the receipt."""
+        parts = self.parts
+        if not parts:
+            raise QuoteMemError("parity_mismatch", "Finalize receipt has no original parts")
+        first = min(parts, key=lambda part: (part.ordinal, part.part_no, part.object_id))
+        observed = [part.source_observed_at for part in parts
+                    if part.source_observed_at is not None]
+        return RequestOrder(
+            (first.ordinal, first.part_no, first.object_id), first.source_observed_at,
+            first.ingested_commit_seq, bool(observed), min(observed, default=None),
+        )
+
     def resident_bytes(self) -> int:
-        """Measure retained receipt text without decoding or copying its JSON."""
+        """Measure retained receipt text without decoding or copying its JSON; the decoded
+        parts and bindings are charged a fixed size each."""
         return (
             sys.getsizeof(self) + sys.getsizeof(self.__dict__)
             + sys.getsizeof(self.session_id) + sys.getsizeof(self.request_id)
             + sys.getsizeof(self._inventory_json) + sys.getsizeof(self._header_json)
             + sum(sys.getsizeof(value) for value in self._header_json)
+            + 256 * (len(self._header_json) + 1)
         )
 
 
@@ -153,11 +206,19 @@ def _scope_session_runs(
     return runs.by_target
 
 
+def _attaches(commit_mode: str, input_ref: str | None) -> bool:
+    """Whether a Run of a session's directory can attach a receipt: an orchestrator's
+    Run with an input."""
+    return commit_mode == "orchestrator" and input_ref is not None
+
+
 def _inspect_session(
     writer: Writer, reader: IndexedReader, scope: ScopeV1, reference: dict[str, Any],
     runs: tuple[tuple[str, str, str | None, str | None], ...],
     headers: Mapping[str, FinalizeSourceHeaderV1], receipt_high_watermark: int,
-    check: Callable[[], None],
+    check: Callable[[], None], *,
+    token: int, by_request: Mapping[tuple[str, str], Sequence[FinalizeSourceHeaderV1]],
+    families: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> _SessionReceipts:
     """Read one session's ledger, attached receipts and request coordinates.
 
@@ -166,7 +227,6 @@ def _inspect_session(
     budget and evicted them on every Add.
     """
     memo = writer.binding_memo()
-    token = writer.storage_epoch
     read = _Read(writer, scope)
     keys: set[tuple[str, str]] = {("run", run[0]) for run in runs}
     proof: set[tuple[str, str]] = {MEMBERSHIP_ANY, *keys}
@@ -197,9 +257,7 @@ def _inspect_session(
     identities: dict[ContentBindingDigest, tuple[str, str]] = {}
     for object_id, commit_mode, admission_digest, input_ref in runs:
         check()
-        if commit_mode != "orchestrator" or (
-            admission_digest not in admissions or input_ref is None
-        ):
+        if not _attaches(commit_mode, input_ref) or admission_digest not in admissions:
             continue
         run = SessionTargetRunRowV1.model_validate(read.row("run", object_id))
         if run.input_ref is None:
@@ -229,12 +287,13 @@ def _inspect_session(
     bound: int | None = None
     for key, (session_id, request_id) in sorted(identities.items()):
         check()
+        family = session_request_family(scope, session_id, request_id)
         membership = {
             MEMBERSHIP_ANY, membership_family("evidence"), membership_family("run"),
             membership_key("evidence", canonical_json([
                 scope.scope_kind, scope.scope_id, session_id, request_id,
             ])),
-            membership_key("run", session_request_family(scope, session_id, request_id)),
+            membership_key("run", family),
         }
         keys.update(membership)
         entry_key = (
@@ -259,7 +318,10 @@ def _inspect_session(
             continue
         inventory = _request_coordinates(
             read, reader, scope, session_id, request_id, key, accepted[key],
-            receipt_high_watermark,
+            receipt_high_watermark, observed=RequestHeaderReading(
+                token, by_request.get((session_id, request_id), ()),
+                families.get(family),
+            ),
         )
         keys.update(
             (value.entity_kind, value.object_id) for value in inventory.dependencies
@@ -333,6 +395,74 @@ def _census_headers(
     return headers
 
 
+type _SessionRuns = tuple[tuple[str, str, str | None, str | None], ...]
+"""One session's Run directory: each Run's id, commit mode, admission and input."""
+
+
+def _session_key(scope: ScopeV1, reference: Mapping[str, Any]) -> tuple[str, str, str, str, int]:
+    """The memo key of one session's part at its ledger's version."""
+    return ("finalize-receipt-session", scope.scope_kind, scope.scope_id,
+            reference["object_id"], reference["version"])
+
+
+def _session_runs(
+    scope_runs: Mapping[str, _SessionRuns], reference: Mapping[str, Any],
+) -> _SessionRuns:
+    """The Run directory of one ledger's session, empty for a session with no Run."""
+    return scope_runs.get(reference["key"].rsplit(":", 1)[1], ())
+
+
+def _serves(part: _SessionReceipts, runs: _SessionRuns, receipt_high_watermark: int) -> bool:
+    """Whether a kept part is its session's part at this cutoff: read from the same Run
+    directory, and leaving out no receipt at another cutoff."""
+    return part.runs == runs and (part.bound is None or part.bound == receipt_high_watermark)
+
+
+def _read_ahead(
+    writer: Writer, reader: IndexedReader, scope_runs: Mapping[str, _SessionRuns],
+    references: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Sequence[Mapping[str, Any]]]:
+    """Read what a run of sessions' inspections read one by one, a page per statement.
+
+    An inspection reads its session's ledger Control, each attached receipt's Run and that
+    Run's input Artifact by identity, and pages each request's receipt Run family
+    (``_inspect_session``, ``inventory._receipt``); a scope whose every session needs
+    inspecting read its whole history one statement per row and per request. The rows
+    named here are those reads' rows, or more: each inspection still reads and checks
+    its own (``Writer.read_ahead``).
+
+    Returns:
+        The complete receipt Run family of each request those Runs attach, by its
+        idempotency key: the rows the request's own page returns. A family not read
+        whole here is left out, and its request pages it.
+    """
+    if not references:
+        return {}
+    writer.read_ahead("control", (reference["object_id"] for reference in references))
+    attached = [
+        (run_id, input_ref)
+        for reference in references
+        for run_id, commit_mode, _admission, input_ref in _session_runs(scope_runs, reference)
+        if input_ref is not None and _attaches(commit_mode, input_ref)
+    ]
+    writer.read_ahead("artifact", (input_ref for _, input_ref in attached))
+    keys: dict[str, None] = {}
+    for batch in batched(dict.fromkeys(run_id for run_id, _ in attached), MAX_PAGE_SIZE):
+        keys.update((row["idempotency_key"], None)
+                    for row in writer.get_rows("run", batch) if row is not None)
+    families: dict[str, Sequence[Mapping[str, Any]]] = {}
+    for batch in batched(keys, MAX_IN_VALUES):
+        page = reader.page(RunFamilies(
+            run_kind="session_ingestion", idempotency_keys=batch), limit=MAX_PAGE_SIZE)
+        if len(page) == MAX_PAGE_SIZE:
+            continue  # Possibly cut short: each of these requests pages its own family.
+        found: dict[str, list[Mapping[str, Any]]] = {key: [] for key in batch}
+        for raw in page:
+            found[raw["idempotency_key"]].append(raw)
+        families.update(found)
+    return families
+
+
 def inspect_finalize_receipts(
     writer: Writer, scope: ScopeV1, *, receipt_high_watermark: int,
     check: Callable[[], None],
@@ -371,6 +501,9 @@ def inspect_finalize_receipts(
     reader = IndexedReader(writer.runtime.workspace, writer.entities, tenant_id=writer.tenant_id)
     headers = _census_headers(writer, reader, scope, check)
     keys.update(("evidence", identifier) for identifier in headers)
+    by_request: dict[tuple[str, str], list[FinalizeSourceHeaderV1]] = defaultdict(list)
+    for header in headers.values():
+        by_request[header.session_id, header.request_id].append(header)
 
     # Session parts live in the per-row table (``_inspect_session``).
     session_memo = writer.binding_memo()
@@ -382,34 +515,43 @@ def inspect_finalize_receipts(
     scope_runs: Mapping[str, tuple[tuple[str, str, str | None, str | None], ...]] | None = None
     # The scope's ledgers, re-read only where written since the last census
     # (``ScopeLedgerIndex``): listing them all cost a freeze about a second at 1k memories.
-    for reference in writer.scope_ledgers().snapshot(writer, reader, scope, check).ordered:
+    ordered = writer.scope_ledgers().snapshot(writer, reader, scope, check).ordered
+    kept: dict[str, _SessionReceipts | None] = {}
+    families: Mapping[str, Sequence[Mapping[str, Any]]] = {}
+    for position, reference in enumerate(ordered):
         check()
         ledger_count += 1
         if ledger_count > _MAX_RECORDS:
             raise QuoteMemError("budget_exceeded", "Finalize reception directory is too large")
-        session_hash = reference["key"].rsplit(":", 1)[1]
         if scope_runs is None:
             scope_runs = _scope_session_runs(writer, reader, scope, check)
-        runs = scope_runs[session_hash] if session_hash in scope_runs else ()
+        if reference["object_id"] not in kept:
+            # A page of sessions at a time: the parts this census keeps, and one read of
+            # the rows the others read row by row (``_read_ahead``).
+            page = ordered[position:position + MAX_PAGE_SIZE]
+            kept.clear()
+            for following in page:
+                found = session_memo.lookup(_session_key(scope, following))
+                part = None if found is MISSING else cast(_SessionReceipts, found)
+                kept[following["object_id"]] = part if part is not None and _serves(
+                    part, _session_runs(scope_runs, following), receipt_high_watermark,
+                ) else None
+            families = _read_ahead(writer, reader, scope_runs, [
+                following for following in page if kept[following["object_id"]] is None
+            ])
+        runs = _session_runs(scope_runs, reference)
         run_count += len(runs)
         if run_count > _MAX_RECORDS:
             raise QuoteMemError("budget_exceeded", "Finalize reception history is too large")
-        session_key = (
-            "finalize-receipt-session", scope.scope_kind, scope.scope_id,
-            reference["object_id"], reference["version"],
-        )
-        cached = session_memo.lookup(session_key)
-        session = None if cached is MISSING else cast(_SessionReceipts, cached)
-        if session is None or session.runs != runs or (
-            session.bound is not None and session.bound != receipt_high_watermark
-        ):
-            session_token = writer.storage_epoch
+        session_key = _session_key(scope, reference)
+        session = kept[reference["object_id"]]
+        if session is None:
             session = _inspect_session(
                 writer, reader, scope, reference, runs, headers, receipt_high_watermark,
-                check,
+                check, token=token, by_request=by_request, families=families,
             )
             session_memo.store(
-                session_key, session_token, session.proof, session,
+                session_key, token, session.proof, session,
                 value_bytes=session.resident_bytes(),
             )
         accepted_count += session.accepted

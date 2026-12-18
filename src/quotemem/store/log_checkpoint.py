@@ -21,6 +21,8 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from quotemem.core.platform_files import sqlite_uri
+
 BUSY_SECONDS = 0.05
 """How long one attempt waits for readers and a writer to finish before it stops."""
 RETRY_FIRST_SECONDS = 0.1
@@ -107,8 +109,8 @@ class LogCheckpoint:
         try:
             if self._connection is None:
                 self._connection = sqlite3.connect(
-                    self._database, timeout=BUSY_SECONDS, isolation_level=None,
-                    check_same_thread=False)
+                    sqlite_uri(self._database), uri=True, timeout=BUSY_SECONDS,
+                    isolation_level=None, check_same_thread=False)
             row = self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         except sqlite3.Error as error:
             logging.getLogger(__name__).debug("Log checkpoint did not run: %s", error)

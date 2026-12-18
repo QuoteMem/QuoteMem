@@ -1,6 +1,6 @@
 """Authenticated explicit prepare/confirm routes for selective memory erasure.
 
-``/memory/forget/prepare`` and ``/memory/forget`` select one memory.
+``/memory/forget/prepare`` and ``/memory/forget`` select one or more memories.
 ``/memory/forget/statement/prepare`` and ``/memory/forget/statement`` forget a
 statement, and ``/memory/forget/statement/read`` reads what one user message asks to
 forget: they are mounted only for operations that implement them.
@@ -8,6 +8,7 @@ forget: they are mounted only for operations that implement them.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Literal
 
@@ -22,6 +23,7 @@ from quotemem.adapters.http.auth import HTTPCredentials
 from quotemem.adapters.http.errors import forget_public_error
 from quotemem.adapters.http.models import _object_body  # pyright: ignore[reportPrivateUsage]
 from quotemem.api.memory_forget import (
+    ChoiceOperations,
     ForgetReadOperations,
     ForgetRequest,
     MemoryForgetOperations,
@@ -38,7 +40,16 @@ from quotemem.api.memory_forget import (
     StatementForgetOperations,
     parse_memory_forget_request,
 )
+from quotemem.api.memory_many import (
+    MemoryManyConfirmV1,
+    MemoryManyOperations,
+    MemoryManyPreparedV1,
+    MemoryManyPrepareV1,
+    MemoryManyResponseV1,
+    RevisionChanged,
+)
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget import MAX_REMAINS
 from quotemem.service.request_key import MemoryForgetResponseV3
 
 type _Kind = Literal["prepare", "confirm", "statement_prepare", "statement", "statement_read"]
@@ -96,7 +107,7 @@ class MemoryForgetHTTP:
         self._operations = operations
         self._statements = statements
 
-    def _answer(self, selected: ForgetRequest) -> bytes:
+    def _answer(self, selected: ForgetRequest, *, receipt: bool = False) -> bytes:
         # The forget wire: prepare answers MemoryForgetPreparedV2 and confirm
         # MemoryForgetResponseV2 (with ForgetReceiptV3), or MemoryForgetResponseV3 when a forget
         # hook left it incomplete or gave it a local state; forget by statement answers its own
@@ -104,9 +115,28 @@ class MemoryForgetHTTP:
         # the caller.
         result: (MemoryForgetPreparedV2 | MemoryForgetResponseV2 | MemoryForgetResponseV3
                  | MemoryForgetStatementPreparedV1 | MemoryForgetStatementResponseV1
-                 | MemoryForgetReadResponseV1)
+                 | MemoryForgetReadResponseV1 | MemoryManyPreparedV1 | MemoryManyResponseV1)
         expected: type
-        if isinstance(selected, MemoryForgetRequestV1):
+        if isinstance(selected, MemoryManyPrepareV1):
+            if not isinstance(self._operations, MemoryManyOperations):
+                raise QuoteMemError("invalid_request", "Grouped forget is unavailable")
+            if isinstance(selected, MemoryManyConfirmV1):
+                result = self._operations.forget_many(selected)
+                expected = MemoryManyResponseV1
+                if receipt and type(result) is expected:
+                    # Confirmed on the statement route: the answer also carries what a
+                    # statement receipt has at the top, every member's remains once.
+                    remains: dict[str, dict[str, object]] = {}
+                    for outcome in result.outcomes:
+                        for left in outcome.remains:
+                            remains.setdefault(left.model_dump_json(),
+                                               left.model_dump(mode="json"))
+                    return json.dumps({**result.model_dump(mode="json"), "remains": list(
+                        remains.values())[:MAX_REMAINS]}).encode("utf-8")
+            else:
+                result = self._operations.prepare_many(selected)
+                expected = MemoryManyPreparedV1
+        elif isinstance(selected, MemoryForgetRequestV1):
             result = self._operations.forget_memory(selected)
             expected = type(result) if isinstance(result, MemoryForgetResponseV3) \
                 else MemoryForgetResponseV2
@@ -121,8 +151,16 @@ class MemoryForgetHTTP:
             result = self._statements.read_forget_requests(selected)
             expected = MemoryForgetReadResponseV1
         elif isinstance(selected, MemoryForgetStatementPrepareRequestV1):
-            result = self._statements.prepare_statement_forget(selected)
-            expected = MemoryForgetStatementPreparedV1
+            if selected.choose_ref is not None:
+                if not isinstance(self._statements, ChoiceOperations):
+                    raise QuoteMemError("invalid_request", "Forget choices are unavailable")
+                result = self._statements.prepare_choice_forget(selected)
+                expected = (MemoryManyPreparedV1 if isinstance(result, MemoryManyPreparedV1)
+                            else MemoryForgetStatementPreparedV1)
+            else:
+                result = self._statements.prepare_statement_forget(selected)
+                expected = (MemoryManyPreparedV1 if isinstance(result, MemoryManyPreparedV1)
+                            else MemoryForgetStatementPreparedV1)
         else:
             result = self._statements.forget_statement(selected)
             expected = MemoryForgetStatementResponseV1
@@ -143,14 +181,37 @@ class MemoryForgetHTTP:
                 if content_type.strip().lower() != "application/json":
                     raise QuoteMemError("invalid_request", "Memory forget requires JSON content")
                 raw = await request.body()
-                selected = parse_memory_forget_request(_object_body(raw), _MODELS[kind])
+                payload = _object_body(raw)
+                model = _MODELS[kind]
+                # A statement prepare may hand out the by-id confirmation (a request that is
+                # a memory's own statement): its confirm route takes that one too.
+                if "memory_ids" in payload and kind not in ("statement_prepare",
+                                                            "statement_read"):
+                    model = (MemoryManyPrepareV1 if model is MemoryForgetPrepareRequestV1
+                             else MemoryManyConfirmV1)
+                selected = parse_memory_forget_request(payload, model)
+                del payload
+                status = 200
 
                 def execute() -> None:
-                    nonlocal body
+                    nonlocal body, status
                     try:
                         if selected is None:
                             raise RuntimeError("Forget request was released before execution")
-                        body = self._answer(selected)
+                        body = self._answer(selected, receipt=kind == "statement")
+                    except RevisionChanged as conflict:
+                        # Do not expose any locator that did not come from this request.
+                        try:
+                            mapped = forget_public_error(conflict)
+                            status = mapped.status_code
+                            entries = (selected.memory_ids if isinstance(
+                                selected, MemoryManyPrepareV1) else [])
+                            changed = [e.memory_id for e in entries
+                                       if e.memory_id in conflict.memory_ids]
+                            body = json.dumps({**mapped.body.model_dump(mode="json"),
+                                               "memory_ids": changed}).encode()
+                        finally:
+                            discard_exception(conflict)
                     except Exception as error:
                         # The worker returns only a public code; take the forget
                         # routes' code here, where the internal one is still known
@@ -168,7 +229,7 @@ class MemoryForgetHTTP:
                 await submit(execute)
                 if body is None:
                     raise QuoteMemError("service_unhealthy", "Memory forget returned no response")
-                return _Response(body, media_type="application/json")
+                return _Response(body, status_code=status, media_type="application/json")
             except ClientDisconnect as error:
                 discard_exception(error)
                 return _Disconnected()

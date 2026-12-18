@@ -72,7 +72,8 @@ import { ownerKey, sha16 } from './capture.mjs';
 import { CAPTURE_BUSY_MAX_WAIT_MS, publicSettings } from './config.mjs';
 import { bundledRuntime, SERVICE_RELEASE } from './autostart.mjs';
 import { beginWorker, cancelWorkerLaunch, lifecycleDir, paused, workerProgram } from './lifecycle.mjs';
-import { carryOnDisk, effectCounts, forgetBody, noteForgotten, readForgetRequests, requestKey, runForget } from './forget.mjs';
+import { noteForgetTime } from './recent.mjs';
+import { CHOICE_TTL_MS, carryOnDisk, effectCounts, forgetBody, partOnly, pruneForgotten, openContext, readForgetRequests, requestKey, runForget, sealContext } from './forget.mjs';
 import { errKind, healthOk } from './http.mjs';
 import { handLock, lockHeld, lockStatus, readJson, releaseLock, stateKey, touchLock, tryLock, withLock, writeFileAtomic } from './lock.mjs';
 import { DIRECT_START_FILE, spawnDetached, spawnDetachedAsync } from './proc.mjs';
@@ -354,7 +355,41 @@ export class DiskQueue {
 
   /** The outcome of this owner's finished forget job, or null. */
   result(requestId) {
-    return readJson(this.resultFile(requestId));
+    return this.openStill(readJson(this.resultFile(requestId)));
+  }
+
+  // Memories that still mention a forgotten value (stillOf) wait for their note sealed, like
+  // the previous prompt: no statement stands readable in this owner's files.
+  sealStill({ still, ...row }) {
+    if (!Array.isArray(still) || still.length === 0) return row;
+    return { ...row, sealedStill: sealContext(this.settings.stateDir, `still:${this.owner}`, JSON.stringify(still)) };
+  }
+
+  // Opened for the note. A later forget may have taken one of them: then none is named.
+  openStill(row) {
+    if (typeof row?.sealedStill !== 'string') return row;
+    const { sealedStill, stillMore, ...rest } = row;
+    let still = null;
+    try {
+      still = JSON.parse(openContext(this.settings.stateDir, `still:${this.owner}`, sealedStill));
+    } catch {
+      // written with another key, or damaged
+    }
+    if (!Array.isArray(still) || this.removedSince(Number(row.at) || 0)) return rest;
+    return { ...rest, still, ...(stillMore > 0 ? { stillMore } : {}) };
+  }
+
+  // Whether a forget of this owner that ended after `at` removed something.
+  removedSince(at) {
+    let names = [];
+    try {
+      names = fs.readdirSync(this.resultsDir).filter((name) => name.endsWith('.json'));
+    } catch {
+      // no results yet
+    }
+    const chat = readJson(this.chatForgetsFile)?.items;
+    return names.map((name) => readJson(path.join(this.resultsDir, name))).some((row) => Number(row?.at) > at && (row.forgotten > 0 || row.sentences > 0))
+      || (Array.isArray(chat) ? chat : []).some((row) => Number(row?.at) > at && !row.earlier && (row.forgotten > 0 || row.withheld > 0));
   }
 
   /**
@@ -375,7 +410,7 @@ export class DiskQueue {
 
   writeResult(requestId, result) {
     try {
-      writeFileAtomic(this.resultFile(requestId), JSON.stringify({ ...result, at: Date.now() }));
+      writeFileAtomic(this.resultFile(requestId), JSON.stringify({ ...this.sealStill(result), at: Date.now() }));
     } catch (error) {
       this.log.warnOnce(`result-write:${errKind(error)}`, `could not write a forget result (${errKind(error)})`);
     }
@@ -549,7 +584,7 @@ export class DiskQueue {
     const fresh = items.filter((item) => !item.earlier || (
       item.key && (item.status === 'incomplete' || removedBy(item) > 0)
     ))
-      .map(({ earlier, key, ...item }) => ({ ...item, ...(earlier ? { earlier, key } : {}), at: Date.now() }));
+      .map(({ earlier, key, ...item }) => ({ at: Date.now(), ...this.sealStill(item), ...(earlier ? { earlier, key } : {}) }));
     if (fresh.length === 0) return;
     try {
       await withLock(`${this.chatForgetsFile}.lock`, () => {
@@ -559,6 +594,30 @@ export class DiskQueue {
       }, { timeoutMs: 3000, staleMs: 15_000 });
     } catch (error) {
       this.log.warnOnce(`chat-forgets:${errKind(error)}`, `could not keep an in-chat forget outcome (${errKind(error)})`);
+    }
+  }
+
+  /** Take a delayed choice reference from the session that asked for it. */
+  takeChoice(sessionId, alreadyShown) {
+    if (!fs.existsSync(this.chatForgetsFile)) return null;
+    const lock = tryLock(this.chatForgetsFile + '.lock', { staleMs: 15_000 });
+    if (!lock) return null;
+    try {
+      const file = readJson(this.chatForgetsFile);
+      if (!Array.isArray(file?.items)) return null;
+      const now = Date.now();
+      let latest = null;
+      const items = file.items.filter((item) => {
+        if (item?.status !== 'choose') return true;
+        if (now - item.at >= CHOICE_TTL_MS) return false;
+        if (item.session !== sessionId) return true;
+        if (item.reference !== alreadyShown && (!latest || item.at >= latest.at)) latest = item;
+        return false;
+      });
+      if (items.length !== file.items.length) writeFileAtomic(this.chatForgetsFile, JSON.stringify({ ...file, items }));
+      return latest;
+    } finally {
+      releaseLock(lock);
     }
   }
 
@@ -591,8 +650,14 @@ export class DiskQueue {
       const waiting = [];
       const out = [];
       for (const item of live(file?.items)) {
+        if (item.status === 'choose') {
+          if (Date.now() - item.at < CHOICE_TTL_MS) waiting.push(item);
+          continue;
+        }
         if (!item.earlier) {
-          out.push(item);
+          // The plugin's own forget of this very request asked the user already.
+          const { asked, ...outcome } = item;
+          if (!asked || !this.hasAsked(asked)) out.push(this.openStill(outcome));
           continue;
         }
         const own = this.statementForgets(item.key, Number(item.at) || 0);
@@ -608,13 +673,18 @@ export class DiskQueue {
         const known = new Set(before.flatMap((entry) => (Array.isArray(entry.affectedKeys) ? entry.affectedKeys : []).map(([key]) => key)));
         const affected = (Array.isArray(item.affectedKeys) ? item.affectedKeys : []).filter(([key]) => key === null || !known.has(key));
         const others = effectCounts(affected.map(([, effect]) => effect));
-        const status = item.status === 'incomplete' ? item.status : 'forgotten';
+        const status = ['incomplete', 'left'].includes(item.status) ? item.status : 'forgotten';
         const newIncomplete = status === 'incomplete' && !before.some((entry) => entry.status === status);
         const photos = Number(item.photos) || 0;
         if (memories + sentences + affected.length + photos === 0 && !newIncomplete) continue;
-        told.push({ key: item.key, status, memories, sentences, whole: bundled, affectedKeys: affected, at: item.at });
+        // Named once: what the plugin's own forget of the request listed is not asked about again.
+        const listed = new Set(before.flatMap((entry) => (Array.isArray(entry.stillKeys) ? entry.stillKeys : [])));
+        const { still: kept = [], stillMore } = this.openStill(item);
+        const still = kept.filter(({ key }) => !listed.has(key));
+        told.push({ stillKeys: kept.map(({ key }) => key), key: item.key, status, memories, sentences, whole: bundled, affectedKeys: affected, at: item.at });
         out.push({ status, forgotten: memories, withheld: sentences, bundled, ...others,
           ...(item.photo_notice ? { photo_notice: item.photo_notice } : {}),
+          ...(still.length ? { still, ...(stillMore > 0 ? { stillMore } : {}) } : {}),
           ...(photos ? { photos } : {}), more: true, at: item.at });
       }
       if (waiting.length === 0 && told.length === 0) {
@@ -656,6 +726,7 @@ export class DiskQueue {
         sentences: (Number(result.sentences) || 0) + (Number(result.earlierSentences) || 0),
         whole: wholeOf(result),
         affectedKeys: Array.isArray(result.affectedKeys) ? result.affectedKeys : [],
+        stillKeys: stillKeysOf(result),
       });
     }
     const since = Math.max(0, ...found.map((result) => result.created));
@@ -664,6 +735,17 @@ export class DiskQueue {
       return job?.kind === 'forget' && job.inChat === true && requestKey(job.body?.statement) === key && Number(job.created) <= at;
     });
     return { results: found.filter((result) => result.created >= since), since, queued };
+  }
+
+  /** Whether a forget by statement of the request the service issued `requestKey` for ended in a question. */
+  hasAsked(requestKey) {
+    let names = [];
+    try {
+      names = fs.readdirSync(this.resultsDir).filter((name) => name.endsWith('.json'));
+    } catch {
+      // no results yet
+    }
+    return names.some((name) => readJson(path.join(this.resultsDir, name))?.asked === requestKey);
   }
 
   /**
@@ -735,6 +817,11 @@ function wholeOf(result) {
   return (Array.isArray(result.bundled) ? result.bundled.filter(Boolean).length : 0) + (Number(result.whole) || 0);
 }
 
+// The memories an outcome said still mention the forgotten value, by memoryKey.
+function stillKeysOf(result) {
+  return Array.isArray(result.stillKeys) ? result.stillKeys : (Array.isArray(result.still) ? result.still : []).map(({ key }) => key);
+}
+
 /**
  * A forget outcome without any memory text: its status and counts (`whole`:
  * memories forgotten whole; `dependents`, `unreadable`, `reworded`: other
@@ -747,6 +834,8 @@ function countsOf(result) {
   const whole = wholeOf(result);
   return {
     status, forgotten, sentences, earlier, earlierSentences, changed, code, at, created, key, affectedKeys,
+    ...(stillKeysOf(result).length ? { stillKeys: stillKeysOf(result) } : {}),
+    ...partOnly(result), ...(result.asked ? { asked: result.asked } : {}),
     ...(result.photo_notice ? { photo_notice: result.photo_notice } : {}),
     ...(result.photos > 0 ? { photos: result.photos } : {}),
     ...(whole > 0 ? { whole } : {}), ...(dependents > 0 ? { dependents } : {}), ...(unreadable > 0 ? { unreadable } : {}),
@@ -763,12 +852,17 @@ function inChatTag(job) {
     : {};
 }
 
+// The service's key of a request whose forget ended in a question (hasAsked).
+function askedTag(job) {
+  return typeof job.body?.request_key === 'string' ? { asked: job.body.request_key } : {};
+}
+
 // ---------------------------------------------------------------- flusher
 
 // A dropped forget leaves a failed outcome, which counts nothing.
 function drop(queue, entry, job, why) {
   try { fs.unlinkSync(entry.file); } catch { /* gone */ }
-  queue.log.warn(`memory ${job?.kind === 'forget' ? 'forget' : 'batch'} ${job?.request_id ?? entry.name} dropped: ${why}`);
+  queue.log.warn(`memory ${job?.kind === 'forget' ? 'forget' : 'batch'} ${job?.request_id ? sha16(job.request_id) : entry.name} dropped: ${why}`);
   // A read that could not be made says nothing to the user: the service reads the message again when its turn is stored.
   if (job?.kind === 'forget') queue.writeResult(job.request_id, job.read === true ? { status: 'unread', requests: [] } : { status: 'failed', code: why.split(' ')[0], ...inChatTag(job) });
 }
@@ -778,7 +872,7 @@ function drop(queue, entry, job, why) {
 // lost; the queue only stops reading it, and says so.
 function letGo(queue, entry, job) {
   try { fs.unlinkSync(entry.file); } catch { /* gone */ }
-  queue.log.warn(`memory batch ${job?.request_id ?? entry.name} is held by the service; no longer waiting for it to be confirmed stored`);
+  queue.log.warn(`memory batch ${job?.request_id ? sha16(job.request_id) : entry.name} is held by the service; no longer waiting for it to be confirmed stored`);
 }
 
 function save(queue, entry, job) {
@@ -799,7 +893,7 @@ function retryOrDrop(queue, entry, job, why, delay) {
   // no job the service could not even be reached for (dsh/automem.mjs).
   job.lastFailure = String(why ?? '');
   job.lastFailureAt = Date.now();
-  queue.log.debug(`retry ${job.request_id} in ${delay} ms (${why})`);
+  queue.log.debug(`retry ${sha16(job.request_id)} in ${delay} ms (${why})`);
   save(queue, entry, job);
 }
 
@@ -825,7 +919,7 @@ function waitBusy(queue, entry, job, delay) {
   const wait = delay ?? backoffMs(queue.settings, { attempts: job.busyTries });
   job.nextAt = at + wait;
   save(queue, entry, job);
-  queue.log.debug(`busy ${job.request_id}; the service holds it back for now, send again in ${wait} ms`);
+  queue.log.debug(`busy ${sha16(job.request_id)}; the service holds it back for now, send again in ${wait} ms`);
 }
 
 // Not sent: the program on the service's port did not prove it holds the
@@ -843,7 +937,7 @@ function holdForListener(queue, entry, job, why) {
   job.attempts = Math.max(0, job.attempts - 1);
   job.nextAt = Date.now() + backoffMs(queue.settings, { attempts: Math.min(job.held = (job.held || 0) + 1, 6) });
   save(queue, entry, job);
-  queue.log.debug(`held ${job.request_id}; not sent (${why}), again in ${job.nextAt - Date.now()} ms`);
+  queue.log.debug(`held ${sha16(job.request_id)}; not sent (${why}), again in ${job.nextAt - Date.now()} ms`);
 }
 
 function endBusy(job) {
@@ -986,7 +1080,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
       let entry = null;
       let job = null;
       let wake = Infinity;
-      let held = 0;
+      const heldBatches = [];
       let own = 0;
       // The job that holds the queue until its retry, when it is one that
       // could not reach the service.
@@ -1029,14 +1123,16 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
             break;
           }
           wake = Math.min(wake, due);
-          held += 1;
+          heldBatches.push(data.body);
           continue;
         }
-        // A forget waits for the saved batches before it to be stored, so it
-        // finds what they hold: until they are, or for a short while when
-        // the service checks the request again as its turn is stored.
-        if (data.kind === 'forget' && held > 0) {
+        // A keyed prepare can finalize a no-match shared with the turn's Add.
+        // Wait for earlier Adds from this session to finish before preparing it.
+        // A batch that starts at the forget turn can settle the same request.
+        if (data.kind === 'forget' && heldBatches.length > 0) {
           if (data.inChat !== true) break;
+          if (data.body.request_key && heldBatches.some((batch) => batch.session_id === data.body.client_session_id
+            && (!data.readTurnKey || batch.messages[0]?.forget_turn_key !== data.readTurnKey))) break;
           if (now - data.created < FORGET_EARLIER_WAIT_MS) {
             wake = Math.min(wake, Math.max(due, data.created + FORGET_EARLIER_WAIT_MS));
             break;
@@ -1113,51 +1209,63 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         const ids = [];
         if (read.status === 'requests') {
           const session = job.body?.client_session_id;
-          const owner = { url: settings.url, userId: settings.userId };
           const forgets = [];
-          for (const { statement, requestKey: key } of read.requests) {
-            const body = forgetBody(settings, session, job.request_id, statement, { requestKey: key });
+          for (const { statement, requestKey: key, choiceRef } of read.requests) {
+            const body = forgetBody(settings, session, job.request_id, statement, { requestKey: key, choiceRef });
             if (!body) continue;
-            forgets.push({ kind: 'forget', request_id: body.request_id, body, inChat: true, quiet: true, url: settings.url, created: Date.now(), attempts: 0, nextAt: 0 });
+            forgets.push({ kind: 'forget', request_id: body.request_id, body, readTurnKey: job.body.turn_key, saidAt: job.saidAt, inChat: true, quiet: true, url: settings.url, created: Date.now(), attempts: 0, nextAt: 0 });
             ids.push(body.request_id);
-            try {
-              // Kept to apply again to the batches saved later with words from before it.
-              await noteForgotten(process.env, owner, statement, Number.isFinite(job.saidAt) ? job.saidAt : job.created);
-            } catch (error) {
-              log.warnOnce(`forgotten-write:${errKind(error)}`, `could not keep a forget to apply again (${errKind(error)})`);
-            }
           }
           queue.enqueue(forgets);
         }
-        const status = read.status === 'requests' ? 'read' : ['none', 'unsure'].includes(read.status) ? read.status : 'unread';
-        if (status === 'unread') log.warn(`memory read ${job.request_id} not read: ${read.code ?? read.status}`);
+        if (read.status === 'choose') {
+          await queue.addChatForgets([{ status: 'choose', reference: read.reference, session: job.body.client_session_id }]);
+        }
+        const status = read.status === 'requests' ? 'read' : ['none', 'unsure', 'choose'].includes(read.status) ? read.status : 'unread';
+        if (status === 'unread') log.warn(`memory read ${sha16(job.request_id)} not read: ${read.code ?? read.status}`);
         queue.writeResult(job.request_id, { status, requests: ids });
         try { fs.unlinkSync(entry.file); } catch { /* gone */ }
-        log.debug(`read ${job.request_id} ${status} requests=${ids.length}`);
+        log.debug(`read ${sha16(job.request_id)} ${status} requests=${ids.length}`);
         continue;
       }
       if (job.kind === 'forget') {
-        // After an attempt that may have confirmed, "nothing matched" means
-        // done: no stored statement is forgotten in its place.
-        const result = await runForget(settings, job.body, { signal: all, substitute: !job.maybeSent, carry: job.carry ?? null });
+        // An older queue may contain a background replay with no source.
+        // Never let it fall through as a fresh, unrestricted request.
+        if (job.quiet && !job.inChat) {
+          drop(queue, entry, job, 'missing replay source');
+          continue;
+        }
+        const result = await runForget(settings, job.body, { signal: all, carry: job.carry ?? null });
         if (signal?.aborted) return 'stopped';
         const busy = result.status === 'retry' && result.code === 'delivery_busy';
         if (!busy) endBusy(job);
         if (!result.held) endHeld(job);
         if (result.status === 'retry' && result.transport) job.unreachableAt = Date.now();
         else delete job.unreachableAt;
-        if (['forgotten', 'incomplete', 'already', 'nothing', 'which_one'].includes(result.status)) {
+        if (result.status === 'choose') {
+          await queue.addChatForgets([{ status: 'choose', reference: result.reference, session: job.body.client_session_id }]);
+          queue.writeResult(job.request_id, { status: 'choose', ...askedTag(job) });
+          try { fs.unlinkSync(entry.file); } catch { /* gone */ }
+        } else if (['forgotten', 'incomplete', 'already', 'nothing', 'which_one', 'none'].includes(result.status)) {
+          if (job.body.request_key && !job.body.choose_ref && ['forgotten', 'already'].includes(result.status)) {
+            noteForgetTime(process.env, settings, job.saidAt ?? job.created);
+          }
           // An outcome keeps memory text only while the hook that asked may
           // still be waiting to quote it (until its forget deadline); one no
-          // note quotes (applied again, from a transcript, too late) is kept
+          // note quotes (from a transcript or too late) is kept
           // as counts only.
           const waited = job.quiet !== true && Date.now() - Number(job.created) < (settings.forgetTimeoutMs ?? 1800) + RESULT_QUOTE_GRACE_MS;
           // The request's key: the service's in-chat outcome of the same
           // request is told only beyond these counts (takeChatForgets).
-          const keyed = { ...result, ...inChatTag(job) };
-          queue.writeResult(job.request_id, !waited ? countsOf(keyed) : keyed);
+          const keyed = { ...result, ...inChatTag(job), ...(result.status === 'which_one' ? askedTag(job) : {}) };
+          const stays = stillKeysOf(keyed);
+          // What still mentions it is kept (sealed) for a later note too, until that is given.
+          queue.writeResult(job.request_id, {
+            ...(!waited ? countsOf(keyed) : keyed),
+            ...(stays.length ? { still: keyed.still, stillKeys: stays, ...(keyed.stillMore ? { stillMore: keyed.stillMore } : {}), read: false } : {}),
+          });
           try { fs.unlinkSync(entry.file); } catch { /* gone */ }
-          log.debug(`forget ${job.request_id} ${result.status} forgotten=${result.forgotten} sentences=${result.sentences} earlier=${result.earlier}+${result.earlierSentences ?? 0}`);
+          log.debug(`forget ${sha16(job.request_id)} ${result.status} forgotten=${result.forgotten} sentences=${result.sentences} earlier=${result.earlier}+${result.earlierSentences ?? 0}`);
         } else if (result.status === 'retry') {
           if (result.maybeDone) job.maybeSent = true;
           // A plan whose confirmation failed retryably is confirmed again
@@ -1197,7 +1305,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         job.attempts = 0;
         job.nextAt = Date.now() + delay;
         save(queue, entry, job);
-        log.debug(`pending ${job.request_id}; no answer within ${readLimit} ms, read again in ${delay} ms`);
+        log.debug(`pending ${sha16(job.request_id)}; no answer within ${readLimit} ms, read again in ${delay} ms`);
       } else if (result.kind === 'error') {
         if (signal?.aborted) return 'stopped'; // the job stays queued, marked as maybe sent
         job.maybeSent = true;
@@ -1208,7 +1316,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
           const delay = backoffMs(settings, job);
           job.nextAt = Date.now() + delay;
           save(queue, entry, job);
-          log.debug(`retry reading ${job.request_id} in ${delay} ms (${result.why})`);
+          log.debug(`retry reading ${sha16(job.request_id)} in ${delay} ms (${result.why})`);
         } else {
           retryOrDrop(queue, entry, job, result.why, backoffMs(settings, job));
         }
@@ -1216,7 +1324,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         // Final: the service stored nothing (the user was deleted after these turns were
         // said). Not noted as stored, so no prompt waits on it.
         try { fs.unlinkSync(entry.file); } catch { /* gone */ }
-        log.warn(`memory batch ${job.request_id} not stored: its user was deleted after it was said`);
+        log.warn(`memory batch ${sha16(job.request_id)} not stored: its user was deleted after it was said`);
       } else if (result.kind === 'stored') {
         // Noted before the batch is removed: a reader that finds it gone
         // reads the time of its store (HookMemory.queuedFor), and of the
@@ -1228,8 +1336,10 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         try { fs.unlinkSync(entry.file); } catch { /* gone */ }
         // The service's in-chat forget of a request in this batch: the next
         // prompt of this user tells the user what it did.
-        if (result.forgets.length > 0) await queue.addChatForgets(result.forgets);
-        log.debug(`stored ${job.request_id} ${result.outcome}${result.forgets.length > 0 ? ` forgets=${result.forgets.map((f) => f.status).join(',')}` : ''}`.trim());
+        if (result.forgets.length || result.choices?.length) {
+          await queue.addChatForgets([...result.forgets, ...(result.choices ?? [])]);
+        }
+        log.debug(`stored ${sha16(job.request_id)} ${result.outcome}${result.forgets.length > 0 ? ` forgets=${result.forgets.map((f) => f.status).join(',')}` : ''}`.trim());
       } else if (result.kind === 'pending') {
         // Saved by the service, which completes it by itself; the identical
         // request is sent again later to read the result, never a new one,
@@ -1240,7 +1350,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         job.attempts = 0;
         job.nextAt = Date.now() + delay;
         save(queue, entry, job);
-        log.debug(`pending ${job.request_id}; read again in ${delay} ms`);
+        log.debug(`pending ${sha16(job.request_id)}; read again in ${delay} ms`);
       } else if (result.kind === 'deferred') {
         // The service's daily spend cap is reached (it answers so to a new
         // batch and to the resend of a saved one not yet stored): the batch
@@ -1262,7 +1372,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         const delay = result.delay ?? backoffMs(settings, job);
         job.nextAt = Date.now() + delay;
         save(queue, entry, job);
-        log.debug(`retry reading ${job.request_id} in ${delay} ms (${result.why})`);
+        log.debug(`retry reading ${sha16(job.request_id)} in ${delay} ms (${result.why})`);
       } else if (busy) {
         waitBusy(queue, entry, job, result.delay);
       } else if (result.kind === 'held') {
@@ -1289,5 +1399,6 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
   } finally {
     clearInterval(heartbeat);
     releaseLock(handle);
+    pruneForgotten(process.env, settings);
   }
 }

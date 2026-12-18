@@ -25,7 +25,7 @@ import getpass
 import json
 import os
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, Literal, cast
 from urllib.parse import urlsplit
 
 from starlette.types import Message, Scope
@@ -134,7 +134,12 @@ class GatewayPort:
                 if client.get("id") == host and isinstance(client.get("first_seen_ms"), int)]
         return min(seen) if seen else None
 
-    def live_session_start(self, user_id: str, session_id: str) -> int | None:
+    def session_labels(self, user_id: str) -> Callable[[str], str | None]:
+        """Project tool-supplied titles for the preview only."""
+        return self.gateway.session_labels(user_id)
+
+    def live_session_start(self, user_id: str, session_id: str,
+                           ) -> int | Literal["forgotten_conversation"] | None:
         store = self.gateway.store
         if store is None or self.gateway.inner is None or not store.open:
             return None

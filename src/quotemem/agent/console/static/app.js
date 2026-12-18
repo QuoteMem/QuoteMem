@@ -5,6 +5,8 @@
   var el = QM.el, icon = QM.icon, t = QM.t;
   var SECTIONS = ["overview", "agents", "memories", "source", "activity", "cloud", "settings"];
 
+  if (QM.phone) { SECTIONS = ["memories", "source"]; }
+
   var state = QM.state = {
     section: null,
     overview: null,
@@ -17,6 +19,10 @@
     activityLoaded: false,
     ended: false,
     linkRefused: false,
+    /* The refused link's code, kept in memory only so its page may ask once for a fresh
+       sign-in (reopen), and whether the service said it may. */
+    staleCode: null,
+    reopen: false,
     starting: false,
   };
 
@@ -76,18 +82,74 @@
     if (state.ended) { return; }
     state.ended = true;
     QM.closeAllOverlays();
+    if (QM.assist) { QM.assist.close(); } // its panel stands beside the page, not in it
     stopPolling();
+    if (QM.views.settings && QM.views.settings.hide) { QM.views.settings.hide(); }
+    if (QM.phone) {
+      pref("key", null);
+      document.body.hidden = true;
+      location.replace("./#removed");
+      return;
+    }
     showScreen(function (card) {
       card.appendChild(el("img.screen-mark", { src: "logo.svg", alt: "", width: 64, height: 64 }));
       /* A link used before, or opened after its minute, says so rather than "ended". */
       var link = state.linkRefused;
       card.appendChild(el("h1.screen-title", { text: t(link ? "ended.link_title" : "ended.title") }));
-      card.appendChild(el("p.screen-line", { text: t(link ? "ended.link_line" : "ended.line") }));
-      card.appendChild(el("div.screen-cmd", el("span", { text: "quotemem open" }), QM.copyButton("quotemem open")));
+      if (link && state.reopen && state.staleCode) {
+        reopenStep(card);
+      } else {
+        manualStep(card, link ? "ended.link_line" : "ended.line");
+      }
       card.appendChild(el("p.screen-tray", icon("tray", "icon-sm"), el("span", { text: t("ended.tray") })));
     });
   }
   QM.sessionEnded = sessionEnded;
+
+  /* The next step without the tray's help: the icon or the command. */
+  function manualStep(card, line) {
+    card.appendChild(el("p.screen-line", { text: t(line) }));
+    card.appendChild(el("div.screen-cmd", el("span", { text: "quotemem open" }), QM.copyButton("quotemem open")));
+  }
+
+  /* A stale link whose service has a tray icon: one button asks the service, and its tray icon
+     opens a new console window with a fresh code. This page never receives that code. Any
+     refusal falls back to the icon and the command. */
+  function reopenStep(card) {
+    var line = el("p.screen-line", { text: t("ended.reopen_line") });
+    var button = el("button.btn.btn-primary", { type: "button" }, icon("refresh"), el("span", { text: t("ended.reopen") }));
+    var said = el("p.screen-line", { role: "status", "aria-live": "polite", hidden: true });
+    var anchor = el("div.screen-card", { hidden: true });
+    function say(key) { said.textContent = key ? t(key) : ""; said.hidden = !key; }
+    button.addEventListener("click", function () {
+      var code = state.staleCode;
+      if (!code) { return; }
+      button.disabled = true;
+      say("ended.reopening");
+      QM.api.reopen(code).then(function () {
+        state.staleCode = null;
+        button.remove();
+        line.textContent = t("ended.reopened");
+        say(null);
+      }, function (error) {
+        if (error && error.code === "console_reopen_wait") {
+          button.disabled = false;
+          say("ended.reopen_wait");
+          return;
+        }
+        state.staleCode = null;
+        button.remove();
+        line.remove();
+        say("ended.reopen_failed");
+        manualStep(anchor, "ended.link_line");
+        anchor.hidden = false;
+      });
+    });
+    card.appendChild(line);
+    card.appendChild(button);
+    card.appendChild(said);
+    card.appendChild(anchor);
+  }
 
   /* Shell ------------------------------------------------------------------- */
   function showApp() {
@@ -97,7 +159,7 @@
 
   function route() {
     var name = (location.hash || "").replace(/^#/, "").split(/[?&/]/)[0];
-    if (SECTIONS.indexOf(name) < 0) { name = "overview"; }
+    if (SECTIONS.indexOf(name) < 0) { name = SECTIONS[0]; }
     if (state.section === name) { return; }
     var previous = state.section;
     state.section = name;
@@ -263,7 +325,8 @@
   QM.loadUsers = loadUsers;
 
   /* Service state, shared by the banner, the rail and the overview */
-  QM.serviceState = function (doc) {
+  QM.serviceState = function (doc, error) {
+    if (error && error.code === "network_error") { return { kind: "unreachable" }; }
     if (!doc) { return { kind: "unknown" }; }
     var phase = doc.phase;
     if (phase === "probing" || phase === "opening") {
@@ -300,13 +363,14 @@
   function renderRail() {
     var foot = QM.clear(document.getElementById("rail-status"));
     var doc = state.overview;
-    var s = QM.serviceState(doc);
+    var s = QM.serviceState(doc, state.overviewError);
     var dot = s.kind === "running" ? "dot-ok" : s.kind === "attention" ? "dot-warn" : "";
     foot.appendChild(el("div.rail-state", { title: t("state." + s.kind) },
       el("span.dot" + (dot ? "." + dot : "")), el("span.rail-state-label", { text: t("state." + s.kind) })));
     if (doc && doc.version) {
       foot.appendChild(el("div.rail-meta", { text: "v" + doc.version + (doc.console && doc.console.url ? " · " + QM.hostOf(doc.console.url) : "") }));
     }
+    if (QM.phone) { return; }
     var badge = document.getElementById("nav-active");
     var active = doc && doc.clients ? doc.clients.active : 0;
     badge.hidden = !(active > 0);
@@ -317,10 +381,13 @@
   function renderBanner() {
     var slot = QM.clear(document.getElementById("banner-slot"));
     if (state.overviewError && state.overviewError.status !== 401) {
+      // The service can exit before reporting why the store did not open.
+      var lostOpening = state.overviewError.code === "network_error" &&
+        state.overview && state.overview.phase === "opening";
       slot.appendChild(el("div.banner.banner-danger", { role: "status" },
         el("div.banner-icon", icon("alert")),
         el("div.banner-body", el("div.banner-title", { text: t("state.unreachable") }),
-          el("div.banner-line", { text: QM.describeError(state.overviewError) }))));
+          el("div.banner-line", { text: lostOpening ? t("state.opening_lost") : QM.describeError(state.overviewError) }))));
       return;
     }
     if (state.section === "overview") { return; }
@@ -359,6 +426,7 @@
       QM.api.clients().then(function (data) { state.clients = data; }, function () { /* kept */ }),
     ]).then(function () {
       inflight.overview = false;
+      if (state.ended) { return; }
       renderRail();
       renderBanner();
       QM.emit("overview");
@@ -449,6 +517,12 @@
     window.addEventListener("pageshow", onPageShow);
     QM.i18n.init(pref("lang"));
     applyTheme(pref("theme") || "auto");
+    if (QM.phone) {
+      document.documentElement.classList.add("phone");
+      document.querySelectorAll(".nav-item").forEach(function (item) {
+        if (SECTIONS.indexOf(item.dataset.section) < 0) { item.remove(); }
+      });
+    }
     QM.loadIcons();
     warmShell();
     QM.api.on("session", sessionEnded);
@@ -474,6 +548,8 @@
     var code = codeFromHash();
     var redeem = code ? QM.api.session(code).then(null, function (error) {
       state.linkRefused = !!(error && error.code === "console_code_invalid");
+      state.staleCode = state.linkRefused ? code : null;
+      state.reopen = state.linkRefused && !!(error.body && error.body.reopen === true);
       return null;
     }) : Promise.resolve(null);
     redeem.then(function () {

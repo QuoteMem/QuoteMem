@@ -89,12 +89,12 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_context import ExtractContextV2
 from quotemem.core.extraction_output import ExtractOutputV12
 from quotemem.core.extraction_policy import (
-    CHAT_FORGET_COMPLETE,
     QUESTION_SUPPORT_RULE,
     ExtractionPolicyConfigV2,
     ExtractionPolicyV2,
     agent_release,
     extraction_pipeline,
+    learns_again,
 )
 from quotemem.core.extraction_records import (
     DigestSettlementV1,
@@ -182,6 +182,7 @@ from quotemem.store.memory_commit import (
 from quotemem.structure.fields import remember
 
 if TYPE_CHECKING:
+    from quotemem.store.offline import ExistingStore
     from quotemem.store.writer import CommittedRows, Writer, WriteTicket
 
 _LOG = logging.getLogger(__name__)
@@ -876,10 +877,11 @@ def _stored_contexts(owner: ExtractionOwner) -> dict[int, tuple[ArtifactId, Extr
     return found
 
 
-def withdrawn_memories(writer: Writer, scope_id: str) -> frozenset[str]:
+def withdrawn_memories(writer: Writer | ExistingStore, scope_id: str) -> frozenset[str]:
     """The scope's summary-only memories an in-chat forget withdrew (``forget_withdrawn:{s}``).
 
-    The session rollup's call reads none of them (``ingestion/context.session_rollup_of``).
+    The session rollup's call reads none of them (``ingestion/context.session_rollup_of``), and
+    Search, the memory list, the map and History give none of them out (``scope_hiding``).
     """
     stored = writer.get_control(f"forget_withdrawn:{scope_id}")
     return frozenset() if stored is None else frozenset(
@@ -925,6 +927,7 @@ def _context(
             bind=owner.writer.bind_content, check_valid=owner.check_valid,
             tail_words=parameters.tail_words, previous_words=parameters.previous_batch_words,
             withdrawn=withdrawn_memories(owner.writer, owner.view.scope_id),
+            dialogue=owner.labels,
         )
         if [part.object_id for part in context.unit.parts] != [
             part.object_id for part in unit.parts
@@ -1313,7 +1316,7 @@ def build_proposals(
         cue = fact.corrects_text
         proposals[key] = ProposalV2(
             schema_version=2, position_key=key, extraction_ref=unit.extraction_ref,
-            context_ref=unit.context_ref, statement=fact.statement,
+            context_ref=unit.context_ref, statement=fact.statement, clause_start=fact.clause_start,
             statement_digest=fact.statement_digest, kind=fact.kind, anchors=list(fact.anchors),
             naming=[ProposalNamingV1(
                 anchor_index=naming.anchor_index, name=naming.name, name_kind=naming.name_kind,
@@ -1780,7 +1783,7 @@ def rebased_outcome(owner: ExtractionOwner) -> ExtractionOutcome | None:
     owner.check_valid()
     # The withholding for a forget, as `ExtractionStage.run` reports it: a resumed owner's
     # first review reads a pin after it too.
-    relearn = owner.policy.parameters.chat_forget == CHAT_FORGET_COMPLETE
+    relearn = learns_again(owner.policy.parameters.chat_forget)
     denied = [key for key in order if key in records and records[key].code == "denied_by_forget"]
     withheld = (*(span for key in denied for span in proposals[key][1].quote_spans),
                 *(span for key in order for span in proposals[key][1].cut),
@@ -1961,7 +1964,7 @@ class ExtractionStage:
         owner.mark_phase("embedding")
         owner.authorize()
         view = owner.settlement_view()
-        relearn = owner.policy.parameters.chat_forget == CHAT_FORGET_COMPLETE
+        relearn = learns_again(owner.policy.parameters.chat_forget)
         parts = sorted({source for unit in (*units, *admitted.spent) for source in unit.sources})
         settlement = settle([UnitFacts(unit.unit_no, unit.facts) for unit in units], view,
                             owner_run_id=owner.owner_run_id, relearn=relearn, parts=parts)

@@ -29,10 +29,13 @@ from typing import Any, Final, cast
 import httpx
 
 from quotemem.cloud.formats import CloudError
+from quotemem.cloud.remote import Server
 from quotemem.cloud.restore import RestoreOptions, human_size, local_time, restore
 from quotemem.cloud.state import CloudFiles
 from quotemem.core.errors import QuoteMemError
 
+SETUP = "setup"
+RESTORE = "restore"
 FREQUENCIES: Final = {"manual": "only when you run quotemem cloud sync",
                       "15min": "every 15 minutes", "hourly": "every hour",
                       "daily": "every day"}
@@ -79,6 +82,9 @@ def add_cloud_commands(
                         help="The folder that holds the copy (an external disk, a network "
                              "drive, a folder a cloud drive syncs)")
     enable.add_argument("--frequency", choices=tuple(FREQUENCIES), default="hourly")
+    setup = command(SETUP, "Use a QuoteMem server")
+    setup.add_argument("--invite", required=True, help="Invitation code, or - for hidden input")
+    setup.add_argument("--frequency", choices=tuple(FREQUENCIES), default="hourly")
     sync = command("sync", "Copy now")
     sync.add_argument("--wait", action="store_true", help="Wait until the copy is up to date")
     sync.add_argument("--wait-seconds", type=float, default=SYNC_WAIT_SECONDS,
@@ -99,9 +105,10 @@ def add_cloud_commands(
     disable.add_argument("--yes", action="store_true",
                          help="Skip typing turn off and still ask for the approval code")
     restoring = actions.add_parser(
-        "restore", help="Restore the store from a copy (offline; the service must not run)")
-    restoring.add_argument("--folder", type=Path, required=True,
-                           help="The folder that holds the copy")
+        RESTORE, help="Restore the store from a copy (offline; the service must not run)")
+    source = restoring.add_mutually_exclusive_group(required=True)
+    source.add_argument("--folder", type=Path, help="The folder that holds the copy")
+    source.add_argument("--server", help="The server locator from setup")
     restoring.add_argument("--data-dir", type=Path, default=None,
                            help="The new data folder (default: $QUOTEMEM_DATA_DIR or "
                                 "~/.local/share/quotemem); it must be missing or empty")
@@ -213,7 +220,10 @@ def status_lines(document: dict[str, Any], *, now_ms: int, offline: bool = False
         first = "Cloud copy: on (up to date)"
     lines = [first + suffix]
     free = document.get("folder_free_bytes")
-    lines.append(f"Folder: {document.get('folder')}"
+    if document.get("account"):
+        lines.append(f"Account: {document['account']}")
+    label = "Server" if document.get("server") else "Folder"
+    lines.append(f"{label}: {document.get('folder')}"
                  + ("" if free is None else f" ({human_size(free)} free)"))
     mode = cast(str, document.get("mode") or "hourly")
     lines.append(f"Frequency: {FREQUENCIES.get(mode, mode)}")
@@ -251,6 +261,9 @@ def _offline_status(data_dir: Path) -> dict[str, Any]:
             "state": "replaced" if state.replaced else "paused" if settings.paused
             else "attention" if state.attention else "ok",
             "folder": settings.folder, "folder_free_bytes": None, "mode": settings.mode,
+            **({"server": Server.parse(settings.folder).origin,
+                "account": Server.parse(settings.folder).name}
+               if settings.folder.startswith("https://") else {}),
             "paused": settings.paused, "last_success_ms": state.last_success_ms,
             "next_due_ms": None, "copy": None if head is None or state.copy is None else {
                 "epoch": head.epoch, "bytes": state.copy.bytes},
@@ -347,11 +360,20 @@ def run_cloud(options: argparse.Namespace) -> int:
     """Run one ``quotemem cloud`` command; the exit code."""
     command = cast(str, options.cloud_command)
     try:
-        if command == "restore":
+        if command == RESTORE:
             return _restore(options)
         service = _Service(options)
         if command == "status":
             return _status(service, cast(bool, options.json))
+        if command == SETUP:
+            invite = getpass.getpass("Invite: ") if options.invite == "-" else options.invite
+            answer = _approved(service, "setup", {"invite": invite, "mode": options.frequency})
+            print(f"Keep this restore locator with your recovery words: {answer['path']}")
+            print("Forget cannot reach copies kept outside QuoteMem, such as a folder backup. "
+                  "These words still open them, so keep such copies as safe as the words.")
+            status = _type_back(service, "setup/confirm", answer, _ask_word)
+            print(f"Cloud copy is on. Account: {status['account']}")
+            return 0
         if command == "enable":
             folder = str(cast(Path, options.folder).expanduser())
             checked = service.call("check-folder", {"path": folder})
@@ -529,7 +551,8 @@ def _restore(options: argparse.Namespace) -> int:
 
     data_dir = (cast(Path | None, options.data_dir)
                 or default_data_dir(os.environ)).expanduser().absolute()
-    restore(RestoreOptions(folder=cast(Path, options.folder), data_dir=data_dir,
+    restore(RestoreOptions(folder=options.folder, data_dir=data_dir,
+                           server=getattr(options, "server", None),
                            continue_copy=not cast(bool, options.no_continue)),
             release=__version__, read_words=_read_words, say=_say,
             prompt=lambda line: print(line, file=sys.stderr, flush=True))

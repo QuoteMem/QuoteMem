@@ -11,9 +11,10 @@ out automatically.
   memory only when it actually answers, and cite its quoted source line when
   you rely on it. Never state a memory marked `past` or `possibly_outdated`
   as current; the block says what the marks mean.
-- A note that starts with `[QuoteMem: automatic forget]` says what was
-  forgotten. Confirm it to the user in one short sentence, without naming
-  tools or ids.
+- A note that starts with `[QuoteMem: automatic forget]` says what a forget
+  did, or asks something. Tell the user what it says in one short sentence,
+  without naming tools or ids. If it asks, read its numbered choices to the
+  user and wait for the number.
 - When the user asks to forget something and no such note came with the
   message (the extension's hooks did not run), forget it yourself with the
   two-step forget below. Never say that something was forgotten unless that

@@ -54,8 +54,9 @@ async function showRelease(block) {
     }).format(published);
     block.querySelector("a").href = url;
     const excerpt = block.querySelector(".release-summary");
+    // Release notes are in English: the Chinese page links to them instead.
     excerpt.textContent = summary;
-    excerpt.hidden = !summary;
+    excerpt.hidden = !summary || document.documentElement.lang !== "en";
     block.hidden = false;
   } catch {
     // The static homepage works without release metadata.

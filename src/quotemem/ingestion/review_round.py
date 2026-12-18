@@ -31,6 +31,7 @@ Nothing here writes; every durable write is the commit stage's.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Protocol, get_args, runtime_checkable
@@ -68,16 +69,18 @@ from quotemem.core.entities import (
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_context import ExtractContextV2
 from quotemem.core.extraction_output import NameKind
-from quotemem.core.forget_match import negated
+from quotemem.core.forget_match import direct_user_tie, negated, word_ties
 from quotemem.core.forget_reword import change_parts, existence_of, separate_assignments
 from quotemem.core.judge_output import JudgeV8
 from quotemem.core.judge_structure import ended_parts, explicit_correction, one_replacement
 from quotemem.core.neighbor_snapshot import NEAR_NAME, NeighborSnapshotV1, RevisesRouteV1
+from quotemem.core.own_name import own_statement
 from quotemem.core.privacy import naming_value
 from quotemem.core.privacy_embeddings import PrivacyEmbeddingV1
 from quotemem.core.proposal import EmbeddingUseV1, ProposalV2
 from quotemem.core.readability import Readability
-from quotemem.core.recall_agent import request_sentences
+from quotemem.core.recall_agent import change_cue, request_sentences
+from quotemem.core.replaced_names import tie_span, whom
 from quotemem.core.resolution import (
     CandidateV1,
     HeadTargetV1,
@@ -99,11 +102,19 @@ from quotemem.core.resolution import (
     resolve,
 )
 from quotemem.core.review_rounds import RoundNo
+from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 from quotemem.core.semantic import SourceTimeExpressionV1
 from quotemem.core.semantic_embedding import StatementEmbeddingEntryV1, StatementEmbeddingV1
 from quotemem.core.sensitivity import SensitivityClass
 from quotemem.core.snapshot_memo import snapshot_rows
-from quotemem.core.statement import is_name, mint_key, name_norm, token_contained
+from quotemem.core.statement import (
+    LABEL_MAX_TOKENS,
+    is_name,
+    labelled_mentions,
+    mint_key,
+    name_norm,
+    token_contained,
+)
 from quotemem.core.vector_score import UnitRows, unit_vector
 from quotemem.core.written_names import (
     as_written_key,
@@ -118,6 +129,7 @@ from quotemem.core.written_names import (
     store_as_written,
 )
 from quotemem.identity.records import AMBIGUOUS
+from quotemem.ingestion.confirmed_code import same_capture
 from quotemem.ingestion.extract import RequestRanges
 from quotemem.ingestion.extraction_admission import (
     AdmittedFact,
@@ -376,6 +388,7 @@ def member_from_proposal(
         sensitivity_classes=tuple(proposal.sensitivity_classes),
         sensitivity_basis=tuple(proposal.sensitivity_basis), origin=proposal.origin,
         trust_tier=proposal.trust_tier, concerns=frozenset(proposal.concerns), duplicate_of=None,
+        clause_start=proposal.clause_start,
         referents=(),  # a stored proposal keeps no referents
     )
     return member_from_fact(
@@ -417,7 +430,7 @@ def member_from_fact(
         position_key=position_key, round=round, statement=fact.statement, kind=fact.kind,
         keywords=fact.keywords, vector=tuple(vector), embedding_space=embedding_space,
         slots=resolve_slots(view, position_key, fact.anchors, spellings), quotes=quotes,
-        groups=numbered, sigma=_sigma(view, quotes),
+        groups=numbered, sigma=_sigma(view, quotes), clause_start=fact.clause_start,
         time=FactTimeV1(expression.text if isinstance(expression, SourceTimeExpressionV1)
                         else None, fact.time.valid_from, fact.time.valid_to, fact.time.granularity),
         sensitivity_classes=tuple(sensitivity),
@@ -822,6 +835,69 @@ def prepare_member(
     )
 
 
+def _prior_bearer(loaded: LoadedMemberV1, view: AddReadView, labels: LabelView,
+                  ) -> LoadedMemberV1:
+    """Offer the prior bearer for review when a rename declared a new one.
+
+    Require both name roles, a single quoted change and the same unqualified user
+    relationship on a prior head. Another bearer with that relationship,
+    or an existing bearer of the new name, leaves the declaration alone.
+    """
+    member = loaded.member
+    slot = member.slots[0]
+    if (not slot.mint_key or not slot.name or not slot.descriptor or slot.apart
+            or any(s.entity_id != USER for s in member.slots[1:])
+            or len(member.revises) > 1 or any(ref.revision_id for ref in member.revises)
+            or len(member.quotes) != 1 or len(member.naming) != 2
+            or MemberNamingV1(0, slot.name, NAME) not in member.naming):
+        return loaded
+    old = next((n.name for n in member.naming if n.slot == 0 and n.name_kind == FORMER), None)
+    if (not old or not _current_name(member.statement, slot.name, old)
+            or len(exact_name_spans(old, member.statement)) != 1
+            or view.entities_by_name(name_norm(slot.name)) or not usable(member, view)
+            or not cited_attributions(member, view, labels)[0].authenticated_self):
+        return loaded
+    text = _span_text(view, member.quotes[0])
+    subject = tie_span(slot.descriptor, text, old)
+    if (not subject or subject[0] or negated(text) or any(word_ties(text[subject[1]:]))
+            or any(len(exact_name_spans(n, text)) != 1 for n in (old, slot.name))):
+        return loaded
+    prefix = text[:subject[1]]
+    tie = direct_user_tie(prefix)
+    if not tie or not token_contained(slot.descriptor, member.statement):
+        return loaded
+    read = Readability(view.scope_kind, view.scope_id, view.now, view.evidence)
+    candidates = {entity.entity_id for entity in view.entities_by_name(name_norm(old))
+                  if entity.participant_key is None and entity.entity_type == slot.entity_type}
+    if not candidates:
+        return loaded
+    # A job can identify its bearer descriptively. Such names are indexed,
+    # but intentionally absent from the entity's list of given names.
+    matches: set[str] = set()
+    supported: set[str] = set()
+    for record in view.heads():
+        prior = record.head.snapshot
+        if prior.entity_id not in candidates or not any(
+                name.entity_id == prior.entity_id and name.name == old
+                and name.name_kind in (NAME, DESCRIPTIVE) for name in prior.naming):
+            continue
+        if not token_contained(slot.descriptor, prior.statement):
+            continue
+        matches.add(prior.entity_id)
+        if (set(prior.anchors) - {USER} != {prior.entity_id}
+                or any(ref.memory_id != record.memory_id for ref in member.revises)):
+            continue
+        if any(direct_user_tie(q.partition(old)[0]) == tie
+               for group in prior.support_groups if read.p_group(prior.quote_spans, group)
+               for i in group if (q := _span_text(view, prior.quote_spans[i]))
+               and len(exact_name_spans(old, q)) == 1 and not negated(q)):
+            supported.add(prior.entity_id)
+    if len(matches) != 1 or matches != supported:
+        return loaded
+    nominated = replace(slot, entity_id=next(iter(matches)), mint_key=None)
+    return replace(loaded, member=replace(member, slots=(nominated, *member.slots[1:])))
+
+
 def prepare_round(
     members: Sequence[LoadedMemberV1], view: AddReadView, *, round: Round,
     policy: NominationPolicyV1, bind: ContentBinder, owner_run_id: str, labels: LabelView,
@@ -868,6 +944,12 @@ def prepare_round(
         raise QuoteMemError("binding_mismatch", "A round prepares its own members")
     if not members:
         return RoundPreparationV1(round, ())
+    if round == 1 and self_identity and any(len(m.member.naming) == 2 for m in members):
+        uses = Counter(s.mint_key for m in members for s in m.member.slots if s.mint_key)
+        members = tuple(_prior_bearer(m, view, labels)
+                        if m.position_key not in rows and len(m.member.naming) == 2
+                        and (mint := m.member.slots[0].mint_key) and uses[mint] == 1 else m
+                        for m in members)
     index = NominationIndex(view, relearn=relearn)
     index.prime([member.member for member in members])
     return RoundPreparationV1(round, tuple(
@@ -1170,6 +1252,28 @@ def resolution_input(
                             if isinstance(route, RevisesRouteV1) for reference in route.references
                             if reference.revision_id is None
                             and reference.issued_memory_id in heads}))
+    # A capture can arrive after this turn's projected assertion. Keep the
+    # original verdict on every other head. "same" merges the new support
+    # through normal resolution, including its ordinary refusal checks.
+    if (verdict is not None and verdict.faithful and len(verdict.relations) == 1
+            and verdict.relations[0].relation == "independent" and len(targets) == 1
+            and isinstance((head := targets[0]), HeadTargetV1)
+            and head.handle == verdict.relations[0].target and len(member.quotes) == 1
+            and len(member.slots) == 1 and member.slots[0].entity_id == head.primary
+            and not member.naming and not member.sensitivity_classes and not revised
+            and (source := view.evidence(member.quotes[0].evidence_id)) is not None
+            and source.forget_turn_binding
+            and (stored := view.memory(head.memory_id)) is not None
+            and stored.current_revision_id == head.revision_id
+            and (snapshot := stored.head.snapshot).statement == member.statement
+            and snapshot.kind == member.kind and not snapshot.sensitivity_classes
+            and (snapshot.valid_from, snapshot.valid_to)
+                == (member.time.valid_from, member.time.valid_to)
+            and len(snapshot.quote_spans) == 1
+            and (prior := view.evidence(snapshot.quote_spans[0].evidence_id)) is not None
+            and same_capture(bind, prior, source, member.quotes[0], member.statement)):
+        shared = verdict.relations[0].model_copy(update={"relation": "same"})
+        verdict = verdict.model_copy(update={"relations": [shared]})
     return ResolutionMemberV1(
         position_key=member.position_key,
         slots=tuple(_slot(slot, handles) for slot in nomination.slots),
@@ -1183,8 +1287,21 @@ def resolution_input(
         external_only_allowed=flags.external_only_allowed,
         targets=targets, verdict=verdict, settled=settled,
         period=(member.time.valid_from, member.time.valid_to),
-        revised=revised, settle=settle, memory_kind=member.kind,
+        revised=revised, settle=settle, memory_kind=member.kind, clause_start=member.clause_start,
     )
+
+
+def _summaries(members: Iterable[PreparedMemberV1]) -> set[PositionKey | str]:
+    """Only session rollups are excluded from the ordinary memory list."""
+    found: set[PositionKey | str] = set()
+    for item in members:
+        if item.loaded.proposal.origin == "session_rollup":
+            found.add(item.position_key)
+        for target in item.nomination.targets:
+            if (target.version is not None and target.ended_by is None
+                    and target.version.snapshot.origin == "session_rollup"):
+                found.add(target.object_id)
+    return found
 
 
 def _kinds(members: Iterable[PreparedMemberV1]) -> dict[PositionKey | str, MemoryKind]:
@@ -1289,8 +1406,9 @@ def _told_with_request(
             else:
                 if span.evidence_id not in legacy:
                     part = view.evidence(span.evidence_id)
-                    legacy[span.evidence_id] = ([] if part is None or part.role != "user"
-                                                else _request_ranges(part.text, part.byte_start))
+                    legacy[span.evidence_id] = (
+                        [] if part is None or part.role != MESSAGE_ROLE_USER
+                        else _request_ranges(part.text, part.byte_start))
                 ranges = legacy[span.evidence_id]
             if any(low < span.byte_end and span.byte_start < high for low, high in ranges):
                 found.add(member.position_key)
@@ -1493,6 +1611,15 @@ def _namings(
     return found
 
 
+def _current_name(statement: str, current: str, former: str) -> bool:
+    """A standalone naming, possibly followed by a single past name."""
+    if names_only(statement, current):
+        return True
+    prefix, comma, suffix = statement.rstrip(".").rpartition(",")
+    return bool(comma and suffix in ended_parts(statement) and names_only(prefix, current)
+                and exact_name_spans(former, suffix) and not exact_name_spans(current, suffix))
+
+
 def _directed(item: PreparedMemberV1, verdict: JudgeV8, view: AddReadView,
               ) -> PreparedMemberV1 | None:
     """Settle a single bearer's two quoted spellings. None leaves the proposal pending."""
@@ -1513,8 +1640,15 @@ def _directed(item: PreparedMemberV1, verdict: JudgeV8, view: AddReadView,
               or _only_name(statement, names)):
         return item
     entity = None if anchor is None else view.entity(anchor)
+    past = {row.name for row in member.naming if row.name_kind == FORMER}
     known = {row.name for row in entity.names if row.name_kind == NAME
              and token_contained(row.name, statement)} if entity is not None else set[str]()
+    if anchor and not known and past:
+        known.update(row.name for target in item.nomination.targets
+                     if target.kind == "head" and target.version is not None
+                     for row in target.version.snapshot.naming
+                     if row.entity_id == anchor and row.name_kind == DESCRIPTIVE
+                     and row.name in past and token_contained(row.name, statement))
     names.update(known)
     if len(names) != 2:
         return item
@@ -1533,6 +1667,12 @@ def _directed(item: PreparedMemberV1, verdict: JudgeV8, view: AddReadView,
                            for start, end in exact_name_spans(name, text))
             if len(spans) != 2 or spans[0][2] == spans[1][2] or spans[0][1] > spans[1][0]:
                 continue
+            # A newly declared bearer cannot resolve a change when the
+            # quoted relationship and the declared one identify different people.
+            if (anchor is None and (description := member.slots[slot].descriptor)
+                    and (claimed := whom(description)) and (told := whom(text))
+                    and claimed.isdisjoint(told)):
+                return None
             paired = True
             left = 0
             for start, end, name in spans:
@@ -1550,12 +1690,17 @@ def _directed(item: PreparedMemberV1, verdict: JudgeV8, view: AddReadView,
         # Recalling a past name is consistent with the stored current name. Only
         # use the stored spelling alone to orient a correction that states a name.
         if denied:
-            past = {row.name for row in member.naming if row.name_kind == FORMER}
             if denied == past and known.isdisjoint(denied):
                 return item
-        elif not (item.nomination.flags.correction_requested and known
-                  and _only_name(statement, names - known)):
-            return item
+        else:
+            # A judge may mark a historical naming as a correction. Without
+            # a request or matching former label the statement itself must
+            # signal a change ("is now named"), independently of that vote.
+            correction = (item.nomination.flags.correction_requested or known == past
+                          or (verdict.change_span is not None and change_cue(statement)))
+            if not (correction and known and any(_current_name(statement, new, old)
+                                                 for new in names - known for old in known)):
+                return item
     former = denied or known
     if len(former) != 1 or (known and not former <= known):
         return None
@@ -1581,16 +1726,54 @@ def _directed(item: PreparedMemberV1, verdict: JudgeV8, view: AddReadView,
                    nomination=replace(item.nomination, member=directed))
 
 
+def _own_rename(prepared: PreparedMemberV1, entity_of: Mapping[int, str]) -> str | None:
+    """The head a voted correction of the user's own name replaces (`_stale_namings`), by
+    memory id; None for any other member."""
+    member = prepared.nomination.member
+    if len(member.naming) != 1 or len(member.slots) != 1 or len(member.revises) != 1:
+        return None
+    naming = member.naming[0]
+    if (naming.name_kind != NAME or entity_of.get(naming.slot) != USER
+            or not own_statement(prepared.loaded.proposal.statement, naming.name)
+            or not any(row.anchor_index == naming.slot and row.name == naming.name
+                       and row.check is not None
+                       for row in prepared.loaded.proposal.naming)):
+        return None
+    for target in prepared.nomination.targets:
+        version = target.version
+        if (target.kind != "head" or target.sibling is not None or version is None
+                or target.object_id != member.revises[0].memory_id):
+            continue
+        given = [row for row in version.snapshot.naming if row.name_kind in GIVEN_KINDS]
+        if (version.snapshot.anchors == (USER,) and len(given) == 1
+                and given[0].entity_id == USER
+                and name_norm(given[0].name) != name_norm(naming.name)
+                and own_statement(version.snapshot.statement, given[0].name)):
+            return target.object_id
+    return None
+
+
 def _stale_namings(members: Iterable[PreparedMemberV1]) -> dict[PositionKey, frozenset[str]]:
     """By position, the issued naming heads a rename leaves stale: the member's own naming
     annotations give an anchor a new name and, as a former name, another (`renaming`), and the
     head states nothing but that former name of that anchor ("The user's sister is named
-    Clara." beside "The user's sister is named Clare, formerly Clara.")."""
+    Clara." beside "The user's sister is named Clare, formerly Clara.").
+
+    A correction of the user's own name leaves the stored one stale too: the member gives
+    the user alone one name in the naming frame and its one ``revises`` names a head that is
+    the user's own naming of another name, and the annotation carries its name check's
+    verdict: admission gives it one only when the two votes were certain the new spelling
+    renames the stored one (``extraction_admission._own_correction``). A bare reference is
+    never enough; the frame holds no former name, so the carried verdict is the proof."""
     found: dict[PositionKey, frozenset[str]] = {}
     for prepared in members:
         member = prepared.nomination.member
         entity_of = {slot.slot: slot.entity_id for slot in member.slots
                      if slot.entity_id is not None}
+        corrected = _own_rename(prepared, entity_of)
+        if corrected is not None:
+            found[prepared.position_key] = frozenset({corrected})
+            continue
         renamed = {naming.slot for naming in member.naming if naming.name_kind == NAME}
         formers: dict[str, set[str]] = {}
         for naming in member.naming:
@@ -1614,7 +1797,7 @@ def _stale_namings(members: Iterable[PreparedMemberV1]) -> dict[PositionKey, fro
     return found
 
 
-def _kept_names(members: Iterable[PreparedMemberV1]) -> tuple[
+def _kept_names(members: Iterable[PreparedMemberV1], directed: frozenset[PositionKey]) -> tuple[
         dict[PositionKey, frozenset[str]], dict[PositionKey, frozenset[str]]]:
     """By position, the issued naming heads (memory ids) whose names a member that gives none of
     their ones a name or a nickname, and none of the names the head gives them as a former one,
@@ -1626,7 +1809,8 @@ def _kept_names(members: Iterable[PreparedMemberV1]) -> tuple[
     name, or giving it no name at all, never ends "The user's cat is named Max."; "The user's
     sister Anna is a nurse, not a doctor." may end "The user's sister Anna is a doctor." and
     keeps Anna's name. "The user's cat is no longer called Max." giving "Max" as a former name
-    still may end either, and so may a rename that gives the cat a new name."""
+    still may end either. For a directed standalone rename, keep the bearer's other
+    facts that use the old name even when the judge questions their relation."""
     kept_found: dict[PositionKey, frozenset[str]] = {}
     carried_found: dict[PositionKey, frozenset[str]] = {}
     for prepared in members:
@@ -1643,7 +1827,26 @@ def _kept_names(members: Iterable[PreparedMemberV1]) -> tuple[
             else:
                 named.add(entity)
         said = prepared.loaded.proposal.statement
+        # Only a confirmed, quoted change of one name can settle a disputed
+        # relation to that bearer's job. A separate naming head can still end.
         kept: set[str] = set()
+        if member.position_key in directed:
+            current, former = member.naming
+            bearer = entity_of.get(current.slot)
+            if bearer and _current_name(said, current.name, former.name):
+                for target in prepared.nomination.targets:
+                    if target.kind != "head" or target.version is None:
+                        continue
+                    prior = target.version.snapshot
+                    # A single-bearer correction cannot dispute a different
+                    # person's job simply because both had the former name.
+                    people = set(prior.anchors) - {USER}
+                    if (len(people) == 1 and token_contained(former.name, prior.statement)
+                            and not _only_name(prior.statement, (former.name,))
+                            and (bearer in people or any(
+                                n.entity_id in people and n.name == former.name
+                                for n in prior.naming))):
+                        kept.add(target.object_id)
         carried: set[str] = set()
         for target in prepared.nomination.targets:
             version = target.version
@@ -1773,7 +1976,8 @@ def _request_ranges(text: str, offset: int) -> list[tuple[int, int]]:
 
 
 def mints(members: Iterable[PreparedMemberV1], *, descriptive: bool = False,
-          writing: Set[PositionKey] | None = None) -> dict[str, MintV1]:
+          writing: Set[PositionKey] | None = None,
+          scope_id: str | None = None) -> dict[str, MintV1]:
     """The round's get-or-create keys: declarations and participant slots.
 
     A resolution ``EntityKey`` that is not an entity id is a declaration's
@@ -1787,7 +1991,10 @@ def mints(members: Iterable[PreparedMemberV1], *, descriptive: bool = False,
     has its declared name, its descriptor, then each word of the name ("Robert" of "Robert
     Gonzalez"). A descriptive name is a label, never a name a forget, a binding or a name
     check reads: a declared name with no naming fact may join two people under one
-    declaration, so only a naming fact gives a proper name.
+    declaration, so only a naming fact gives a proper name. A labelled speaker is keyed by
+    its label within the scope (``label_speaker_key``), so the words of a statement that
+    key a participant slot are that speaker's label, and the participant carries them: a
+    speaker a transcript line or a dialogue names is no nameless subject either.
     """
     prepared_members = list(members)
     named = {member.slots[naming.slot].mint_key for prepared in prepared_members
@@ -1819,7 +2026,15 @@ def mints(members: Iterable[PreparedMemberV1], *, descriptive: bool = False,
                     mint_key=slot.mint_key, entity_type=slot.entity_type,
                     descriptive=labels(slot.mint_key, slot.name, slot.descriptor))
             elif slot.participant_key is not None and slot.entity_id is None:
-                found[slot.participant_key] = MintV1(participant_key=slot.participant_key)
+                spoken = () if not descriptive or scope_id is None else tuple(dict.fromkeys(
+                    mention for _key, mention in labelled_mentions(
+                        scope_id, member.statement, {slot.participant_key},
+                        max_tokens=LABEL_MAX_TOKENS)))
+                earlier = found.get(slot.participant_key)
+                found[slot.participant_key] = MintV1(
+                    participant_key=slot.participant_key,
+                    descriptive=tuple(dict.fromkeys(
+                        (*(earlier.descriptive if earlier is not None else ()), *spoken))))
     return found
 
 
@@ -1840,8 +2055,12 @@ def _near_repicked(prepared: PreparedMemberV1, resolution: MemberResolutionV1, s
     """Whether a naming annotation is a near spelling of a stored one the review bound a slot
     the extraction declared new to ("Maxx" declared new, repicked onto Max from its
     ``near_name`` candidate): the fact binds to that one, but a spelling never becomes a name
-    of theirs without the name check (``ingestion/extraction_admission``)."""
+    of theirs without the name check (``ingestion/extraction_admission``). An annotation that
+    carries its check's verdict passed it (the voted correction of the user's own name)."""
     anchors, choices = resolution.anchors, prepared.loaded.proposal.anchors
+    if any(row.anchor_index == slot and row.name == name and row.check is not None
+           for row in prepared.loaded.proposal.naming):
+        return False
     chosen = anchors[slot] if slot < len(anchors) else None
     found = next((item for item in prepared.nomination.slots if item.slot.slot == slot), None)
     if (chosen is None or found is None or found.entity is None or slot >= len(choices)
@@ -2082,7 +2301,7 @@ def round_commit_inputs(
             directed.get(item.position_key, item) for item in prepared.members))
     # The spelling rules hold in every mode: a near spelling never renames, ends or splits.
     written = _written(prepared.members, view)
-    kept, carried = _kept_names(prepared.members)
+    kept, carried = _kept_names(prepared.members, frozenset(directed))
     plan = resolve(members, prepared.round,
                    kinds=_kinds((*context, *prepared.members)) if kind_bound else None,
                    separate=_separate_values(prepared.members, members, view)
@@ -2094,7 +2313,9 @@ def round_commit_inputs(
                    held={key: held for key, (_entity, _type, held) in written.items() if held},
                    spelled=_spelled(members, _spellings(prepared.members, view)),
                    kept=kept, carried=carried, namings=_namings(prepared.members),
-                   stale=_stale_namings(prepared.members) if kind_bound else None)
+                   stale=_stale_namings(prepared.members) if kind_bound else None,
+                   summaries=_summaries((*context, *prepared.members)),
+                   directed=frozenset(directed))
     if any(context_keys & set(component) for component in plan.components) or any(
         request.position_key in context_keys for request in plan.round2
     ):
@@ -2103,7 +2324,8 @@ def round_commit_inputs(
         "members": tuple(item for item in plan.members if item.position_key not in context_keys),
     })
     keys = mints((*context, *prepared.members), descriptive=kind_bound, writing=frozenset(
-        item.position_key for item in plan.members if item.write is not None))
+        item.position_key for item in plan.members if item.write is not None),
+        scope_id=view.scope_id)
     used = {anchor for item in plan.members for anchor in item.anchors}
     keys.update((entity, MintV1(mint_key=entity, entity_type=entity_type))
                 for entity, entity_type, _held in written.values()

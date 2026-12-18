@@ -34,17 +34,14 @@ byte as before.
    part is ``current``, they come at its score with their statuses (and what replaces
    them), and a part whose memories are all ``past`` is not delivered; otherwise a memory
    quoting it comes when it is relevant itself (`RELEVANCE_FLOOR`).
-4. **A forget's marks and shadow drop hits.** A hit is dropped when it quotes or holds a
-   sentence the user asked to forget in chat (``forget_marks:{s}``), when it records or
-   makes a forget request (`Requests`), or when the forget shadow matches it
-   (`forget_shadowed`): a name of a forgotten fact, two of its topic keywords, or a memory
-   lying next to it. The
-   shadow comes from three places: the forgotten versions' names and keywords, recorded at
-   the forget as keyed digests (``forget_shadow:{s}``, `ForgetShadowTerms`); the marked
-   sentences; and what the scope's forget requests asked to forget.
+4. **Check raw replies.** An assistant or tool part that echoes a forgotten fact can be
+   withheld in interactive Search (``forget_shadowed``). The committed shadow never
+   excludes a memory. The readable row determines the statement and its quotable sources.
 5. **Statements first.** Every delivered memory precedes every Evidence part
    (`recency_order`); an assistant part is dropped unless the query asks what the
-   assistant said.
+   assistant said. A part the query chose that its memories quote less than
+   `COVERED_SHARE` of (`unstated_parts`) is shown whole with the delivered memory
+   quoting it and takes no place of its own.
 6. **A status from the store.** Each delivered memory's status (`Status`) is read from the
    whole scope by `standing`, never from the other hits of the Search; a memory that
    replaces or may replace another goes directly above it when both are delivered.
@@ -63,15 +60,16 @@ import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_EVEN, Decimal
+from itertools import pairwise
 from types import MappingProxyType
 from typing import Final, Literal
 
-import numpy as np
-
 from quotemem.core import privacy_epoch
+from quotemem.core.calibration import calibration
 from quotemem.core.recall_corpora import sparse_terms
 from quotemem.core.statement import own_token, token_seq
 from quotemem.core.vector_score import UnitVector, cosine
+from quotemem.core.written_names import latin_words, name_words
 
 AGENT_VARIANT: Final = "agent-v2"
 """The ranking variant name the interactive profile's ranking digest carries."""
@@ -89,15 +87,23 @@ type Status = Literal["current", "past", "possibly_outdated"]
   it is a state whose validity ended before the query. What replaces it goes directly
   above it: the memories that supersede it and, when the judge linked only an event of the
   change, the newer state memories of its anchor close to it.
-- ``possibly_outdated``: a later memory or user message conflicts with it, but nothing
-  replaced it: a newer live memory ``contradicts`` it; a newer live state memory of the
-  same anchor restates the same thing with other content (`SAME_STATE_JACCARD`), or
-  carries a change cue (`CHANGE_CUES`) and lies within `CORRECTION_COSINE` of it; or a
-  newer user part with a change cue does. A live memory is current and not past: a
-  retracted or replaced memory questions nothing. A change the judge settled (a memory
-  that ``supersedes`` another, the user words it quotes, and the words a past memory
-  quotes) questions nothing else. Only a state memory can be outdated this way; an event
-  cannot.
+- ``possibly_outdated``: a newer live memory ``contradicts`` it (a conflict the Add judge
+  saw and left open), unless that memory only adds a value (`AgentHit.adds`); or a newer
+  user part that no memory quotes states a change (`states_change`) within
+  `CORRECTION_COSINE` of it: the user said it changed, but no memory, so no judgement of
+  the judge, holds the change ("更正：我已经从成都搬到深圳了" never extracted). A live memory
+  is current and not past: a retracted or replaced memory questions nothing. Only a state
+  memory can be outdated this way; an event cannot.
+
+Whether a new value ends an old one depends on the attribute, never on shared words, a
+change cue or a close meaning alone: one that holds a single value (where the user lives,
+their employer, a favourite) changes, one that holds many (what they like, places visited,
+friends, pets) grows. The Add judge reads that from both statements at Add time and records
+its relation as structure: ``update``, ``correct`` or ``retract`` is a ``supersedes`` link
+(``past``), an open conflict a ``contradicts`` link (``possibly_outdated``), ``independent``
+no link (``current``); a user part that a memory quotes was judged through that memory, so
+its words question nothing more. A value the user only adds ("我还喜欢爬泰山", "I also have
+a dog": `ADDS`) questions nothing, a conflict included.
 
 The status depends on the store at the read pin and the query time only (an ``as_of``
 read's instant), never on the other hits of a Search or on ``top_k``.
@@ -151,13 +157,10 @@ RELATIVE_SHARE: Final = Decimal("0.6")
 """Share of the best candidate's `relevance` a hit also needs (`delivery_floor`): a question
 with a strong answer (0.8) does not trail weak neighbours (0.3) after it, and one whose
 best match is weak keeps what lies near that match."""
-SAME_STATE_JACCARD: Final = 0.5
-"""Content-term Jaccard from which a newer state memory of the same anchor restates an
-older one with other content (up to `NEAR_SAME_JACCARD`, a mere rewording), so the older
-is ``possibly_outdated``."""
 CORRECTION_COSINE: Final = 0.55
-"""Cosine from which a newer text with a change cue (`CHANGE_CUES`) may correct a state
-memory, so the memory is ``possibly_outdated``."""
+"""Cosine from which a newer live state memory of its anchor holds what a ``past`` memory
+held, when the judge linked only the event of the change, and from which a newer user part
+no memory quotes that states a change may correct a state memory (`standing`)."""
 SHADOW_COSINE: Final = 0.86
 """Cosine to a forgotten statement's vector from which a memory restates it."""
 NEAR_SAME_JACCARD: Final = 0.85
@@ -167,10 +170,6 @@ COVERED_SHARE: Final = 0.7
 """Share of an Evidence part's bytes delivered memories quote from which it is not delivered."""
 ECHO_JACCARD: Final = 0.8
 """Sparse-term Jaccard from which an Evidence part repeats a higher-ranked one."""
-NAME_KEEP_MEMORIES: Final = 2
-"""Surviving memories that keep a forgotten name readable: a name two or more surviving
-memories still state (a sister's name, a city) is not a shadow name; one that only one
-leftover restatement holds stays one."""
 MIN_ECHO_CHARS: Final = 20
 """Shortest quoted text an assistant part's ``> `` lines must reproduce to echo a user part."""
 
@@ -264,8 +263,9 @@ _CLAUSE_BREAK: Final = re.compile(r"(?<=[.!?;])\s+|(?<=[。！？；])|\n")
 _HAN_CUES: Final = ("更正", "搬到", "现在", "已经", "不再", "改成")
 _LATIN_CUES: Final = re.compile(r"\b(?:now|moved|no longer|switched|actually|instead)\b",
                                 re.IGNORECASE)
-CHANGE_CUES: Final = (*_HAN_CUES, "now", "moved", "no longer", "switched", "actually", "instead")
-"""Words that say a statement replaces an earlier one (correction cues)."""
+ADDS: Final = frozenset({"also", "too", "another", "还", "也", "又", ("as", "well"), ("另", "外")})
+"""Additive cues: tokens and token pairs (`token_seq`) that say a statement adds a value
+beside the ones already held, so it ends none."""
 SENTENCE: Final = re.compile(r"[^.!?;\n。！？；]+[.!?;。！？；]*")
 """A sentence: a run up to and including its closing punctuation, in English or Chinese."""
 _CAPITALIZED: Final = re.compile(r"(?<![\w'’])[A-Z][A-Za-z'’-]{3,}")
@@ -302,6 +302,7 @@ def content_words(text: str) -> frozenset[str]:
     return frozenset(token for token in token_seq(text) if token not in STOP and len(token) > 1)
 
 
+@privacy_epoch.derived
 def content_terms(text: str) -> frozenset[str]:
     """The terms of a text that carry its content, in every script.
 
@@ -527,8 +528,31 @@ def asks_own(query: str) -> bool:
 
 @privacy_epoch.memo(maxsize=1 << 16)
 def change_cue(text: str) -> bool:
-    """Whether a text carries a correction cue (`CHANGE_CUES`), memoized."""
+    """Whether a text carries a correction cue (`change_cue`), memoized."""
     return any(cue in text for cue in _HAN_CUES) or _LATIN_CUES.search(text) is not None
+
+
+@privacy_epoch.memo(maxsize=1 << 16)
+def _cues(text: str) -> tuple[bool, bool]:
+    """Whether a sentence of a text states a change (a correction cue, `change_cue`, and
+    no additive cue, `ADDS`), and whether one carries an additive cue."""
+    found = [(change_cue(text[start:end]), not ADDS.isdisjoint([*tokens, *pairwise(tokens)]))
+             for start, end in sentences(text)
+        for tokens in (token_seq(text[start:end]),)]
+    return any(change and not adds for change, adds in found), any(adds for _, adds in found)
+
+
+def states_change(text: str) -> bool:
+    """Whether a sentence of a text states a change: "I moved to Berlin." does, "I now also
+    have a dog." adds a dog (`_cues`)."""
+    return _cues(text)[0]
+
+
+def adds_value(text: str) -> bool:
+    """Whether a text only adds a value: a sentence carries an additive cue and none states
+    a change (`_cues`)."""
+    change, adds = _cues(text)
+    return adds and not change
 
 
 def sentences(text: str) -> list[tuple[int, int]]:
@@ -548,23 +572,39 @@ _TITLES: Final = frozenset(
 _ABBREVIATIONS: Final = frozenset(
     "etc vs e.g i.e eg ie a.m p.m u.s u.k u.n no nos inc ltd co corp approx dept est fig vol "
     "jan feb mar apr jun jul aug sep sept oct nov dec".split())
-_BOUNDARY: Final = re.compile(r"[.!?;]+(?=\s|$)|[。！？；]+|\n+")
+_BOUNDARY: Final = re.compile(r"[.!?;]+|[。！？；]+|\n+")
 
 
 def request_sentences(text: str) -> list[tuple[int, int]]:
-    """The character ranges of a user message's sentences as the plugins split it to find
-    forget requests (``integrations/core/gate.mjs``'s ``sentences``), without surrounding white
-    space: a Latin mark ends a sentence only before a space or the end ("v2.3",
-    "a.b@example.com"), a period after a title or a single initial never ("Dr. Sato",
+    """The character ranges of a user's sentences without surrounding white space.
+
+    A capital or an unspaced script can start a sentence immediately after a period.
+    A period after a title or a single initial never ends one ("Dr. Sato",
     ``J. Smith``), and after an abbreviation only before a capital ("etc.", ``U.S.``)."""
+    return list(_sentence_ranges(text))
+
+
+@privacy_epoch.derived
+def _sentence_ranges(text: str) -> tuple[tuple[int, int], ...]:
+    """The ranges `request_sentences` gives, as one value an operation's readers share."""
     pieces: list[tuple[int, int]] = []
     start = 0
     for match in _BOUNDARY.finditer(text):
         end = match.end()
+        joined = end < len(text) and not text[end].isspace() and match[0][0] in ".!?;"
+        if joined and (match[0] != "." or not (text[end].isupper() or own_token(text[end]))):
+            continue
         if match.group() == ".":
             words = text[start:match.start()].split()
             word = words[-1] if words else ""
             bare = word.lstrip("(\"'“‘").lower()
+            # Check a space-delimited token for an address or a chain of
+            # dots. In an unspaced script that slice can span many sentences.
+            if joined and not own_token(text[end]):
+                tail = text[end:].split(maxsplit=1)[0].rstrip(".!?;")
+                if not word or "@" in word or "://" in word or "." in word or (
+                        "@" in tail or "." in tail):
+                    continue
             following = text[end:].lstrip()[:1]
             if bare in _TITLES or (len(word) == 1 and word.isupper()):
                 continue
@@ -582,7 +622,7 @@ def request_sentences(text: str) -> list[tuple[int, int]]:
         trail = len(piece) - len(piece.rstrip())
         if first + lead < last - trail:
             ranges.append((first + lead, last - trail))
-    return ranges
+    return tuple(ranges)
 
 
 def _han_bigrams(text: str) -> list[str]:
@@ -692,6 +732,29 @@ def name_units(text: str) -> list[frozenset[str]]:
     return [unit for unit in units if unit]
 
 
+def distinct_name_head(asked: str, replacement: str) -> str | None:
+    """The distinguishing first word of two names with the same ending.
+
+    Require two adjacent name words on each side, and no mention of the
+    requested first word on the replacement side.
+    """
+    old = name_words(asked)
+    if len(old) != 2 or " ".join(old) != asked or len(old[0]) < 3:
+        return None
+    words = latin_words(replacement)
+    if words.count(old[1]) != 1:
+        return None
+    index = words.index(old[1])
+    if not index:
+        return None
+    first = words[index - 1]
+    if (len(first) < 3 or not (name_words(first) or name_units(first))
+            or first + " " + old[1] not in replacement):
+        return None
+    terms = token_seq(old[0])
+    return terms[0] if len(terms) == 1 and terms[0] not in token_seq(replacement) else None
+
+
 def forgotten_name_shown(text: str, shadow: ForgetShadow) -> bool:
     """Whether a text shows a name made only of the shadow's name terms ("Wutong Road",
     "Wutong"), not one a forgotten term is only a word of ("Yinxing Road" beside a forgotten
@@ -712,6 +775,20 @@ class ForgetShadowTerms:
 
     names: frozenset[str] = frozenset()
     topics: tuple[frozenset[str], ...] = ()
+
+    def requested(self, text: str, asked: Callable[[str], bool]) -> ForgetShadowTerms:
+        """Keep only the names this request bound, for both preview and execution.
+
+        A short word or a word written against another script can
+        distinguish two names without itself being a shadow term.
+        """
+        own = frozenset(name for name in self.names if asked(name))
+        if not own and self.names:
+            words = name_words(text)
+            own = frozenset(term for first, last in pairwise(words)
+                            if first + " " + last in text and last.lower() in self.names
+                            for term in token_seq(first) if asked(term))
+        return ForgetShadowTerms(own, self.topics) if own else self
 
     def __or__(self, other: ForgetShadowTerms) -> ForgetShadowTerms:
         """Both texts' terms, topics in first-seen order."""
@@ -760,6 +837,14 @@ def shadow_terms(text: str, keywords: Sequence[str] = ()) -> ForgetShadowTerms:
         terms = frozenset(term for term in sparse_terms(keyword) if term not in STOP)
         if terms and not terms <= GENERIC:
             topics.append(terms)
+    if names and not keywords and may_request(text):
+        # A list qualified by the user's field names values of that field,
+        # not people to hide across the scope. The individual forgets still
+        # record their own terms. Import here because forget_match reads us.
+        from quotemem.core.forget_reword import field_list_request
+
+        if field_list_request(text):
+            names.clear()
     return ForgetShadowTerms(frozenset(names), tuple(dict.fromkeys(topics)))
 
 
@@ -846,10 +931,18 @@ class ForgetShadow:
         return replace(self, names=self.names - frozenset(kept))
 
 
+def whole_shadow_name(
+    name: str, keys: frozenset[str], runs: Sequence[frozenset[str]],
+) -> bool:
+    """A name supplied by a run matches only with a complete run in this candidate."""
+    within = [run for run in runs if name in run]
+    return not within or any(run <= keys for run in within)
+
+
 def forget_shadowed(
     terms: frozenset[str], vector: UnitVector | None, is_memory: bool, shadow: ForgetShadow,
     lifted: Callable[[frozenset[str], int], bool] | None = None, stored: int | None = None,
-    kept: Callable[[str], bool] | None = None,
+    kept: Callable[[str], bool] | None = None, *, space: str = "",
 ) -> bool:
     """Whether a candidate hit is about a forgotten fact, so the interactive Search drops it.
 
@@ -878,6 +971,7 @@ def forget_shadowed(
         vector: The candidate's unit vector, if any.
         is_memory: Whether the candidate is a memory (only memories are compared by vector).
         shadow: The scope's forget shadow.
+        space: The candidate's embedding space.
         lifted: Given a term's keys and its stamp, whether the user told it again in the
             candidate's words after that time; None lifts nothing.
         stored: When the store received the candidate (a memory's creation, a part's
@@ -911,20 +1005,17 @@ def forget_shadowed(
     mark = shadow.digest(RUN_KEY)
     runs = [topic - {mark} for topic in shadow.topics if mark in topic]
 
-    def whole(name: str) -> bool:
-        within = [run for run in runs if name in run]
-        return not within or any(run <= keys for run in within)
-
     if any([holds(frozenset({name}), shadow.name_times.get(name))
             for name in keys & shadow.names
-            if (kept is None or not kept(name)) and whole(name)]):
+            if (kept is None or not kept(name)) and whole_shadow_name(name, keys, runs)]):
         return True
     if sum(1 for topic in shadow.topics
            if mark not in topic and topic <= keys and not left(topic)
            and holds(topic, shadow.topic_times.get(topic))) >= 2:
         return True
     return is_memory and vector is not None and not lifts and any(
-        cosine(vector, other) >= SHADOW_COSINE for other in shadow.vectors)
+        cosine(vector, other) >= calibration(space).same(SHADOW_COSINE)
+        for other in shadow.vectors)
 
 
 @dataclass(frozen=True, slots=True)
@@ -946,7 +1037,9 @@ class AgentHit:
             commit, a part's own.
         quotes: The memory's quote spans as (evidence id, byte start, byte end).
         span: The part's own (evidence id, byte start, byte end).
-        cue: Whether a user part it quotes (or the part itself) carries a change cue.
+        cue: Whether the user part states a change (`states_change`); a memory never does.
+        adds: Whether every user part it quotes only adds a value (`adds_value`), so its
+            ``contradicts`` links question nothing.
         supersedes: The memories this memory's head ends through its ``supersedes``
             links (an update, correction or retraction the Add judge decided).
         contradicts: The memories this memory's head ``contradicts`` (a conflict the Add
@@ -964,9 +1057,10 @@ class AgentHit:
     support: int = 0
     quotes: tuple[tuple[str, int, int], ...] = ()
     span: tuple[str, int, int] | None = None
-    cue: bool = False
     supersedes: frozenset[str] = frozenset()
     contradicts: frozenset[str] = frozenset()
+    cue: bool = False
+    adds: bool = False
 
 
 type Cosines = Callable[[AgentHit, Sequence[AgentHit]], Sequence[float]]
@@ -1032,18 +1126,15 @@ def standing(
     current memory of the scope ``supersedes`` it; what replaces it is those memories, and,
     when none of them is a state (the judge linked only the event of the change, "moved from
     Hangzhou to Suzhou"), every newer live state memory of its anchor within
-    `CORRECTION_COSINE` of it: what holds now. A state memory that is not past
-    is ``possibly_outdated`` when a newer live memory ``contradicts`` it, when a newer live
-    state memory of its anchor restates it with other content (content-term Jaccard from
-    `SAME_STATE_JACCARD` up to, not including, `NEAR_SAME_JACCARD`) or carries a change cue
-    within `CORRECTION_COSINE` of it, or when a newer user part with a change cue that it
-    does not quote lies within `CORRECTION_COSINE` of it. A live memory is current and not
-    past (`ended`): a retracted or replaced memory questions nothing. A change the Add judge
-    already settled is not read again: a memory that ``supersedes`` another, a user part such
-    a memory quotes, and a user part a past memory quotes question no third memory ("Since
-    the move I climb instead of playing badminton" ends the badminton memory, not the new
-    address). Every other memory is ``current``. The other hits of a Search play no part, so
-    a memory has one status at one pin.
+    `CORRECTION_COSINE` of it: what holds now. A state memory that is not past is
+    ``possibly_outdated`` when a newer live memory that does not only add a value
+    (`AgentHit.adds`) ``contradicts`` it, or when a newer user part that no memory of the
+    scope quotes states a change (`AgentHit.cue`) within `CORRECTION_COSINE` of it. A live
+    memory is current and not past (`ended`): a retracted or replaced memory questions
+    nothing. Every other memory is ``current``: shared words, a change cue in a judged
+    memory or a close meaning never question a memory by themselves (see `Status`), so
+    "我还喜欢爬泰山" leaves "我喜欢爬黄山" current. The other hits of a Search play no part,
+    so a memory has one status at one pin.
 
     Args:
         asked: The memories whose status is wanted.
@@ -1061,149 +1152,63 @@ def standing(
 def _places_of(places: Mapping[str, int], keys: Collection[str]) -> list[int]:
     """The places of the ``keys`` that ``places`` holds, ascending, walking the smaller of
     the two: a memory's reach can hold a few hundred keys where only a handful are cued
-    members, and walking the reach for every memory of a 5k listing took seconds."""
+    parts, and walking the reach for every memory of a 5k listing took seconds."""
     if len(places) < len(keys):
         return sorted(place for key, place in places.items() if key in keys)
     return sorted(place for key in keys if (place := places.get(key)) is not None)
 
 
-def _by_evidence(
-    quotes: Iterable[tuple[str, int, int]],
-) -> dict[str, list[tuple[int, int]]]:
-    found: dict[str, list[tuple[int, int]]] = {}
-    for evidence_id, low, high in quotes:
-        found.setdefault(evidence_id, []).append((low, high))
-    return found
-
-
-class _AnchorIndex:
-    """The live state memories of one anchor that end nothing, indexed by content term.
-
-    Built whole before a reader uses it.
-
-    Attributes:
-        cued: The places of the members carrying a change cue, ascending.
-        places: Each member's place by its key.
-    """
-
-    __slots__ = ("_order", "_ranks", "_sizes", "_specific", "_supports", "cued",
-                 "cued_places", "places")
-
-    def __init__(self, members: Sequence[AgentHit]) -> None:
-        terms = [_statement_terms(member.text) for member in members]
-        order = sorted(range(len(members)), key=lambda place: members[place].support)
-        ranks: dict[str, list[int]] = {}
-        for rank, place in enumerate(order):
-            for term in terms[place]:
-                ranks.setdefault(term, []).append(rank)
-        self._order = np.array(order, dtype=np.int64)
-        """Each member's place by its rank in ascending support."""
-        self._supports = [members[place].support for place in order]
-        self._ranks = {term: np.array(held, dtype=np.int64) for term, held in ranks.items()}
-        """The ranks of the members holding each term, ascending."""
-        self._sizes = np.array([len(terms[place]) for place in order], dtype=np.int64)
-        self._specific = frozenset(term for term in ranks if term not in GENERIC)
-        self.cued = [place for place, member in enumerate(members) if member.cue]
-        self.cued_places = {members[place].key: place for place in self.cued}
-        """The cued members' places by key."""
-        self.places = {member.key: place for place, member in enumerate(members)}
-
-    def restating(self, words: frozenset[str], support: int,
-                  every: bool) -> tuple[set[int], list[int]]:
-        """The newer members a memory's content terms meet, by Jaccard.
-
-        Each member newer than ``support`` is compared with ``words`` by the content-term
-        Jaccard (`_jaccard`: shared terms over the union, the same float), counted for all
-        newer members at once; a member sharing only `GENERIC` terms counts none unless
-        ``every``.
-
-        Args:
-            words: The memory's content terms.
-            support: The memory's support; only newer members are compared.
-            every: Whether a member sharing only generic terms is compared too.
-
-        Returns:
-            The places of the members reaching `SAME_STATE_JACCARD`, and, ascending, of
-            those below `NEAR_SAME_JACCARD`.
-        """
-        start = bisect.bisect_right(self._supports, support)
-        newer = len(self._supports) - start
-        if not words or not newer:
-            return set(), []
-        held = [ranks[np.searchsorted(ranks, start):] - start
-                for term in words if (ranks := self._ranks.get(term)) is not None]
-        if not held:
-            return set(), []
-        shared = np.bincount(np.concatenate(held), minlength=newer)
-        jaccard = shared / (len(words) + self._sizes[start:] - shared)
-        reached = jaccard >= SAME_STATE_JACCARD
-        if not every:
-            specific = [ranks[np.searchsorted(ranks, start):] - start
-                        for term in words & self._specific
-                        if (ranks := self._ranks.get(term)) is not None]
-            if not specific:
-                return set(), []
-            reached &= np.bincount(np.concatenate(specific), minlength=newer) > 0
-        found = np.flatnonzero(reached)
-        places = self._order[found + start].tolist()
-        below = (jaccard[found] < NEAR_SAME_JACCARD).tolist()
-        return set(places), sorted(place for place, near in zip(places, below, strict=True)
-                                   if near)
-
-
 class StandingReader:
-    """The scope's links and change cues, read once per Search, for `standing`.
+    """The scope's links and unjudged changes, read once per Search, for `standing`.
 
     Building it reads every memory and user part of the scope once; `read` then costs only
     the memories asked about, so a Search that asks twice (for what it selected, then for
     what joined) pays the scope once.
 
-    The restatements of a memory are counted for every newer memory of its anchor at once
-    (`_AnchorIndex.restating`). A listing, and the interactive ranking, pass ``reach``: for
-    an asked memory, the keys whose cosine with it may reach `CORRECTION_COSINE` (every
-    other is below). Then the cued texts a memory is compared with by vector are only
-    those keys, in the scope's own order, so every status and replacer is the one read
-    without ``reach``.
+    A listing, and the interactive ranking, pass ``reach``: for an asked memory, the keys
+    whose cosine with it may reach `CORRECTION_COSINE` (every other is below). Then the
+    texts a memory is compared with by vector are only those keys, in the scope's own
+    order, so every status and replacer is the one read without ``reach``.
     """
 
     def __init__(self, memories: Sequence[AgentHit], parts: Sequence[AgentHit],
                  cosines: Cosines,
-                 reach: Callable[[AgentHit], Collection[str]] | None = None) -> None:
+                 reach: Callable[[AgentHit], Collection[str]] | None = None, *,
+                 correction_cosine: float = CORRECTION_COSINE) -> None:
         """Index the scope; see `standing` and the class docstring for the arguments."""
         gone = ended(memories)
         self._cosines = cosines
+        self._correction_cosine = correction_cosine
         self._reach = reach
         self._places: dict[int, dict[str, int]] = {}
-        self._anchors: dict[str, _AnchorIndex] = {}
         self._states_keys = {memory.key for memory in memories if memory.state}
         self._support = {memory.key: memory.support for memory in memories}
         self._endings: dict[str, list[str]] = {}
         self._conflicts: dict[str, list[str]] = {}
-        self._by_anchor: dict[str, list[AgentHit]] = {}
         self._states: dict[str, list[AgentHit]] = {}
-        settled: list[tuple[str, int, int]] = []
+        quoted: dict[str, list[tuple[int, int]]] = {}
         for memory in memories:
+            for evidence_id, low, high in memory.quotes:
+                quoted.setdefault(evidence_id, []).append((low, high))
             if memory.current:
                 for target in sorted(memory.supersedes):
                     self._endings.setdefault(target, []).append(memory.key)
             if not memory.current or memory.key in gone:
-                settled.extend(memory.quotes)
                 continue
-            if memory.supersedes:
-                settled.extend(memory.quotes)
             if memory.state and memory.anchor:
                 self._states.setdefault(memory.anchor, []).append(memory)
-                if not memory.supersedes:
-                    self._by_anchor.setdefault(memory.anchor, []).append(memory)
-            for target in sorted(memory.contradicts):
-                self._conflicts.setdefault(target, []).append(memory.key)
-        self._sorted: dict[int, tuple[list[int], list[int]]] = {}
-        index = _by_evidence(settled)
+            if not memory.adds:
+                for target in sorted(memory.contradicts):
+                    self._conflicts.setdefault(target, []).append(memory.key)
+        # A part a memory quotes was judged through that memory: its words add nothing.
         self._cued = [part for part in parts if part.cue and (
             part.span is None or not any(
                 low < part.span[2] and part.span[1] < high
-                for low, high in index.get(part.span[0], ())))]
+                for low, high in quoted.get(part.span[0], ())))]
         self._cued_places = {part.key: place for place, part in enumerate(self._cued)}
+        self._cued_supports = [part.support for part in self._cued]
+        self._cued_order = sorted(range(len(self._cued)), key=self._cued_supports.__getitem__)
+        self._cued_sorted = [self._cued_supports[place] for place in self._cued_order]
 
     def read(self, asked: Sequence[AgentHit]) -> Standing:
         """The status and replacers of each asked memory (`standing`)."""
@@ -1226,7 +1231,7 @@ class StandingReader:
                     if newer:
                         found.extend(other.key for other, value in zip(
                             newer, self._cosines(memory, newer), strict=True)
-                            if value >= CORRECTION_COSINE)
+                            if value >= self._correction_cosine)
                 if found:
                     replacers[memory.key] = tuple(found)
                 continue
@@ -1239,18 +1244,6 @@ class StandingReader:
                 status[memory.key] = "current"
         return Standing(status, replacers)
 
-    def _newer(self, members: Sequence[AgentHit], support: int,
-               cache: dict[int, tuple[list[int], list[int]]]) -> list[AgentHit]:
-        """The members newer than ``support``, in their own order."""
-        order = cache.get(id(members))
-        if order is None:
-            places = sorted(range(len(members)), key=lambda place: members[place].support)
-            order = cache[id(members)] = (
-                places, [members[place].support for place in places])
-        places, supports = order
-        return [members[place]
-                for place in sorted(places[bisect.bisect_right(supports, support):])]
-
     def _within(self, members: Sequence[AgentHit], keys: Iterable[str]) -> list[AgentHit]:
         """The members of ``keys``, in their own order."""
         places = self._places.get(id(members))
@@ -1260,48 +1253,31 @@ class StandingReader:
         found = sorted({places[key] for key in keys if key in places})
         return [members[place] for place in found]
 
-    def _anchor(self, anchor: str, members: Sequence[AgentHit]) -> _AnchorIndex:
-        index = self._anchors.get(anchor)
-        if index is None:
-            index = self._anchors[anchor] = _AnchorIndex(members)
-        return index
-
     def _outdating(self, memory: AgentHit) -> list[str]:
-        """What questions a live state memory: newer conflicts, restatements and cues.
+        """What questions a live state memory: newer conflicts and unjudged changes.
 
-        A newer member of the anchor restates the memory from a content-term Jaccard of
-        `SAME_STATE_JACCARD` up to `NEAR_SAME_JACCARD` (`_AnchorIndex.restating`); a member
-        sharing no specific term (only `GENERIC` ones, "user") counts no Jaccard unless
-        generic terms make up `SAME_STATE_JACCARD` of the memory's own. Every other newer
-        member with a change cue, and every newer cued user part the memory does not quote,
-        questions it within `CORRECTION_COSINE`.
+        A newer memory that ``contradicts`` it questions it unless that memory only adds a
+        value (`AgentHit.adds`); a newer user part no memory quotes that states a change
+        (`AgentHit.cue`) and that it does not quote questions it within `CORRECTION_COSINE`.
         """
         found = [key for key in self._conflicts.get(memory.key, ())
                  if self._support.get(key, 0) > memory.support]
-        words = _statement_terms(memory.text)
-        anchored: Sequence[AgentHit] = self._by_anchor.get(memory.anchor, ())
-        reach = None if self._reach is None else self._reach(memory)
-        near: list[AgentHit] = []
-        if anchored:
-            index = self._anchor(memory.anchor, anchored)
-            every = bool(words) and len(words & GENERIC) >= SAME_STATE_JACCARD * len(words)
-            compared, restating = index.restating(words, memory.support, every)
-            found.extend(anchored[place].key for place in restating)
-            # With ``reach``, a cued member outside it is below `CORRECTION_COSINE`.
-            places = index.cued if reach is None else _places_of(index.cued_places, reach)
-            near.extend(anchored[place] for place in places if place not in compared
-                        and anchored[place].key != memory.key
-                        and anchored[place].support > memory.support)
-        cued = self._newer(self._cued, memory.support, self._sorted) if reach is None else [
-            self._cued[place] for place in _places_of(self._cued_places, reach)
-            if self._cued[place].support > memory.support]
-        own = _by_evidence(memory.quotes)
-        near.extend(part for part in cued if (
+        if self._reach is None:
+            start = bisect.bisect_right(self._cued_sorted, memory.support)
+            places = sorted(self._cued_order[start:])
+        else:
+            places = [place for place in _places_of(self._cued_places, self._reach(memory))
+                      if self._cued_supports[place] > memory.support]
+        own: dict[str, list[tuple[int, int]]] = {}
+        for evidence_id, low, high in memory.quotes:
+            own.setdefault(evidence_id, []).append((low, high))
+        near = [part for part in (self._cued[place] for place in places) if (
             part.span is None or part.span[0] not in own or not any(
-                low < part.span[2] and part.span[1] < high for low, high in own[part.span[0]])))
+                low < part.span[2] and part.span[1] < high for low, high in own[part.span[0]]))]
         if near:
-            found.extend(other.key for other, value in zip(
-                near, self._cosines(memory, near), strict=True) if value >= CORRECTION_COSINE)
+            found.extend(part.key for part, value in zip(
+                near, self._cosines(memory, near), strict=True)
+                if value >= self._correction_cosine)
         return found
 
 
@@ -1427,6 +1403,30 @@ def recency_order(
             for place in range(first, index + 1):
                 where[order[place].key] = place
     return order
+
+
+def unstated_parts(
+    hits: Iterable[AgentHit], quotes: Callable[[str], Iterable[tuple[str, int, int]]],
+) -> frozenset[str]:
+    """The Evidence parts among ``hits`` whose words the scope's statements do not carry.
+
+    `collapse` passes a part over when the memories delivered before it quote
+    `COVERED_SHARE` of its bytes: its statements stand for it. By the same measure over
+    every memory the read may show, a part quoted less than that holds words only the
+    original text can deliver.
+
+    Args:
+        hits: The candidates of one read; only a part has a ``span``.
+        quotes: The quote spans of the memories a read may show that quote a part, by
+            the part's id.
+
+    Returns:
+        The ids of those parts.
+    """
+    return frozenset(
+        hit.key for hit in hits
+        if (span := hit.span) is not None and span[2] > span[1]
+        and _covered(span, quotes(hit.key)) < COVERED_SHARE * (span[2] - span[1]))
 
 
 def _covered(span: tuple[str, int, int], quotes: Iterable[tuple[str, int, int]]) -> int:
@@ -1576,25 +1576,6 @@ def non_increasing[T](items: Sequence[T], score: Callable[[T], Decimal],
     return result
 
 
-def surviving_names(
-    shadow: ForgetShadow, memories: Iterable[frozenset[str]],
-) -> frozenset[str]:
-    """The shadow name keys `NAME_KEEP_MEMORIES` or more surviving memories still hold.
-
-    Args:
-        shadow: The scope's shadow.
-        memories: Each surviving memory's term keys.
-
-    Returns:
-        The name keys to leave out of the shadow.
-    """
-    counts: dict[str, int] = dict.fromkeys(shadow.names, 0)
-    for keys in memories:
-        for name in keys & shadow.names:
-            counts[name] += 1
-    return frozenset(name for name, count in counts.items() if count >= NAME_KEEP_MEMORIES)
-
-
 def request_ranges(
     text: str, requests: Callable[[str], Sequence[str]],
     reach: Callable[[str], int | None] = len,
@@ -1653,10 +1634,6 @@ def kind_factor(role: str | None, recalls_assistant: bool) -> Decimal | None:
     return EVIDENCE_FACTOR
 
 
-def _no_requests(_text: str) -> tuple[str, ...]:
-    return ()
-
-
 type ParsedRange = tuple[int, int, int, tuple[tuple[int, int], ...]]
 """A request the parse settled in a user message: UTF-8 byte offsets in the message of the
 request (start, end), the end of its sentence (what the user told with it runs from the
@@ -1672,7 +1649,7 @@ def parsed_ranges(
     message, clipped to the part (``byte_start`` is the part's in the message), and the
     asked quotes the part holds whole. The range of a request the stored part withholds whole
     (``held``, its withheld ranges) is left out: no reader is shown it, so the rest of the part
-    stays readable. What it asked hides a restatement all the same."""
+    stays readable."""
     data = text.encode("utf-8")
     low, high = byte_start, byte_start + len(data)
     requests: list[tuple[int, int]] = []
@@ -1691,49 +1668,10 @@ def parsed_ranges(
 
 @dataclass(frozen=True, slots=True)
 class AgentContext:
-    """What the interactive ranking reads besides the snapshot: the scope's forgets.
+    """A committed shadow affects raw replies in Search only."""
 
-    Attributes:
-        marks: The scope's marked sentences (``forget_marks:{s}``) as (evidence id, byte
-            start, byte end).
-        recorded: The recorded shadow (``forget_shadow:{s}``) with the workspace's
-            keyed digest of a term, which also keys every other shadow term.
-        requests: What a text, read as one user message, asks to forget (the in-chat
-            forget's own request finder).
-        asserts: The ``agent`` mode's statement test, or None.
-        kept: What the scope's complete forgets judged and kept (``forget_kept:{s}``): for
-            a ``("memory", id)`` or ``("evidence", id)`` hit, the clock windows of those
-            forgets; a name one of them stamped does not hide the hit (`forget_shadowed`).
-        unmatched: The keyed digests (``add_key``) of the Adds whose in-chat forget ran and
-            matched nothing for any of their requests (``forget_add:{s}``): those requests'
-            own words hide nothing more, as nothing was forgotten for them, so a memory the
-            forget judged and kept stays found ("forget that I lived in Shanghai" beside
-            "The user moved from Shanghai to Hangzhou."). Their sentences stay withheld.
-        add_key: The keyed digest of an Add's ``request_id`` in ``unmatched``.
-        reach: Where the request of a request sentence ends in it, in characters
-            (`request_ranges`); the whole sentence by default.
-        parsed: By an Add's keyed digest (``add_key``) and a user message's ordinal, the
-            requests the request parse settled in it (``forget_add:{s}``), as `ParsedRange`
-            UTF-8 byte offsets in the message: a part of such a message reads them, never
-            the request rules (`parsed_ranges`).
-    """
-
-    marks: tuple[tuple[str, int, int], ...] = ()
-    recorded: ForgetShadow = ForgetShadow()
-    requests: Callable[[str], Sequence[str]] = _no_requests
-    asserts: Callable[[str], bool] | None = None
-    """Whether one user sentence states something (``ingestion/relearn.asserts``); given, and
-    with a recorded shadow a complete forget stamped, a hit the user told again after a
-    shadow term's forget is not shadowed by it (``core/relearn.py``)."""
-    kept: Mapping[tuple[str, str], tuple[tuple[int, int], ...]] = field(
-        default_factory=lambda: MappingProxyType({}))
-    unmatched: frozenset[str] = frozenset()
-    add_key: Callable[[str], str] = _identity
-    reach: Callable[[str], int | None] = len
-    parsed: Mapping[str, Mapping[int, tuple[ParsedRange, ...]]] = field(
-        default_factory=lambda: MappingProxyType({}))
+    replies: ForgetShadow = ForgetShadow()
     retaught: frozenset[str] = frozenset()
-    """Reply parts released by a later accepted user statement."""
 
 
 _FORGET_HINT: Final = re.compile(r"forget|remember|memor|record|notes|history|忘|记|清除",

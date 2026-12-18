@@ -157,6 +157,53 @@ test('start, also used by desktop opening and sign-in, clears a pause when the s
 });
 
 
+test('start shares the wait a caller set for its asks (QUOTEMEM_START_DEADLINE); an invalid or past one is ignored', async () => {
+  assert.equal(open.startDeadline({ QUOTEMEM_START_DEADLINE: '2000' }, 1000), 2000);
+  for (const value of [undefined, '', 'soon', '1.5', '500', '1000']) {
+    assert.equal(open.startDeadline({ QUOTEMEM_START_DEADLINE: value }, 1000), null, String(value));
+  }
+  const server = await service({ ready: () => false });
+  const env = { ...envFor(server, freshHome()), QUOTEMEM_START_DEADLINE: String(Date.now() + 1500) };
+  const err = sink();
+  const started = Date.now();
+  const code = await open.cmdStart(env, { release: VERSION, out: sink(), err, bundle: null, pollMs: 50 });
+  assert.equal(code, 1);
+  assert.ok(Date.now() - started < 5000, 'the shared deadline, not the whole wait');
+  assert.match(err.text(), /not serving yet after [12] s; it may still be starting \(see .*service\.log\)/);
+});
+
+test('a report of start and open carries a code and the address, the log file and the seconds, nothing else', async () => {
+  const secret = 'test-provider-placeholder';
+  const home = freshHome();
+  fs.appendFileSync(path.join(home, '.quotemem', 'service.env'), `QUOTEMEM_EMBED_API_KEY=${secret}\n`);
+  const seen = [];
+  const report = (given) => {
+    seen.push(given.code);
+    assert.ok(open.SERVICE_CODES.includes(given.code), given.code);
+    assert.deepEqual(Object.keys(given).filter((name) => !['code', 'url', 'log', 'seconds'].includes(name)), []);
+    const text = JSON.stringify(given);
+    for (const word of [secret, TOKEN, CODE, 'user-name', 'a-query']) assert.ok(!text.includes(word), `${given.code} carries ${word}`);
+  };
+  const start = (env, options = {}) => open.cmdStart(env, { release: VERSION, out: sink(), err: sink(), bundle: null, pollMs: 20, report, ...options });
+  const slow = await service({ ready: () => false });
+  await start(envFor(slow, home), { waitMs: 600 });
+  await start({ ...envFor(slow, home), QUOTEMEM_URL: 'http://user-name:pw@127.0.0.1:1' });
+  await start({ ...envFor(slow, home), QUOTEMEM_URL: 'https://example.com' });
+  await start({ ...envFor(slow, freshHome({ setUp: false })) });
+  assert.deepEqual(seen.splice(0), ['slow', 'settings', 'remote', 'no-setup']);
+  const closed = 'http://127.0.0.1:1';
+  for (const state of ['failed', 'no-uvx', 'other-url', 'paused', 'backoff', undefined]) await start({ ...envFor(slow, home), QUOTEMEM_URL: closed }, { autostart: () => ({ state }) });
+  assert.deepEqual(seen.splice(0), ['failed', 'no-uvx', 'other-url', 'paused', 'stopped', 'failed']);
+  await openWith(envFor(slow, home), { report, readyWaitMs: 600 });
+  await openWith({ ...envFor(slow, home), QUOTEMEM_URL: closed }, { report, autostart: () => ({ state: 'no-uvx' }) });
+  const server = await service();
+  const run = await openWith(envFor(server, home), { report, programs: [] });
+  assert.equal(run.code, 0, 'a link was printed');
+  assert.deepEqual(seen.splice(0), ['slow', 'no-uvx', 'no-browser']);
+  assert.equal((await openWith(envFor(server, home), { report })).code, 0);
+  assert.deepEqual(seen, [], 'nothing to report when the console opened');
+});
+
 test('a running service: one code request (token, tool, show_tray), then the console in an app window', async () => {
   const server = await service();
   const run = await openWith(envFor(server, freshHome()));

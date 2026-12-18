@@ -27,7 +27,12 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_bounds import MAX_USAGE
 from quotemem.core.extraction_output import EXTRACT_V12_SCHEMA_ID
 from quotemem.core.identity import integrity_digest
-from quotemem.core.inference import InferenceOutput, ProviderUsage, RetryPolicyV1
+from quotemem.core.inference import (
+    DEFAULT_PROVIDER_TIMEOUT_MS,
+    InferenceOutput,
+    ProviderUsage,
+    RetryPolicyV1,
+)
 from quotemem.core.judge_timeout import (
     JUDGE_MIN_ATTEMPT_MS,
     JUDGE_NON_READ_TIMEOUT_MS,
@@ -610,6 +615,7 @@ class JsonTransport:
             started_ns = self._monotonic_ns()
             status_code: int | None = None
             timeout_phase: TimeoutPhase | None = None
+            unreached = False
             try:
                 if attempt_budget is None:
                     response = self._client.post(
@@ -690,8 +696,10 @@ class JsonTransport:
             except httpx.TimeoutException as error:
                 failure = ProviderError("timeout")
                 timeout_phase = _timeout_phase(error)
-            except httpx.HTTPError:
+                unreached = timeout_phase == "connect"
+            except httpx.HTTPError as error:
                 failure = ProviderError("unavailable")
+                unreached = isinstance(error, httpx.ConnectError)
             except ProviderError as error:
                 failure = error
             except QuoteMemError as error:
@@ -754,7 +762,7 @@ class JsonTransport:
                 elapsed_ms=max(0, (self._monotonic_ns() - started_ns) // 1_000_000),
                 timeout_ms=attempt_timeout_ms, judge_attempt=judge_attempt,
                 outcome=failure.error_class, status_code=status_code,
-                timeout_phase=timeout_phase,
+                timeout_phase=timeout_phase, unreached=unreached,
                 decision="retry" if retry else "exhausted" if retryable else "not_retryable",
                 backoff_ms=round(backoff), attempt_wall_ms=wall_ms,
                 logical_remaining_ms=remaining_ms,
@@ -1014,11 +1022,17 @@ class ChatCompletionsInference:
 class ModelStudioEmbedding:
     """Qwen embedding adapter with the documented twenty-input maximum per request."""
 
-    def __init__(self, transport: JsonTransport) -> None:
+    def __init__(self, transport: JsonTransport, *, timeout_ms: int | None = None) -> None:
         self._transport = transport
+        self._timeout_ms = timeout_ms
 
     def embed(self, request: EmbeddingRequest) -> EmbeddingResult:
         """Split bounded batches, restore input order, and reject inconsistent resolution."""
+        # A local process can take longer than the HTTP default. The transport still
+        # applies the enclosing Add or Search deadline to every physical attempt.
+        timeout_ms = request.timeout_ms
+        if self._timeout_ms is not None and timeout_ms == DEFAULT_PROVIDER_TIMEOUT_MS:
+            timeout_ms = self._timeout_ms
         snapshot = f"model_studio:{request.requested_model}:embeddings:{request.dimensions}"
         digest = _provider_cost_digest(request)
         with cost_span(
@@ -1037,7 +1051,7 @@ class ModelStudioEmbedding:
                         "dimensions": request.dimensions,
                         "encoding_format": "float",
                     },
-                    request.timeout_ms,
+                    timeout_ms,
                     request.retry_policy,
                     observation=observation,
                 )

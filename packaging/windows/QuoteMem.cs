@@ -4,7 +4,10 @@
 //
 //     "<folder>\python\pythonw.exe" -I "<folder>\launch.pyw" <its own arguments>
 //
-// wait for it and exit with its exit code. pythonw.exe has no console either. Everything else
+// wait for it and exit with its exit code (launch.pyw's are 0 to 4; a pythonw.exe that was ended
+// from outside, or crashed, gave none: a start is run again within its one wait, anything else
+// exits 1, and a line in ~\.quotemem\launch.log says so). pythonw.exe has no console either.
+// Everything else
 // (starting the service, the setup page, the console, autostart, --remove) is in launch.pyw.
 // Built with /define:SETTINGS it is "QuoteMem Settings.exe", which runs --setup when it is given
 // no arguments; built with /define:UNINSTALL it is "Uninstall QuoteMem.exe", which runs
@@ -15,9 +18,12 @@
 
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Text;
+using System.Threading;
 
 static class QuoteMemLauncher
 {
@@ -32,6 +38,16 @@ static class QuoteMemLauncher
 
     const uint IconError = 0x10;
     const int ObjectName = 2;  // UOI_NAME
+    // launch.pyw's "could not": the reason is in launch.log.
+    const int CouldNot = 1;
+    // The highest of launch.pyw's exit codes (4: the setup page found no browser window).
+    const int LastCode = 4;
+    // One start's wait and its poll (START_WAIT_MS and pollMs in integrations/cli/open.mjs).
+    const int StartWaitSeconds = 60;
+    const int PollMs = 500;
+    // A log line is tried this often, so it costs a start less than one poll.
+    const int NoteTries = 5;
+    const int NotePauseMs = 100;
 
     static int Main(string[] args)
     {
@@ -47,6 +63,7 @@ static class QuoteMemLauncher
                  + "QuoteMem.exe in the unzipped folder.\n\n" + root);
             return 2;
         }
+        bool clicked = args.Length == 0;
 #if SETTINGS
         if (args.Length == 0) args = new string[] { "--setup" };
 #elif UNINSTALL
@@ -58,18 +75,90 @@ static class QuoteMemLauncher
         ProcessStartInfo start = new ProcessStartInfo(pythonw, line.ToString());
         start.UseShellExecute = false;
         start.WorkingDirectory = root;
+        // A start says what the service's own state is, so one whose pythonw.exe was ended is
+        // run again, as launch.pyw does with node.exe: every run waits until the same end.
+        bool starts = clicked ? Starts("launch") : Starts(args[0]);
+        DateTime end = DateTime.UtcNow.AddSeconds(StartWaitSeconds);
+        if (starts)
+            start.EnvironmentVariables["QUOTEMEM_START_DEADLINE"] =
+                ((long)(end - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds)
+                .ToString(CultureInfo.InvariantCulture);
         try
         {
-            using (Process child = Process.Start(start))
+            for (;;)
             {
-                child.WaitForExit();
-                return child.ExitCode;
+                int code;
+                using (Process child = Process.Start(start))
+                {
+                    child.WaitForExit();
+                    code = child.ExitCode;
+                }
+                // launch.pyw exits with 0 to 4 only (its docstring). Any other code means
+                // pythonw.exe was ended from outside (TerminateProcess gives -1) or crashed: it
+                // gave no result, and such a code is never passed on.
+                if (code >= 0 && code <= LastCode) return code;
+                bool again = starts && DateTime.UtcNow < end;
+                string log = Note(string.Format(CultureInfo.InvariantCulture,
+                    "-- pythonw.exe gave no result (exit 0x{0:X8}: another program ended it, or it crashed); {1}",
+                    code, again ? "running it again within the same start" : "QuoteMem.exe exits 1"));
+                if (again)
+                {
+                    Thread.Sleep(PollMs);
+                    continue;
+                }
+                // A click gets a box, as launch.pyw gives one; a sign-in or a command line does not.
+                if (clicked)
+                    Tell("QuoteMem 未能完成这一步。详情见：\n" + log + "\n\n"
+                         + "QuoteMem could not finish this step. Details:\n" + log);
+                return CouldNot;
             }
         }
         catch (Exception error)
         {
             Tell("QuoteMem 无法启动 / QuoteMem could not start:\n" + pythonw + "\n" + error.Message);
             return 1;
+        }
+    }
+
+    // Whether launch.pyw starts the service for this argument (its parse_args): a double-click
+    // of QuoteMem.exe (launch), the sign-in entry or --start.
+    static bool Starts(string arg)
+    {
+#if SETTINGS || UNINSTALL
+        if (arg == "launch") return false;
+#endif
+        string name = arg.ToLowerInvariant();
+        if (name.StartsWith("--", StringComparison.Ordinal)) name = name.Substring(2);
+        return name == "launch" || name == "signin" || name == "autostart" || name == "start";
+    }
+
+    // Add a line to ~\.quotemem\launch.log, the log launch.pyw writes (Python's Path.home() is
+    // USERPROFILE there too); returns the log's path. The log may be open elsewhere: the node.exe
+    // of a launcher that was ended still writes to it. So the file is shared, and the handle only
+    // appends (AppendData without WriteData): Windows puts the line at the end of the file. A log
+    // that cannot be written after a few tries is left: a line never stops a start.
+    static string Note(string line)
+    {
+        string home = Environment.GetEnvironmentVariable("USERPROFILE");
+        if (string.IsNullOrEmpty(home)) home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string log = Path.Combine(Path.Combine(home, ".quotemem"), "launch.log");
+        byte[] text = new UTF8Encoding(false).GetBytes(line + "\n");
+        for (int tries = 1; ; tries++)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(log));
+                using (FileStream stream = new FileStream(
+                    log, FileMode.Append, FileSystemRights.AppendData | FileSystemRights.Synchronize,
+                    FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.None))
+                    stream.Write(text, 0, text.Length);
+                return log;
+            }
+            catch (Exception)
+            {
+                if (tries >= NoteTries) return log;
+            }
+            Thread.Sleep(NotePauseMs);
         }
     }
 

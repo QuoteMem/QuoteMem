@@ -110,7 +110,7 @@ def supports_cut(statement: str, before: Sequence[str], after: Sequence[str],
 _HAN_TIE_WORDS: Final = "|".join(sorted(
     (re.escape(word) for word in TIES if not word.isascii()), key=len, reverse=True))
 _TIE_PHRASE: Final = re.compile(
-    r"\b(?:[Mm]y|[Oo]ur)(?:\s+[A-Za-z]+){1,2}\b|我们?的[\u4e00-\u9fff]{1,2}"
+    r"\b(?:[Mm]y|[Oo]ur)(?:\s+[A-Za-z]+){1,2}\b|我们?的[\u4e00-\u9fff]{1,4}"
     r"|我们?(?:" + _HAN_TIE_WORDS + r")")
 
 

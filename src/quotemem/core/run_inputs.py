@@ -15,7 +15,7 @@ from pydantic import (
 )
 
 from quotemem.core.controls import ControlRowV1, PolicyTier, policy_pointer_key
-from quotemem.core.entities import EntityBindingV1, PositionKey, SupersedeRelation
+from quotemem.core.entities import EndedV1, EntityBindingV1, PositionKey, SupersedeRelation
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ULID, ArtifactId, IntegrityDigest, ScopeId, integrity_digest
 from quotemem.core.inference import InferenceBindingV1
@@ -140,6 +140,16 @@ class InputMessageV1(StrictModel):
 
     role: Literal["system", "user", "assistant", "tool"]
     timestamp: HistoricalTimestamp | None = None
+    attributed: bool = Field(default=False, exclude_if=lambda value: not value)
+    """The gateway removed a speaker label. This is not a personal command."""
+
+    @property
+    def may_ask(self) -> bool:
+        """Only the user's own message with a known order can authorize a forget."""
+        return (self.role == MESSAGE_ROLE_USER and self.speaker is None
+                and self.source_participant is None and not self.attributed
+                and not self.undated_import)
+
     undated_import: bool = Field(default=False, exclude_if=lambda value: not value)
     utc_offset_minutes: UtcOffsetMinutes | None = None
     content: Annotated[str, Field(min_length=1)]
@@ -208,6 +218,7 @@ class MessagesRequestPayloadV1(SessionBusinessKeyV1):
     source_metadata_version: SourceMetadataVersion | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    unattended: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def validate_bytes(self) -> Self:
@@ -303,6 +314,8 @@ class SessionInventoryDurableRunInputV2(SessionDurableRunInputV1):
 
     receipt_version: Literal[2]
     source_inventory: SourceInventoryV1
+    unattended: bool = Field(default=False, exclude_if=lambda value: not value)
+    """Whether the Add had nobody to answer at admission. Older receipts give no such grant."""
 
     @model_validator(mode="after")
     def validate_inventory_count(self) -> Self:
@@ -674,6 +687,15 @@ class MemoryRetireV1(StrictModel):
     memory_id: Annotated[ULID, OpaqueIdSpec("local")]
     expected_revision_id: Annotated[ULID, OpaqueIdSpec("local")]
     relation: SupersedeRelation
+    end_at: EndedV1 | None = None
+    """When the exported store recorded the update that ended it (``MemoryRow.ended``)."""
+
+    @model_validator(mode="after")
+    def check_end_at(self) -> Self:
+        """Only an update leaves a past state with an end of its own."""
+        if self.end_at is not None and self.relation != "update":
+            raise ValueError("Only an update leaves a past state with an end")
+        return self
 
 
 class MemoryRetireRunInputV1(RunInputBaseV1):

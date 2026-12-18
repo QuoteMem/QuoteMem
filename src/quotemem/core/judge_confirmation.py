@@ -7,7 +7,9 @@ bring a forgotten fact back. A verdict that does any of these is *consequential*
 input is judged
 again, alone, by fresh votes until two of at most ``CONFIRMATION_VOTES`` verdicts share a
 consequence, and the earliest of those verdicts that supports the member stands (else the
-earliest): a verdict that only fails to support the member also ends nothing, and must not
+earliest). A complete review of a single replacement can take precedence when a
+majority confirms fidelity (see ``replacement_ballot``).
+A verdict that only fails to support the member also ends nothing, and must not
 reject a member another verdict of that consequence supports. Without a majority memory
 stays as it is: a denial stands, and a member whose verdicts disagree on which heads it
 ends, or how, is resolved by its first verdict with each head it ends read ``unclear``, so
@@ -39,6 +41,10 @@ from quotemem.core.judge_output import (
 )
 from quotemem.core.judge_records import CONFIRMATION_VOTES
 
+_COMPLETE: Final = "complete"
+_INCOMPLETE: Final = "incomplete"
+_ATOMIC: Final = "atomic"
+_SUPPORTED: Final = "supported"
 ENDING_RELATIONS: Final = frozenset({"update", "correct", "retract"})
 """Relations that end the issued head they name (the head is no longer current)."""
 DENIED: Final = "denied"
@@ -97,7 +103,7 @@ def consequence(verdict: JudgeV8, heads: Collection[str]) -> Consequence:
     """
     if denies(verdict):
         return DENIED
-    if verdict.support != "supported":
+    if verdict.support != _SUPPORTED:
         return frozenset()
     told = {TOLD_AGAIN} if any(entry.verdict == "told_again"
                                for entry in verdict.tombstones) else set[tuple[str, str]]()
@@ -145,6 +151,42 @@ def standing(found: Sequence[Consequence], *, closed: bool,
     if not closed and len(found) < CONFIRMATION_VOTES:
         return None
     return 0 if found and found[0] == DENIED else "unclear"
+
+
+def replacement_ballot(verdicts: Sequence[JudgeV8], found: Sequence[Consequence],
+                       winner: int) -> int:
+    """Prefer a complete winning review of one independently confirmed replacement.
+
+    All reviews must support the same atomic change from the same quote. They may
+    disagree about update versus correction, but the returned review must carry
+    both the winning relation and the majority fidelity. Never combine reviews.
+    """
+    first = verdicts[winner]
+    if (first.fidelity != _INCOMPLETE or first.change_span is None
+            or len(first.relations) != 1 or first.atomicity != _ATOMIC
+            or first.group_support != [_SUPPORTED] or first.tombstones
+            or first.restates_history or len(verdicts) != CONFIRMATION_VOTES):
+        return winner
+    target = first.relations[0].target
+
+    def evidence(review: JudgeV8) -> tuple[object, ...]:
+        return (review.support, review.group_support, review.atomicity, review.change_span,
+                review.entities, review.sensitive_attribution, review.external_only,
+                review.tombstones, review.restates_history)
+
+    fixed = evidence(first)
+    complete: list[int] = []
+    for index, review in enumerate(verdicts):
+        if (found[index] not in (frozenset({(target, "update")}),
+                                 frozenset({(target, "correct")}))
+                or len(review.relations) != 1
+                or evidence(review) != fixed):
+            return winner
+        if review.fidelity == _COMPLETE:
+            complete.append(index)
+    if len(complete) > len(verdicts) // 2:
+        return next((i for i in complete if found[i] == found[winner]), winner)
+    return winner
 
 
 def unclear_endings(verdict: JudgeV8, heads: Collection[str]) -> JudgeV8:

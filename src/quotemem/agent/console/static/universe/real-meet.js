@@ -226,7 +226,54 @@ const CLOSE = 0.52;      // m: nearer than this to one who stands, nobody goes o
 const SQUEEZE = [[4, 0.47, 0.455], [1.2, 0.54, 0.5]];
 const REACH_S = 1.8;     // s: how far ahead each looks
 const LEAVING = 3;       // m: this near, one who is about to leave is still in the way
-export function createStreet({ fixed = [] } = {}) {
+
+// Choose a foothold in camera metres (x to the right, d forward). A
+// difference in x / d keeps faces apart on screen even at different depths.
+export function squareSpot({ cap, wide, preferred, depth, radius, homes, clear }) {
+  let best = Infinity, spot = null;
+  // After the first rows, use the rest of the square too. Keep the search
+  // for empty space bounded on a large square with a dense web.
+  const front = Math.min(cap, 18);
+  for (let d = Math.min(5.45, cap * 0.67); d < front; d += 0.32) {
+    if (d > depth + best) { break; }
+    for (let x = -d * wide; x <= d * wide; x += 0.24) {
+      if (x * x + d * d > cap * cap) { continue; }
+      const slope = x / d;
+      let cost = Math.abs(slope - preferred) * 3 + Math.abs(d - depth);
+      for (const other of homes.values()) {
+        if (cost >= best) { break; }
+        const gap = radius + other.radius + 0.23;
+        if ((x - other.x) ** 2 + (d - other.d) ** 2 < gap ** 2) { cost = Infinity; break; }
+        // A tighter squeeze costs more than sharing the gap on both sides.
+        const squeeze = Math.max(0, 0.166 - Math.abs(slope - other.slope));
+        cost += squeeze * (75 + 600 * squeeze);
+      }
+      if (cost >= best || !clear(x, d, radius)) { continue; }
+      best = cost;
+      spot = { x, d, slope, radius };
+    }
+  }
+  if (spot) { return spot; }
+  // A building can fill the view. Look around the eye, then farther out.
+  // A clear point must also have room for this person.
+  const rings = [];
+  for (let r = Math.min(6, cap); r >= 1.5; r -= 0.5) { rings.push(r); }
+  for (let r = 6.5; r <= cap; r += 0.5) { rings.push(r); }
+  for (const r of rings) {
+    const count = Math.max(96, Math.ceil(TAU * r / 0.5));
+    for (let k = 0; k < count; k++) {
+      const angle = Math.ceil(k / 2) * TAU / count * (k % 2 ? 1 : -1);
+      const x = r * Math.sin(angle), d = r * Math.cos(angle);
+      if (!clear(x, d, radius)) { continue; }
+      let gap = Infinity;
+      for (const o of homes.values()) { gap = Math.min(gap, Math.hypot(x - o.x, d - o.d) - o.radius); }
+      if (gap >= radius) { return { x, d, radius, slope: d > 0 ? x / d : Infinity }; }
+    }
+  }
+  return spot;
+}
+
+export function createStreet({ fixed = [], clear = null } = {}) {
   const bodies = []; const byId = new Map(); let key = ""; let members = [];
   const living = (b) => b.type === "person" || b.type === "pet" || b.type === "user";
   const stays = (b) => b.type !== "person" && b.type !== "pet";
@@ -290,7 +337,7 @@ export function createStreet({ fixed = [] } = {}) {
         const p = { x: me.x + Math.sin((k / 16) * TAU) * far, z: me.z + Math.cos((k / 16) * TAU) * far };
         const t = Math.min(1, Math.max(0, ((p.x - it.x) * (to.x - it.x) + (p.z - it.z) * (to.z - it.z)) / Math.max(1e-6, dist(it, to) ** 2)));
         const off = Math.hypot(p.x - it.x - (to.x - it.x) * t, p.z - it.z - (to.z - it.z) * t); // from the other's way
-        if (off < 0.8 || fixed.some((f) => dist(f, p) < f.r)) { continue; }
+        if (off < 0.8 || fixed.some((f) => dist(f, p) < f.r) || (clear && !clear(p.x, p.z, 0.4))) { continue; }
         if (bodies.some((q) => q !== b && there(q) && Math.min(dist(spot(q), p), dist(bound(q), p)) < radius(q, 0.75))) { continue; }
         if (!best || off > best.off) { best = { ...p, off }; }
       }
@@ -306,8 +353,9 @@ export function createStreet({ fixed = [] } = {}) {
     const list = members.map((b) => ({ id: b.id, x: spot(b).x, z: spot(b).z, yaw: b.out ? b.walk.yaw : b.yaw, stays: stays(b), user: b.type === "user", thing: !living(b), pet: b.type === "pet", r: living(b) ? 0 : b.reach }));
     const withUser = members.some((b) => b.type === "user"); // they gather round the user, so a picked thing is in the way like any other
     const others = bodies.filter((b) => there(b) && !(members.includes(b) && (living(b) || !withUser))).map((b) => ({ ...b.home, r: radius(b, 0.75) })).concat(fixed);
-    const blocked = (x, z) => others.reduce((a, o) => a + Math.max(0, o.r - Math.hypot(x - o.x, z - o.z)), 0);
-    const { places } = reduced ? facing(list) : gather(list, { blocked });
+    const blocked = (x, z) => clear && !clear(x, z, 0.4) ? 10 : others.reduce((a, o) => a + Math.max(0, o.r - Math.hypot(x - o.x, z - o.z)), 0);
+    let { places } = reduced ? facing(list) : gather(list, { blocked });
+    if (clear && [...places.values()].some((p) => !clear(p.x, p.z, 0.4))) { places = facing(list).places; }
     for (const b of bodies) { b.place = members.includes(b) ? places.get(b.id) : null; }
     for (const b of bodies) {
       if (!living(b) || !there(b)) { continue; }

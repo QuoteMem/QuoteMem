@@ -440,6 +440,8 @@ export function createStage(container, opts = {}) {
   renderer.info.autoReset = false; // one reset per frame, so stats count every pass
   const canvas = renderer.domElement;
   canvas.classList.add("stage-canvas");
+  // The stage sizes the canvas, even before its stylesheet takes effect.
+  canvas.style.position = "absolute";
   container.appendChild(canvas);
 
   const scene = new THREE.Scene();
@@ -2039,11 +2041,15 @@ export function createLabelLayer(container) {
       if (!screen.visible) { continue; }
       const ppu = b.radius * stage.pxPerUnit(b.object.position);
       const r = ISLES && b.top ? Math.max(6, 0.3 * b.top * stage.pxPerUnit(b.object.position)) : Math.max(6, ppu * 1.1); // (the Cloud Isles skin: the island under its figure)
-      if (!bodyBox[bodyN]) { bodyBox[bodyN] = { x: 0, y: 0, r: 0, head: 0 }; }
+      if (!bodyBox[bodyN]) { bodyBox[bodyN] = { x: 0, y: 0, r: 0, head: 0, half: 0 }; }
       bodyBox[bodyN].x = screen.x; bodyBox[bodyN].y = screen.y; bodyBox[bodyN].r = r;
       // the pixel skin: the body's character stands above it, head px tall (a name keeps off it too)
       // (the Cloud Isles skin: its low-poly figure, narrower)
       bodyBox[bodyN].head = PIXEL ? pixelHead(b.object.position, ppu, width, b.small) : ISLES && b.top ? b.top * stage.pxPerUnit(b.object.position) : 0;
+      // half as wide as the hats and arms reach (the pixel skin's mini picture: as drawn, pixelBoxes, or
+      // the names at the column's place, a step and this half past "now", would never be clear of it)
+      const { head } = bodyBox[bodyN];
+      bodyBox[bodyN].half = ISLES ? Math.max(4, head * 0.26) : PIXEL && head < 12 * pixelArt() ? 4 * pixelArt() : Math.max(10, head * 0.4);
       bodyN += 1;
     }
   }
@@ -2056,9 +2062,8 @@ export function createLabelLayer(container) {
       const cx = Math.max(x, Math.min(o.x, x + w));
       const cy = Math.max(y, Math.min(o.y, y + h));
       if ((cx - o.x) * (cx - o.x) + (cy - o.y) * (cy - o.y) < o.r * o.r) { return false; }
-      if (o.head) { // the character: as wide as the hats and arms reach, from its feet to its head
-        const fw = ISLES ? Math.max(4, o.head * 0.26) : Math.max(10, o.head * 0.4);
-        if (x < o.x + fw && x + w > o.x - fw && y < o.y && y + h > o.y - o.head) { return false; }
+      if (o.head) { // the character, from its feet to its head
+        if (x < o.x + o.half && x + w > o.x - o.half && y < o.y && y + h > o.y - o.head) { return false; }
       }
     }
     return true;
@@ -2103,10 +2108,12 @@ export function createLabelLayer(container) {
   // put back. Reading one label's size right after another's class changed would lay the page out
   // once per label (time scrubbing changes many counts in one frame).
   const toMeasure = [];
+  let measured = 0; // how many times labels were measured: a caller that lays out by their widths looks again when it moves
   function measureChanged() {
     toMeasure.length = 0;
     for (const item of order) { if (!item.w || item.unsized) { toMeasure.push(item); } } // (the Cloud Isles plates: measured again once shown)
     if (!toMeasure.length) { return; }
+    measured += 1;
     for (const item of toMeasure) { item.was = item.mode; if (item.was !== "full") { mark(item, "full"); } }
     for (const item of toMeasure) {
       item.w = item.el.offsetWidth || 80; item.h = item.el.offsetHeight || 18;
@@ -2166,6 +2173,7 @@ export function createLabelLayer(container) {
       } else if (onScreen) {
         if (!item.w || item.unsized) {
           // Measure with the sub line shown, then the name alone.
+          measured += 1;
           const was = item.mode;
           if (was !== "full") { mark(item, "full"); }
           item.w = item.el.offsetWidth || 80; item.h = item.el.offsetHeight || 18;
@@ -2267,8 +2275,7 @@ export function createLabelLayer(container) {
         const { bx: x, by: y, bw: w, bh: h } = item;
         for (let b = 0; b < bodyN; b += 1) {
           const o = bodyBox[b];
-          const fw = Math.max(10, o.head * 0.4);
-          if (o.head && x < o.x + fw && x + w > o.x - fw && y < o.y && y + h > o.y - o.head) { n += 1; }
+          if (o.head && x < o.x + o.half && x + w > o.x - o.half && y < o.y && y + h > o.y - o.head) { n += 1; }
         }
       }
       return n;
@@ -2279,6 +2286,9 @@ export function createLabelLayer(container) {
     boxOf(id) { const it = items.get(id); return it && (it.mode === "full" || it.mode === "main") ? { x: it.bx, y: it.by, w: it.bw, h: it.bh } : null; },
     // a label's measured size, sub line included (0 × 0 before it is first shown)
     sizeOf(id) { const it = items.get(id); return it ? { w: it.w || 0, h: it.h || 0 } : null; },
+    // its measured width alone (0 before it is first shown), without an object per call
+    widthOf(id) { const it = items.get(id); return it ? it.w || 0 : 0; },
+    get measured() { return measured; },
     clear() { items.forEach((item) => item.el.remove()); items.clear(); dirty = true; },
     update,
     dispose() { layer.remove(); items.clear(); LABEL_BOXES.delete(container); },

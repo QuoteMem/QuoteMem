@@ -464,6 +464,18 @@ def _number(text: str) -> int | None:
     return None
 
 
+def choice_number(word: str) -> int | None:
+    """One small cardinal or ordinal as written on a numbered choice."""
+    if word.startswith("第"):
+        word = word[1:-1] if word.endswith(("个", "项")) else word[1:]
+    else:
+        word = word.removeprefix("#")
+    if len(word) == 1 and word.isdecimal():
+        return int(word)
+    return next((n for n in range(1, 6)
+                 if word in (_EN_NUMBERS[n], _EN_ORDINALS[n - 1], _ZH_DIGITS[n])), None)
+
+
 def _age_matches(text: str) -> list[tuple[int, int, int, bool]]:
     """Every age a text gives: its start, end, number and whether it counts months or weeks."""
     found: list[tuple[int, int, int, bool]] = []

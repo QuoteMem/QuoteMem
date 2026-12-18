@@ -5,6 +5,7 @@
 import { ensureService, refused, replaceOlder } from './autostart.mjs';
 import { CLIENT_HEADER } from './config.mjs';
 import { checkListener, listenerConnection, onThisComputer, requestOn } from './listener.mjs';
+import { GENERATION_HEADER, noteGeneration } from './history-kept.mjs';
 import { declaredHeaders, noteSecrets, SECRETS_HEADER } from './secrets.mjs';
 import { serviceToken } from './token.mjs';
 
@@ -132,17 +133,60 @@ export async function checkedGet(settings, route, { timeoutMs = 3000 } = {}) {
 // The routes whose successful answers say whether the service keeps secrets.
 const NOTED_ROUTES = new Set(['/memory/add', '/memory/search', '/memory/forget/prepare', '/memory/forget/confirm']);
 
-async function postOnce(settings, route, body, signal, headers) {
+// OpenCode can spend a full event-loop turn starting the model after
+// chat.message. Start only the listener challenge during prompt handling.
+// Keep the verified socket through recall and model startup (often over
+// a second on resume). This idle expiry does not extend either request's
+// timeout. Use it once on that same socket or close it.
+const upcoming = new WeakMap();
+
+export function prepareHistory(settings) {
+  if (!settings?.token || !onThisComputer(settings.url)) return;
+  if (upcoming.has(settings)) return;
+  const { url, token } = settings;
+  const connection = listenerConnection(url);
+  const proof = checkListener({ url, token }, { connection, timeoutMs: 1000 }).catch(() => null);
+  const expiry = setTimeout(() => {
+    upcoming.delete(settings);
+    connection.close();
+  }, 5000);
+  expiry.unref?.();
+  upcoming.set(settings, { url, token, connection, proof, expiry });
+}
+
+export async function postHistory(settings, texts, signal) {
+  const local = { ...settings, localService: null };
+  const body = { user_id: settings.userId, texts };
+  const route = '/agent/history';
+  const pending = upcoming.get(settings);
+  if (pending) {
+    upcoming.delete(settings);
+    clearTimeout(pending.expiry);
+    const verdict = await pending.proof;
+    if (verdict?.ok && !signal.aborted && pending.url === local.url && pending.token === local.token) {
+      try {
+        return await postOnce(local, route, body, signal, {}, { connection: pending.connection, verdict });
+      } catch (error) {
+        if (error?.code !== 'ELISTENER_CLOSED') throw error;
+      }
+    } else {
+      pending.connection.close();
+    }
+  }
+  return postJson(local, route, body, signal);
+}
+
+async function postOnce(settings, route, body, signal, headers, prepared = null) {
   let base = settings.url;
   // A service on this computer gets a request only once the program on its
   // port proved it holds the token, at the address it checked (pinnedUrl:
   // `localhost` is 127.0.0.1), and on the connection the check went on
   // (listenerConnection). Without a token only the check goes there, and it
   // carries no token.
-  const connection = onThisComputer(settings.url) ? listenerConnection(settings.url) : null;
+  const connection = prepared?.connection ?? (onThisComputer(settings.url) ? listenerConnection(settings.url) : null);
   try {
     if (connection) {
-      const verdict = await checkListener(settings, { signal, connection });
+      const verdict = prepared?.verdict ?? await checkListener(settings, { signal, connection });
       // Nothing listens: no request is sent; the refusal is this call's own.
       if (verdict.refused) throw startOnRefusal(settings, verdict.refused);
       if (!verdict.ok) throw listenerRefusal(settings, verdict);
@@ -174,6 +218,10 @@ async function postOnce(settings, route, body, signal, headers) {
     // Only a service that passed the listener check says whether it keeps secrets.
     if (connection && answer.status >= 200 && answer.status < 300 && NOTED_ROUTES.has(route)) {
       noteSecrets(settings, answer.headers[SECRETS_HEADER]);
+    }
+    // A completed forget says that ranges kept from earlier checks may be incomplete.
+    if (connection && answer.status === 200 && answer.headers[GENERATION_HEADER]) {
+      await noteGeneration(settings, answer.headers[GENERATION_HEADER]);
     }
     return {
       status: answer.status, data, retryAfter: answer.headers['retry-after'],

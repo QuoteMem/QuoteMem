@@ -99,7 +99,6 @@ from quotemem.core.recall_agent import Status
 from quotemem.core.recall_snapshot import RecallSnapshot
 from quotemem.core.technical_types import ExternalId
 from quotemem.core.time_zone import window_instant
-from quotemem.forget.recall_hide import hidden_in
 from quotemem.providers.auth import AuthProvider, AuthRequest
 from quotemem.store.erasure_gate import hold_epoch, hold_generation
 from quotemem.store.metadata import StrictModel
@@ -220,6 +219,9 @@ class GraphMemoryV1(StrictModel):
     relation: Literal["update", "correct", "retract"] | None
     status_since_ms: int | None
     status_basis: StatusBasis | None
+    source_removed: bool = Field(default=False, exclude_if=lambda value: not value)
+    """A forget withheld words the memory quotes: it keeps its statement and ``quotes`` hold
+    what is left of them, perhaps nothing. Sent only then."""
 
 
 class GraphNameV1(StrictModel):
@@ -305,12 +307,7 @@ def view_mark(writer: Writer, scope_id: str, *, now: int) -> ViewMark | None:
     erase, tombstones, consent = (
         writer.get_counter(f"{name}:{scope_id}")
         for name in ("erase_epoch", "tombstone_seq", "consent_epoch"))
-    # Unsettled requests change without a commit or an erasure-gate transition.
-    # Keep their coverage opaque and expire it on the same clock as Search.
     epoch = hold_epoch(writer, scope_id)
-    pending = hidden_in(writer, scope_id, now=now)
-    if pending:
-        epoch += ":" + hashlib.sha256(json.dumps(sorted(pending)).encode()).hexdigest()
     return erase, tombstones, consent, epoch
 
 
@@ -476,6 +473,7 @@ class _Told:
     told_at_ms: int
     told_basis: ToldBasis
     quotes: list[GraphQuoteV1]
+    source_removed: bool
 
 
 def _end_instant(memory: ListedMemory, read: Readability, corpus: WorldIndex, *, now: int,
@@ -493,7 +491,8 @@ def _end_instant(memory: ListedMemory, read: Readability, corpus: WorldIndex, *,
     end = intervals[-1].end if intervals else None
     if end is not None and not (
             end.source == "valid_to" and snapshot.kind == "event"
-            or end.source == "witness" and (end.link_id is None or end.link_id not in owners)):
+            or end.source == "witness" and end.link_id is not None
+            and end.link_id not in owners):
         ends.append(end.instant)
     return min(ends, default=None)
 
@@ -596,7 +595,7 @@ def _told(
                               said_at_ms=in_window(said, created, now), text=text,
                               message=message)
                  for (role, speaker, said, text), message in zip(
-                     lines, message_indexes(keys), strict=True)]))
+                     lines, message_indexes(keys), strict=True)], presented.source_removed))
     return found
 
 
@@ -629,7 +628,7 @@ def _memory(
         about_entity_ids=sorted(snapshot.about_entity_ids),
         supersedes=sorted(link.target_key for link in targets),
         superseded_by=newest, relation=targets[0].relation if targets else None,
-        status_since_ms=since, status_basis=basis,
+        status_since_ms=since, status_basis=basis, source_removed=entry.source_removed,
     )
 
 

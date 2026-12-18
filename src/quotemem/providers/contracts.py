@@ -38,6 +38,9 @@ from quotemem.core.extraction_output import (
     advertise_extract_v12,
     decode_extract_reply,
 )
+from quotemem.core.forget_forms import FORMS_SCHEMA, ForgetFormsV1, advertise_forms
+from quotemem.core.forget_parts import SCHEMA_ID as PARTS_SCHEMA
+from quotemem.core.forget_parts import ForgetPartsReplyV1
 from quotemem.core.forget_pick import (
     FORGET_PICK_CLASSIFY_SCHEMA_ID,
     FORGET_PICK_REMAINDERS_SCHEMA_ID,
@@ -92,6 +95,11 @@ from quotemem.core.source_labels import (
     SourceLabelsOutputV1,
 )
 from quotemem.forget.ask import ASK_SCHEMA_ID, AskReplyV1, advertise_forget_ask
+from quotemem.forget.effect import (
+    EFFECT_SCHEMA_ID,
+    EffectReplyV1,
+    advertise_effect,
+)
 from quotemem.forget.parse_reply import (
     PARSE_SCHEMA_ID,
     SCREEN_SCHEMA_ID,
@@ -100,6 +108,7 @@ from quotemem.forget.parse_reply import (
     advertise_forget_parse,
     advertise_forget_screen,
 )
+from quotemem.forget.wish import WISH_SCHEMA_ID, WishReplyV1, advertise_wish
 from quotemem.store.metadata import OpaqueIdSpec, RefSpec, StrictModel
 
 Purpose = Literal["extract", "judge"]
@@ -180,9 +189,12 @@ class InferenceRequest(StrictModel):
         if self.thinking is not None and not (
             (self.purpose == "judge"
              and self.schema_id in {PREMISE_SCHEMA_ID, RERANK_SCHEMA_ID, CONFLICT_SCHEMA_ID,
-                                    READER_SCHEMA_ID, FORGET_PICK_CLASSIFY_SCHEMA_ID,
+                                    READER_SCHEMA_ID, PARTS_SCHEMA,
+                                     FORGET_PICK_CLASSIFY_SCHEMA_ID,
                                     FORGET_PICK_REMAINDERS_SCHEMA_ID,
-                                    FORGET_PICK_TELLS_SCHEMA_ID, EARLY_CHECK_SCHEMA_ID,
+                                    FORGET_PICK_TELLS_SCHEMA_ID, WISH_SCHEMA_ID, FORMS_SCHEMA,
+                                    EFFECT_SCHEMA_ID,
+                                    EARLY_CHECK_SCHEMA_ID,
                                     EARLY_WORD_SCHEMA_ID, NAME_CHECK_SCHEMA_ID,
                                     ASK_SCHEMA_ID, PARSE_SCHEMA_ID, SCREEN_SCHEMA_ID})
             or (self.purpose == "extract"
@@ -708,6 +720,25 @@ register_output(
     "judge", FORGET_PICK_TELLS_SCHEMA_ID, ForgetPickTellsV1,
     advertise_forget_pick_tells,
     json_decoder(ForgetPickTellsV1, distinct_keys=True),
+)
+register_output(
+    "judge", WISH_SCHEMA_ID, WishReplyV1, advertise_wish,
+    json_decoder(WishReplyV1, distinct_keys=True),
+)
+register_output(
+    "judge", EFFECT_SCHEMA_ID, EffectReplyV1, advertise_effect,
+    json_decoder(EffectReplyV1, distinct_keys=True),
+)
+
+register_output(
+    "judge", PARTS_SCHEMA, ForgetPartsReplyV1,
+    lambda _: strict_model_schema(ForgetPartsReplyV1),
+    json_decoder(ForgetPartsReplyV1, distinct_keys=True),
+)
+
+register_output(
+    "judge", FORMS_SCHEMA, ForgetFormsV1, advertise_forms,
+    json_decoder(ForgetFormsV1, distinct_keys=True),
 )
 
 # The agent mode's name check (core/name_check): one strict answer per check of a call.

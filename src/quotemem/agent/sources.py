@@ -72,7 +72,7 @@ from typing import Final, Literal, Protocol, cast
 
 from quotemem.agent.console.clients import UNKNOWN_CLIENT, valid_client
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.platform_files import ensure_private_directory, open_private_file
+from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
 
 type Action = Literal["added", "corrected", "supplemented", "unchanged"]
 type Request = tuple[str, str, str]
@@ -260,7 +260,7 @@ class MemorySources:
             # journal takes the same mode.
             os.close(open_private_file(path, (os.O_CREAT | os.O_EXCL | os.O_RDWR) if fresh
                                        else os.O_RDWR))
-            connection = sqlite3.connect(str(path), isolation_level=None,
+            connection = sqlite3.connect(sqlite_uri(path), uri=True, isolation_level=None,
                                          check_same_thread=False)
         try:
             connection.execute("PRAGMA secure_delete = ON")
@@ -591,7 +591,7 @@ def read_sources(data_dir: Path, user_id: str, memory_ids: Iterable[str]) -> dic
     if not path.is_file() or path.is_symlink():
         return {}
     try:
-        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        connection = sqlite3.connect(sqlite_uri(path.resolve(), "mode=ro"), uri=True)
     except sqlite3.Error:
         return {}
     try:

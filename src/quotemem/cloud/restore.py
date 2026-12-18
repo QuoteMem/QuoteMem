@@ -54,6 +54,7 @@ from quotemem.cloud.formats import (
     UNCERTIFIED,
     CloudError,
     Manifest,
+    b64u,
     certificate,
     check_manifest,
     damaged,
@@ -65,13 +66,16 @@ from quotemem.cloud.formats import (
 )
 from quotemem.cloud.packs import PackIndex, copy_pieces, open_packs
 from quotemem.cloud.relocate import registry_route, relocate
+from quotemem.cloud.remote import RemoteTarget, Server
 from quotemem.cloud.runner import EPOCH_SLACK
 from quotemem.cloud.state import CloudFiles, Keys, Settings, State
-from quotemem.cloud.target import BlobMissing, TargetUnavailable
+from quotemem.cloud.target import BlobMissing, StorageTarget, TargetUnavailable
 from quotemem.core.platform_files import (
     ensure_private_directory,
     exclusive_owner,
+    local_uri,
     open_private_file,
+    sqlite_uri,
 )
 
 SPACE_MARGIN: Final = 16 * 1_048_576
@@ -96,12 +100,15 @@ class RestoreOptions:
     """The folder holding the copy, the new data folder and whether this computer takes
     the copy over."""
 
-    folder: Path
+    folder: Path | None
     data_dir: Path
     continue_copy: bool = True
+    server: str | None = None
 
 
-def _release_commands(release: str, folder: Path) -> str:
+def _release_commands(release: str, folder: Path | str) -> str:
+    if isinstance(folder, str):
+        return f"Install QuoteMem {release} and repeat the restore command."
     return (f"This copy was made by QuoteMem {release}. Restore it with that release: "
             f"uvx --from quotemem=={release} quotemem cloud restore --folder '{folder}' or "
             f"npx quotemem@{release} cloud restore --folder '{folder}'")
@@ -137,7 +144,7 @@ def _write(target: Path, pieces: Iterable[bytes], size: int,
 
 
 def _integrity(path: Path) -> None:
-    connection = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
+    connection = sqlite3.connect(sqlite_uri(path, "mode=ro&immutable=1"), uri=True)
     try:
         result = connection.execute("PRAGMA integrity_check").fetchone()
     finally:
@@ -175,14 +182,33 @@ def restore(options: RestoreOptions, *, release: str, read_words: Callable[[], s
             "uses it and move it away first."))
     # The store is bound to the path the service opens it at: every link resolved.
     new = new.resolve()
-    chosen = options.folder.expanduser()
-    if not chosen.is_absolute() or not chosen.is_dir():
-        raise CloudError("cloud_folder_invalid")
-    chosen = chosen.resolve()
-    if new == chosen or chosen in new.parents or new in chosen.parents:
-        raise CloudError("invalid_request", "The new data folder must be outside the folder "
-                                            "that holds the copy")
-    target = FolderTarget(chosen)
+    def read_recovery() -> RecoveryKey:
+        prompt(PROMPT)
+        try:
+            return recovery_key(words.decode(read_words()))
+        except words.RecoveryWordsError as error:
+            raise CloudError("cloud_recovery_invalid", str(error),
+                             position=error.position) from None
+
+    recovery = None
+    target: StorageTarget
+    chosen: Path | str
+    if options.server is not None:
+        server = Server.parse(options.server)
+        chosen = server.location
+        recovery = read_recovery()
+        target = RemoteTarget(server, recovery)
+    else:
+        if options.folder is None:
+            raise CloudError("cloud_folder_invalid")
+        chosen = options.folder.expanduser()
+        if not chosen.is_absolute() or not chosen.is_dir():
+            raise CloudError("cloud_folder_invalid")
+        chosen = chosen.resolve()
+        if new == chosen or chosen in new.parents or new in chosen.parents:
+            raise CloudError("invalid_request", "The new data folder must be outside the folder "
+                                                "that holds the copy")
+        target = FolderTarget(chosen)
     try:
         raw = target.read_head() if target.available() else None
         if raw is None:
@@ -196,12 +222,8 @@ def restore(options: RestoreOptions, *, release: str, read_words: Callable[[], s
                          release=signed.release)
     say(f"Copy found in {chosen}: made {local_time(head.written_at_ms)} by QuoteMem "
         f"{signed.release}, key version {head.epoch}, copy {head.counter}.")
-    prompt(PROMPT)
-    try:
-        recovery = recovery_key(words.decode(read_words()))
-    except words.RecoveryWordsError as error:
-        raise CloudError("cloud_recovery_invalid", str(error),
-                         position=error.position) from None
+    if recovery is None:
+        recovery = read_recovery()
     epoch_key = recovery_epoch_key(signed, recovery)
     if not signed.certifies(recovery.signing_public):
         # Anyone who knows the public recovery key can seal a copy to it; only the words
@@ -235,7 +257,7 @@ def restore(options: RestoreOptions, *, release: str, read_words: Callable[[], s
             for name, data in manifest.identity.items():
                 _write(new / name, [data], len(data), None, written)
             relocate(workspace, manifest.binding.get("workspace_id"))
-            if registry_route(workspace) != (new / "workspace" / "memory.db").as_uri():
+            if registry_route(workspace) != local_uri(new / "workspace" / "memory.db"):
                 raise damaged("the restored store does not name its new path")
             for item in manifest.files:
                 _integrity(new / item.path)
@@ -314,7 +336,7 @@ class _Restoring:
 class _PackReader:
     """Keep one pack open, reopening at the requested member when a piece recurs."""
 
-    def __init__(self, target: FolderTarget, keys: EpochKeys) -> None:
+    def __init__(self, target: StorageTarget, keys: EpochKeys) -> None:
         self.target = target
         self.keys = keys
         self.index: PackIndex | None = None
@@ -388,7 +410,7 @@ def _pack_order(indexes: list[PackIndex],
 
 
 def _write_files(new: Path, workspace: Path, manifest: Manifest,
-                 source: tuple[FolderTarget, EpochKeys, list[PackIndex]],
+                 source: tuple[StorageTarget, EpochKeys, list[PackIndex]],
                  written: list[Path]) -> None:
     """Write and hash the database files, visiting the packs in order of first use."""
     target, keys, indexes = source
@@ -445,6 +467,8 @@ def _write_files(new: Path, workspace: Path, manifest: Manifest,
                     if locations is not None:
                         for number in {number for number, _ in locations}:
                             files[number].catch_up(replay_for_file[number])
+        except TargetUnavailable:
+            raise CloudError("cloud_copy_missing") from None
         except BlobMissing:
             raise CloudError("cloud_copy_incomplete") from None
         if places:
@@ -461,13 +485,16 @@ def _write_files(new: Path, workspace: Path, manifest: Manifest,
         written.append(final)
 
 
-def _continuation(new: Path, chosen: Path, counter: int, raw: bytes, manifest: Manifest,
-                  recovery: RecoveryKey, now: int, target: FolderTarget) -> None:
+def _continuation(new: Path, chosen: Path | str, counter: int, raw: bytes, manifest: Manifest,
+                  recovery: RecoveryKey, now: int, target: StorageTarget) -> None:
     """The cloud files of a restore that takes the copy over at the first start; the words
     certify the new device key, so the other computer accepts the takeover."""
     files = CloudFiles(new)
     files.prepare()
-    epochs = [epoch for key in target.list("e/") if (epoch := key_epoch(key)) is not None]
+    try:
+        epochs = [n for key in target.list("e/") if (n := key_epoch(key)) is not None]
+    except TargetUnavailable:
+        raise CloudError("cloud_copy_missing") from None
     seed = os.urandom(32)
     files.write_keys(Keys(
         store_id=manifest.store_id, device_seed=seed, recovery_public=recovery.public,
@@ -483,3 +510,9 @@ def _continuation(new: Path, chosen: Path, counter: int, raw: bytes, manifest: M
         highest_epoch=max([manifest.epoch, *(epoch for epoch in epochs
                                               if epoch <= manifest.epoch + EPOCH_SLACK)]),
         marks={scope: list(mark) for scope, mark in manifest.marks.items()}))
+    if isinstance(target, RemoteTarget):
+        try:
+            target.call("claim", expected=hashlib.sha256(raw).hexdigest(),
+                        device=b64u(DeviceKey(seed).public))
+        except TargetUnavailable:
+            raise CloudError("cloud_takeover_conflict") from None

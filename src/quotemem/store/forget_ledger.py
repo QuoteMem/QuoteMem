@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self
 from pydantic import Field, ValidationError, model_validator
 
 from quotemem.api.memory_forget import MAX_READ_REQUESTS, ForgetStatementAffectedV1
-from quotemem.core.entities import MAX_SEALED_STATEMENT_CHARS, EntityRef
+from quotemem.core.entities import MAX_SEALED_STATEMENT_CHARS, USER, EntityRef
 from quotemem.core.forget_state import INTENT_TTL_MS
 from quotemem.core.identity import ULID, ArtifactId, ContentBindingDigest
 from quotemem.core.semantic import EmbeddingVector, ScopeKind
@@ -77,6 +77,7 @@ REFERENCE_FAMILY: Final = "reference_set"
 KEPT_FAMILY: Final = "forget_plan_kept"
 """``forget_plan_kept:{scope}:{plan_id}``: what a complete prepare judged and kept of its plan
 (``core.controls.ForgetKeptPlanV1``, registered there), one row per plan."""
+_VALUE: Final[ReadKind] = "value"
 MAX_READING_QUOTES: Final = 16
 """Quotes one settled reading keeps of what a request asks."""
 ITEMS_PER_PAGE: Final = 256
@@ -114,7 +115,7 @@ class StatementOutcomeReceiptV1(StrictModel):
     """The disposition of a target and the locator of its erasure receipt."""
 
     memory_id: _ReceiptId | None
-    outcome: Literal["verified", "forgotten_earlier", "changed", "left_readable"]
+    outcome: Literal["verified", "taken_whole", "forgotten_earlier", "changed", "left_readable"]
     withheld_spans: NonNegativeInt | None
     controller_run_id: _ReceiptId | None
     receipt_ref: Annotated[ArtifactId, OpaqueIdSpec("local")] | None
@@ -285,25 +286,40 @@ class RequestReadingV1(StrictModel):
     Attributes:
         end: Where the request ends in its message: at the replacement told with it, if any.
         stop: Where its sentence ends.
+        prefix_start: First byte of the quoted replacement within a leading clause.
         prefix_end: End of a replacement that comes before the request, in bytes.
+        prior_replacement: A correction the same read bound before this sentence.
         asked: The quotes of what it asks; empty when the votes split on them.
+        scope: Qualifiers quoted within this same sentence.
         kind: The settled kind.
+        split: Whether the store chose it, as the votes did not agree (``rules.chosen_kind``).
+        mostly_whole: Whether more votes read it as asking for all of a thing than for a detail.
         about: Whose it is.
         whole: Whether it asks for all of who or what its words name.
         ready: Whether a keyed forget may be prepared from it as it is.
+        part_only: Whether only a grounded edit with retained parts is authorized.
     """
 
     end: NonNegativeInt
     stop: PositiveInt
+    prefix_start: Annotated[NonNegativeInt | None,
+                            Field(exclude_if=lambda value: value is None)] = None
     prefix_end: Annotated[PositiveInt | None,
                           Field(exclude_if=lambda value: value is None)] = None
+    prior_replacement: Annotated[RequestQuoteV1 | None,
+                                 Field(exclude_if=lambda value: value is None)] = None
     asked: Annotated[list[RequestQuoteV1], Field(max_length=MAX_READING_QUOTES)] = []
+    scope: Annotated[list[RequestQuoteV1], Field(
+        max_length=MAX_READING_QUOTES, exclude_if=lambda value: not value)] = []
     kind: Annotated[ReadKind | None,
                     Field(exclude_if=lambda value: value is None)] = None
     about: Annotated[ReadAbout | None,
                      Field(exclude_if=lambda value: value is None)] = None
     whole: bool = False
     ready: bool = False
+    part_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    split: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    mostly_whole: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
 
 
 class UnsettledRangeV1(StrictModel):
@@ -311,6 +327,9 @@ class UnsettledRangeV1(StrictModel):
 
     byte_start: NonNegativeInt
     byte_end: PositiveInt
+    unheard: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """The provider failed before any reader called the sentence a request: it is read again
+    when its Add comes again, and until then nobody is told of a request."""
 
 
 class TurnRequestV1(StrictModel):
@@ -339,9 +358,20 @@ class ForgetTurnRequestsV1(StrictModel):
     requests: Annotated[list[TurnRequestV1], Field(max_length=MAX_READ_REQUESTS)]
     unsettled: Annotated[list[UnsettledRangeV1], Field(
         max_length=MAX_READ_REQUESTS, exclude_if=lambda value: not value)] = []
+    unmet: Annotated[list[UnsettledRangeV1], Field(
+        max_length=MAX_READ_REQUESTS, exclude_if=lambda value: not value)] = []
+    """The sentences a reader called a request and the count did not: nothing is forgotten or
+    held for them, and the Add's report says so."""
     length: Annotated[PositiveInt | None, Field(exclude_if=lambda value: value is None)] = None
     """The message's UTF-8 bytes, which its offsets count."""
     read_at: Annotated[Timestamp | None, Field(exclude_if=lambda value: value is None)] = None
+    unanswered: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """A sentence is unsettled because the provider gave no answer about it: the message is
+    read again, and ``read_at`` stays the time of the first try."""
+    refused: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """What was unanswered the provider refused for good: the Add does not wait for it."""
+    add_failed: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """The Add committed, but its separate forget could not be completed."""
     add_taken: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
     """An Add's separate settlement slot holds only its keyed context and how many
     of its own additions it took. No message length, ranges or reading time."""
@@ -351,11 +381,29 @@ class ForgetTurnRequestsV1(StrictModel):
         """Require distinct request keys and strictly increasing sentence starts."""
         for row in self.requests:
             reading = row.reading
+            if reading is not None and any(
+                    q.previous or not (row.sentence_start <= q.byte_start
+                                       < q.byte_end <= reading.stop)
+                    for q in reading.scope):
+                raise ValueError("A request qualifier must lie within its sentence")
+            if reading is not None and reading.prefix_start is not None and (
+                    reading.prefix_end is None
+                    or not row.sentence_start <= reading.prefix_start < reading.prefix_end):
+                raise ValueError("A leading replacement must lie within its sentence")
             if reading is not None and reading.prefix_end is not None and (
                     not row.sentence_start < reading.prefix_end < reading.end == reading.stop
-                    or not reading.asked or any(q.previous or q.byte_start < reading.prefix_end
-                                                for q in reading.asked)):
+                    or not reading.asked or any(q.previous or not (
+                        reading.prefix_end <= q.byte_start < q.byte_end <= reading.end)
+                        for q in (*reading.asked, *reading.scope))):
                 raise ValueError("A leading replacement must precede every requested quote")
+            if reading is not None and (prior := reading.prior_replacement) is not None:
+                if (prior.previous or not prior.byte_start < prior.byte_end <= row.sentence_start
+                        or not reading.ready or reading.kind != _VALUE or reading.about != USER
+                        or reading.whole or reading.part_only or reading.prefix_end is not None
+                        or reading.end != reading.stop or len(reading.asked) != 1
+                        or any(q.previous or not row.sentence_start <= q.byte_start
+                               < q.byte_end <= reading.stop for q in reading.asked)):
+                    raise ValueError("An earlier correction must precede a local value request")
         starts = [row.sentence_start for row in self.requests]
         if starts != sorted(set(starts)) or len({row.request_key for row in self.requests}) != len(
             self.requests
@@ -654,6 +702,36 @@ class ForgetLedger:
             plan = self._bound_plan(scope_id, request_key, binding)
             return None if self._past_receipt(plan, self._clock()) else plan
 
+    def plugin_turn(
+        self, scope_id: str, plan_id: ContentBindingDigest,
+    ) -> tuple[ContentBindingDigest, ForgetTurnCoordinate, ForgetTurnRequestsV1] | None:
+        """Return the live reading for a value supplied after the request.
+
+        A preceding assertion belongs to the tagged Add. Its subject is
+        already present, so joining it to the target would invent a second
+        assertion and hold the receipt for a capture the plugin never asked for.
+        """
+        with self._store.locked():
+            plan = self.plan(scope_id, plan_id)
+            if (plan is None or plan.from_add or plan.request_key is None
+                    or plan.state in TERMINAL or plan.route != _STATEMENT_ROUTE):
+                return None
+            key = ContentBindingDigest(plan.request_key)
+            bound = self._request_binding(scope_id, key)
+            if bound is None or bound.plan_id != plan_id or bound.turn is None:
+                return None
+            turn = bound.turn
+            read = self.turn(scope_id, turn.binding)
+            if read is None or read.context != turn.context or len(read.requests) != 1:
+                return None
+            entry, = read.requests
+            reading = entry.reading
+            if (entry.sentence_start != turn.sentence_start or entry.request_key != key
+                    or reading is None or not reading.ready or read.unsettled
+                    or reading.prefix_end is not None or reading.end == reading.stop):
+                return None
+            return key, turn, read
+
     def turn(
         self, scope_id: str, binding: ContentBindingDigest,
     ) -> ForgetTurnRequestsV1 | None:
@@ -678,9 +756,11 @@ class ForgetLedger:
         key = turn_requests_key(scope_id, binding)
         with self._store.locked():
             stored = self._turn_requests(key)
-            if stored is not None and (stored[0].context == reading.context
-                                       or self._reserved(scope_id, stored[0])):
+            if stored is not None and not stored[0].unanswered and (
+                    stored[0].context == reading.context or self._reserved(scope_id, stored[0])):
                 return stored[0]
+            if stored is not None and reading.unanswered:
+                reading = reading.model_copy(update={"read_at": stored[0].read_at})
             self._store.write([(key, reading, 0 if stored is None else stored[1] + 1)])
         return reading
 
@@ -793,6 +873,19 @@ class ForgetLedger:
             return ForgetTurnRequestsV1.model_validate(stored[1]), stored[0]
         except ValidationError:
             raise LedgerError("The turn request index is invalid") from None
+
+    def check_turn(
+        self, scope_id: str, turn: ForgetTurnCoordinate, request_key: ContentBindingDigest,
+    ) -> None:
+        """Check the turn before publishing any effects of a keyed draft.
+
+        The caller holds the Writer through publication and reservation.
+
+        Raises:
+            LedgerError: The sentence or its context conflicts with the stored reading.
+        """
+        with self._store.locked():
+            self._index_turn(scope_id, turn, request_key)
 
     def _index_turn(
         self, scope_id: str, turn: ForgetTurnCoordinate, request_key: ContentBindingDigest,

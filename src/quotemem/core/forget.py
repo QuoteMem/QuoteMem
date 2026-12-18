@@ -7,16 +7,32 @@ All content-derived receipt digests are tenant-keyed, including plan and scan.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, Self, cast
+from typing import Annotated, Final, Literal, Self, cast
 
 from pydantic import BeforeValidator, ConfigDict, Field, model_validator
 
 from quotemem.core.identity import ArtifactId
-from quotemem.core.technical_types import ContentDigest, NonNegativeInt
-from quotemem.store.metadata import RefSpec, StrictModel
+from quotemem.core.technical_types import ContentDigest, NonNegativeInt, PositiveInt
+from quotemem.store.metadata import OpaqueIdSpec, RefSpec, StrictModel
 
 MAX_FORGET_TOMBSTONES = 256
 MAX_FORGET_SOURCES = 2_000
+
+
+MAX_REMAINS: Final = 256
+RemainKind = Literal["unchecked", "restated", "readable", "protected", "bundled", "changed"]
+
+
+class ForgetRemainV1(StrictModel):
+    """One thing a forget left: the surface, the row, the kind and how many; never text."""
+
+    model_config = ConfigDict(frozen=True)
+    surface: Annotated[str, Field(min_length=1, max_length=64)]
+    row_ref: Annotated[str, Field(min_length=1, max_length=256), OpaqueIdSpec("local")]
+    part_id: Annotated[str | None, OpaqueIdSpec("local"), Field(
+        min_length=1, max_length=64, exclude_if=lambda value: value is None)] = None
+    kind: RemainKind
+    count: PositiveInt = 1
 
 
 def _array(value: object) -> object:

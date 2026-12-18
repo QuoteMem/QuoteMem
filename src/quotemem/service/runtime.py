@@ -83,8 +83,10 @@ from quotemem.core.request_budget import (
     RequestBudget,
     RequestContractVersion,
     current_budget,
+    request_budget,
 )
 from quotemem.decide.transport import provider_sender
+from quotemem.ingestion.add_read_index import AddReadIndexBuilder
 from quotemem.ingestion.boundary import AddRequestV1, parse_add_request
 from quotemem.ingestion.early_check import EarlyCheck, EarlyCheckSettings
 from quotemem.ingestion.early_parts import (
@@ -123,6 +125,7 @@ from quotemem.service.forget_sequence import (
     registered_user,
     search_prober,
 )
+from quotemem.service.forget_until_done import ForgetSeries
 from quotemem.service.heap_policy import limit_malloc_arenas, tune_collector
 from quotemem.service.lifecycle import ServiceLifetime
 from quotemem.service.ownership import WorkspaceOwner
@@ -184,6 +187,12 @@ class BenchController(RecoveryOperations, Protocol):
     def abandon(self, deadline: float) -> bool:
         """Cancel every worker and join by the deadline after a drain missed it."""
         ...
+
+    def interrupt(self) -> None:
+        """Make the coming drain a process stop's: cancel owner work instead of finishing it.
+
+        Durable owners stay for the next start; nothing is settled for the cut work.
+        """
 
 
 class BenchListener(Protocol):
@@ -294,6 +303,7 @@ class _Reception(AddService):
 
     controller: BenchController
     requires_completion = True
+    series: ForgetSeries | None = None
     chat_forget: ChatForget | None = None
     """Carries out the completed Add's in-chat forget requests when the policy names a rule."""
     followups: AddFollowups | None = None
@@ -313,7 +323,9 @@ class _Reception(AddService):
         if followups is not None and followups.reads(request):
             yield ReadingDispatch(followups, request)
             return
-        with super().add_reception(request) as dispatch:
+        gate = None if self.series is None else known_gate(self.series.writer)
+        adding = gate.adding(scope_id("user", request.user_id)) if gate else nullcontext()
+        with adding, super().add_reception(request) as dispatch:
             if followups is None or not isinstance(dispatch, AcceptingAddDispatch):
                 yield dispatch
             else:
@@ -337,6 +349,8 @@ class _Reception(AddService):
             raise QuoteMemError("invalid_request", "Completed-prefix Add requires an owned budget")
         budget.check()
         receipt = super().add(request)
+        if self.series is not None and self.chat_forget is not None:
+            self.series.service.chat_choices.note_answer(request)
         controller = self.controller
         if not isinstance(controller, _CompletionController):
             raise QuoteMemError("unsupported_variant",
@@ -399,6 +413,11 @@ class BenchRuntime:
     Search contract unchanged. ``concurrency`` selects how Search is scheduled against
     background Add work (module documentation); it is independent of ``interactive``.
     ``recorded_query`` hides a Search's query in its ``recall`` row (``api/bench_search``).
+
+    A drain finishes the work its owners admitted (a rebuild relies on it). A process
+    stop calls `stop_work` first: its drain cancels the Add owners' work, model calls
+    included, rather than waiting for it (``BenchController.interrupt``); each owner is
+    durable and the next start resumes it.
     """
 
     def __init__(
@@ -432,6 +451,7 @@ class BenchRuntime:
         self._measurement = measurement
         self._inspection = inspection
         self._forget_factory = forget_factory
+        self._series: ForgetSeries | None = None
         self._interactive = interactive
         self._concurrency: Concurrency = concurrency
         self._recorded_query = recorded_query
@@ -462,6 +482,7 @@ class BenchRuntime:
         # The store whose erasure waits `withdraw` ends (`quotemem.store.erasure_gate`).
         self._erasure_store: object | None = None
         self._records_scrub: RecordsScrubRunner | None = None
+        self._add_read_index: AddReadIndexBuilder | None = None
         self._controller: BenchController | None = None
         self._traffic: JobTrafficWorker | None = None
         self._listener: BenchListener | None = None
@@ -469,7 +490,7 @@ class BenchRuntime:
         self._failure = threading.Event()
         self._failure_reason: FailureReason | None = None
         self._started = self._withdrawn = self._drained = self._closed = False
-        self._abandoned = False
+        self._abandoned = self._stop_work = False
         self._stage: DrainStage = "listener"
         self._lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1,
@@ -708,7 +729,7 @@ class BenchRuntime:
             # (each typed decision's votes through the memory judge, thinking off).
             install_forget_modules()
             configure_store(ready.writer, StoreExtras(
-                judge_send=provider_sender(ready.providers.inference, judge, bind),
+                judge_send=provider_sender(ready.providers.inference, judge, bind, refusals=True),
                 early_texts=lambda scope: [] if (early := known_early(ready.writer)) is None
                 else early.shown_texts(scope),
                 search_probe=None if interactive is None else search_prober(SearchUseCase(
@@ -769,6 +790,17 @@ class BenchRuntime:
             operations = None if self._forget_factory is None else self._forget_factory(
                 ready, publisher, auth, controller=controller)
             if operations is not None:
+                series = getattr(operations, "series", None)
+                if isinstance(series, ForgetSeries):
+                    self._series = reception.series = series
+                    series.restore(self._lifetime)
+
+                    def save_replacement(request: AddRequestV1) -> AddOutcomeV1:
+                        budget = current_budget() or RequestBudget(self._search_timeout)
+                        with request_budget(budget):
+                            return application.complete(request)
+
+                    series.service.add_replacement = save_replacement
                 memory_forget = MemoryForgetHTTP(
                     MemoryForgetService(operations, self._lifetime),
                     statements=StatementForgetService(operations, self._lifetime)
@@ -799,11 +831,26 @@ class BenchRuntime:
                                  check=check)
                 self._early_reception = reception
 
-            def hidden(scope: ScopeV1) -> frozenset[str]:
+            def hidden(scope: ScopeV1, ranges: list[tuple[str, int, int]] | None = None,
+                       ) -> frozenset[str]:
                 # Resolve the registered publisher under the read's runtime lifetime.
                 listing = MemoryListing(ready.writer, publisher, auth, clock=self._clock_ms)
-                return listing.hidden(scope, agent=interactive is not None)
+                return listing.hidden(scope, agent=interactive is not None, ranges=ranges)
 
+            # Started after readiness: each scope's Add read state, the hidden set an Add's
+            # answer reads, the rows its owner's baseline view encodes and the records its
+            # Add view derives from the root are built once, off the request path
+            # (``ingestion/add_read_index.py``).
+            self._add_read_index = AddReadIndexBuilder(
+                ready.writer, clock=self._clock_ms, admission=self._lifetime.admission,
+                stopping=self._lifetime.stopping, scopes=publisher.carried_scopes,
+                reads=(hidden,),
+                views=(
+                    lambda scope: publisher.encode_scope_rows(scope.scope_id),
+                    lambda scope: publisher.prepare_add_view(
+                        scope.scope_id, now=self._clock_ms()),
+                ),
+            )
             return create_app(
                 application, self._credentials,
                 max_top_k=recall.parameters.max_top_k if interactive is None
@@ -829,7 +876,7 @@ class BenchRuntime:
                 # Add results. The interactive one also applies its forget shadow.
                 memory_reads=memory_read_http(
                     MemoryReads(ready.writer, auth, publisher, clock=self._clock_ms,
-                                hidden=hidden),
+                                visibility=hidden),
                     add_items=True,
                 ),
             )
@@ -852,6 +899,8 @@ class BenchRuntime:
         if self._listener is None or self._withdrawn or self._closed:
             raise RuntimeError("Activation requires the attached listener owner")
         self._lifetime.activate()
+        if self._series is not None:
+            self._series.resume()
         if self._workspace is not None and self._records_scrub is None:
             # After readiness, the records of ended Adds that showed forgotten words leave in
             # the background (``store.records_scrub``), the queue an earlier start left first.
@@ -863,11 +912,26 @@ class BenchRuntime:
             # What users said before a restart is shown early again without their next Add.
             threading.Thread(target=_list_saved, args=(early, reception),
                              name="quotemem-early-startup", daemon=True).start()
+        if self._add_read_index is not None:
+            self._add_read_index.start()
+
+    def stop_work(self) -> None:
+        """Make every later drain a process stop's: it cancels the Add owners' work.
+
+        Call before the first drain. Each owner is durable from its admission and the
+        next start resumes it, so the stop waits only for the cancelled invocations to
+        unwind, never for a model call or the saved backlog. Irreversible.
+        """
+        self._stop_work = True
 
     def withdraw(self) -> None:
         """Permanently stop admission; do not wait or close resources here."""
         self._lifetime.stop_accepting()
         self._withdrawn = True
+        if self._add_read_index is not None:
+            self._add_read_index.stop()
+        if self._series is not None:
+            self._series.stop.set()
         if self._followups is not None:
             self._followups.stop()
         # A forget or read waiting for its scope's erasure turn answers at once now; a
@@ -887,6 +951,11 @@ class BenchRuntime:
                     owner.withdraw()
                 except BaseException:
                     failed = True
+        if self._stop_work and self._controller is not None:
+            try:
+                self._controller.interrupt()
+            except BaseException:
+                failed = True
         if failed:
             raise RuntimeError("A serving owner could not acknowledge withdrawal") from None
 

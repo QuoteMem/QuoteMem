@@ -11,6 +11,7 @@ Authorization and cross-row projection validation remain caller responsibilities
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from itertools import batched
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
 
 from pydantic import Field, TypeAdapter, ValidationError, model_validator
@@ -53,7 +54,6 @@ from quotemem.store.domain import (
     TenantId,
 )
 from quotemem.store.entities import ENUMS
-from quotemem.store.hb_runtime import hb
 from quotemem.store.metadata import StrictModel
 from quotemem.store.row_cache import (
     MEMBERSHIP_ANY,
@@ -65,7 +65,10 @@ from quotemem.store.row_cache import (
 from quotemem.store.sealed_rows import SEALED_KINDS, open_row, registered_seal
 
 if TYPE_CHECKING:
+    import heavenbase as hb
+
     from quotemem.core.work import FinalizeSourceHeaderV1
+    from quotemem.store.scope_heads import ForgetReads
 
 MAX_PAGE_SIZE = 512
 MAX_IN_VALUES = 32
@@ -86,6 +89,20 @@ class RunRows(StrictModel):
 
     run_kind: RunKind
     idempotency_key: IdempotencyKey
+
+
+class RunFamilies(StrictModel):
+    """Select several idempotency families of one Run kind in one statement.
+
+    A reader of many families read one statement for each: a scope's reception
+    census reads every request's family. The rows are those the families'
+    ``RunRows`` pages return together, in ascending object_id order, and a page
+    shorter than its limit holds every row of every family named.
+    """
+
+    run_kind: RunKind
+    idempotency_keys: Annotated[
+        tuple[IdempotencyKey, ...], Field(min_length=1, max_length=MAX_IN_VALUES)]
 
 
 class ScopedRunRows(StrictModel):
@@ -138,7 +155,8 @@ class EvidenceRows(StrictModel):
     """Select exact-scope Evidence, optionally bounded by session and visibility.
 
     high_watermark includes only ingested_commit_seq at or below the frozen
-    value. It does not freeze later expiration, invalidation, or privacy changes.
+    value. after_ingested_commit_seq selects rows strictly newer than that
+    lower bound. Neither freezes later expiration, invalidation, or privacy changes.
     scope_kind supports user, project, agent, and organization; each selects only
     that exact kind and scope_id pair, without ancestor expansion.
     """
@@ -148,6 +166,7 @@ class EvidenceRows(StrictModel):
     session_id: ExternalId | None = None
     request_id: ExternalId | None = None
     high_watermark: NonNegativeInt | None = None
+    after_ingested_commit_seq: NonNegativeInt | None = None
 
 
 _FINALIZE_TRUST_RANK: dict[str, Literal[0, 1, 2, 3]] = {
@@ -428,6 +447,18 @@ class CandidateRows(StrictModel):
         return self
 
 
+class CandidatePosition(StrictModel):
+    """Select the candidate of one position through the candidates' unique key.
+
+    A position is its owner Run, unit and position in the unit, and at most one
+    candidate holds it; the query names no scope, so its reader checks the row's.
+    """
+
+    owner_run_id: ULID
+    unit_no: NonNegativeInt
+    position: NonNegativeInt
+
+
 class EntityRows(StrictModel):
     """Page one scope's entities in one state (``ix_entity_state``) or changed later
     (``ix_entity_commit``)."""
@@ -501,10 +532,11 @@ IndexedQuery = (
     RunRows | ScopedRunRows | ArtifactRows | EvidenceRows | LabeledRecallRows | RecallDeliveries
     | RecallChildren | RevisionLinks | MemoryTableRows | RevisionRows | RunRevisionRows
     | SupersedingRows | LinkTargetRows | CandidateRows | EntityRows | EntityNameRows | TombstoneRows
-    | ForgetTombstoneRows
+    | ForgetTombstoneRows | CandidatePosition | RunFamilies
 )
 _QUERY_KINDS: dict[type[StrictModel], str] = {
     RunRows: "run",
+    RunFamilies: "run",
     ScopedRunRows: "run",
     ArtifactRows: "artifact",
     EvidenceRows: "evidence",
@@ -518,12 +550,14 @@ _QUERY_KINDS: dict[type[StrictModel], str] = {
     SupersedingRows: "link",
     LinkTargetRows: "link",
     CandidateRows: "candidate",
+    CandidatePosition: "candidate",
     EntityRows: "entity",
     EntityNameRows: "entity_name",
     TombstoneRows: "tombstone",
     ForgetTombstoneRows: "tombstone",
 }
-_LOWER_BOUNDS = {"after_commit_seq": "commit_seq", "after_tombstone_seq": "tombstone_seq"}
+_LOWER_BOUNDS = {"after_commit_seq": "commit_seq", "after_tombstone_seq": "tombstone_seq",
+                 "after_ingested_commit_seq": "ingested_commit_seq"}
 """Query fields that select rows strictly after a sequence, and the column they bound."""
 
 
@@ -544,6 +578,9 @@ def _page_membership(query: IndexedQuery) -> tuple[tuple[str, str], ...] | None:
         )
     if isinstance(query, RunRows):
         return membership_family("run"), membership_key("run", query.idempotency_key)
+    if isinstance(query, RunFamilies):
+        return (membership_family("run"),
+                *(membership_key("run", key) for key in query.idempotency_keys))
     return None
 
 
@@ -846,6 +883,8 @@ class IndexedReader:
         *, tenant_id: str | None = None,
         artifact_image: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         evidence_image: Callable[[], Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
+        revision_index: Callable[[], Callable[[dict[str, Any]], None]] | None = None,
+        forget_reads: ForgetReads | None = None,
     ) -> None:
         """Bind this reader to existing HeavenBase authorities.
 
@@ -857,6 +896,8 @@ class IndexedReader:
             artifact_image: Restores one exact decoded physical Artifact row in
                 place of ``restore_row_image``, returning exactly its image:
                 the Writer's projection memo (``Writer.indexed_reader``).
+            forget_reads: Proven item pages and support headers during a forget walk.
+            revision_index: Opens an admission for physical rows before the cold audit.
             evidence_image: Called before each Evidence statement executes; the
                 restorer it returns replaces ``restore_row_image`` for the
                 statement's rows and returns exactly their images: the Writer's
@@ -869,6 +910,8 @@ class IndexedReader:
         self._entities = dict(entities)
         self._artifact_image = artifact_image
         self._evidence_image = evidence_image
+        self._revision_index = revision_index
+        self._forget_reads = forget_reads
         try:
             self._tenant_id = None if tenant_id is None else _TENANT.validate_python(
                 tenant_id, strict=True,
@@ -1299,6 +1342,36 @@ class IndexedReader:
         def statement(table: Table) -> Select[Any]:
             key = table.c.key.collate("BINARY")
             selected = select(table).where(key >= "intent:", key < "intent;")
+            if after is not None:
+                selected = selected.where(key > after)
+            return selected.order_by(key).limit(limit)
+
+        return self._select("control", statement)
+
+    def forget_requests(
+        self, *, after: str | None = None, limit: int = 128,
+    ) -> list[dict[str, Any]]:
+        """Page the stored forget requests of every scope (``forget_request:{s}:{id}``) in key
+        order, as `forget_intents` pages the intents."""
+        return self._namespace("forget_request", after, limit)
+
+    def erasure_fences(
+        self, *, after: str | None = None, limit: int = 128,
+    ) -> list[dict[str, Any]]:
+        """Page the erasure fences of every scope (``erasure:{s}:{controller}``)."""
+        return self._namespace("erasure", after, limit)
+
+    def _namespace(self, name: str, after: str | None, limit: int) -> list[dict[str, Any]]:
+        """Page the Controls of one namespace in key order.
+
+        Raises:
+            QuoteMemError: If the cursor, page bound or physical routing is invalid.
+        """
+        self._check_page(after, limit, _CONTROL_KEY)
+
+        def statement(table: Table) -> Select[Any]:
+            key = table.c.key.collate("BINARY")
+            selected = select(table).where(key >= f"{name}:", key < f"{name};")
             if after is not None:
                 selected = selected.where(key > after)
             return selected.order_by(key).limit(limit)
@@ -1953,6 +2026,18 @@ class IndexedReader:
             raise QuoteMemError("schema_invalid", "Invalid stored reception directory") from error
         return tuple(value.model_dump(mode="json") for value in values)
 
+    def add_receipt_heads(self) -> Iterable[dict[str, Any]]:
+        """Page the latest request ledger per session, including retired sessions."""
+        after = "request_ledger:"
+        while True:
+            page = self._select("control", lambda table, after=after: select(table).where(
+                table.c.key > after, table.c.key < "request_ledger;",
+            ).order_by(table.c.key).limit(MAX_PAGE_SIZE))
+            yield from page
+            if len(page) < MAX_PAGE_SIZE:
+                return
+            after = page[-1]["key"]
+
     def cold_revisions(self) -> Iterable[dict[str, Any]]:
         """Scan every revision through the same bounded, authenticated row reader.
 
@@ -1968,9 +2053,34 @@ class IndexedReader:
                 for column in table.c
             )).where(table.c.object_id > after).order_by(table.c.object_id).limit(MAX_PAGE_SIZE)
 
-        while page := self._select("revision", statement, complete=False):
-            yield from page
+        note_unprovable_read()
+        cover = self._revision_index() if self._revision_index is not None else None
+        while page := self._selected("revision", statement, complete=False, physical=True):
+            for row in page:
+                if cover is not None:
+                    cover(row)
+                yield open_row(lambda: registered_seal(self._workspace), "revision", row)
             after = page[-1]["object_id"]
+
+    def physical_revisions(
+        self, ids: Sequence[str],
+    ) -> list[dict[str, Any] | None]:
+        """Read one Writer cache batch, preserving seals until the logical read."""
+        if not ids:
+            return []
+        if len(ids) > MAX_PAGE_SIZE:
+            raise QuoteMemError("invalid_request", "Revision page too large")
+
+        def statement(table: Table) -> Select[Any]:
+            return select(*(
+                column.label("_aml_snapshot") if column is table.c.snapshot else column
+                for column in table.c
+            )).where(or_(*(table.c.object_id.in_(batch)
+                           for batch in batched(ids, MAX_IN_VALUES))))
+
+        rows = self._selected("revision", statement, physical=True)
+        found = {row["object_id"]: row for row in rows}
+        return [found.get(key) for key in ids]
 
     def pending_runs(self, kind: str) -> Iterable[dict[str, Any]]:
         """Page unfinished bootstrap runs through the status and kind index."""
@@ -2634,21 +2744,30 @@ class IndexedReader:
         for offset in range(0, len(identifiers), MAX_IN_VALUES):
             chunk = identifiers[offset:offset + MAX_IN_VALUES]
 
-            def statement(table: Table, chunk: list[str] = chunk) -> Select[Any]:
-                return select(*self._columns("evidence", table, header.model_fields)).where(
-                    table.c.object_id.in_(chunk),
-                )
+            def read(chunk: list[str] = chunk) -> dict[str, Any]:
+                found: dict[str, Any] = dict.fromkeys(chunk)
 
-            rows = self._select("evidence", statement, complete=False)
-            try:
-                for row in rows:
-                    value = header.model_validate(row).model_dump(mode="json")
-                    identifier = value["object_id"]
-                    if identifier not in chunk or result[identifier] is not None:
-                        raise ValueError("Evidence headers changed their exact locators")
-                    result[identifier] = value
-            except (ValidationError, ValueError) as error:
-                raise QuoteMemError("schema_invalid", message) from error
+                def statement(table: Table) -> Select[Any]:
+                    return select(*self._columns("evidence", table, header.model_fields)).where(
+                        table.c.object_id.in_(chunk),
+                    )
+
+                rows = self._select("evidence", statement, complete=False)
+                try:
+                    for row in rows:
+                        value = header.model_validate(row).model_dump(mode="json")
+                        identifier = value["object_id"]
+                        if identifier not in chunk or found[identifier] is not None:
+                            raise ValueError("Evidence headers changed their exact locators")
+                        found[identifier] = value
+                except (ValidationError, ValueError) as error:
+                    raise QuoteMemError("schema_invalid", message) from error
+                return found
+
+            if header is _EvidenceReadHeader and self._forget_reads is not None:
+                result.update(self._forget_reads.headers(chunk, read))
+            else:
+                result.update(read())
         return result
 
     def entity_header(
@@ -2977,6 +3096,30 @@ class IndexedReader:
                 break
         return list(reversed(selected))
 
+    def history_tombstones(self, scope: ScopeV1) -> list[dict[str, Any]]:
+        """Read sealed statements and source links for a chat's history check.
+
+        The outgoing request needs no embedding. Keep the digest beside
+        each statement so the regular row reader authenticates it.
+        """
+        query = TombstoneRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                              after_tombstone_seq=0)
+        after: str | None = None
+        rows: list[dict[str, Any]] = []
+
+        def statement(table: Table) -> Select[Any]:
+            page = self._statement(table, query, after, MAX_PAGE_SIZE, False)
+            return page.with_only_columns(
+                table.c.object_id, table.c.scope_id, table.c.statement, table.c.statement_digest,
+                table.c.source_evidence_ids, table.c.forget_run_id)
+
+        while True:
+            page = self._select("tombstone", statement, complete=False)
+            rows.extend(page)
+            if len(page) < MAX_PAGE_SIZE:
+                return rows
+            after = page[-1]["object_id"]
+
     def tombstone_count(self, scope_kind: ScopeKind, scope_id: str, *, limit: int) -> int:
         """Count one scope's tombstones up to ``limit``, reading their ids only.
 
@@ -3214,6 +3357,14 @@ class IndexedReader:
             raise QuoteMemError("invalid_request",
                                 "Invalid indexed query or page cursor") from error
 
+        if (self._forget_reads is not None and isinstance(query, MemoryTableRows)
+                and not latest and query.model_dump(exclude_none=True).keys() == {
+                    "scope_kind", "scope_id",
+                }):
+            page = self._forget_reads.items((query.scope_kind, query.scope_id), after, limit)
+            if page is not None:
+                return page
+
         normalized = isinstance(
             query, LabeledRecallRows | RecallChildren,
         ) and self._normalized(kind)
@@ -3285,7 +3436,8 @@ class IndexedReader:
         return rows
 
     def _selected(
-        self, kind: str, statement: Callable[[Table], Select[Any]], *, complete: bool = True
+        self, kind: str, statement: Callable[[Table], Select[Any]], *, complete: bool = True,
+        physical: bool = False,
     ) -> list[dict[str, Any]]:
         workspace = self._workspace
         with workspace._lock.read():
@@ -3331,11 +3483,15 @@ class IndexedReader:
             )
             response = database.orm_execute(selected, readonly=True)
             try:
-                raw: list[dict[str, Any]] = response.to_dicts()
+                if evidence_image is not None or physical:
+                    # Only this reader owns the response. Its iterator returns fresh
+                    # dictionaries, so avoid deepcopy of every vector coordinate.
+                    response.cache()
+                    raw = [row for row in response]
+                else:
+                    raw = response.to_dicts()
             finally:
                 response.close()
-            # close() ends HB's cursor but retains its reusable fetched rows.
-            # Our detached dictionaries own the result from here onward.
             del response
             decoded: list[dict[str, Any]] = []
             with cost_span("storage.decode"):
@@ -3350,7 +3506,7 @@ class IndexedReader:
                     value = workspace._row_codec.decode_schema_row(schema, row)
                     if encoded is not None:
                         value["snapshot"] = from_json(encoded, cache_strings=False)
-                    if kind in SEALED_KINDS:
+                    if kind in SEALED_KINDS and not physical:
                         value = open_row(lambda: registered_seal(workspace), kind, value)
                     if complete:
                         workspace._materializer.assert_query_row_schema(entity, value)
@@ -3374,7 +3530,12 @@ class IndexedReader:
         *, keyed: str | None = None,
     ) -> Select[Any]:
         statement = select(table)
-        for field, value in query.model_dump().items():
+        fields = query.model_dump()
+        if isinstance(query, RunFamilies):
+            # The families are one IN-list; the kind is compared like any other field.
+            del fields["idempotency_keys"]
+            statement = statement.where(table.c.idempotency_key.in_(query.idempotency_keys))
+        for field, value in fields.items():
             if value is None or field in {"kinds", "high_watermark", "name_norms", *_LOWER_BOUNDS}:
                 continue
             if field == "statement_digest" and keyed is not None:

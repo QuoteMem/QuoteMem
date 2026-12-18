@@ -1,4 +1,4 @@
-"""One small call to each configured provider, with a fix-it hint on failure.
+"""Probe providers and check any alternate embedding scale, with a hint on failure.
 
 The service probes before it opens the store, because opening runs the embedding
 canary and fails without a reachable provider. Embedding goes first: without it
@@ -20,8 +20,10 @@ from typing import Any, cast
 
 import httpx
 
-from quotemem.agent.routing import EMBEDDING_PROBE_EXTENSION, ProviderRoutes, Role
+from quotemem.agent.local_embedding import LocalModel
+from quotemem.agent.routing import EMBEDDING_PROBE_EXTENSION, ProviderRoutes, Role, RoutedClient
 from quotemem.agent.settings import CANONICAL_CHAT_BASE_URL, CANONICAL_EMBEDDING_BASE_URL
+from quotemem.core.calibration import CalibrationError
 from quotemem.core.model_identity import admits_model
 from quotemem.providers.config import EMBEDDING_MODEL
 
@@ -83,8 +85,13 @@ def _refused(role: Role, response: httpx.Response, structured: str) -> ProbeResu
     return ProbeResult(False, role, code, hint, provider_code)
 
 
-def _status_hint(role: Role, status: int, structured: str) -> tuple[str, str]:
+def _status_hint(role: Role, status: int, structured: str, *,
+                 managed: bool = False) -> tuple[str, str]:
     prefix = "QUOTEMEM_CHAT" if role == "chat" else "QUOTEMEM_EMBED"
+    if managed:
+        prefix = "QUOTEMEM_HOST"
+        if status == 401:
+            return "http_401", "The host refused QUOTEMEM_HOST_TOKEN"
     if status == 401:
         return f"http_{status}", f"The {role} provider refused the key; check {prefix}_API_KEY"
     if status == 403:
@@ -127,8 +134,22 @@ def probe_embedding(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult
         response = client.post(CANONICAL_EMBEDDING_BASE_URL + "/embeddings", json={
             "model": EMBEDDING_MODEL, "input": ["QuoteMem provider probe"],
             "dimensions": routes.dimensions, "encoding_format": "float",
-        }, timeout=PROBE_TIMEOUT_SECONDS, extensions={EMBEDDING_PROBE_EXTENSION: True})
+        }, timeout=(routes.embedding.command.timeout if routes.embedding.command
+                    else PROBE_TIMEOUT_SECONDS), extensions={EMBEDDING_PROBE_EXTENSION: True})
     except httpx.HTTPError as error:
+        if isinstance(routes.embedding.command, LocalModel):
+            return ProbeResult(False, "embedding", type(error).__name__,
+                               "Check local model runtime, memory and embedding deadline")
+        if routes.embedding.command:
+            hints: dict[type[httpx.HTTPError], str] = {
+                httpx.ConnectError: "Check the executable path and permissions",
+                httpx.ReadTimeout: "The executable exceeded the embedding deadline",
+                httpx.ReadError: "The executable failed. Check its arguments and model files",
+                httpx.RemoteProtocolError: "Check the JSON, model, indexes and vector dimensions",
+            }
+            hint = hints.get(type(error), "Check the embedding executable")
+            return ProbeResult(False, "embedding", type(error).__name__,
+                               f"QUOTEMEM_EMBED_COMMAND: {hint}")
         return ProbeResult(False, "embedding", type(error).__name__,
                            "Check QUOTEMEM_EMBED_BASE_URL, the network and any proxy settings")
     if not response.is_success:
@@ -187,9 +208,14 @@ def probe_chat(client: httpx.Client, routes: ProviderRoutes, *, judge: bool = Fa
         }, timeout=httpx.Timeout(PROBE_TIMEOUT_SECONDS, read=PROBE_CHAT_READ_SECONDS),
             extensions={"aml_judge_attempt": 1} if judge else None)
     except httpx.HTTPError as error:
+        if endpoint.managed:
+            return ProbeResult(False, "chat", type(error).__name__, "Check QUOTEMEM_HOST_BASE_URL")
         return ProbeResult(False, "chat", type(error).__name__,
                            "Check QUOTEMEM_CHAT_BASE_URL, the network and any proxy settings")
     if not response.is_success:
+        if endpoint.managed:
+            code, hint = _status_hint("chat", response.status_code, structured, managed=True)
+            return ProbeResult(False, "chat", code, hint)
         return _refused("chat", response, structured)
     try:
         raw = cast(dict[str, Any], response.json())
@@ -203,6 +229,9 @@ def probe_chat(client: httpx.Client, routes: ProviderRoutes, *, judge: bool = Fa
     if routes.health.count("chat", "model_mismatch") > mismatches or not admits_model(
         endpoint.model, endpoint.model_pattern, reported,
     ):
+        if endpoint.managed:
+            return ProbeResult(False, "chat", "model_mismatch",
+                               "Check QUOTEMEM_HOST_MODEL and QUOTEMEM_HOST_MODEL_PATTERN")
         return _mismatch("chat", routes, reported, endpoint.model)
     return ProbeResult(True, "chat", resolved_model=cast(str, reported))
 
@@ -213,6 +242,16 @@ def probe_providers(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult
     embedded = probe_embedding(client, routes)
     if not embedded.ok:
         return embedded
+    if isinstance(client, RoutedClient):
+        try:
+            _ = client.embedding_calibration
+        except CalibrationError as error:
+            return ProbeResult(False, "embedding", "calibration_failed",
+                               f"Embedding calibration failed. {error}. Choose an embedding "
+                               "model that supports English and Chinese.")
+        except httpx.HTTPError:
+            return ProbeResult(False, "embedding", "calibration_unavailable",
+                               "Check the provider and batch limit for embedding calibration")
     chatted = probe_chat(client, routes)
     if not chatted.ok:
         return chatted

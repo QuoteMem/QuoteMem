@@ -5,9 +5,9 @@ retraction the Add judge decided): its memory leaves ``active`` and a ``supersed
 link of the successor names it. When the user then asks to forget the successor,
 the forget deletes the successor with its links and withholds the words that
 stated it, and the old memory stays ended: the user said it stopped being
-so, and forgetting what replaced it does not make it so again. Search reads such
-a memory as a past state without a witnessed end and does not deliver it; its
-History still answers.
+so, and forgetting what replaced it does not make it so again. The memory's own row
+keeps when an update ended it (``MemoryRow.ended``), so the list and Search still show it
+as a past state.
 
 A source-journal rebuild (``quotemem rebuild``) replays only what the user said,
 so the successor's words are withheld there too and the old memory comes back
@@ -27,7 +27,7 @@ the memories of the new store that quote them through this module:
   scope, request id), refused ``operation_conflict`` when the same request id
   carries another body, and committed through the single Writer's NL (natural-language) transaction
   with the memory's head and lifecycle as its expected head. It writes the memory
-  row only (``lifecycle_state``, ``retired_at``); no revision, link or name
+  row only (``lifecycle_state``, ``retired_at``, ``ended``); no revision, link or name
   changes, so the memory's History is the History it had.
 """
 
@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from quotemem.core.admission import admission_identity, canonicalize_admission
-from quotemem.core.entities import SupersedeRelation
+from quotemem.core.entities import EndedV1, SupersedeRelation
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ContentBindingDigest, new_ulid
 from quotemem.core.query import ScopeV1
@@ -70,11 +70,31 @@ class QuotedRange:
 
 
 @dataclass(frozen=True, slots=True)
-class QuotingMemory:
-    """An active memory whose head quotes a named range, and that head."""
+class RetirementProof:
+    """Permission to end one observed head, bound to the journal's retired ranges."""
 
     memory_id: str
     revision_id: str
+    ranges: tuple[QuotedRange, ...]
+
+    def covers(self, writer: Writer, scope: ScopeV1, head: dict[str, Any]) -> bool:
+        """Recheck the quoted bytes under the Writer lock, including message identity."""
+        if head["memory_id"] != self.memory_id or head["object_id"] != self.revision_id:
+            return False
+        quoted = inside = 0
+        for span in head["snapshot"]["quote_spans"]:
+            start, end = span["byte_start"], span["byte_end"]
+            quoted += end - start
+            row = writer.get_row("evidence", span["evidence_id"])
+            if row is None or (row["scope_kind"], row["scope_id"]) != (
+                scope.scope_kind, scope.scope_id,
+            ):
+                continue
+            message = row["session_id"], row["request_id"], row["ordinal"]
+            inside += _covered(start, end, (
+                (part.byte_start, part.byte_end) for part in self.ranges
+                if (part.session_id, part.request_id, part.ordinal) == message))
+        return inside * 2 > quoted
 
 
 def _pages(writer: Writer, query: IndexedQuery) -> Iterable[dict[str, Any]]:
@@ -104,7 +124,7 @@ def _active_heads(
 
 def memories_quoting(
     writer: Writer, scope: ScopeV1, ranges: Sequence[QuotedRange],
-) -> list[QuotingMemory]:
+) -> list[RetirementProof]:
     """The active memories of ``scope`` more than half of whose quoted bytes lie in ``ranges``.
 
     The caller holds the Writer mutex and has checked its grant. The named
@@ -127,19 +147,16 @@ def memories_quoting(
                 parts[row["object_id"]] = (row["ordinal"], named)
     if not parts:
         return []
-    found: list[QuotingMemory] = []
+    found: list[RetirementProof] = []
     for item, head in _active_heads(writer, scope):
-        quoted = inside = 0
-        for span in head["snapshot"]["quote_spans"]:
-            start, end = span["byte_start"], span["byte_end"]
-            quoted += end - start
-            located = parts.get(span["evidence_id"])
-            if located is not None:
-                inside += _covered(start, end, [
-                    (named.byte_start, named.byte_end) for named in located[1]
-                    if named.ordinal == located[0]])
-        if inside * 2 > quoted:
-            found.append(QuotingMemory(item["object_id"], item["current_revision_id"]))
+        matching = dict.fromkeys(
+            named for span in head["snapshot"]["quote_spans"]
+            if (located := parts.get(span["evidence_id"])) is not None
+            for named in located[1] if named.ordinal == located[0])
+        if matching:
+            proof = RetirementProof(item["object_id"], item["current_revision_id"], tuple(matching))
+            if proof.covers(writer, scope, head):
+                found.append(proof)
     return sorted(found, key=lambda memory: memory.memory_id)
 
 
@@ -147,13 +164,15 @@ def memories_held(
     writer: Writer, scope: ScopeV1, held: Set[tuple[QuotedRange, str]],
     digest: Callable[[str], str],
 ) -> frozenset[str]:
-    """The ids of the active memories of ``scope`` every quote of which is a range of
+    """The ids of the active memories of ``scope`` every quote of which draws on a range of
     ``held`` named with ``digest`` of the memory's statement.
 
     ``held`` pairs each quoted range of a memory an old store held with its statement's
     digest (``journal.JournalHeldV1``). A memory the new store drew with the same statement
     from the same words is that memory; one with another statement, or quoting other words
-    too, is not. The caller holds the Writer mutex or reads a settled store.
+    too, is not. Where a quote ends is the reader's: after a forget took the end of a
+    sentence the old store's quote may hold the comma before it and the new one not. The
+    caller holds the Writer mutex or reads a settled store.
     """
     named: dict[tuple[str, str], set[tuple[int, int, int, str]]] = {}
     for item, statement in held:
@@ -175,7 +194,9 @@ def memories_held(
         statement = digest(head["snapshot"]["statement"])
         if spans and all(
             (located := parts.get(span["evidence_id"])) is not None
-            and (located[0], span["byte_start"], span["byte_end"], statement) in located[1]
+            and any(ordinal == located[0] and named_as == statement
+                    and start < span["byte_end"] and span["byte_start"] < end
+                    for ordinal, start, end, named_as in located[1])
             for span in spans
         ):
             found.add(item["object_id"])
@@ -221,17 +242,18 @@ class MemoryRetire:
         return grant
 
     def retire(
-        self, *, scope: ScopeV1, request_id: str, memory_id: str, expected_revision_id: str,
-        relation: SupersedeRelation,
+        self, *, scope: ScopeV1, request_id: str, proof: RetirementProof,
+        relation: SupersedeRelation, end_at: EndedV1 | None = None,
     ) -> bool:
         """End one active memory as ``relation`` ended it, while its head is the observed one.
 
         Args:
             scope: The memory's exact scope.
             request_id: The caller's idempotency key within the scope.
-            memory_id: The memory to end.
-            expected_revision_id: Its head when the caller chose it.
+            proof: The observed head and the journal ranges that name it.
             relation: ``update`` (superseded), ``correct`` (corrected) or ``retract``.
+            end_at: For an ``update``, the end the old store's row recorded, without its
+                successor.
 
         Returns:
             True when the memory is ended by this request (now or by its earlier
@@ -243,9 +265,10 @@ class MemoryRetire:
         """
         writer = self._writer
         exact = ScopeV1.model_validate(scope.model_dump(mode="json"))
+        memory_id, expected_revision_id = proof.memory_id, proof.revision_id
         request = MemoryRetireV1(
             op="retire", request_id=request_id, memory_id=memory_id,
-            expected_revision_id=expected_revision_id, relation=relation,
+            expected_revision_id=expected_revision_id, relation=relation, end_at=end_at,
         )
         grant = self.grant(exact)
         admission = canonicalize_admission({
@@ -273,6 +296,9 @@ class MemoryRetire:
                 or item["current_revision_id"] != expected_revision_id
             ):
                 return False
+            head = writer.get_row("revision", expected_revision_id)
+            if head is None or not proof.covers(writer, exact, head):
+                raise QuoteMemError("binding_mismatch", "Retirement lacks its journal ranges")
             if run is None:
                 run = self._admit(grant, exact, family, digest)
             ticket = writer.issue_ticket(run["object_id"])
@@ -361,6 +387,8 @@ class MemoryRetire:
         writer.commit_rows(
             ticket, [RowWrite("item", DOMAIN_ADAPTERS["item"].validate_python({
                 **item, "lifecycle_state": ended, "retired_at": now, "commit_seq": sequence,
+                "ended": None if request.end_at is None
+                else request.end_at.model_dump(mode="json"),
                 "updated_at": now,
             }))],
             heads=[ExpectedHead(request.memory_id, request.expected_revision_id, "active")],

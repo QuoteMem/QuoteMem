@@ -66,10 +66,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -96,7 +97,6 @@ from quotemem.api.completion_recovery import (
     CompletionResumeRequestV3,
     QuarantineSkipRequestV1,
 )
-from quotemem.api.memory_forget import MemoryForgetPrepareRequestV1
 from quotemem.api.memory_graph import (
     GraphCache,
     MemoryGraph,
@@ -105,8 +105,10 @@ from quotemem.api.memory_graph import (
     view_mark,
 )
 from quotemem.api.memory_list import MemoryListing, MemoryListRequestV1
+from quotemem.api.memory_neighbourhood import MemoryNeighbourhoodRequestV1
 from quotemem.api.memory_retire import MemoryRetire, QuotedRange, memories_held, memories_quoting
 from quotemem.api.memory_source import (
+    HeldRequest,
     MemoryMessagesRequestV1,
     MemorySessionsRequestV1,
     SourceAnswer,
@@ -125,15 +127,17 @@ from quotemem.api.moment_reads import LiveMoments, MomentPlan
 from quotemem.api.subject_reads import LiveSubject, SubjectReads
 from quotemem.core.bootstrap import InitializedWorkspace
 from quotemem.core.controls import ActiveEmbeddingSpaceV1, ForgottenBaseV1
-from quotemem.core.entities import QuoteSpanV1, SupersedeRelation
+from quotemem.core.entities import EndedV1, QuoteSpanV1, SupersedeRelation
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget_state import MAX_FORGET_CHAIN, MAX_RESTATING_SPANS
+from quotemem.core.forget_consent import ConsentV1
+from quotemem.core.forget_state import MAX_FORGET_CHAIN, MAX_RESTATING_SPANS, ForgetSeedV1
 from quotemem.core.identity import scope_id
+from quotemem.core.ingestion_limits import MAX_EVIDENCE_PART_BYTES
 from quotemem.core.privacy_persistence import ConsentWithdrawalInputV1
 from quotemem.core.query import ScopeV1
 from quotemem.core.readability import WITHHELD_MARKER
-from quotemem.core.statement import MAX_TOMBSTONE_SOURCES
-from quotemem.forget.recall_hide import hidden_in
+from quotemem.core.statement import MAX_TOMBSTONE_SOURCES, canonical_statement
+from quotemem.forget.request_record import AdminFacts
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.ingestion.early_parts import known_early
 from quotemem.ingestion.privacy_cleanup import PrivacyCleanup
@@ -145,7 +149,8 @@ from quotemem.service.runtime import BenchController, ControllerFactory, ForgetF
 from quotemem.store.add_outcome import read_admitted_add
 from quotemem.store.consent_withdrawal import withdraw_consent
 from quotemem.store.erasure_gate import known_gate, withheld_in
-from quotemem.store.forget_ledger import ledger_of
+from quotemem.store.forget_ledger import counter, ledger_of
+from quotemem.store.forget_request import admin_consent, end, expire_all, request_key
 from quotemem.store.indexed import (
     MAX_PAGE_SIZE,
     CandidateRows,
@@ -157,12 +162,15 @@ from quotemem.store.indexed import (
     TombstoneRows,
 )
 from quotemem.store.read_model import StoreReadModel
+from quotemem.store.session_labels import history_forms, history_wordings, stored_labels
 from quotemem.store.withheld_bytes import original_rows
 
 if TYPE_CHECKING:
     from quotemem.cloud.snapshot import CloudCapture
+    from quotemem.core.forget_forms import FormIndexV1
     from quotemem.core.forgotten_values import ForgottenValues
     from quotemem.service.forget import ChatWatch
+    from quotemem.store.forget_run import ForgetOwner
     from quotemem.store.writer import Writer
 
 type RepairAction = Literal["inspect", "resume", "skip"]
@@ -273,6 +281,22 @@ def _carried(writer: Writer, statement: str, vectors: ForgottenVectors | None) -
     return (vectors.vector, space), (space, values) if values else None
 
 
+def _span_pages(spans: Sequence[QuoteSpanV1]) -> Iterator[tuple[QuoteSpanV1, ...]]:
+    """Keep each consent and its one tombstone within both of the owner's limits."""
+    page: list[QuoteSpanV1] = []
+    sources: set[str] = set()
+    for span in spans:
+        if len(page) == MAX_RESTATING_SPANS or (
+                span.evidence_id not in sources and len(sources) == MAX_TOMBSTONE_SOURCES):
+            yield tuple(page)
+            page.clear()
+            sources.clear()
+        sources.add(span.evidence_id)
+        page.append(span)
+    if page:
+        yield tuple(page)
+
+
 @dataclass
 class _Captured:
     ready: InitializedWorkspace
@@ -293,34 +317,168 @@ def repair_policy(value: str) -> RepairPolicy:
     return cast(RepairPolicy, value)
 
 
-_COMPLETED_OUTCOMES = frozenset({"verified", "forgotten_earlier"})
+def _active_evidence(rows: Iterable[dict[str, Any] | None]) -> list[dict[str, Any]]:
+    """Only evidence still active at the time of the read."""
+    return [row for row in rows if row is not None and row["state"] == "active"]
 
 
-def locate_history_values(scope_id: str, texts: list[str],
-                    stones: Iterable[Mapping[str, Any]]) -> list[list[tuple[int, int]]]:
-    """Apply the store's armed checks and the values of this scope's sealed statements."""
+@dataclass(frozen=True)
+class _HistoryCheck:
+    """What a scope's history check reads from the store, opened once per store state.
+
+    Attributes:
+        commit: The store's commit sequence it was read at. Any later commit retires it.
+        expires: Monotonic time after which it is dropped unused.
+        stored: The keyed digest of the stored rows it was read from (`_history_rows`).
+        forms: Patterns for the values of the sealed statements and their source wordings.
+        translations: Each statement's sealed index of translated forms.
+    """
+
+    commit: int
+    expires: float
+    stored: str
+    forms: list[re.Pattern[str]] = field(repr=False)
+    translations: list[tuple[FormIndexV1, str]] = field(repr=False)
+
+
+_HISTORY_CHECK_SECONDS = 30.0
+"""How long an opened history check waits for its request, from the plugin's prepare step
+through a slow recall and the host's model start, and between the steps of one turn."""
+_HISTORY_CHECK_USERS = 8
+
+
+@dataclass(frozen=True)
+class HistoryAnswer:
+    """What a history check answers for one request.
+
+    Attributes:
+        ranges: Character ranges per text, in request order.
+        generation: The user's history generation (`AgentStore.history_generation`).
+        complete: Whether every part of the check ran for every text
+            (`history_check_complete`); when not, a later check can mask more.
+    """
+
+    ranges: list[list[tuple[int, int]]]
+    generation: str
+    complete: bool
+
+
+HISTORY_TEXT_LIMIT = 8192
+"""The longest text whose dictionary and part checks run in a history check: a longer one is
+skipped by `translated_ranges` and `history_gate_ranges` (``ingestion.late_message``)."""
+
+
+def history_check_complete(texts: Sequence[str],
+                           translations: Sequence[tuple[FormIndexV1, str]],
+                           deadline: float) -> bool:
+    """Whether `locate_history_values` ran every check on ``texts``, read after it returned.
+
+    The exact-value masks always run to the end. The dictionary and part checks run only
+    when there are ``translations``; they skip a text over `HISTORY_TEXT_LIMIT` and stop at
+    ``deadline``. The clock only moves forward, so if it is still before the deadline now,
+    no check inside saw it pass.
+    """
+    return not translations or (time.monotonic() < deadline
+                                and all(len(text) <= HISTORY_TEXT_LIMIT for text in texts))
+
+
+_GENERATION_COUNTERS = ("erase_epoch", "tombstone_seq", "consent_epoch")
+"""Scope counters that only grow: a forget, an erase and a deletion each advance one, so a
+history generation is never given again once what it covered has changed."""
+
+
+@dataclass(frozen=True)
+class _HistoryRows:
+    """The committed rows a scope's history check reads, before any statement is opened.
+
+    Attributes:
+        tombstones: The scope's tombstone rows (`IndexedReader.history_tombstones`).
+        controls: Each tombstone's value Control row, in the same order, or None.
+        wordings: The phrases its sources withhold (`history_wordings`).
+        stored: The keyed digest of all three (`_history_rows`).
+    """
+
+    tombstones: list[dict[str, Any]]
+    controls: list[dict[str, Any] | None]
+    wordings: set[str] = field(repr=False)
+    stored: str
+
+
+def _history_rows(writer: Writer, scope: ScopeV1) -> _HistoryRows:
+    """Read what the history check reads from the store, and bind it under the store's key."""
+    from quotemem.core.identity import control_id
+    from quotemem.store.forget_values import values_key
+
+    rows = writer.indexed_reader().history_tombstones(scope)
+    keys = [control_id(values_key(scope.scope_id, row["object_id"])) for row in rows]
+    controls = writer.get_rows("control", keys) if keys else []
+    words = history_wordings(writer, scope.scope_id, rows)
+    stored = writer.bind_content("history-generation-stored", {
+        "scope_id": scope.scope_id,
+        "counters": [counter(writer, f"{name}:{scope.scope_id}")
+                     for name in _GENERATION_COUNTERS],
+        # Only what decides a mask: a statement by its digest, and whether it has a forms
+        # index (written once, in its tombstone's commit, so the tombstone pins its content).
+        "tombstones": sorted(
+            [row["object_id"], row["statement_digest"], sorted(row["source_evidence_ids"]),
+             row["forget_run_id"], control is not None and bool(control["value"].get("forms"))]
+            for row, control in zip(rows, controls, strict=True)),
+        "wordings": sorted(words),
+    })
+    return _HistoryRows(rows, controls, words, stored)
+
+
+def _history_generation(writer: Writer, scope_id: str, stored: str) -> str:
+    """The history generation: the stored rows' digest with the scope's armed plans, read now.
+
+    A forget arms its values in this process before its tombstone is written; the check
+    applies them at once, so they are read on every answer, never kept with the rows.
+    """
+    from quotemem.store.forgotten_needles import port
+
+    armed = [[plan.plan_ref, plan.armed_seq, plan.armed_at,
+              sorted(value.needle_id for value in plan.values)]
+             for plan in port().armed(scope_id)]
+    return writer.bind_content("history-generation", {"stored": stored, "armed": armed})
+
+
+def locate_history_values(
+    scope_id: str, texts: list[str], stones: Iterable[Mapping[str, Any]],
+    wordings: Iterable[str] = (), translations: Sequence[tuple[FormIndexV1, str]] = (),
+    *, deadline: float = math.inf, forms: Sequence[re.Pattern[str]] | None = None,
+) -> list[list[tuple[int, int]]]:
+    """Apply the store's armed checks and the values of this scope's sealed statements.
+
+    ``forms`` are the patterns of ``stones`` and ``wordings`` when a caller already has them.
+    """
     from quotemem.agent.exact_values import merge_spans
-    from quotemem.core.forget_reword import codes_of, forgotten_values, value_pattern
-    from quotemem.core.forgotten_names import names_of
-    from quotemem.forget_kernel.needles import short_values, text_values
-    from quotemem.store.forget_admission import value_phrases
+    from quotemem.ingestion.late_message import history_gate_ranges, translated_ranges
     from quotemem.store.forgotten_needles import AddMode, TextRole, TextUnit, port
 
-    values: set[str] = set()
-    for stone in stones:
-        statement = str(stone["statement"])
-        values.update(forgotten_values(statement, [statement]))
-        values.update(names_of(statement))
-        values.update(value_phrases(statement))
-        values.update(codes_of(statement))
-        values.update(short_values(stone))
-        values.update(value for _, value in text_values(statement))
-    forms = [value_pattern(value) for value in values if value.strip()]
+    if forms is None:
+        forms = history_forms(stones, wordings)
     result: list[list[tuple[int, int]]] = []
     for text in texts:
         hits = port().char_ranges(scope_id, TextUnit("", text, TextRole.TOOL), AddMode.AGENT)
         hits.extend(match.span() for form in forms for match in form.finditer(text))
         result.append(merge_spans(hits))
+
+    # Never let dictionary work on a long chat crowd out an exact mask.
+    if translations:
+        for i, text in enumerate(texts):
+            if time.monotonic() >= deadline:
+                break
+            spans = list(translated_ranges(translations, text, history_deadline=deadline))
+            if spans:
+                result[i] = merge_spans([*result[i], *spans])
+        grounded = [(index, statement) for index, statement in translations if index.gate]
+        if grounded:
+            for i, text in enumerate(texts):
+                if time.monotonic() >= deadline:
+                    break
+                extra = list(history_gate_ranges(grounded, text, deadline))
+                if extra:
+                    result[i] = merge_spans([*result[i], *extra])
     return result
 
 
@@ -341,6 +499,7 @@ class AgentStore:
         self._captured: _Captured | None = None
         self._lifetime: ServiceLifetime | None = None
         self._details: tuple[int, dict[str, object]] | None = None
+        self._history_checks: dict[str, _HistoryCheck] = {}
         self._lock = threading.Lock()
         self._deleting: set[str] = set()
         self._repaired: dict[str, str] = {}
@@ -348,6 +507,8 @@ class AgentStore:
         """The store's checks of forgotten kept values (``core.forgotten_values``), set on its
         Writer before the runtime builds anything on it; ``on_open`` then runs."""
         self.on_open: Callable[[], None] | None = None
+        self._writer: Writer | None = None
+        """The store's Writer, from the moment ``on_open`` runs."""
         self._graphs = GraphCache(clock_ms)
         self._system = DerivedCache(clock_ms)
         self._conversations = SourceCache(clock_ms)
@@ -362,6 +523,7 @@ class AgentStore:
             if self.port is not None:
                 # Before any Add of this run is ordered or committed.
                 ready.writer.forgotten_values = self.port
+                self._writer = ready.writer
                 if self.on_open is not None:
                     self.on_open()
             controller = factory(ready, publisher, auth, **kwargs)
@@ -371,7 +533,9 @@ class AgentStore:
         return cast(ControllerFactory, build)
 
     def attach(self, lifetime: ServiceLifetime) -> None:
-        """Bind the runtime's request lifetime once it has started."""
+        """Discard expired requests before the first read, then bind the runtime lifetime."""
+        if self._captured is not None:
+            expire_all(self._captured.ready.writer, now=self._clock_ms(), starting=True)
         self._lifetime = lifetime
 
     @property
@@ -398,6 +562,14 @@ class AgentStore:
         return captured.auth.resolve(AuthRequest(requested_scope=scope, now_ms=self._clock_ms()))
 
     # Details ---------------------------------------------------------------------
+    @contextmanager
+    def replying_to_add(self, user_id: str) -> Iterator[None]:
+        """Keep the Add's place until its public answer is ready to send."""
+        captured = self._captured
+        gate = None if captured is None else known_gate(captured.ready.writer)
+        with gate.adding(scope_id("user", user_id)) if gate is not None else nullcontext():
+            yield
+
     def deleting_any(self) -> bool:
         """Whether any user is being deleted (the gateway then reads each Add's user)."""
         with self._lock:
@@ -449,14 +621,8 @@ class AgentStore:
                 "user_id": users.get(scope), "scope_id": scope, "stage": value.get("stage"),
                 "error_code": value.get("error_code"), "since_ms": row.get("updated_at"),
             })
-        from quotemem.store.forget_run import attended_forgets
         from quotemem.store.records_scrub import scrub_status
 
-        attention: list[dict[str, object]] = []
-        for scope, user_id in sorted(users.items()):
-            stuck = attended_forgets(writer, ScopeV1(scope_kind="user", scope_id=scope))
-            if stuck:
-                attention.append({"user_id": user_id, "scope_id": scope, "controllers": stuck})
         reader = writer.indexed_reader()
         owners = 0
         after: str | None = None
@@ -472,7 +638,8 @@ class AgentStore:
         return {
             "registered_scopes": scopes, "users": len(users),
             "active_add_owners": owners, "quarantined_users": quarantined,
-            "forget_attention_users": attention,
+            # A refused forget ends and releases its user, so none waits for a repair.
+            "forget_attention_users": [],
             "embedding": {
                 "canary_state": ready.drift_state,
                 "mean_cosine_deviation": round(ready.mean_cosine_deviation, 6),
@@ -550,6 +717,48 @@ class AgentStore:
 
         return self._admitted(read)
 
+    def source_neighbourhood(self, request: MemoryNeighbourhoodRequestV1,
+                             mask: Callable[[str], str] | None = None, *,
+                             words: Callable[[str], str] | None = None, hidden: bool = False,
+                             ) -> SourceAnswer:
+        """One memory's neighbourhood as ``/memory/neighbourhood`` answers it
+        (``api.memory_neighbourhood``), made with ``mask`` and, for a subject's name,
+        ``words`` inside the original-text view's pinned read; its mark names ``hidden``, as
+        `source_sessions`.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` while the store is not open or stopping;
+                ``memory_not_found`` and the reading's refusals.
+        """
+        def read(captured: _Captured) -> SourceAnswer:
+            return SourceReading(captured.ready.writer, captured.publisher, captured.auth,
+                                 clock=self._clock_ms).neighbourhood(
+                request, mask, words=words, hidden=hidden)
+
+        return self._admitted(read)
+
+    def projected_review(self, user: str, session: str, request: str) -> bool:
+        """Whether this Add sealed a decision before extraction.
+
+        Check just its own parts before requesting a pinned conversation page.
+        This hint grants no access to a position or its text.
+        """
+        def read(captured: _Captured) -> bool:
+            scope = self._scope(captured, user)
+            with captured.ready.writer.mutex:
+                return any(span["reason"] == "forgotten_value" and span.get("review")
+                           for row in self._message_parts(captured, scope, session, request)
+                           for span in row["withheld_spans"])
+        return self._admitted(read)
+
+    def held_items(self, request: HeldRequest, mask: Callable[[str], str] | None,
+                   origin: tuple[str, str] | None = None,
+                   refs: frozenset[str] | None = None) -> SourceAnswer:
+        """The user's pending Add decisions, under the conversation read pin."""
+        return self._admitted(lambda captured: SourceReading(
+            captured.ready.writer, captured.publisher, captured.auth,
+            clock=self._clock_ms).held(request, mask, origin, refs))
+
     def source_current(self, user_id: str, answer: SourceAnswer) -> bool:
         """Whether ``answer`` may still be delivered: the user's view mark is the one it was
         read under, no part it read has expired since and no review of the user's messages
@@ -566,6 +775,82 @@ class AgentStore:
                 answer.until is None or self._clock_ms() < answer.until)
 
         return self._admitted(read)
+
+    def restore_reviews(self, user_id: str, session: str, request: str,
+                        messages: dict[int, list[str]]) -> None:
+        """Attach opened reviews to the next replayed receipt on the rebuild's private store."""
+        def stage(captured: _Captured) -> None:
+            writer = captured.ready.writer
+            scope = self._scope(captured, user_id)
+            with writer.mutex:
+                writer.review_replay = {(scope.scope_id, session, request, i): values
+                                        for i, values in messages.items()}
+
+        self._admitted(stage)
+
+    def drop_held(self, user_id: str, references: list[object]) -> int:
+        """Validate the whole selection before dropping. Skip already settled references."""
+        from quotemem.publication.add_items import item_key
+
+        if not 1 <= len(references) <= 100 or not all(isinstance(r, str) for r in references):
+            raise QuoteMemError("invalid_request", "Expected 1 to 100 item references")
+        refs = cast(list[str], references)
+        if len({item_key(ref) for ref in refs}) != len(refs):
+            raise QuoteMemError("invalid_request", "Expected distinct item references")
+        return len(self._decide_held(user_id, refs, confirm=False))
+
+    def review_tool(self, user_id: str, reference: str, client: str) -> str:
+        """Remember only a known tool label, only on Adds which left a review."""
+        from quotemem.publication.add_items import item_key
+        from quotemem.store.add_review import decide
+
+        evidence, unit, number = item_key(reference)
+        return self._admitted(lambda captured: decide(
+            captured.ready.writer, self._scope(captured, user_id).scope_id,
+            evidence, unit*512 + number, self._clock_ms(), client=client))
+
+    def held_add(self, user_id: str, reference: str, *, drop: bool) -> tuple[str, str] | None:
+        """Spend a still-visible reference once, before any fresh teaching is submitted."""
+        chosen = self._decide_held(user_id, [reference], confirm=not drop)
+        if not chosen:
+            raise QuoteMemError("scope_denied", "Held Add unavailable")
+        return None if drop else (chosen[0], "confirm-" + reference)
+
+    def _decide_held(self, user_id: str, refs: list[str], *, confirm: bool) -> list[str]:
+        """Read the selection once and recheck the pin before spending any references."""
+        from quotemem.api.memory_source import HeldPage, HeldRequest
+        from quotemem.publication.add_items import item_key
+        from quotemem.store.add_review import decide
+
+        if confirm and len(refs) != 1:
+            raise QuoteMemError("invalid_request", "Expected one item reference")
+        request = HeldRequest(user_id=user_id, limit=len(refs))
+
+        def review(captured: _Captured) -> list[str]:
+            scope = self._scope(captured, user_id)
+            writer = captured.ready.writer
+            check_add_grant(self._grant(captured, scope), scope, self._clock_ms())
+            answer = SourceReading(writer, captured.publisher, captured.auth,
+                                   clock=self._clock_ms).held(
+                request, None, refs=frozenset(refs))
+            available = HeldPage.model_validate_json(answer.body).items
+            taken: list[str] = []
+            with writer.mutex:
+                now = self._clock_ms()
+                if (not available or view_mark(writer, scope.scope_id, now=now) != answer.mark
+                        or review_version(writer, scope) != answer.review):
+                    return []
+                for item in available:
+                    evidence, unit, number = item_key(item.item_ref)
+                    try:
+                        taken.append(decide(writer, scope.scope_id, evidence, unit*512 + number,
+                                            now, confirm=confirm))
+                    except QuoteMemError as error:
+                        if error.code != "scope_denied":
+                            raise
+            return taken
+
+        return self._admitted(review)
 
     def memory_graph(self, request: MemoryGraphRequestV1, mark: str | None) -> bytes:
         """A user's memory graph as ``/memory/graph`` answers it (``api.memory_graph``).
@@ -635,6 +920,16 @@ class AgentStore:
         """
         return self.live_moments(user_id).subjects
 
+    def planned_cuts(self, user_id: str, confirmation: Mapping[str, object],
+                     ) -> list[QuoteSpanV1]:
+        """The source bytes a confirmation of memories by their IDs withholds
+        (``ForgetService.planned_cuts``); none for any other confirmation."""
+        from quotemem.service.forget import ForgetService
+
+        return self._admitted(lambda captured: list(ForgetService(
+            captured.ready, captured.publisher, captured.auth, controller=captured.controller,
+            clock=self._clock_ms).planned_cuts(user_id, confirmation)))
+
     def live_moments(self, user_id: str, *, plan: MomentPlan | None = None) -> LiveMoments:
         """Read the user's live subjects and readable quote locators together."""
         def read(captured: _Captured) -> LiveMoments:
@@ -654,25 +949,15 @@ class AgentStore:
         """
         return self.cloud_fingerprint_seq()
 
-    def withholding(self, user_id: str, *, deciding: frozenset[str] = frozenset()) -> bool:
-        """Whether reads of the user's scope withhold anything now: a forget accepted but
-        not committed, or a request still awaiting a decision. A read-only photo preview
-        may decide the pending targets themselves. It cannot bypass an accepted forget
-        or a different pending target. The subject photos hide, and never
-        shred, a photo whose subject is missing from the live read (``agent.photos``).
+    def withholding(self, user_id: str) -> bool:
+        """Whether an accepted forget is still committing in this user's scope.
 
         Raises:
             QuoteMemError: ``service_unhealthy`` while the store is not open or stopping.
         """
         def read(captured: _Captured) -> bool:
             scope = self._scope(captured, user_id)
-            writer = captured.ready.writer
-            if withheld_in(writer, scope.scope_id):
-                return True
-            # A pending control may outlive the row its confirmation erased.
-            # Only an existing row could reappear if that hold were released.
-            waiting = hidden_in(writer, scope.scope_id, now=self._clock_ms()) - deciding
-            return any(writer.get_row("item", memory) is not None for memory in waiting)
+            return bool(withheld_in(captured.ready.writer, scope.scope_id))
 
         return self._admitted(read)
 
@@ -687,15 +972,13 @@ class AgentStore:
 
     # Repair ----------------------------------------------------------------------
     def repair(self, user_id: str, action: RepairAction) -> dict[str, object]:
-        """Inspect, resume or skip one user's stopped Add owner, or resume a stopped forget.
+        """Inspect, resume or skip one user's stopped Add owner.
 
         ``resume`` resumes the owner the observed budget names: it lifts a
         quarantine once the fault's cause is cleared, and also renews an exhausted
         or refused allowance. ``skip`` skips a quarantined cycle; its requests
-        complete as skipped and nothing committed is lost. A forget refused for good
-        holds the user until it completes (``forget_attention``, its controllers): it comes
-        first, since nothing of the user can be repaired around it, and both ``resume`` and
-        ``skip`` run it again (`resume_attended`); it is never skipped.
+        complete as skipped and nothing committed is lost. A forget never needs this: one that
+        is refused ends and releases the user itself (``store.forget_run.end_refused``).
 
         Raises:
             QuoteMemError: ``operation_conflict`` when there is nothing to resume or skip,
@@ -710,23 +993,11 @@ class AgentStore:
             CompletionRecoveryRequestV3(schema_version=3, user_id=user_id),
         ))
         scope = self._scope(captured, user_id)
-        from quotemem.store.forget_run import ForgetOwner, attended_forgets, resume_attended
-
-        stuck = attended_forgets(captured.ready.writer, scope)
         inspecting = action == "inspect"
-        if stuck and not inspecting:
-            done = self._admitted(lambda ready: resume_attended(ForgetOwner(
-                ready.ready.writer, ready.publisher, clock=self._clock_ms), scope))
-            with self._lock:
-                self._details = None
-            return {"user_id": user_id, "action": action, "forget_attention": stuck,
-                    "forgets_resumed": done,
-                    "forget_attention_after": attended_forgets(captured.ready.writer, scope)}
         quarantined = captured.ready.writer.is_scope_quarantined(scope.scope_id)
         budget = observed.budget
         report: dict[str, object] = {
             "user_id": user_id, "quarantined": quarantined, "action": action,
-            "forget_attention": stuck,
             "failure_cause": observed.failure_cause,
             "budget_state": None if budget is None else budget.state,
             "recovery_count": None if budget is None else budget.recovery_count,
@@ -794,15 +1065,15 @@ class AgentStore:
 
     # Forget intents ----------------------------------------------------------------
     def expire_forget_intents(self) -> int:
-        """Drop the words and vector of every forget intent that expired unconfirmed, keeping
-        only its binding (``ForgetOwner.expire_intents``); how many. Nothing while closed."""
+        """Expire unanswered requests and unconfirmed intents, even without another turn."""
         captured = self._captured
         if captured is None or not self.open:
             return 0
         from quotemem.store.forget_run import ForgetOwner
 
-        return ForgetOwner(captured.ready.writer, captured.publisher,
-                           clock=self._clock_ms).expire_intents()
+        writer = captured.ready.writer
+        owner = ForgetOwner(writer, captured.publisher, clock=self._clock_ms)
+        return owner.expire_intents() + expire_all(writer, now=self._clock_ms())
 
     # Adds and retirement -----------------------------------------------------------
     def completed_adds(
@@ -1007,6 +1278,8 @@ class AgentStore:
 
             def kept(rows: MemoryRows) -> frozenset[str]:
                 rows.authorize()
+                if len(memory_ids) > 1:
+                    rows.prefetch_memories(memory_ids)
                 found = frozenset(memory for memory in memory_ids if (
                     item := rows.memory(memory)) is not None and not rows.withheld(item))
                 rows.finish()
@@ -1019,7 +1292,17 @@ class AgentStore:
 
         return self._admitted(read)
 
-    def history_ranges(self, user_id: str, texts: list[str]) -> list[list[tuple[int, int]]]:
+    def session_labels(self, user_id: str) -> Callable[[str], str | None]:
+        """The projection for one user's Add receipt or import preview."""
+        def read(captured: _Captured) -> Callable[[str], str | None]:
+            scope = self._scope(captured, user_id)
+            writer = captured.ready.writer
+            pending = bool(withheld_in(writer, scope.scope_id))
+            return stored_labels(writer, scope, pending=pending)
+
+        return self._admitted(read)
+
+    def history_ranges(self, user_id: str, texts: list[str]) -> HistoryAnswer:
         """Locate forgotten values in the caller's request copy, without storing it.
 
         Args:
@@ -1027,16 +1310,95 @@ class AgentStore:
             texts: The text of each historical message.
 
         Returns:
-            Character ranges per message, never the values or their sources.
+            Character ranges per message, never the values or their sources, and the user's
+            history generation (`history_generation`), read before the ranges: the ranges
+            are never older than the generation they carry.
         """
+        from quotemem.store.forget_values import opened_forms
         from quotemem.store.withheld_bytes import opened_tombstones
 
-        def read(captured: _Captured) -> list[list[tuple[int, int]]]:
+        def opened(writer: Writer, scope: ScopeV1, commit: int,
+                   deadline: float) -> tuple[_HistoryCheck, bool]:
+            read = _history_rows(writer, scope)
+            stones = list(opened_tombstones(writer, read.tombstones))
+            # The host supplies text alone. Batch the sealed indexes and open
+            # only the forms to keep earlier messages away from encoders.
+            translations: list[tuple[FormIndexV1, str]] = []
+            complete = True
+            for stone, control in zip(stones, read.controls, strict=True):
+                if time.monotonic() >= deadline:
+                    complete = False
+                    break
+                if control is None or not control["value"].get("forms"):
+                    continue
+                forms = opened_forms(writer.withheld_seal(), scope.scope_id,
+                                     stone["object_id"], control["value"])
+                if forms is not None:
+                    translations.append((forms, stone["statement"]))
+            return _HistoryCheck(commit, time.monotonic() + _HISTORY_CHECK_SECONDS, read.stored,
+                                 history_forms(stones, read.wordings), translations), complete
+
+        def read(captured: _Captured) -> HistoryAnswer:
             scope = self._scope(captured, user_id)
             writer = captured.ready.writer
-            rows = self._pages(captured, TombstoneRows(
-                scope_kind=scope.scope_kind, scope_id=scope.scope_id, after_tombstone_seq=0))
-            return locate_history_values(scope.scope_id, texts, opened_tombstones(writer, rows))
+            # Reserve half the plugin's 200 ms for the socket, host scheduling
+            # and the ordinary check, which always runs to completion.
+            started = time.monotonic()
+            deadline = started + 0.100
+            # Opening the sealed statements depends on the store alone, never on
+            # the request. A plugin's prepare step asks with no text while the host
+            # is still starting its model, so the request that follows only matches.
+            # Any commit retires what was opened: a forget, an erase or an Add.
+            commit = writer.get_counter("commit_seq")
+            with self._lock:
+                for key in [key for key, kept in self._history_checks.items()
+                            if kept.expires <= started or kept.commit != commit]:
+                    del self._history_checks[key]
+                check = self._history_checks.get(scope.scope_id)
+            # Only a check opened whole is kept, so one kept was opened whole.
+            complete = True
+            if check is None:
+                check, complete = opened(writer, scope, commit,
+                                         deadline if texts else math.inf)
+                if complete:
+                    with self._lock:
+                        while len(self._history_checks) >= _HISTORY_CHECK_USERS:
+                            del self._history_checks[next(iter(self._history_checks))]
+                        self._history_checks[scope.scope_id] = check
+            generation = _history_generation(writer, scope.scope_id, check.stored)
+            ranges = locate_history_values(scope.scope_id, texts, (), (), check.translations,
+                                           deadline=deadline, forms=check.forms)
+            return HistoryAnswer(ranges, generation, complete and history_check_complete(
+                texts, check.translations, deadline))
+
+        return self._admitted(read)
+
+    def history_generation(self, user_id: str) -> str:
+        """The user's history generation, as a history check would answer it now.
+
+        Two answers for one user carry the same generation exactly when the stored rows and
+        armed plans the check reads are the same: what it masks in any text is then the same.
+        It is a base64url HMAC under the store's key, so it survives a restart, differs
+        between users and stores, and tells nothing of what was forgotten. Forgets, erases
+        and deletions advance counters it covers, so it is never given again after a change.
+        A rebuild writes every row anew, so the rebuilt store answers a new one. No sealed
+        statement or forms index is opened: a forget's answer pays for the rows' read alone.
+
+        Args:
+            user_id: The exact user.
+
+        Returns:
+            The generation, 43 characters of ``[A-Za-z0-9_-]``.
+        """
+        def read(captured: _Captured) -> str:
+            scope = self._scope(captured, user_id)
+            writer = captured.ready.writer
+            commit = writer.get_counter("commit_seq")
+            with self._lock:
+                kept = self._history_checks.get(scope.scope_id)
+            stored = (kept.stored if kept is not None and kept.commit == commit
+                      else _history_rows(writer, scope).stored)
+            return _history_generation(writer, scope.scope_id, stored)
 
         return self._admitted(read)
 
@@ -1074,8 +1436,9 @@ class AgentStore:
             return None
 
     def retire(self, user_id: str, ranges: Sequence[QuotedRange],
-               relation: SupersedeRelation) -> int:
-        """End, as ``relation``, the user's active memories that quote mostly ``ranges``.
+               relation: SupersedeRelation, end_at: EndedV1 | None = None) -> int:
+        """End, as ``relation`` and at ``end_at``, the user's active memories that quote mostly
+        ``ranges``.
 
         Each memory is ended by its own idempotent ``entity_update`` run (request id
         ``retire:<memory id>``), so a repeat finds nothing left to end.
@@ -1097,21 +1460,88 @@ class AgentStore:
                 found = memories_quoting(writer, scope, ranges)
             return sum(retire.retire(
                 scope=scope, request_id=f"retire:{memory.memory_id}",
-                memory_id=memory.memory_id, expected_revision_id=memory.revision_id,
-                relation=relation,
+                proof=memory,
+                relation=relation, end_at=end_at,
             ) for memory in found)
 
         return self._admitted(run)
 
+    def _admin_owner(self, captured: _Captured, replay_at: int | None = None) -> ForgetOwner:
+        """Verify the stored act at admission. Embed only the readable remainders."""
+        from quotemem.store.forget_run import ForgetOwner, workspace_embedding
+
+        writer = captured.ready.writer
+        owner = ForgetOwner(writer, captured.publisher, clock=self._clock_ms, replay_at=replay_at)
+        owner.embed_remainders_with(
+            lambda texts: workspace_embedding(writer, captured.ready.providers.embedding, texts))
+        return owner
+
+    def _admin_done(
+        self, writer: Writer, scope: ScopeV1, consent: ConsentV1, receipt: str,
+    ) -> None:
+        """Each page has one record. Release its proposed rows once its receipt exists."""
+        record_id = consent.request.removeprefix(request_key(scope.scope_id, ""))
+        end(writer, scope, record_id, "done", (1,) if consent.items else (), receipt,
+            now=self._clock_ms())
+
+    def _withhold_page(
+        self, captured: _Captured, owner: ForgetOwner, scope: ScopeV1, session: str,
+        kind: Literal["replay", "value"], facts: AdminFacts, seed: ForgetSeedV1,
+        enforces: int | None = None,
+    ) -> None:
+        """Apply one complete page of store-proven spans under its tombstone."""
+        writer = captured.ready.writer
+        grant = self._grant(captured, scope)
+        consent = admin_consent(writer, scope, kind, facts, now=self._clock_ms())
+        if consent.items or set(consent.sources) != set(facts.spans):
+            raise QuoteMemError("consent_exceeded", "The store did not confirm every range")
+        result = owner.carry_out(scope, grant, session_id=session, consent=consent, seed=seed,
+                                 enforces=enforces)
+        if not result.complete or not result.receipts or result.withheld != consent.sources:
+            raise QuoteMemError("operation_conflict", "The page was not fully withheld")
+        self._admin_done(writer, scope, consent, result.receipts[-1])
+
+    def restore_conversation_cut(self, user_id: str, session: str, request: str) -> None:
+        """Restore only this replayed Add's withheld markers, never later live messages."""
+        from quotemem.core.forget_state import CONVERSATION_PURPOSE
+
+        def run(captured: _Captured) -> None:
+            scope = self._scope(captured, user_id)
+            writer = captured.ready.writer
+            grant = self._grant(captured, scope)
+            owner = self._admin_owner(captured)
+            with owner.erasure_turn(scope):
+                rows = self._message_parts(captured, scope, session, request)
+                spans = [QuoteSpanV1(evidence_id=row["object_id"], byte_start=row["byte_start"],
+                                     byte_end=row["byte_end"]) for row in rows
+                         if row["state"] == "active" and not any(
+                             span.get("whole_conversation") for span in row["withheld_spans"])]
+                with writer.write_scope():
+                    handle = writer.bind_content(CONVERSATION_PURPOSE, [scope.scope_id, session])
+                for page in _span_pages(spans):
+                    facts = AdminFacts(conversation=handle, adds=((session, request),),
+                                       spans=page)
+                    consent = admin_consent(writer, scope, "conversation", facts,
+                                            now=self._clock_ms())
+                    intent = owner.prepare_spans(
+                        scope, grant, session_id=session, spans=page, seed=None,
+                        conversation=handle, consent=consent)
+                    result = owner.forget_spans(scope, grant, session_id=session,
+                                                intent=intent.intent_key)
+                    self._admin_done(writer, scope, consent, result.receipt_ref)
+
+        self._admitted(run)
+
     def forget_withheld(self, user_id: str, statement: str, *,
+                        markers: Set[QuotedRange],
                         enforces: int | None = None, replay_at: int | None = None,
                         vectors: ForgottenVectors | None = None) -> int:
         """Tombstone ``statement`` over the user's withheld markers; how many were withheld.
 
         A rebuild's replay of a forget whose words its journal replaced by the withheld
-        marker (``quotemem.agent.rebuild``): every marker an active Evidence part of the user
-        holds is withheld by a forget of sentences seeded with ``statement``
-        (``StatementForget.forget_sentences``), so the new store holds the old one's
+        marker (``quotemem.agent.rebuild``): only the markers export inserted at the
+        supplied message offsets are withheld by a forget of sentences seeded with ``statement``
+        (``ForgetOwner.carry_out``), so the new store holds the old one's
         tombstone and forget shadow, and Search reads a part holding a marker as the old
         store read the part whose words it withheld: as no hit. Neither the statement nor
         its values are embedded (`_carried`): the tombstone takes the old store's vector and
@@ -1127,41 +1557,22 @@ class AgentStore:
             QuoteMemError: ``operation_conflict`` when a forget of sentences did not complete;
                 the core's refusals (``store.forget_run``).
         """
-        from quotemem.service.forget_statement import StatementForget
-        from quotemem.store.forget_run import ForgetOwner
-
         def run(captured: _Captured) -> int:
             scope = self._scope(captured, user_id)
-            spans = self._markers(captured, scope)
+            spans, adds = self._markers(captured, scope, markers)
             if not spans:
                 return 0
             writer = captured.ready.writer
-            owner = ForgetOwner(writer, captured.publisher, clock=self._clock_ms,
-                                replay_at=replay_at)
-            forget = StatementForget(
-                writer, owner, search=None, provider=None, clock=self._clock_ms,
-                complete=True, embedder=captured.ready.providers.embedding,
-            )
+            owner = self._admin_owner(captured, replay_at)
             vector, values = _carried(writer, statement, vectors)
-            # The remainders the forget leaves readable are embedded; its values never are.
-            owner.embed_values_with(None)
-            owner.carry_seed_values(values)
-            chunk: list[QuoteSpanV1] = []
-            chunks: list[list[QuoteSpanV1]] = [chunk]
-            for span in spans:
-                if len(chunk) == MAX_RESTATING_SPANS or (
-                        span.evidence_id not in {held.evidence_id for held in chunk}
-                        and len({held.evidence_id for held in chunk}) == MAX_TOMBSTONE_SOURCES):
-                    chunk = []
-                    chunks.append(chunk)
-                chunk.append(span)
-            for part in chunks:
-                outcome = forget.forget_sentences(
-                    scope, self._grant(captured, scope), session_id="quotemem-rebuild",
-                    statement=statement, spans=part, enforces=enforces, vector=vector)
-                if outcome.outcome != "verified":
-                    raise QuoteMemError("operation_conflict",
-                                        "A replayed forget did not complete; run again")
+            seed = ForgetSeedV1(statement=canonical_statement(statement),
+                                embedding=list(vector[0]), embedding_space=vector[1])
+            owner.carry_seed_values(values, None if vectors is None else vectors.forms)
+            for part in _span_pages(spans):
+                facts = AdminFacts(spans=part, seeded=True,
+                                   adds=tuple(sorted({adds[span.evidence_id] for span in part})))
+                self._withhold_page(captured, owner, scope, "quotemem-rebuild", "replay",
+                                    facts, seed, enforces)
             return len(spans)
 
         return self._admitted(run)
@@ -1190,14 +1601,14 @@ class AgentStore:
         A rebuild's safety pass (``quotemem.agent.rebuild``): ``sources`` are the (session id,
         request id) of the user's Adds the old store took at or before the forget, and only
         a current memory drawn from their Evidence alone is forgotten
-        (``StatementForget.forget_earlier``): such a memory is forgotten again without a vote
-        when its words or the forget shadow match it, else when the judge finds it states the
-        fact; a later restatement is untouched.
+        (``StatementForget.forget_earlier``). A shared name or topic can nominate a memory.
+        The store checks that the proposed memories belong to the earlier Adds before
+        admitting the replay. A later restatement is untouched.
         ``enforces`` is the old store's admission time of that forget: the forget shadow
         keeps the stamps the replay gave it. The memories of ``keep`` (`held_memories`: the
         old store held them after every forget) are never forgotten. ``partly`` (the Adds
         whose words the old store's forgets partly withheld) and ``held`` (the ranges its
-        memories quoted) name what the old store never held, which goes without a vote.
+        memories quoted) identify what the old store never held.
         Nothing forgotten is embedded: the tombstones of the memories it forgets keep no value
         vectors.
 
@@ -1291,6 +1702,28 @@ class AgentStore:
             parts = [part for part in read.adds[key[:2]] if part["ordinal"] == key[2]]
             read.messages[key] = Message(list(original_rows(writer, parts or [row])))
         return key
+
+    def cut_messages(self, user_id: str) -> Iterator[tuple[str, Sequence[int]]]:
+        """Each stored message of the user that has several parts, read whole with its
+        original bytes, and the characters its second and later parts begin at
+        (``secret_registry.KeptSecrets.read_parts``). Read only, also while the store opens."""
+        writer = self._writer
+        if writer is None or not user_id:
+            return
+        parts: list[dict[str, Any]] = []
+        reader, after = writer.indexed_reader(), None
+        query = EvidenceRows(scope_kind="user", scope_id=scope_id("user", user_id))
+        while True:
+            page = reader.page(query, after=after, limit=MAX_PAGE_SIZE)
+            parts.extend(row for row in page if row["byte_start"] or (
+                row["byte_end"] > MAX_EVIDENCE_PART_BYTES - 4))
+            if len(page) < MAX_PAGE_SIZE:
+                break
+            after = cast(str, page[-1]["object_id"])
+        for message in messages(original_rows(writer, parts)).values():
+            whole = Message(message)
+            if whole.starts:
+                yield whole.text, whole.starts
 
     def _ranges(self, captured: _Captured, scope: ScopeV1,
                 spans: Iterable[tuple[str, int, int]], read: _Read,
@@ -1451,13 +1884,31 @@ class AgentStore:
             list[dict[str, Any]], parts)))) for message_key, parts in messages(rows).items()}
 
     def _value_places(self, captured: _Captured, scope: ScopeV1, marks: ScopeMarks,
-                      key: ValueKey | None) -> tuple[list[QuoteSpanV1], int, int]:
+                      key: ValueKey | None, *, removing: bool = False,
+                      ) -> tuple[list[QuoteSpanV1], int, int]:
         """The places of the scope's active Evidence that hold a marked value, each message
         read as one text (`_scope_messages`): each said before its mark (to withhold), how
         many said after it (kept), and how many places hold a marked short value's
         characters outside its labeled places (``value_port.value_places``). The removal and
         the look again both read it."""
-        places = value_places(marks, key, self._scope_messages(captured, scope))
+        found = self._scope_messages(captured, scope)
+        places = value_places(marks, key, found)
+        if removing and places.before:
+            # A sweep can cover a subset of the published marks. Check every proposed
+            # range against the Writer's port, including values crossing a part boundary.
+            port = captured.ready.writer.forgotten_values
+            if port is None or not port.active(scope.scope_id):
+                raise QuoteMemError("consent_refused", "No values are marked for this user")
+            wanted = {identity for identity, _, _ in places.before}
+            parts = [part for message in found.values()
+                     if any(row["object_id"] in wanted for row in message.parts)
+                     for part in message.parts]
+            rows = {row["object_id"]: row for row in parts}
+            quotes = [(rows[identity], low, high) for identity, low, high in places.before]
+            _, proved = port.fact(scope.scope_id, (), quotes, parts)
+            if any((low, high) not in proved.get(identity, ())
+                   for identity, low, high in places.before):
+                raise QuoteMemError("consent_refused", "A value is outside the published marks")
         return ([QuoteSpanV1(evidence_id=evidence_id, byte_start=start, byte_end=end)
                  for evidence_id, start, end in places.before],
                 places.after, places.unlabeled)
@@ -1526,17 +1977,21 @@ class AgentStore:
         return found, scrubbing
 
     def session_start(self, user_id: str, session_id: str,
-                      skip: Callable[[str], bool]) -> int | None:
+                      skip: Callable[[str], bool],
+                      ) -> int | Literal["forgotten_conversation"] | None:
         """When the first stored message of one session of a user was said (its own time,
         else when it was received), among the Adds whose request id ``skip`` does not mark;
         None when there is none. The past-history import leaves a session's turns from then
-        on to the plugin that saved them (``agent.history_import``)."""
-        def read(captured: _Captured) -> int | None:
+        on to the plugin that saved them. A whole conversation cut takes precedence over
+        both this cutoff and the import ledger."""
+        def read(captured: _Captured) -> int | Literal["forgotten_conversation"] | None:
             scope = self._scope(captured, user_id)
             first: int | None = None
             for row in self._pages(captured, EvidenceRows(
                     scope_kind=scope.scope_kind, scope_id=scope.scope_id,
                     session_id=session_id)):
+                if any(span.get("whole_conversation") for span in row["withheld_spans"]):
+                    return "forgotten_conversation"
                 if skip(str(row.get("request_id") or "")):
                     continue
                 observed = row.get("source_observed_at")
@@ -1716,9 +2171,10 @@ class AgentStore:
         Raises:
             QuoteMemError: The core's refusals of a forget.
         """
-        from quotemem.service.forget import ForgetService
-        from quotemem.service.forget_statement import StatementForget
-        from quotemem.store.forget_run import ForgetOwner
+        from quotemem.store.forget_run import workspace_embedding
+
+        if marks.user_id != user_id:
+            raise QuoteMemError("scope_denied", "Value marks belong to a different user")
 
         def run(captured: _Captured) -> ValueSweepResult:
             writer = captured.ready.writer
@@ -1726,8 +2182,8 @@ class AgentStore:
             if writer.get_control(f"scope:{scope.scope_id}") is None:
                 return ValueSweepResult()
             self._wait_idle(captured, scope)
-            service = ForgetService(captured.ready, captured.publisher, captured.auth,
-                                    controller=captured.controller, clock=self._clock_ms)
+            owner = self._admin_owner(captured)
+            session = "quotemem-secrets"
             forgotten: list[tuple[str, str]] = []
             for memory_id, revision, said in (self._holders(captured, scope, marks, key)
                                               if remove else ()):
@@ -1736,43 +2192,35 @@ class AgentStore:
                         or current["current_revision_id"] != revision:
                     continue
                 try:
-                    prepared = service.prepare_memory_forget(MemoryForgetPrepareRequestV1(
-                        schema_version=1, user_id=user_id,
-                        client_session_id="quotemem-secrets",
-                        request_id=f"secret-value-{revision}", memory_id=memory_id,
+                    grant = self._grant(captured, scope)
+                    consent = admin_consent(writer, scope, "value",
+                                            AdminFacts(memory_ids=(memory_id,)),
+                                            now=self._clock_ms())
+                    prepared = owner.prepare(
+                        scope, grant, session_id=session, memory_id=memory_id,
+                        expected_revision_id=revision, support_only=True, consent=consent)
+                    result = owner.forget(
+                        scope, grant, session_id=session, memory_id=memory_id,
                         expected_revision_id=revision,
-                    ))
-                    service.forget_memory(prepared.confirmation)
+                        expected_content_hash=prepared.expected_content_hash,
+                        intent=prepared.intent_key)
+                    self._admin_done(writer, scope, consent, result.receipt_ref)
                     forgotten.append((memory_id, said))
                 except QuoteMemError as error:
                     if error.code != "scope_denied" or writer.get_row("item", memory_id):
                         raise
                 self._wait_idle(captured, scope)
-            spans = self._value_places(captured, scope, marks, key)[0] if remove else []
+            spans = self._value_places(
+                captured, scope, marks, key, removing=True)[0] if remove else []
             if spans:
-                forget = StatementForget(
-                    writer, ForgetOwner(writer, captured.publisher, clock=self._clock_ms),
-                    search=None, provider=None, clock=self._clock_ms, complete=True,
-                    embedder=captured.ready.providers.embedding,
-                )
+                space, vectors = workspace_embedding(
+                    writer, captured.ready.providers.embedding, [statement])
+                seed = ForgetSeedV1(statement=canonical_statement(statement),
+                                    embedding=list(vectors[0]), embedding_space=space)
                 spans.sort(key=lambda span: (span.evidence_id, span.byte_start))
-                chunk: list[QuoteSpanV1] = []
-                chunks: list[list[QuoteSpanV1]] = [chunk]
-                for span in spans:
-                    if len(chunk) == MAX_RESTATING_SPANS or (
-                            span.evidence_id not in {held.evidence_id for held in chunk}
-                            and len({held.evidence_id for held in chunk})
-                            == MAX_TOMBSTONE_SOURCES):
-                        chunk = []
-                        chunks.append(chunk)
-                    chunk.append(span)
-                for part in chunks:
-                    outcome = forget.forget_sentences(
-                        scope, self._grant(captured, scope), session_id="quotemem-secrets",
-                        statement=statement, spans=part)
-                    if outcome.outcome not in _COMPLETED_OUTCOMES:
-                        raise QuoteMemError("operation_conflict",
-                                            "A forget of a kept secret did not complete")
+                for part in _span_pages(spans):
+                    self._withhold_page(captured, owner, scope, session, "value",
+                                        AdminFacts(spans=part), seed)
                     self._wait_idle(captured, scope)
             if remove:
                 # The records that showed what was withheld leave in the background.
@@ -1790,6 +2238,7 @@ class AgentStore:
 
     def statement_verified(self, user_id: str, binding: str) -> bool:
         """Read the published statement receipt after an interrupted photo settlement."""
+        from quotemem.core.forget_outcome import VERIFIED, stored_status
         from quotemem.store.forget_ledger import ledger_of
 
         def read(captured: _Captured) -> bool:
@@ -1797,9 +2246,11 @@ class AgentStore:
             ledger = ledger_of(captured.ready.writer, self._clock_ms)
             receipt = ledger.statement_receipt(scope.scope_id, binding)
             statement = None if receipt is None else receipt.statement
-            return statement is not None and (
-                statement.recheck_verified is True or all(
-                    row.outcome in _COMPLETED_OUTCOMES for row in statement.outcomes))
+            if statement is None:
+                return False
+            saved = ledger.plan(scope.scope_id, binding)
+            return stored_status(None if saved is None else saved.state,
+                                 statement.recheck_verified) == VERIFIED
 
         return self._admitted(read)
 
@@ -1829,11 +2280,16 @@ class AgentStore:
 
         return self._admitted(run)
 
-    def _markers(self, captured: _Captured, scope: ScopeV1) -> list[QuoteSpanV1]:
+    def _markers(
+        self, captured: _Captured, scope: ScopeV1, markers: Set[QuotedRange],
+    ) -> tuple[list[QuoteSpanV1], dict[str, tuple[str, str]]]:
         """Each withheld marker in the active Evidence of ``scope``, in message bytes, read
         with the bytes an earlier forget filled put back (``store.withheld_bytes``)."""
         marker = WITHHELD_MARKER.encode("utf-8")
         found: list[QuoteSpanV1] = []
+        adds: dict[str, tuple[str, str]] = {}
+        if not markers:
+            return found, adds
         for row in original_rows(captured.ready.writer, self._pages(
                 captured, EvidenceRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id))):
             if row["state"] != "active" or WITHHELD_MARKER not in row["text"]:
@@ -1842,10 +2298,13 @@ class AgentStore:
             at = data.find(marker)
             while at >= 0:
                 start = cast(int, row["byte_start"]) + at
-                found.append(QuoteSpanV1(evidence_id=row["object_id"], byte_start=start,
-                                         byte_end=start + len(marker)))
+                if QuotedRange(row["session_id"], row["request_id"], row["ordinal"],
+                               start, start + len(marker)) in markers:
+                    adds[row["object_id"]] = (row["session_id"], row["request_id"])
+                    found.append(QuoteSpanV1(evidence_id=row["object_id"], byte_start=start,
+                                             byte_end=start + len(marker)))
                 at = data.find(marker, at + len(marker))
-        return sorted(found, key=lambda span: (span.evidence_id, span.byte_start))
+        return sorted(found, key=lambda span: (span.evidence_id, span.byte_start)), adds
 
     # Deletion --------------------------------------------------------------------
     def delete_user(self, user_id: str, *,
@@ -1938,8 +2397,8 @@ class AgentStore:
     def _drop_forget_state(self, captured: _Captured, scope: ScopeV1) -> None:
         """Start the user fresh: their forgets' state goes with their memories and sources.
 
-        What the deleted history's forgets hide from reads (the shadow terms, marked
-        sentences, kept and withdrawn records), withhold from later commits (the armed values)
+        What the deleted history's forgets hide from reads (the shadow terms and marked
+        sentences), withhold from later commits (the armed values)
         and keep for their plans' checks (`Writer.drop_forget_state`) would otherwise hide or
         withhold what the user tells again: an Add answering ``added`` whose memory no read
         shows (AML#12). Every source those forgets protected is erased, which is where a
@@ -2041,7 +2500,7 @@ class AgentStore:
         for start in range(0, len(active), MAX_ERASE_SOURCES):
             rows = [writer.get_row("evidence", identity)
                     for identity in active[start:start + MAX_ERASE_SOURCES]]
-            selected = [row for row in rows if row is not None and row["state"] == "active"]
+            selected = _active_evidence(rows)
             if not selected:
                 continue
             selection = ConsentWithdrawalInputV1.model_validate({

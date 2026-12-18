@@ -17,7 +17,7 @@ export { DIRECT_START_FILE, FOREIGN_STALE_MS, STARTED_DIRECTLY_VAR, alive, bootT
 export { adoptLock, handLock, lockHeld, readJson, releaseLock, stateKey, touchLock, tryLock, withLock, writeFileAtomic } from './lock.mjs';
 export { fileSink, makeLog } from './log.mjs';
 export { ACCEPTED_MAX_WAIT_MS, ACCEPTED_READ_TIMEOUT_MS, DiskQueue, FORGET_CONFLICT_ATTEMPTS, FORGET_EARLIER_WAIT_MS, FORGET_TOOL_WAIT_MS, FLUSHER_PATH, IDLE_LOCK_STALE_MS, PROBE_EVERY_MS, jobKey, ownerKey, runFlusher } from './diskqueue.mjs';
-export { FORGET_READ_ROUTE, MAX_FORGET_READ_CHARS, MAX_FORGET_STATEMENT_CHARS, carryOnDisk, forgetBody, forgetReadBody, forgetRequestId, memoryKey, readForgetRequests, readRequestId, requestKey, FORGOTTEN_KEEP_MS, forgottenFile, forgottenFiles, forgottenOf, noteForgotten, runForget, sameFact, statementsOf } from './forget.mjs';
+export { FORGET_READ_ROUTE, MAX_FORGET_READ_CHARS, MAX_FORGET_STATEMENT_CHARS, carryOnDisk, forgetBody, forgetReadBody, forgetRequestId, memoryKey, readForgetRequests, readRequestId, requestKey, FORGOTTEN_KEEP_MS, forgottenFile, forgottenFiles, runForget, statementsOf } from './forget.mjs';
 export { RecallBreaker, SEARCH_HITS, newRecallMemo, recallBlock, recallQuery, recallTurn, recentIds, rememberIds, searchBody, searchRecall } from './recall.mjs';
 export {
   RECENT_CHARS, RECENT_MAX, RECENT_MAX_AGE_MS, RECENT_READ_MS, leansOnReplies, listStateFolder,

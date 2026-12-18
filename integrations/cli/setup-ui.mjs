@@ -18,8 +18,11 @@
 // from the page's own origin. Keys are taken only from a POST body: never
 // from the command line, never printed, never sent back to the page. The
 // server stops after the console opens, after an uninstall, when the page
-// is closed with "Close", or after 15 minutes without a request.
-import { spawn } from 'node:child_process';
+// is closed with "Close", or after 15 minutes without a request. A check or
+// save is never idle time, however long it downloads a local model. "Close"
+// also works while one runs: a check is ended with every process it started;
+// a service that is starting goes on starting.
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -31,12 +34,13 @@ import { desktopEntry, detectApps, install } from './install.mjs';
 import { appWindowCommand, canShowWindow, cmdOpen, cmdStart, launchDetached, openerCommand } from './open.mjs';
 import {
   CHAT_REASONING, DASHSCOPE_URL, DEFAULT_REVIEW, MANAGED, MODEL_STUDIO_CONSOLE, PRESETS, REVIEWS,
-  checkFailure, lastReport, presetOf, reviewOf, serialize, validUrl, writeServiceEnv,
+  fitsStore, useLocal, checkFailure, lastReport, presetOf, reviewOf, serialize, validUrl, writeServiceEnv,
 } from './service.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name)).href);
 const auto = await core('autostart.mjs');
+const { powershellEnv, powershellPath } = await core('proc.mjs');
 
 const ASSETS = path.join(here, 'setup-ui');
 const STATIC = {
@@ -44,10 +48,15 @@ const STATIC = {
   '/setup.js': ['setup.js', 'text/javascript; charset=utf-8'],
   '/setup.css': ['setup.css', 'text/css; charset=utf-8'],
 };
-/** The page stops after this long without a request. */
+/** The page stops after this long without a request, counted from the last answer. */
 export const IDLE_MS = 15 * 60_000;
 /** How long a key check may take (the first one starts the bundled Python). */
 export const CHECK_MS = 180_000;
+// The first check or start may download both Qwen and the server.
+const LOCAL_WAIT_MS = 30 * 60_000;
+/** How long a check that was told to end, or whose output stays open, is waited for. */
+const END_WAIT_MS = 2000;
+const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 /** `quotemem setup --ui` could open no window and has no terminal to print the link to. */
 export const NO_WINDOW = 4;
 const MAX_BODY = 64 * 1024;
@@ -109,6 +118,7 @@ export function formValues(form, previous, { storeReview = null } = {}) {
   const problems = [];
   const bad = (field, code) => problems.push({ field, code });
   const preset = text(form?.preset);
+  const local = preset === 'local' || (preset === 'custom' && form.local === true);
   let values;
   if (PRESETS[preset]) {
     values = { ...PRESETS[preset].values };
@@ -116,7 +126,7 @@ export function formValues(form, previous, { storeReview = null } = {}) {
     if (!key) bad('key', 'missing');
     else if (!printable(key) || /\s/.test(key)) bad('key', 'invalid');
     values.QUOTEMEM_CHAT_API_KEY = key;
-    values.QUOTEMEM_EMBED_API_KEY = key;
+    if (!local) values.QUOTEMEM_EMBED_API_KEY = key;
   } else if (preset === 'custom') {
     values = {};
     const url = (field, name) => {
@@ -139,25 +149,32 @@ export function formValues(form, previous, { storeReview = null } = {}) {
     const reasoning = text(form.reasoning) || 'default';
     if (!Object.hasOwn(REASONING, reasoning)) bad('reasoning', 'invalid');
     else values.QUOTEMEM_CHAT_REASONING = REASONING[reasoning];
-    if (text(form.embedUrl)) url('embedUrl', 'QUOTEMEM_EMBED_BASE_URL');
-    else if (values.QUOTEMEM_CHAT_BASE_URL) values.QUOTEMEM_EMBED_BASE_URL = values.QUOTEMEM_CHAT_BASE_URL;
-    name('embedModel', 'QUOTEMEM_EMBED_MODEL');
+    if (!local) {
+      if (text(form.embedUrl)) url('embedUrl', 'QUOTEMEM_EMBED_BASE_URL');
+      else if (values.QUOTEMEM_CHAT_BASE_URL) values.QUOTEMEM_EMBED_BASE_URL = values.QUOTEMEM_CHAT_BASE_URL;
+      name('embedModel', 'QUOTEMEM_EMBED_MODEL');
+    }
     // A saved pattern of reported model ids is kept for the same model at the same URL.
     if (previous.QUOTEMEM_CHAT_MODEL_PATTERN && previous.QUOTEMEM_CHAT_MODEL === values.QUOTEMEM_CHAT_MODEL && previous.QUOTEMEM_CHAT_BASE_URL === values.QUOTEMEM_CHAT_BASE_URL) {
       values.QUOTEMEM_CHAT_MODEL_PATTERN = previous.QUOTEMEM_CHAT_MODEL_PATTERN;
     }
     const chatKey = text(form.chatKey) || savedKey(previous, values, 'QUOTEMEM_CHAT_API_KEY');
-    const embedKey = text(form.embedKey) || savedKey(previous, values, 'QUOTEMEM_EMBED_API_KEY')
-      || (!text(form.embedUrl) || sameHost(embedUrlOf(values), values.QUOTEMEM_CHAT_BASE_URL) ? chatKey : '');
+    const ownEmbedKey = text(form.embedKey) || savedKey(previous, values, 'QUOTEMEM_EMBED_API_KEY');
+    // The chat key serves both on one host: what is wrong with it is said once, at the chat key.
+    const shared = !ownEmbedKey && (!text(form.embedUrl) || sameHost(embedUrlOf(values), values.QUOTEMEM_CHAT_BASE_URL));
+    const embedKey = shared ? chatKey : ownEmbedKey;
     for (const [field, key, variable] of [['chatKey', chatKey, 'QUOTEMEM_CHAT_API_KEY'], ['embedKey', embedKey, 'QUOTEMEM_EMBED_API_KEY']]) {
-      if (!key) bad(field, 'missing');
-      else if (!printable(key) || /\s/.test(key)) bad(field, 'invalid');
+      if (local && field === 'embedKey') continue;
+      const wrong = !key ? 'missing' : !printable(key) || /\s/.test(key) ? 'invalid' : null;
+      if (wrong && field === 'embedKey' && shared) continue;
+      if (wrong) bad(field, wrong);
       else values[variable] = key;
     }
   } else {
     bad('preset', 'invalid');
     return { problems };
   }
+  if (local) useLocal(values);
   const review = text(form.review).toLowerCase() || reviewOf(previous).value || DEFAULT_REVIEW;
   if (!Object.hasOwn(REVIEWS, review)) bad('review', 'invalid');
   else if (storeReview && review !== storeReview) bad('review', 'fixed');
@@ -174,7 +191,7 @@ export function pageState(env, { release, node = process.execPath, autostart = {
   const store = storeExists(env, previous, paths);
   const apps = detectApps({ node }).apps.map((app) => ({
     tool: app.tool, name: app.name, file: app.file, dir: app.dir, action: WRITABLE.has(app.tool) ? app.action : 'snippet',
-    connected: app.connected, replaces: app.replaces, problem: app.problem, rule: app.rule ?? null,
+    connected: app.connected, replaces: app.replaces, problem: app.problem, problemCode: app.code ?? null, rule: app.rule ?? null,
     snippet: JSON.stringify({ mcpServers: { quotemem: app.entry } }, null, 2),
   }));
   // WorkBuddy is the main app: when its folder is not found (not opened yet, or kept elsewhere)
@@ -194,6 +211,7 @@ export function pageState(env, { release, node = process.execPath, autostart = {
     configured: auto.serviceConfigured(previous),
     saved: {
       preset: savedPreset,
+      local: previous.QUOTEMEM_EMBED_PROVIDER === 'local',
       review: reviewOf(previous).value ?? DEFAULT_REVIEW,
       reviewFixed: store,
       hasKey: Boolean(previous.QUOTEMEM_CHAT_API_KEY),
@@ -238,8 +256,9 @@ function uninstallState(env, node, { launcher, platform } = {}) {
 /**
  * The outcome of a key check, for the page: {ok} or {ok: false, kind,
  * model, what, detail}. kind: key (refused), arrears (account overdue), rate
- * (rate limit or quota), config (settings refused), runtime (nothing to run
- * the check with), other.
+ * (rate limit or quota), access (the model or account is not allowed), config
+ * (settings refused), unavailable (a model not reached or not downloaded),
+ * runtime (nothing to run the check with), other.
  */
 export function checkOutcome(report, code, preset) {
   if (code === 0) return { ok: true };
@@ -250,32 +269,93 @@ export function checkOutcome(report, code, preset) {
   const providerCode = plain(report?.provider_code);
   const what = [http ? `HTTP ${http}` : plain(report?.code), providerCode].filter(Boolean).join(' ') || `exit ${code}`;
   let kind = 'other';
-  if (report?.status === 'failed') kind = 'config';
+  if (report?.status === 'failed') kind = report.code === 'provider_unavailable' ? 'unavailable' : 'config';
   else if (/arrear/i.test(providerCode ?? '')) kind = 'arrears';
-  else if (providerCode === 'AccessDenied') kind = 'other';
+  else if (providerCode === 'AccessDenied' || (http === '403' && !/api.?key/i.test(providerCode ?? ''))) kind = 'access';
   else if (http === '401' || /api.?key/i.test(providerCode ?? '')) kind = 'key';
   else if (http === '429') kind = 'rate';
   return { ok: false, kind, model, what, detail };
 }
 
+// Windows: end a check and the processes it started, and no other. A process
+// is one of them when its parent is, and it started after that parent (a
+// process keeps the pid of a parent that ended long ago, and another program
+// may have that pid now). Node holds the check until it sees it end, so until
+// the stop (QUOTEMEM_CHECK_UNTIL) the pid was the check's own. Reads again
+// after each stop, for a process one of them started meanwhile. Exit 3: the
+// processes could not be read.
+const END_CHECK_SCRIPT = [
+  '$id = [int]$env:QUOTEMEM_CHECK_PID',
+  '$from = Get-Date -Date $env:QUOTEMEM_CHECK_FROM',
+  '$until = Get-Date -Date $env:QUOTEMEM_CHECK_UNTIL',
+  '$done = $null',
+  '$tree = @()',
+  '$round = 0',
+  `while ($round -lt 4 -and $tree.Count -lt 256) { ${[
+    '$round = $round + 1',
+    'try { $all = @(Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 6 -ErrorAction Stop | Where-Object { $_.CreationDate -ge $from -and (-not $done -or $_.CreationDate -le $done) }) } catch { exit 3 }',
+    '$found = @()',
+    `do { ${[
+      '$ids = @($tree | ForEach-Object { $_.ProcessId })',
+      '$new = @($all | Where-Object { $c = $_; ($ids -notcontains $c.ProcessId) -and ('
+        + '(($c.ProcessId -eq $id -or $c.ParentProcessId -eq $id) -and $c.CreationDate -le $until)'
+        + ' -or @($tree | Where-Object { $_.ProcessId -eq $c.ParentProcessId -and $c.CreationDate -ge $_.CreationDate }).Count -gt 0) })',
+      '$tree += $new',
+      '$found += $new',
+    ].join('; ')} } while ($new.Count -gt 0)`,
+    'if ($found.Count -eq 0) { break }',
+    'Stop-Process -Id @($found | ForEach-Object { $_.ProcessId }) -Force -ErrorAction SilentlyContinue',
+    '$done = Get-Date',
+  ].join('; ')} }`,
+].join('; ');
+
+/**
+ * End a check that runs since `from` (ms) and every process it started: its
+ * process group on POSIX (it is started as the leader of one), its process
+ * tree on Windows.
+ */
+function endCheck(child, from) {
+  const { pid } = child;
+  if (!Number.isInteger(pid)) return;
+  if (process.platform === 'win32') {
+    const at = (ms) => new Date(ms).toISOString();
+    execFile(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', END_CHECK_SCRIPT], {
+      env: { ...powershellEnv(), QUOTEMEM_CHECK_PID: String(pid), QUOTEMEM_CHECK_FROM: at(from - 1000), QUOTEMEM_CHECK_UNTIL: at(Date.now() + 1000) },
+      timeout: 30_000, windowsHide: true,
+    }, (error) => { if (error) child.kill(); });
+    return;
+  }
+  const signal = (name) => { try { process.kill(-pid, name); return true; } catch { return false; } };
+  if (signal('SIGTERM')) setTimeout(() => signal('SIGKILL'), END_WAIT_MS);
+}
+
 /**
  * Run `quotemem check` with `values` (not saved) through what runs the
- * service; the keys are only in the check's environment.
+ * service; the keys are only in the check's environment. It answers by
+ * `timeoutMs` at the latest, and at once when `signal` aborts; then the
+ * check ends, with every process it started (uvx leaves the work to a
+ * Python of its own, which would keep the output open).
  */
-export function runCheck(values, { env = process.env, release, timeoutMs = CHECK_MS, launcherOptions = {} } = {}) {
+export function runCheck(values, {
+  env = process.env, release, timeoutMs = values.QUOTEMEM_EMBED_PROVIDER === 'local' ? LOCAL_WAIT_MS : CHECK_MS,
+  launcherOptions = {}, launcher: given, signal,
+} = {}) {
   const previous = auto.readServiceEnv(env) ?? {};
-  const runEnv = auto.serviceEnvironment(env, { ...previous, ...values });
+  const kept = Object.fromEntries(Object.entries(previous).filter(([name]) => !MANAGED.includes(name)));
+  const runEnv = auto.serviceEnvironment(env, { ...kept, ...values });
   delete runEnv.QUOTEMEM_FLUSHER_SETTINGS;
-  const launcher = auto.serviceLauncher(runEnv, { release, ...launcherOptions });
+  const launcher = given ?? auto.serviceLauncher(runEnv, { release, ...launcherOptions });
   const preset = presetOf(nonKeys(values));
   if (!launcher) return Promise.resolve({ ok: false, kind: 'runtime', model: null, what: 'no runtime', detail: 'Nothing can run the check: the QuoteMem app\'s Python is missing and uvx is not on PATH.' });
   const cwd = auto.servicePaths(env).dir;
   fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
   return new Promise((resolve) => {
+    const posix = process.platform !== 'win32';
+    const from = Date.now();
     let child;
     try {
       child = spawn(launcher.command, [...launcher.args, 'check'], {
-        env: auto.launchEnvironment(launcher, runEnv), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, cwd,
+        env: auto.launchEnvironment(launcher, runEnv), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, cwd, detached: posix,
       });
     } catch {
       resolve({ ok: false, kind: 'runtime', model: null, what: 'spawn failed', detail: 'The check could not be started.' });
@@ -287,16 +367,37 @@ export function runCheck(values, { env = process.env, release, timeoutMs = CHECK
         if (read[stream].length < 1 << 16) read[stream] += chunk.toString('utf8');
       });
     }
-    const timer = setTimeout(() => child.kill(), timeoutMs);
-    child.on('error', () => {
+    let timer = null;
+    let answered = false;
+    const answer = (result) => {
+      if (answered) return;
+      answered = true;
       clearTimeout(timer);
-      resolve({ ok: false, kind: 'runtime', model: null, what: 'spawn failed', detail: 'The check could not be started.' });
-    });
-    child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      const exit = signal ? 1 : code ?? 1;
-      resolve(checkOutcome(lastReport(read.stdout) ?? lastReport(read.stderr), exit, preset));
-    });
+      signal?.removeEventListener('abort', stop);
+      for (const name of SIGNALS) process.removeListener(name, interrupted);
+      for (const stream of ['stdout', 'stderr']) child[stream].destroy();
+      resolve(result);
+    };
+    const outcome = (exit) => checkOutcome(lastReport(read.stdout) ?? lastReport(read.stderr), exit, preset);
+    function stop() {
+      if (answered) return;
+      answer({ ...outcome(1), what: 'timeout' });
+      if (child.exitCode === null && child.signalCode === null) endCheck(child, from);
+    }
+    // In its own process group the check does not get the terminal's Ctrl+C: end it, then this process.
+    function interrupted(name) {
+      stop();
+      process.kill(process.pid, name);
+    }
+    timer = setTimeout(stop, timeoutMs);
+    if (posix) for (const name of SIGNALS) process.once(name, interrupted);
+    signal?.addEventListener('abort', stop, { once: true });
+    if (signal?.aborted) stop();
+    child.on('error', () => answer({ ok: false, kind: 'runtime', model: null, what: 'spawn failed', detail: 'The check could not be started.' }));
+    const ended = (code, by) => answer(outcome(by ? 1 : code ?? 1));
+    child.on('close', ended);
+    // What it started may keep the output open after it ended: its answer is read by then.
+    child.on('exit', (code, by) => { setTimeout(ended, END_WAIT_MS, code, by).unref(); });
   });
 }
 
@@ -319,6 +420,9 @@ export async function saveSetup(body, { env = process.env, release, node = proce
   const store = storeExists(env, previous, paths);
   const result = formValues(body?.form ?? {}, previous, { storeReview: store ? reviewOf(previous).value : null });
   if (result.problems) return { ok: false, problems: result.problems };
+  if (!fitsStore(auto.dataDirOf(auto.serviceEnvironment(env, previous), paths.dir), result.values, previous)) {
+    return { ok: false, problems: [{ field: 'preset', code: 'localBinding' }] };
+  }
   const before = (() => {
     try { return fs.readFileSync(paths.envFile, 'utf8'); } catch { return null; }
   })();
@@ -334,10 +438,10 @@ export async function saveSetup(body, { env = process.env, release, node = proce
     if (!choice || typeof choice !== 'object') continue;
     if (choice.on) {
       const outcome = install(app.tool, { write: true, node, args: { rule: choice.rule !== false } });
-      apps.push({ tool: app.tool, name: app.name, done: outcome.ok ? 'connected' : 'failed', lines: outcome.lines });
+      apps.push({ tool: app.tool, name: app.name, done: outcome.ok ? 'connected' : 'failed', code: outcome.code, lines: outcome.lines });
     } else if (app.connected || app.rule?.state === 'ours') {
       const outcome = install(app.tool, { write: true, node, args: { remove: true } });
-      apps.push({ tool: app.tool, name: app.name, done: outcome.ok ? 'removed' : 'failed', lines: outcome.lines });
+      apps.push({ tool: app.tool, name: app.name, done: outcome.ok ? 'removed' : 'failed', code: outcome.code, lines: outcome.lines });
     }
   }
 
@@ -351,13 +455,15 @@ export async function saveSetup(body, { env = process.env, release, node = proce
   if (changed && auto.serviceState(env).running) await auto.stopService(env);
   const out = collector();
   const err = collector();
-  const code = await start(env, { release, out, err });
+  const waitMs = result.values.QUOTEMEM_EMBED_PROVIDER === 'local' ? LOCAL_WAIT_MS : undefined;
+  let reason = null; // why it did not start: a code the page has words for, and its facts
+  const code = await start(env, { release, out, err, waitMs, report: (given) => { reason = given; } });
   return {
     ok: true,
     envFile: paths.envFile,
     apps,
     autostart: autostartResult,
-    service: { code, message: (code === 0 ? out.text() : err.text()) || out.text() },
+    service: { code, reason, message: (code === 0 ? out.text() : err.text()) || out.text() },
   };
 }
 
@@ -394,11 +500,15 @@ export async function startSetupServer({
   let saved = false;
   let uninstalled = false;
   let busy = false;
+  let closed = false;
+  const closing = new AbortController(); // ends a check that still runs
   let finish;
   const done = new Promise((resolve) => { finish = resolve; });
   let idle = null;
   const server = http.createServer();
   const close = () => {
+    closed = true;
+    closing.abort();
     clearTimeout(idle);
     server.close();
     server.closeAllConnections?.();
@@ -406,6 +516,7 @@ export async function startSetupServer({
   };
   const touch = () => {
     clearTimeout(idle);
+    if (busy || closed) return; // armed again when the step it runs has answered
     idle = setTimeout(close, idleMs);
     idle.unref?.();
   };
@@ -461,15 +572,22 @@ export async function startSetupServer({
     try {
       if (isState) return send(res, 200, { ...pageState(env, { release, node, autostart }), session });
       if (req.method !== 'POST') return send(res, 405, { error: 'method' });
+      if (url.pathname === '/api/close') { // whatever runs
+        await readBody(req);
+        send(res, 200, { ok: true });
+        setImmediate(close);
+        return undefined;
+      }
       if (busy) return send(res, 409, { error: 'busy' });
       busy = true;
+      touch();
       try {
         const body = await readBody(req);
         if (url.pathname === '/api/check') {
           const previous = auto.readServiceEnv(env) ?? {};
           const result = formValues(body?.form ?? {}, previous);
           if (result.problems) return send(res, 200, { ok: false, problems: result.problems });
-          return send(res, 200, await check(result.values, { env, release }));
+          return send(res, 200, await check(result.values, { env, release, signal: closing.signal }));
         }
         if (url.pathname === '/api/save') {
           const result = await saveSetup(body, { env, release, node, autostart, start });
@@ -479,9 +597,12 @@ export async function startSetupServer({
         if (url.pathname === '/api/open') {
           const out = collector();
           const err = collector();
-          const exit = await open(env, { release, out, err });
-          send(res, 200, { code: exit, message: exit === 0 ? out.text() : err.text() });
-          if (exit === 0) setImmediate(close);
+          let reason = null;
+          const exit = await open(env, { release, out, err, report: (given) => { reason = given; } });
+          // Without a browser the command prints its one-time link and succeeds; this page opened nothing.
+          const opened = exit === 0 && !reason;
+          send(res, 200, { code: opened ? 0 : exit || 1, reason, message: opened ? out.text() : err.text() });
+          if (opened) setImmediate(close);
           return undefined;
         }
         if (url.pathname === '/api/uninstall') {
@@ -505,14 +626,10 @@ export async function startSetupServer({
           if (uninstalled) setImmediate(close);
           return undefined;
         }
-        if (url.pathname === '/api/close') {
-          send(res, 200, { ok: true });
-          setImmediate(close);
-          return undefined;
-        }
         return send(res, 404, { error: 'not found' });
       } finally {
         busy = false;
+        touch();
       }
     } catch (error) {
       return send(res, error?.status ?? 500, { error: error?.status ? error.message : 'internal' });

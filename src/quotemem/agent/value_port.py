@@ -164,6 +164,11 @@ class Message:
         self.text = "".join(pieces)
         self.known = cursor if known is None else known
 
+    @property
+    def starts(self) -> list[int]:
+        """The characters of `text` at which its second and later parts begin."""
+        return self._starts[1:]
+
     def _part_offsets(self) -> list[list[int]]:
         if self._offsets is None:
             self._offsets = [_byte_offsets(str(part["text"])) for part in self.parts]

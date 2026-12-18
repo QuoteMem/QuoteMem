@@ -50,6 +50,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cached_property
 from itertools import count
 from typing import Final, Protocol
 
@@ -317,12 +318,18 @@ class Withheld:
     def __bool__(self) -> bool:
         return bool(self.memory_ids or self.spans)
 
+    @cached_property
+    def _by_evidence(self) -> dict[str, list[QuoteSpanV1]]:
+        indexed: dict[str, list[QuoteSpanV1]] = {}
+        for span in self.spans:
+            indexed.setdefault(span.evidence_id, []).append(span)
+        return indexed
+
     def covers(self, span: QuoteSpanV1) -> bool:
         """Whether ``span`` overlaps a withheld span of the same Evidence row."""
         return any(
-            held.evidence_id == span.evidence_id
-            and held.byte_start < span.byte_end and span.byte_start < held.byte_end
-            for held in self.spans)
+            held.byte_start < span.byte_end and span.byte_start < held.byte_end
+            for held in self._by_evidence.get(span.evidence_id, ()))
 
     def touches(self, memory_id: str, quotes: Sequence[QuoteSpanV1] = ()) -> bool:
         """Whether a memory, or any of its quotes, is withheld."""
@@ -330,7 +337,7 @@ class Withheld:
 
     def evidence(self, evidence_id: str) -> bool:
         """Whether any span of one Evidence row is withheld."""
-        return any(held.evidence_id == evidence_id for held in self.spans)
+        return evidence_id in self._by_evidence
 
 
 @dataclass
@@ -385,6 +392,9 @@ class ErasureGate:
         self._read_waiters: dict[str, int] = {}
         self._unheld: dict[int, list[str]] = {}
         self._attended: dict[str, Withheld] = {}
+        self._series: dict[str, dict[str, Withheld]] = {}
+        self._adding: dict[str, set[object]] = {}
+        self._requested: set[str] = set()
 
     # Turns -------------------------------------------------------------------------------
     def holds(self, scope_id: str) -> bool:
@@ -779,6 +789,12 @@ class ErasureGate:
         refused for good keeps withheld while its fence waits for repair (`attend`)."""
         with self._cond:
             attended = self._attended.get(scope_id, Withheld())
+            if active := self._series.get(scope_id):
+                if len(active) == 1 and not attended and not self._holds:
+                    return next(iter(active.values()))
+                attended = Withheld(
+                    attended.memory_ids.union(*(value.memory_ids for value in active.values())),
+                    (*attended.spans, *(s for value in active.values() for s in value.spans)))
             if not self._holds:
                 return attended
             self._expire()
@@ -788,6 +804,68 @@ class ErasureGate:
         return Withheld(frozenset[str]().union(attended.memory_ids,
                                                *(hold.memory_ids for hold in holds)),
                         (*attended.spans, *(span for hold in holds for span in hold.spans)))
+
+    @contextmanager
+    def adding(self, scope_id: str) -> Iterator[None]:
+        """Mark an Add before it can meet an erasure fence, including a refused attempt."""
+        ticket = object()
+        with self._cond:
+            if self._series.get(scope_id):
+                self._requested.add(scope_id)
+            self._adding.setdefault(scope_id, set()).add(ticket)
+            self._cond.notify_all()
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._adding[scope_id].remove(ticket)
+                if not self._adding[scope_id]:
+                    del self._adding[scope_id]
+                self._cond.notify_all()
+
+    def yield_to_adds(
+        self, scope_id: str, stop: threading.Event, *, only_waiting: bool = False,
+    ) -> None:
+        """Pass the next turn to all Adds already waiting in this scope.
+
+        Never sleep holding the Writer or an erasure turn. A refused client gets one
+        retry interval. Each admitted request keeps its place through completion or
+        cancellation. Later arrivals cannot indefinitely postpone the next page.
+        """
+        with self._cond:
+            # A synchronous selection returns the verdict in this request. Skip
+            # the idle grace period while there are no Adds or pending retries.
+            if only_waiting and scope_id not in self._requested and scope_id not in self._adding:
+                return
+            # Clients may serialize delivery through the HTTP response. Give the
+            # next request a chance to enter after each drained group, but bound
+            # the number of handoffs even when requests never stop coming.
+            for _ in range(MAX_SCOPE_WAITERS):
+                pause = 1.5 if scope_id in self._requested else 0.25
+                self._cond.wait_for(lambda: scope_id in self._adding or stop.is_set(), pause)
+                self._requested.discard(scope_id)
+                waiting = self._adding.get(scope_id, set()).copy()
+                if not waiting or stop.is_set():
+                    return
+                while waiting and not stop.is_set():
+                    self._cond.wait(POLL_SECONDS)
+                    waiting.intersection_update(self._adding.get(scope_id, ()))
+                if scope_id in self._adding or stop.is_set():
+                    return
+
+    def series(self, scope_id: str, key: str, held: Withheld) -> None:
+        """A durable statement barrier participates in read validation, not Writer turns."""
+        with self._cond:
+            if held:
+                self._series.setdefault(scope_id, {})[key] = held
+            else:
+                self._series.get(scope_id, {}).pop(key, None)
+                if not self._series.get(scope_id):
+                    self._series.pop(scope_id, None)
+                    self._requested.discard(scope_id)
+            self._generations[scope_id] = self._generations.get(scope_id, 0) + 1
+            self._changed(scope_id)
+            self._cond.notify_all()
 
     def attend(self, scope_id: str, held: Withheld) -> None:
         """What the scope's fences left to repair withhold from its reads (the read model's

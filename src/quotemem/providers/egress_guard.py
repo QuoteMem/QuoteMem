@@ -20,7 +20,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from quotemem.core.extraction_policy import CHAT_FORGET_COMPLETE
+from quotemem.core.extraction_policy import learns_again
 from quotemem.store.forgotten_needles import AddMode, ForgottenNeedles, TextRole, TextUnit
 
 if TYPE_CHECKING:
@@ -70,7 +70,7 @@ def extraction_texts(context: ExtractionContext, policy: ExtractionPolicyConfigV
                      ) -> RequestTexts:
     """The request facts of an extraction call: its scope, its Add mode and every source
     it shows, with role, receipt and date."""
-    agent = policy.parameters.chat_forget == CHAT_FORGET_COMPLETE
+    agent = learns_again(policy.parameters.chat_forget)
     return RequestTexts(context.scope_id, AddMode.AGENT if agent else AddMode.FULL, tuple(
         TextUnit(source.source_id, source.text, _role(source.role),
                  source.run.head.ingested_at,

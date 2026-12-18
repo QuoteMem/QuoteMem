@@ -6,13 +6,11 @@ interactive Search (`StoreReadModel.begin_search` / ``pin_search``), lists every
 a plain read admits (`quotemem.core.recall.agent_listing`), and gives each the status Search's
 ``Status:`` line gives it, read from the whole store (`quotemem.core.recall_agent.standing`):
 ``current`` (still holds, including a past event that is still true), ``past`` (replaced,
-retracted or ended) or ``possibly_outdated`` (a newer memory contradicts or restates it,
-or a newer user message may correct it, and no memory settled it).
+retracted or ended) or ``possibly_outdated`` (a newer memory contradicts it, or a newer
+user message that no memory holds says it changed, and no memory settled it).
 
-Nothing forgotten is listed: a forgotten memory is gone from the read model, and what an
-agent Search never shows (a memory quoting a marked sentence or a forget request, or one
-the forget shadow matches) is dropped the same way Search drops it; withheld quote bytes
-are never readable (``p_span``), so a quote that is entirely withheld is not shown, and the
+A committed forget changes the rows. Each listing uses the readable rows at
+its pin. Only complete, readable groups supply quotes. The
 counts count only what is listed. The response is encoded inside the guarded callback, so
 a privacy commit that revokes the pin fails the read instead of releasing withdrawn bytes.
 
@@ -277,6 +275,9 @@ class ListedMemoryV1(StrictModel):
     links: list[ListedLinkV1] = []
     support_groups: list[list[int]] = []
     quotes_omitted: int = 0
+    source_removed: bool = Field(default=False, exclude_if=lambda value: not value)
+    """A forget withheld words the memory quotes: it keeps its statement and ``quotes`` hold
+    what is left of them, perhaps nothing. Sent only then."""
 
 
 class StatusCountsV1(StrictModel):
@@ -629,6 +630,7 @@ def listing_page(
             supersedes=sorted(link.target_key for link in row.links
                               if link.link_type == "supersedes" and link.target_key in shown),
             superseded_by=None if successor is None else successor.document.memory_id,
+            source_removed=presented.source_removed,
             **fields.of(memory, presented, quotes, spans),
         ))
     last = page[-1].document if page else None
@@ -706,16 +708,18 @@ class MemoryListing:
         hiding = scope_hiding(self._writer, root, scope, now=now, digest=self._shadow_key)
         listed = hiding.listing(root, scope, now=now, cache=self._publisher.recall_corpora(root))
         return listing_page(
-            root, listed, request, now=now, pending_forget=bool(hiding.unsettled),
+            root, listed, request, now=now, pending_forget=bool(hiding.held),
             speakers=lambda page: quote_speakers(
                 self._writer, root, scope,
                 [memory.document.snapshot for memory in page], now=now),
         )
 
-    def hidden(self, scope: ScopeV1, *, agent: bool = True) -> frozenset[str]:
+    def hidden(self, scope: ScopeV1, *, agent: bool = True,
+               ranges: list[tuple[str, int, int]] | None = None) -> frozenset[str]:
         """The memories of ``scope`` an agent read never shows (`agent_hidden`), read
         through the registered Search pin as a listing reads them; none for a scope never
-        registered. The bench profile applies only the pending coverage of its Search.
+        registered. The bench profile uses the stored rows directly, without the
+        overviews a forget withdrew.
         Accepted holds are also checked independently by MemoryRows.
 
         Raises:
@@ -733,13 +737,13 @@ class MemoryListing:
                 hiding = scope_hiding(self._writer, root, scope, now=now,
                                       digest=self._shadow_key if agent else None)
                 if hiding.agent is None:
-                    found.append(hiding.unsettled)
+                    found.append(hiding.withdrawn)
                     return
                 cache = self._publisher.recall_corpora(root)
                 found.append(agent_hidden(
                     root, scope_kind=scope.scope_kind, scope_id=scope.scope_id, now=now,
                     context=hiding.agent, cache=cache, hidden=hiding.hidden)
-                    | hiding.excluded(scope, cache))
+                    | hiding.excluded(scope, cache) | hiding.withdrawn)
 
             guard.consume_search(context, operation)
         return found[0]

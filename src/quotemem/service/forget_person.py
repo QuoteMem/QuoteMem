@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 
 from quotemem.core import forget_match, judge_structure
 from quotemem.core.descriptor_repair import descriptor_change
+from quotemem.core.ended_parts import _CLAUSE_START  # pyright: ignore[reportPrivateUsage]
 from quotemem.core.entities import (
     FORMER,
     USER,
@@ -39,7 +40,9 @@ from quotemem.core.relearn import _names
 from quotemem.core.statement import name_norm, own_token, token_seq
 from quotemem.core.written_names import writes_near, written_name
 from quotemem.ingestion.forget_requests import (
+    _WHOLE_ZH,
     _named_alone,
+    _said_object,
     is_request,
     whole_referent,
     whole_words,
@@ -227,7 +230,7 @@ class StatementPerson(StatementForgetBase):
         records = self._person_records(scope)
         resolved: set[str] = set()
         for found in asked:
-            who, alone = found[1], _alone(found) is not None
+            who, alone = found[1], person_name_alone(found) is not None
             ties = set[str]() if alone else {tie for request in name_request(
                 f"forget {who}'s name" if who.isascii() else f"忘掉{who}的名字")
                 for tie in request.ties}
@@ -264,6 +267,17 @@ class StatementPerson(StatementForgetBase):
         about = {entity for head in planned.values() for entity in _anchored(head)}
         return frozenset(entity for entity in bound if entity in about
                          or self._person(entity))
+
+    def _still_whole(self, scope: ScopeV1, people: Set[str],
+                     kept: Iterable[str]) -> frozenset[str]:
+        """The ones of ``people`` a request takes as a whole when its votes ``kept`` these
+        memories, as they are or reworded: a person always; a thing not when one of them is
+        about it. "Forget Shorebird" takes the old name of a newsletter, and what it is called
+        now stays."""
+        about = {entity for head in self._heads(scope, sorted(kept)).values()
+                 for entity in _anchored(head)}
+        return frozenset(entity for entity in people
+                         if entity not in about or self._person(entity))
 
     def _people_named(self, scope: ScopeV1, records: Mapping[str, PersonRecord],
                       entities: Set[str], spans: Sequence[QuoteSpanV1]) -> frozenset[str]:
@@ -332,7 +346,25 @@ class StatementPerson(StatementForgetBase):
             return None
         given = given_request(statement)
         found = whole_referent(statement)
-        name = given.given if given is not None else _alone(found)
+        name = given.given if given is not None else person_name_alone(found)
+        if name is None and found is None:
+            # A whole request may supply a surname outside the closed grammar.
+            # Require a standalone subject followed by a personal pronoun in
+            # the same turn. Neither a bare token nor a prefix suffices.
+            match = _WHOLE_ZH.fullmatch(_said_object(statement))
+            if match and 2 <= len(who := match["who"]) <= 4 and _han(who) and not ties(who):
+                told = self._told_sentences(scope, {}, frozenset(), who)
+                for first, following in zip(told, told[1:], strict=False):
+                    if (first.beside is not None or following.beside is not None
+                            or first.span.evidence_id != following.span.evidence_id
+                            or first.span.byte_end != following.span.byte_start):
+                        continue
+                    left, right = self._quote_texts([first.span, following.span])
+                    if left.strip().startswith(who + "是") and who not in right:
+                        # Only a subject pronoun can continue this name without
+                        # writing it in the second clause.
+                        name = who
+                        break
         if name is None and (described := found or whole_referent(whole_words(statement, True))):
             # Keep the tie in the matched text. The last name by itself may
             # belong to another person in the very same message.
@@ -354,11 +386,11 @@ class StatementPerson(StatementForgetBase):
         name = self._unrecorded_name(scope, statement)
         if name is None:
             # An explicit spelling targets the written form alone, never its bearer.
-            form = _spelling(statement)
+            form = spelling_target(statement)
             if form is None:
                 return []
             parts = [(span, form) for _, span, text in self._said(scope)
-                     if occurrences(form, text) and _spelling(text) is None
+                     if occurrences(form, text) and spelling_target(text) is None
                      and not is_request(text, complete=True)]
             return self._unquoted_names(scope, parts)
         return self._shown_names(scope, [(span, name) for _, span, _ in self._said(scope)])
@@ -446,6 +478,7 @@ class StatementPerson(StatementForgetBase):
         found: list[ToldSentence] = []
         # Per gender, True means the nearest possible subject is ours,
         # False means someone else, and None leaves a shared subject open.
+        pronouns = judge_structure._SUBJECT_PRONOUNS
         prior: dict[str, bool | None] = {}
         previous = None
         for turn, sentence, said in self._said(scope):
@@ -463,10 +496,11 @@ class StatementPerson(StatementForgetBase):
                 beside = _beside(text, hits, mine, others)
                 if start and beside and _member_lists(text):
                     beside = False  # The lead before the list may still describe them.
-                lead = next(iter(token_seq(text)), "")
-                gender = judge_structure._SUBJECT_PRONOUNS.get(lead)
+                tokens = token_seq(text)
+                start_word = judge_structure._lead(tokens)
+                gender = pronouns.get(tokens[start_word]) if start_word < len(tokens) else None
                 if _CLAUSE_OPENER.match(text.lstrip()):
-                    gender = "f" if lead == "她" else "m" if lead == "他" else None
+                    gender = "f" if tokens[0] == "她" else "m" if tokens[0] == "他" else None
                 if gender and not hits:
                     if prior.get(gender, False) is False:
                         continue
@@ -477,7 +511,7 @@ class StatementPerson(StatementForgetBase):
                     if hits or beside is not None or roles:
                         kinds = {person[0] for t in roles
                                  if (person := judge_structure._PEOPLE.get(t))}
-                        for key in judge_structure._SUBJECT_PRONOUNS.values():
+                        for key in pronouns.values():
                             if not kinds or key in kinds or "u" in kinds:
                                 prior[key] = None if hits and beside is not None else bool(hits)
                     if not hits:
@@ -569,23 +603,29 @@ class StatementPerson(StatementForgetBase):
         ran) of the people it took: a memory about one of ``whole`` and nobody else, or a name
         of one of ``whole`` or ``named`` in a message their memories quoted or in a memory
         about them."""
-        if self._person_rows(scope, records, whole) or self._person_spans(
-                scope, records, whole | named):
-            return True
-        names = self._person_names(records, whole | named)
-        heads = self._heads(scope, [row.memory_id for row in self._memories(scope, past=True)])
-        return any(entity in _anchored(head) and occurrences(name, head.statement)
-                   for head in heads.values() for entity, name in names)
+        return bool(self._person_rows(scope, records, whole) or self._person_spans(
+            scope, records, whole | named) or self._naming_people(
+                scope, records, whole | named))
+
+    def _naming_people(self, scope: ScopeV1, records: Mapping[str, PersonRecord],
+                       people: Set[str]) -> list[str]:
+        """The readable memories about one of ``people`` that state a recorded name of them."""
+        names = self._person_names(records, people)
+        heads = self._heads(scope, [row.memory_id for row in self._memories(
+            scope, past=True)]) if names else {}
+        return [memory_id for memory_id, head in heads.items() if any(
+            entity in _anchored(head) and occurrences(name, head.statement)
+            for entity, name in names)]
 
 
-def _spelling(statement: str) -> str | None:
+def spelling_target(statement: str) -> str | None:
     """A single spelling asked for, in either the request or its parsed object."""
     words = forget_match._ASKING.sub("", statement.strip()).rstrip(".!?")
     prefix, _, form = words.partition("spelling ")
     return form if prefix.strip().casefold() == "the" and _named_alone(form) else None
 
 
-def _alone(found: tuple[str, str] | None) -> str | None:
+def person_name_alone(found: tuple[str, str] | None) -> str | None:
     """The name of a request for a whole person by the name alone (`whole_referent`)."""
     return found[1] if found is not None and found[0] == "name" else None
 
@@ -647,9 +687,7 @@ def _beside(text: str, hits: Sequence[tuple[int, int]], mine: Set[str],
     # spelling on both sides of the join, even when neither has an entity.
     if hits and any(_han(text[start:end]) for start, end in hits):
         for start, end in hits:
-            if text[start - 1:start] == "、" or text[end:end + 1] == "、":
-                return True
-            if any(_CONJUNCTS.match(text, at)
+            if any(text[at:at + 1] == "、" or _CONJUNCTS.match(text, at)
                    for at in (end, start - 1) if at >= 0):
                 return True
     if lists or any(occurrences(name, rest) for name in others) or _names(rest, frozenset()):
@@ -665,7 +703,6 @@ def _beside(text: str, hits: Sequence[tuple[int, int]], mine: Set[str],
 # just before it defines its class (an import cycle that runs in either order).
 from quotemem.service.forget_statement import (
     _CLAUSE_OPENER,
-    _CLAUSE_START,
     _CONJUNCTS,
     _Candidate,
     _evidence_pages,

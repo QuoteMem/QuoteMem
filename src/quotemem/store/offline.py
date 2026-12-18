@@ -24,7 +24,13 @@ from sqlalchemy import CheckConstraint, Column, MetaData, Table, event, func, in
 from quotemem.core.controls import ControlRowV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import canonical_json, control_id
-from quotemem.core.platform_files import open_private_file, validate_private_file
+from quotemem.core.platform_files import (
+    local_path,
+    local_uri,
+    open_private_file,
+    sqlite_uri,
+    validate_private_file,
+)
 from quotemem.store.artifact_read import read_logical_artifact
 from quotemem.store.entities import (
     PhysicalSchemaSpec,
@@ -108,9 +114,11 @@ def _readonly_connection(path: Path, _dialect: Any, _record: Any,
                          arguments: list[Any], keywords: dict[str, Any], *,
                          immutable: bool = True) -> None:
     """Constrain HB's actual DBAPI connection to the existing canonical file."""
-    if not arguments or not isinstance(arguments[0], str) or Path(arguments[0]) != path:
+    if (not arguments or not isinstance(arguments[0], str)
+            or (arguments[0] != sqlite_uri(path)
+                and local_path(Path(arguments[0])) != local_path(path))):
         raise QuoteMemError("workspace_binding_mismatch", "Offline database path changed")
-    arguments[0] = path.as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
+    arguments[0] = sqlite_uri(path, "mode=ro&immutable=1" if immutable else "mode=ro")
     keywords["uri"] = True
 
 
@@ -122,14 +130,14 @@ def _database(path: Path, manager: Any, validate: Callable[[], None], *,
     # The same pinned provider configuration the runtime writes with, so the
     # expected column types (packed vectors included) match the stored ones.
     config = copy.deepcopy(packaged_bootstrap()["backend"]["_override"])
-    config["local_root"] = path.parent.as_uri()
+    config["local_root"] = local_uri(path.parent)
     config["providers"]["sqlite"]["pragmas"] = []
     engine = DBEngine(
         config=config, manager=None,
         dialects=BootstrapDialectCatalog(config["dialects"]),
     )
     database = Database(
-        database=path.as_uri(), provider="sqlite", config=manager,
+        database=local_uri(path), provider="sqlite", config=manager,
         config_engine=engine, autocreate=False, pragmas=[],
         pool={"pool_class": "null"},
     )
@@ -765,7 +773,7 @@ def _verify_registry(
     backends = config.get("backends", {})
     if config.get("preset") is not None or set(backends) != {"main"} or (
         backends["main"].get("type") != "sqlite"
-        or backends["main"].get("database") != (root / "memory.db").as_uri()
+        or backends["main"].get("database") != local_uri(root / "memory.db")
     ):
         raise QuoteMemError("workspace_binding_mismatch", "Workspace database route differs")
 

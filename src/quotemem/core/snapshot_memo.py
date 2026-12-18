@@ -22,6 +22,15 @@ embedding, so both are remembered here:
 - ``snapshot_unit`` keeps the unit vector of a decoded snapshot for as long as
   that very snapshot object lives (``IdentityMemo``).
 
+A privacy epoch change empties both memos (``clear_snapshot_memos``). A forget's
+privacy publish changes the epoch twice or more, and each change used to throw
+away the decoding and unit vector of every memory the forget left alone: its own
+checks then decoded the whole store again, 11 of 60 seconds of one confirmation
+over 18,000 memories. A decoding depends on its text alone, so a publish names
+the texts its root still carries (``keeping_published``) and the change drops
+exactly the others: nothing decoded from a text the published root no longer
+holds outlives the publish, and nothing the root holds is decoded twice.
+
 Callers must treat returned snapshots as read-only, as every view already had
 to: one decoded snapshot was already shared by all readers of its view.
 """
@@ -30,7 +39,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Final, cast
@@ -253,16 +262,57 @@ def snapshot_rows(snapshots: Sequence[MemorySnapshotV2]) -> UnitRows:
                     [snapshot_unit_array(snapshot) for snapshot in snapshots])
 
 
+_published: ContextVar[Callable[[], Iterable[str]] | None] = ContextVar(
+    "published_snapshots", default=None)
+
+
+@contextmanager
+def keeping_published(texts: Callable[[], Iterable[str]]) -> Iterator[None]:
+    """Let the privacy epoch changes of the ``with`` body keep the decodings a root carries.
+
+    The store's read model publishes a privacy root and then changes the epoch. Inside this
+    body ``clear_snapshot_memos`` keeps the snapshots decoded from exactly the texts
+    ``texts`` yields, with their unit vectors, and drops every other one; outside it, and
+    for every other epoch change, it drops them all.
+
+    Args:
+        texts: Yields the canonical snapshot text of every version the published root
+            carries, read when the epoch changes.
+    """
+    token = _published.set(texts)
+    try:
+        yield
+    finally:
+        _published.reset(token)
+
+
 def clear_snapshot_memos() -> None:
-    """Forget every kept snapshot and unit vector (tests and memory pressure)."""
+    """Forget every kept snapshot and unit vector, but those of the texts a privacy publish
+    still carries (`keeping_published`)."""
     global _refused, _reads
+    texts = _published.get()
+    kept: dict[str, list[MemorySnapshotV2 | int]] = {}
     with _decoded_lock:
-        released = list(_decoded.values())
+        if texts is not None:
+            for text in texts():
+                entry = _decoded.get(text)
+                if entry is not None:
+                    kept[text] = entry
+        released = [entry for text, entry in _decoded.items() if text not in kept]
         _decoded.clear()
-        _refused = _reads = 0
+        _decoded.update(kept)
+        _refused = 0
+        if not kept:
+            _reads = 0
+    if not kept:
+        released.clear()
+        _units.clear()
+        _arrays.clear()
+        return
+    live = [cast(MemorySnapshotV2, entry[0]) for entry in kept.values()]
+    _units.keep_only(live)
+    _arrays.keep_only(live)
     released.clear()
-    _units.clear()
-    _arrays.clear()
 
 
 privacy_epoch.owned(clear_snapshot_memos)

@@ -29,6 +29,7 @@ import threading
 import weakref
 from array import array
 from bisect import bisect_right
+from collections import OrderedDict
 from collections.abc import Hashable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -198,7 +199,8 @@ this budget is not retained, and its caller keeps the uncached verification.
 
 
 EVIDENCE_JOURNAL_CAPACITY = 1 << 16
-"""Evidence and Run row retirements the journal names before its oldest half is forgotten.
+"""Evidence, Run, Control and Item row retirements the journal names before its oldest half is
+forgotten.
 
 A per-scope header index (``quotemem.store.scope_evidence``) asks which Evidence
 rows were retired after the token its snapshot was read at. An Add retires a
@@ -554,7 +556,7 @@ class RowCache:
         self._lock = threading.Lock()
         self._token = 0
         self._bytes = 0
-        self._rows: dict[tuple[str, str], tuple[dict[str, Any] | None, int]] = {}
+        self._rows: OrderedDict[tuple[str, str], tuple[dict[str, Any] | None, int]] = OrderedDict()
         self._retired: dict[tuple[str, str], int] = {}
         self._floor = 0
         self._seq = 0
@@ -566,7 +568,8 @@ class RowCache:
         self._watches: weakref.WeakSet[RetirementWatch] = weakref.WeakSet()
         # Only borrows still valid; one ends for good on its first observed change.
         self._borrows: weakref.WeakSet[BorrowWatch] = weakref.WeakSet()
-        # Every retired Evidence and Run row key in token order (``retired_since``).
+        # Every retired Evidence, Run, Control and Item row key in token order
+        # (``retired_since``).
         self._journal_tokens: list[int] = []
         self._journal_ids: list[tuple[str, str]] = []
         self._journal_floor = 0
@@ -620,8 +623,9 @@ class RowCache:
 
     def retired_since(self, kind: str, token: int) -> tuple[str, ...] | None:
         """Name every row of ``kind`` retired after ``token``, or None when that is
-        unknowable (`evidence_retired_since`, which Run and Control rows share: the
-        per-scope indexes of ``quotemem.store.scope_runs`` and ``scope_ledgers``)."""
+        unknowable (`evidence_retired_since`, which Run, Control and Item rows share: the
+        per-scope indexes of ``quotemem.store.scope_runs`` and ``scope_ledgers``, and a
+        forget's index of a scope's memories)."""
         with self._lock:
             if token < self._journal_floor or token < self._retired.get(_EVERY_KEY, 0):
                 return None
@@ -749,7 +753,7 @@ class RowCache:
                 cost_count("cache.row_absent")
                 return self._token, MISSING
             cost_count("cache.row_hit")
-            self._rows[key] = self._rows.pop(key)
+            self._rows.move_to_end(key)
             return self._token, entry[0]
 
     def store(
@@ -782,8 +786,7 @@ class RowCache:
             while self._rows and (
                 len(self._rows) >= self.capacity or self._bytes + size > self.budget
             ):
-                oldest = next(iter(self._rows))
-                self._bytes -= self._rows.pop(oldest)[1]
+                self._bytes -= self._rows.popitem(last=False)[1][1]
             self._rows[key] = (row, size)
             self._bytes += size
             return True
@@ -828,7 +831,7 @@ class RowCache:
                 for key in keys:
                     if observed is not None:
                         observed.append(key)
-                    if key[0] in ("evidence", "run", "control"):
+                    if key[0] in ("evidence", "run", "control", _ITEM_KIND):
                         self._journal_tokens.append(self._token)
                         self._journal_ids.append(key)
                     if self._revision_reads and key[0] in (_ITEM_KIND, _REVISION_KIND):

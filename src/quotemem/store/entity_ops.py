@@ -31,9 +31,17 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
-from quotemem.core.entities import LinkType, MemorySnapshotV2, QuoteSpanV1
+from quotemem.core.entities import (
+    USER,
+    EndedV1,
+    LinkType,
+    MemorySnapshotV2,
+    NamingAnnotationV1,
+    QuoteSpanV1,
+)
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import integrity_digest, new_ulid
+from quotemem.core.readability import Readability, finest_granularity
 from quotemem.core.semantic import ScopeKind
 from quotemem.core.statement import (
     MAX_MEMORY_SPANS,
@@ -94,6 +102,8 @@ class TxnRows:
     """The stored rows to keep sealed (``store.sealed_rows``), in order: not written rows, so
     not validated, stamped, published or read back by `get` and `merged`, which keep returning
     the logical rows. ``Writer.commit_reseals`` stores them."""
+    _names_apart: bool | None = field(default=None, init=False, repr=False)
+    """`names_apart`, once asked."""
 
     def get(self, kind: str, object_id: str) -> Row | None:
         """Return a row as the transaction leaves it: written, deleted (None) or stored."""
@@ -189,6 +199,37 @@ class TxnRows:
                                entity_id=entity_id)
         return self.merged("entity_name", self.pages(query),
                             lambda row: row["entity_id"] == entity_id)
+
+    @property
+    def names_apart(self) -> bool:
+        """Whether the store's Adds are full or lean-local ones: they write a name only on the
+        memory that gives it, and never settle whether two people told of by one name are one."""
+        if self._names_apart is None:
+            self._names_apart = self.writer.add_mode not in (None, "agent")
+        return self._names_apart
+
+    def named_as_told(self, head: Mapping[str, Any], snapshot: MemorySnapshotV2,
+                      ) -> MemorySnapshotV2:
+        """A memory with each name its own Add gave somebody it is about and its text shows.
+
+        An agent Add writes such a name on every memory it makes ("The user shares a studio
+        with the user's colleague Elio."), a full or lean-local one only on the memory that
+        gives it ("The user's colleague is named Elio."). A forget reads both the same way.
+        """
+        named = {entry.entity_id for entry in snapshot.naming}
+        bearers = [entity for entity in (snapshot.entity_id, *snapshot.about_entity_ids)
+                   if entity != USER and entity not in named]
+        if not bearers:
+            return snapshot
+        if not self.names_apart:
+            return snapshot
+        told = [NamingAnnotationV1(entity_id=entity, name=row["name"], name_kind=row["name_kind"])
+                for entity in bearers for row in self.names_of(entity)
+                if token_contained(row["name"], snapshot.statement)
+                and (giver := self.get("revision", row["naming_revision_id"])) is not None
+                and giver["origin_run_id"] == head["origin_run_id"]]
+        return snapshot if not told else snapshot.model_copy(update={
+            "naming": [*snapshot.naming, *dict.fromkeys(told)]})
 
     def memories_of(self, entity_id: str) -> list[Row]:
         """Every memory whose primary anchor is the entity (its head is not erased)."""
@@ -461,6 +502,7 @@ def head_memory(txn: TxnRows, item: Row | None, head: Row, *, memory_id: str) ->
         base: Row = {"object_id": memory_id, "scope_kind": txn.scope_kind,
                      "scope_id": txn.scope_id, "lifecycle_state": lifecycle,
                      "retired_at": None if lifecycle == "active" else txn.now,
+                     "ended": None, "history_from": None,
                      "created_at": txn.now, "activation_mode": "contextual"}
     else:
         base = dict(item)
@@ -472,7 +514,8 @@ def head_memory(txn: TxnRows, item: Row | None, head: Row, *, memory_id: str) ->
         "statement_digest": snapshot["statement_digest"],
         "activation_mode": base["activation_mode"] if erased else activation_mode(snapshot),
         "commit_seq": txn.commit_seq,
-        "updated_at": txn.now,
+        # A clock set back never makes a memory's newest version older than the memory.
+        "updated_at": max(txn.now, base["created_at"]),
     }
 
 
@@ -499,6 +542,52 @@ def carry_links(
         **row, "object_id": new_ulid(), "source_revision_id": new_head["object_id"],
         "created_at": txn.now,
     }) for row in txn.links_of(old_head["object_id"]) if row["link_type"] in types]
+
+
+def ended_by(txn: TxnRows, read: Readability, link: Row) -> Row | None:
+    """The post-image of the memory an ``update`` link ended, for the forget that deletes the
+    link: its row keeps when it ended (``MemoryRow.ended``), as a read of the link renders it.
+
+    Args:
+        txn: The forget's transaction, the link and its source not deleted yet.
+        read: The scope's readability.
+        link: The ``supersedes`` link.
+
+    Returns:
+        The row to write, or None when the link shows no past memory today: another relation,
+        a source that is not its memory's head, was taken back or is not readable.
+    """
+    target = txn.get("item", link["target_key"])
+    head = txn.get("revision", link["source_revision_id"])
+    source = None if head is None else txn.get("item", head["memory_id"])
+    if (link["relation"] != "update" or target is None or head is None or source is None
+            or target["lifecycle_state"] != ENDED_LIFECYCLE["update"]
+            or source["current_revision_id"] != head["object_id"]
+            or source["lifecycle_state"] == ENDED_LIFECYCLE["retract"]
+            or head["reason_code"] == "retraction"):
+        return None
+    snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+    if not read.p_ver(snapshot):
+        return None
+    at, basis = link["effective_at"], link["effective_basis"]
+    earlier = target.get("ended")
+    if earlier is not None and (at is None or (
+            earlier["at"] is not None and earlier["at"] <= at)):
+        return None  # Two updates ended it: the earlier end stands.
+    granularity: str | None = None
+    if basis == "valid_from":
+        granularity = snapshot.time_granularity
+    elif basis is not None:
+        granularity = finest_granularity(
+            row["time_granularity"] for evidence_id in head["evidence_ids"]
+            if (row := txn.get("evidence", evidence_id)) is not None
+            and row["source_observed_at"] == at)
+    ended = EndedV1.model_validate({
+        "at": at, "basis": basis, "granularity": granularity,
+        "utc_offset_minutes": snapshot.anchored_from.utc_offset_minutes
+        if basis == "valid_from" else None})
+    # Nobody changed this memory: it keeps its time, which is its place in a list.
+    return {**target, "ended": ended.model_dump(mode="json"), "commit_seq": txn.commit_seq}
 
 
 def project_about(txn: TxnRows, head: Row) -> None:
@@ -665,10 +754,18 @@ def reworded_view(
     })
 
 
+_UNDATED: Final[Mapping[str, object]] = {
+    "time_expr": {"kind": "none"}, "valid_from": None, "valid_to": None,
+    "time_granularity": "unanchored",
+    "anchored_from": {"kind": "not_applicable", "source_time": None},
+}
+"""The time fields of a memory that tells no time."""
+
+
 def requote_on(
     txn: TxnRows, memory_id: str, *, version: Row, support: Sequence[Sequence[QuoteSpanV1]],
     policy_release_ref: str, keywords: Sequence[str] | None = None,
-    wording: ForgetRewordV1 | None = None,
+    wording: ForgetRewordV1 | None = None, dated: bool = True,
 ) -> Row:
     """Requote a memory from a readable version on the given quote spans.
 
@@ -689,6 +786,8 @@ def requote_on(
         policy_release_ref: The policy release the transaction is written under.
         keywords: The version's keywords the new head keeps (a subset, in order); None
             keeps them all.
+        wording: The rewording the new head states, if any.
+        dated: Whether the new head keeps the time the version was told with.
 
     Returns:
         The new head revision's post-image.
@@ -718,7 +817,7 @@ def requote_on(
         content = reworded_view(source, wording, lambda entity: [
             str(row["name"]) for row in txn.names_of(entity)]).model_dump(mode="json")
     snapshot = MemorySnapshotV2.model_validate({
-        **content,
+        **content, **({} if dated else _UNDATED),
         "quote_spans": [span.model_dump(mode="json") for span in spans],
         "support_groups": [list(group) for group in sorted({
             tuple(sorted(position[key(span)] for span in group)) for group in support})],

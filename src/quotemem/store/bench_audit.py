@@ -24,6 +24,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import canonical_json
 from quotemem.core.platform_files import (
     ensure_private_directory,
+    local_uri,
     lock_exclusive,
     open_directory,
     open_file_at,
@@ -385,7 +386,7 @@ class BenchAudit:
             verify_privacy(config)
             files.validate()
             backend = self._backend = SQLiteBackend(
-                name="audit", database=files.path.as_uri(), resolver=resolver, config=config,
+                name="audit", database=local_uri(files.path), resolver=resolver, config=config,
             )
             db = backend.db
             if db is None:

@@ -289,11 +289,12 @@
       el("div.cloud-hero-art", icon("cloud", "icon-lg")),
       el("div.cloud-hero-body",
         el("h2.cloud-hero-title", { text: t("cloud.off.title") }),
-        el("p.cloud-hero-line", { text: t("cloud.off.line1") }),
+        el("p.cloud-hero-line", { text: t("cloud.server.intro") }),
         el("p.cloud-hero-line", { text: t("cloud.off.line2") }),
         el("p.cloud-hero-line", { text: t("cloud.off.line3") }),
         el("div.cloud-actions", button("btn-primary", "cloud", "cloud.off.start", function () { openSetup(); },
-          { "data-key": "start" }))));
+          { "data-key": "start" }),
+          button("btn-secondary", null, "cloud.server.use", function () { openSetup(true); }))));
   }
 
   function statusCard(state) {
@@ -317,7 +318,8 @@
       if (running.queued) { lines.appendChild(el("p.small.muted", { text: t("cloud.sync_queued") })); }
     } else if (state === "waiting" && status.waiting) {
       var reason = status.waiting.reason;
-      lines.appendChild(el("p.cloud-status-line", { text: QM.i18n.has("cloud.wait." + reason) ? t("cloud.wait." + reason) : t("cloud.state.waiting") }));
+      var waitKey = status.server && reason === "folder_unavailable" ? "cloud.server.offline" : "cloud.wait." + reason;
+      lines.appendChild(el("p.cloud-status-line", { text: t(QM.i18n.has(waitKey) ? waitKey : "cloud.state.waiting") }));
     } else if (state === "paused") {
       lines.appendChild(el("p.cloud-status-line", { text: t("cloud.paused_line") }));
     } else if (state === "replaced") {
@@ -342,6 +344,10 @@
         { disabled: !acts.sync, "data-key": "sync" });
       if (running && acts.sync) { sync.insertBefore(el("span.spinner.cloud-btn-spinner", { "aria-hidden": "true" }), sync.firstChild); }
       buttons.appendChild(sync);
+      if (status.server) {
+        buttons.appendChild(button("btn-secondary", null, "cloud.web.open", webRequests,
+          { disabled: !status.copy || status.rotation_pending || !!running, "data-key": "web" }));
+      }
       if (acts.pause) {
         buttons.appendChild(button("btn-secondary", null, "cloud." + acts.pause, function () { pauseOrResume(acts.pause); },
           { "data-key": "pause" }));
@@ -351,6 +357,38 @@
     return el("section.card.cloud-status.cloud-wide.cloud-status-" + state, { "aria-live": "polite" }, body);
   }
 
+  function webRequests() {
+    var user = QM.state.user || QM.state.defaultUser;
+    if (!user) { QM.toast("warn", t("cloud.web.user")); return; }
+    var dlg = QM.dialog({ title: t("cloud.web.open"), icon: "cloud" });
+    dlg.body.appendChild(el("p", { text: t("cloud.web.check", { user: user }) }));
+    var list = el("div.cloud-grid");
+    dlg.body.appendChild(list);
+    dlg.footer.appendChild(button("btn-secondary", null, "common.cancel", dlg.close));
+    dlg.setBusy(true);
+    QM.api.cloud("POST", "web/pending", {}).then(function (answer) {
+      dlg.setBusy(false);
+      if (!answer.requests.length) { list.appendChild(el("p", { text: t("cloud.web.none") })); }
+      answer.requests.forEach(function (request) {
+        var line = el("div.cloud-actions.cloud-wide",
+          el("strong.mono", { text: request.code }), el("span", { text: request.browser }));
+        var allow = button("btn-primary", null, "cloud.web.allow", function () {
+          dlg.setBusy(true);
+          allow.disabled = true;
+          approved("web/approve", { session: request.session, public: request.public, user_id: user })
+            .then(function (doc) {
+              dlg.setBusy(false);
+              allow.disabled = false;
+              if (doc) { dlg.close(); QM.toast("ok", t("cloud.web.done")); }
+            }, failed);
+        });
+        line.appendChild(allow);
+        list.appendChild(line);
+      });
+    }, failed);
+    function failed(error) { dlg.setBusy(false); dlg.close(); QM.errorToast(error); }
+  }
+
   function attentionNote(action) {
     var attention = status.attention;
     var code = typeof attention.code === "string" ? attention.code : "";
@@ -358,8 +396,16 @@
     var repair = needsRepair && attention.repair_commands;
     var localized = (!needsRepair || repair) && QM.i18n.has("code." + code);
     var text = localized ? t("code." + code) : String(attention.message || code);
+    if (status.server) {
+      var message = {
+        cloud_folder_unavailable: "cloud.server.offline", cloud_folder_full: "cloud.server.full",
+        cloud_folder_not_writable: "cloud.server.denied", cloud_copy_missing: "cloud.server.missing",
+        cloud_copy_incomplete: "cloud.server.missing"
+      }[code];
+      if (message) { text = t(message); }
+    }
     var children = [];
-    if (action === "reupload" && code === "cloud_folder_unavailable") {
+    if (!status.server && action === "reupload" && code === "cloud_folder_unavailable") {
       children.push(el("p", { text: t("cloud.attn.missing_root") }));
     }
     children.push(el("p", { text: text }));
@@ -400,7 +446,7 @@
     var parts = [el("span.break.mono", { text: status.folder || "–" })];
     if (status.folder_available === false) {
       parts.push(el("span.cloud-folder-missing", icon("alert", "icon-sm"),
-        el("span", { text: t("code.cloud_folder_unavailable") })));
+        el("span", { text: t(status.server ? "cloud.server.offline" : "code.cloud_folder_unavailable") })));
     } else if (typeof status.folder_free_bytes === "number") {
       parts.push(el("span.muted.small", { text: t("cloud.free", { free: bytes(status.folder_free_bytes) }) }));
     }
@@ -436,10 +482,11 @@
   }
 
   function detailsCard(state) {
-    if (state === "replaced") { return card("folder", "cloud.details", "cloud-wide", kv([["cloud.folder", folderValue()]])); }
+    if (state === "replaced") { return card("folder", "cloud.details", "cloud-wide", kv([[status.server ? "cloud.server.title" : "cloud.folder", folderValue()]])); }
     var copy = status.copy && typeof status.copy === "object" ? status.copy : null;
     return card("folder", "cloud.details", null, kv([
-      ["cloud.folder", folderValue()],
+      [status.server ? "cloud.server.title" : "cloud.folder", folderValue()],
+      status.account ? ["cloud.server.account", status.account] : null,
       ["cloud.frequency", frequencySelect()],
       ["cloud.last", typeof status.last_success_ms === "number" ? QM.absTime(status.last_success_ms) : t("cloud.last_none")],
       ["cloud.next", nextValue()],
@@ -454,7 +501,7 @@
 
   function privacyCard() {
     return card("shield", "cloud.privacy.title", null,
-      el("p.small.muted", { text: t("cloud.privacy.line") }),
+      el("p.small.muted", { text: t(status.server ? "cloud.server.scope" : "cloud.privacy.line") }),
       status.rotation_pending ? el("div.cloud-gap", note("hl", "alert", t("cloud.privacy.pending"))) : null,
       status.compact_advised ? el("div.cloud-gap", note("", "info", t("cloud.compact_advised", { command: COMPACT_COMMAND }))) : null);
   }
@@ -473,7 +520,7 @@
     var command = on && typeof status.restore_command === "string" && status.restore_command
       ? status.restore_command : "quotemem cloud restore --folder PATH";
     return card("download", "cloud.restore.title", on ? null : "cloud-wide",
-      el("p.small.muted", { text: t("cloud.restore.line") }),
+      el("p.small.muted", { text: t(on && status.server ? "cloud.server.restore" : "cloud.restore.line") }),
       el("div.screen-cmd.cloud-cmd", el("span.break", { text: command }), QM.copyButton(command)),
       el("p.tiny.muted.cloud-restore-note", { text: t("cloud.restore.note") }));
   }
@@ -511,7 +558,8 @@
   /* Actions ---------------------------------------------------------------------------------- */
   function approved(action, request) {
     return QM.api.cloud("POST", "approval", { action: action, request: request }).then(function (issued) {
-      var code = window.prompt(t("cloud.approval.prompt", { reference: issued.reference }));
+      var remote = request.invite || (status && status.server);
+      var code = window.prompt(t(remote ? "cloud.server.approve" : "cloud.approval.prompt", { reference: issued.reference }));
       if (code === null || !code.trim()) { return null; }
       return QM.api.cloud("POST", action, { approval_id: issued.approval_id, approval_code: code.trim() });
     });
@@ -604,6 +652,12 @@
       dlg.title.textContent = t(flow.title);
       if (flow.steps) { body.appendChild(stepLabel(flow.steps[0])); }
       body.appendChild(el("h3.cloud-dialog-sub", { text: t("cloud.setup.key_title") }));
+      if (pending.path && pending.path.indexOf("https://") === 0) {
+        body.appendChild(el("p.break", { text: t("cloud.server.keep", { locator: pending.path }) }));
+      }
+      if (flow.confirmRoute === "setup/confirm") {
+        body.appendChild(el("p.small", { text: t("cloud.setup.outside") }));
+      }
       body.appendChild(wordSheet(pending.words));
       var check = el("input", { type: "checkbox", "data-key": "written" });
       var next = button("btn-primary", null, "cloud.setup.next", function () { showConfirm(); }, { disabled: true });
@@ -702,7 +756,7 @@
   }
 
   /* Set up ----------------------------------------------------------------------------------- */
-  function openSetup() {
+  function openSetup(remote) {
     var dlg = QM.dialog({ title: t("cloud.setup.title"), icon: "cloud", wide: true,
       onClose: function () { settingUp = false; steps.cancel(); clearTimeout(checkTimer); schedule(); } });
     settingUp = true;
@@ -725,7 +779,7 @@
     });
     guardClose(dlg, steps);
 
-    QM.api.cloud("GET", "places").then(function (answer) {
+    if (!remote) QM.api.cloud("GET", "places").then(function (answer) {
       places = answer && Array.isArray(answer.places) ? answer.places : [];
       if (!steps.pending()) { renderPlaces(); }
     }, function () { places = []; renderPlaces(); });
@@ -744,7 +798,8 @@
       Array.prototype.forEach.call(placesBox.querySelectorAll("input"), function (radio) {
         radio.checked = radio.value === pathInput.value;
       });
-      queueCheck(350);
+      if (remote) { nextBtn.disabled = !chosen.path.trim(); }
+      else { queueCheck(350); }
     });
     pathInput.addEventListener("keydown", function (event) {
       if (event.key === "Enter" && !nextBtn.disabled) { event.preventDefault(); startKey(); }
@@ -821,13 +876,15 @@
       var body = QM.clear(dlg.body), footer = QM.clear(dlg.footer);
       dlg.title.textContent = t("cloud.setup.title");
       body.appendChild(stepLabel(1));
-      body.appendChild(el("h3.cloud-dialog-sub", { text: t("cloud.setup.folder_title") }));
+      body.appendChild(el("h3.cloud-dialog-sub", { text: t(remote ? "cloud.server.use" : "cloud.setup.folder_title") }));
       if (why) { body.appendChild(note("hl", "alert", why)); }
-      body.appendChild(el("div.field", el("span.field-label", { text: t("cloud.setup.places") }), placesBox));
-      renderPlaces();
+      if (!remote) {
+        body.appendChild(el("div.field", el("span.field-label", { text: t("cloud.setup.places") }), placesBox));
+        renderPlaces();
+      } else { pathInput.type = "password"; }
       pathInput.value = chosen.path;
-      body.appendChild(el("div.field", el("label.field-label", { "for": "cloud-path", text: t("cloud.setup.path_label") }), pathInput,
-        el("span.field-hint", { id: "cloud-path-hint", text: t("cloud.setup.path_hint") }), checkLine));
+      body.appendChild(el("div.field", el("label.field-label", { "for": "cloud-path", text: t(remote ? "cloud.server.invite" : "cloud.setup.path_label") }), pathInput,
+        el("span.field-hint", { id: "cloud-path-hint", text: t(remote ? "cloud.server.hint" : "cloud.setup.path_hint") }), checkLine));
       modeSelect.value = chosen.mode;
       body.appendChild(el("div.field", el("label.field-label", { "for": "cloud-mode", text: t("cloud.setup.frequency") }), modeSelect));
       body.appendChild(stepError);
@@ -835,15 +892,16 @@
       footer.appendChild(el("span.spacer"));
       footer.appendChild(button("btn-secondary", null, "common.cancel", function () { if (dlg.canClose()) { dlg.close(); } }));
       footer.appendChild(nextBtn);
-      if (chosen.path.trim()) { queueCheck(0); }
+      if (remote) { nextBtn.disabled = !chosen.path.trim(); }
+      else if (chosen.path.trim()) { queueCheck(0); }
       requestAnimationFrame(function () { pathInput.focus(); });
     }
 
     function startKey() {
-      if (checked === null || checked !== chosen.path.trim()) { return; }
+      if (!remote && (checked === null || checked !== chosen.path.trim())) { return; }
       dlg.setBusy(true);
       nextBtn.disabled = true;
-      approved("setup", { path: checked, mode: chosen.mode }).then(function (answer) {
+      approved("setup", remote ? { invite: chosen.path.trim(), mode: chosen.mode } : { path: checked, mode: chosen.mode }).then(function (answer) {
         dlg.setBusy(false);
         nextBtn.disabled = false;
         if (answer) { steps.begin(answer); }

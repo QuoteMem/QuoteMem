@@ -16,8 +16,14 @@ QuoteMem 让 WorkBuddy、Claude Desktop、Cursor 等 AI 应用记住你说过的
 5. 以后双击 QuoteMem.exe 会打开 QuoteMem 控制台（查看和删除记忆）。
 
 更换 API Key、连接新装的应用、打开或关闭开机启动：双击 QuoteMem Settings.exe。
-升级：解压新版本后双击新的 QuoteMem.exe。它会停止旧版本的记忆服务，开机启动和已连接
-      的应用会自动改用新版本，然后可以删除旧文件夹。
+升级：新版本从空的记忆文件夹开始，不能使用旧版本保存的记忆。
+      1. 退出已连接的应用。在任务栏的 QuoteMem 图标上点右键，选“停止记忆服务”。
+      2. 把 %USERPROFILE%\.local\share\quotemem 改个名字，例如 quotemem-old，并保留它。
+         如果你设置过 QUOTEMEM_DATA_DIR，请把它改成一个新的空文件夹。
+      3. 解压新版本，双击新的 QuoteMem.exe。开机启动和已连接的应用会自动改用新版本，
+         然后可以删除旧的程序文件夹。
+      需要以前的聊天时，可以重新导入：
+      https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#import-past-conversations
 移除：双击 Uninstall QuoteMem.exe 并点“是”（停止服务、删除开机启动和应用里的
       QuoteMem 条目），然后删除文件夹。也可以在 QuoteMem Settings 页面底部点
       “卸载 QuoteMem…”，它会打开同一个程序。
@@ -46,9 +52,16 @@ them. Everything it needs is in this folder: no Python or Node to install.
 
 To change the API key, connect an app you installed later, or turn sign-in start on or off:
 double-click QuoteMem Settings.exe.
-To upgrade: unzip the new version and double-click its QuoteMem.exe. It stops the old
-version's memory service, and sign-in start and the connected apps move to the new folder;
-then you can delete the old one.
+To upgrade: the new version starts with an empty memory folder. It cannot use memories saved
+by an earlier version.
+   1. Quit the connected apps. Right-click the QuoteMem icon in the taskbar and choose
+      Stop memory service.
+   2. Rename %USERPROFILE%\.local\share\quotemem, for example to quotemem-old, and keep it.
+      If you set QUOTEMEM_DATA_DIR, point it to a new, empty folder instead.
+   3. Unzip the new version and double-click its QuoteMem.exe. Sign-in start and the connected
+      apps move to the new version; then you can delete the old program folder.
+   To bring back past chats, import them again:
+   https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#import-past-conversations
 To remove: double-click Uninstall QuoteMem.exe and click Yes (it stops the service and
 removes the sign-in entry and the QuoteMem entries in your apps). Then delete the folder.
 Or click "Uninstall QuoteMem…" at the bottom of QuoteMem Settings, which opens the same

@@ -15,6 +15,7 @@ from pydantic import BaseModel, create_model
 from quotemem.core.artifacts import ARTIFACT_MODELS, ArtifactRowV1
 from quotemem.core.controls import CONTROL_MODELS, ControlRowV1
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.extraction_policy import DEFAULT_EXTRACTION_CONTRACT_VERSION
 from quotemem.core.identity import IntegrityDigest, integrity_digest
 from quotemem.store import domain
 from quotemem.store.entities import SCHEMA_SPECS
@@ -120,7 +121,7 @@ def schema_registry() -> Registry:
 
 
 def schema_fingerprint(dimension: int) -> IntegrityDigest:
-    """Bind the normalized physical declaration and stored visibility contract."""
+    """Bind the normalized physical declaration and extraction contract."""
     from quotemem.store.entities import physical_schema_description
     from quotemem.store.normalization import NORMALIZED_SCHEMA_SPECS
 
@@ -128,7 +129,7 @@ def schema_fingerprint(dimension: int) -> IntegrityDigest:
         raise ValueError("Workspace embedding dimension must be 1024 or 2048")
     return integrity_digest({
         "physical": physical_schema_description(dimension, specs=NORMALIZED_SCHEMA_SPECS),
-        "forget_hidden": 2,
+        "extraction_contract_version": DEFAULT_EXTRACTION_CONTRACT_VERSION,
     })
 
 

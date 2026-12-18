@@ -93,6 +93,8 @@ class AddRequestV1(StrictModel):
     source_metadata_version: SourceMetadataVersion | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    unattended: bool = Field(default=False, exclude_if=lambda value: not value)
+    """The sender says nobody reads the answer: a batch, an import, an experiment."""
     messages: Annotated[
         tuple[AddMessageV1, ...], Field(min_length=1, max_length=MAX_ADD_MESSAGES, repr=False)
     ]
@@ -192,6 +194,7 @@ def build_add_admission(
             request_id=request.request_id,
             messages=[InputMessageV1(**message.model_dump()) for message in request.messages],
             source_metadata_version=request.source_metadata_version,
+            unattended=request.unattended,
         ),
         options=EmptyOptionsV1(),
     )
@@ -256,6 +259,20 @@ class EvidencePart:
         return "inferred" if self.role == MESSAGE_ROLE_ASSISTANT else UNTRUSTED
 
 
+def part_ends(content: bytes) -> list[int]:
+    """Where each Evidence part of one message's UTF-8 ``content`` ends: at most
+    `MAX_EVIDENCE_BYTES` after the part before it, at the start of a code point."""
+    ends: list[int] = []
+    start = 0
+    while start < len(content):
+        end = min(start + MAX_EVIDENCE_BYTES, len(content))
+        while end < len(content) and content[end] & 0xC0 == 0x80:
+            end -= 1
+        ends.append(end)
+        start = end
+    return ends
+
+
 def split_evidence(request: AddRequestV1) -> tuple[EvidencePart, ...]:
     """Split each message at codepoint boundaries within the fixed physical budget.
 
@@ -276,11 +293,8 @@ def split_evidence(request: AddRequestV1) -> tuple[EvidencePart, ...]:
     for ordinal, message in enumerate(request.messages):
         content = _utf8(message.content)
         bindings = tuple(message.entity_bindings or ())
-        start, part_no = 0, 0
-        while start < len(content):
-            end = min(start + MAX_EVIDENCE_BYTES, len(content))
-            while end < len(content) and content[end] & 0xC0 == 0x80:
-                end -= 1
+        start = 0
+        for part_no, end in enumerate(part_ends(content)):
             if any(binding.byte_start < end < binding.byte_end for binding in bindings):
                 raise QuoteMemError(
                     "invalid_request", "Entity binding crosses a physical source part boundary"
@@ -302,7 +316,7 @@ def split_evidence(request: AddRequestV1) -> tuple[EvidencePart, ...]:
                     source_participant=message.source_participant,
                 )
             )
-            start, part_no = end, part_no + 1
+            start = end
     return tuple(parts)
 
 

@@ -11,13 +11,9 @@ identical normalized request and keeps Add idempotent:
   messages (``agent-`` and 40 hex digits);
 - ``function`` messages are dropped. ``tool`` messages are kept as external evidence
   only when the caller sets ``include_tool_output``;
-- in a store with the ``user-role-v1`` self-identity rule (the ``agent`` Add mode) a
-  ``user`` message is the user's own words, so its ``speaker`` and
-  ``source_participant`` are dropped (`USER_SPEAKER_FIELDS`): that mode remembers one
-  person, the authenticated user, and its first-person facts and updates bind to that
-  user. Another person's words go in the content with a line label
-  (``Alice: I moved to Lisbon.``). An ``assistant`` message keeps its speaker. The
-  ``full`` and ``lean-local`` Add modes keep the speaker metadata of every message;
+- a versioned named speaker and any participant id travel with the message.
+  Under ``user-role-v1``, unversioned labels and participants without a name
+  mark a turn as attributed even when the label cannot be passed on;
 - text-part arrays are joined, and credential spans that the code-owned detector
   recognizes are replaced by ``[redacted credential]`` instead of storing them (the
   bench profile stores them verbatim, the product profile rejects the whole Add). A
@@ -73,8 +69,7 @@ from quotemem.ingestion.boundary import recognized_credential_value_spans
 REDACTION: Final = "[redacted credential]"
 DROPPED_ROLES: Final = frozenset({MESSAGE_ROLE_TOOL, "function"})
 USER_SPEAKER_FIELDS: Final = ("speaker", "source_participant")
-"""Speaker metadata a ``user`` message does not carry under the ``user-role-v1`` rule:
-the service would read it as another person's turn, not the authenticated user's."""
+"""User attribution that must not be mistaken for a personal command."""
 DEFAULT_SESSION_ID: Final = "default"
 _SECONDS_LIMIT: Final = 100_000_000_000
 """Positive timestamps below this are seconds: as milliseconds it is March 1973."""
@@ -370,8 +365,8 @@ def normalize_add(
         body: The HTTP body as received.
         default_user_id: The user of a request that names none.
         self_identity: The store's self-identity rule (``ProviderConfig.self_identity``).
-            Under ``user-role-v1`` a user message's speaker metadata is dropped; None
-            keeps it.
+            Under ``user-role-v1``, keep unknown attribution when no valid
+            versioned speaker can be forwarded.
         secrets: How secrets are treated (`AddSecrets`); None redacts the recognized
             credentials, as a service that never kept secrets does.
         registered: Filled with what each secret found registers when ``secrets.keep``
@@ -423,8 +418,11 @@ def normalize_add(
             fields["timestamp"], offset = _timestamp(fields["timestamp"], notes)
             if offset is not None and fields.get("utc_offset_minutes") is None:
                 fields["utc_offset_minutes"] = offset
-        if self_identity == "user-role-v1" and fields.get("role") == "user" and any(
-                key in fields for key in USER_SPEAKER_FIELDS):
+        if (self_identity == "user-role-v1" and fields.get("role") == "user"
+                and any(fields.get(key) is not None for key in USER_SPEAKER_FIELDS)
+                and (request.get("source_metadata_version") != 1 or fields.get("speaker") is None)):
+            # A participant id alone cannot name a speaker in the source contract.
+            fields["attributed"] = True
             for key in USER_SPEAKER_FIELDS:
                 fields.pop(key, None)
             notes.dropped_user_speakers += 1

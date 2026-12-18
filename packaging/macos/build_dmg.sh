@@ -84,6 +84,7 @@ hdiutil attach "$out" -readonly -nobrowse -noautoopen -mountpoint "$mount" > /de
 copy="$mount/QuoteMem.app"
 codesign --verify --strict --verbose=2 "$copy"
 codesign --verify --strict --verbose=2 "$mount/QuoteMem Settings.app"
+"$python" -I -B "$here/../build_bundle.py" audit-macos "$copy"
 said=$(env -i HOME="$home" PATH=/usr/bin:/bin "$copy/Contents/Resources/python/bin/python3" -I -B -X utf8 \
   -c 'import quotemem, numpy, cryptography, sqlalchemy, pandas, uvicorn; print(quotemem.__version__)')
 [ "$said" = "$version" ] || { echo "build_dmg: the app's Python said '$said', want $version" >&2; exit 1; }

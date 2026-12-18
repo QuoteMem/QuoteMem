@@ -9,7 +9,7 @@
 (function () {
   "use strict";
   var QM = window.QM;
-  var el = QM.el, t = QM.t;
+  var el = QM.el, t = QM.t, tn = QM.tn;
   var HOSTS = ["claude-code", "codex", "cursor"];
   var NAMES = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor" };
   var RANGES = ["30d", "90d", "dates", "all"];
@@ -69,19 +69,22 @@
     }).join(" · ");
   }
 
+  // The service excludes until_ms. Show the last day included in the import.
+  function lastDay(until) { return QM.absTime(until - 1, false); }
+
   function previewLines(doc) {
     var span = doc.range || {};
     var est = doc.estimate || {};
     var basis = est.basis || {};
     var lines = [
-      t("import.preview.range", { from: span.since_ms ? QM.absTime(span.since_ms, false) : t("import.preview.beginning"),
-        to: QM.absTime(span.until_ms, false) }),
-      t("import.preview.counts", { sessions: QM.number(doc.sessions || 0), turns: QM.number(doc.turns || 0),
-        adds: QM.number(doc.adds || 0) }),
+      t("import.preview.range", { from: span.since_ms == null ? t("import.preview.beginning") : QM.absTime(span.since_ms, false),
+        to: lastDay(span.until_ms) }),
+      t("import.preview.counts", { sessions: tn("import.sessions", doc.sessions || 0), turns: tn("import.turns", doc.turns || 0),
+        adds: tn("import.adds", doc.adds || 0) }),
     ];
     var skipped = counts(doc.skipped);
     if (skipped) { lines.push(t("import.preview.skipped", { list: skipped })); }
-    if (doc.redaction) { lines.push(t("import.preview.redaction", { n: QM.number(doc.redacted_messages || 0) })); }
+    if (doc.redaction) { lines.push(t("import.preview.redaction", { n: tn("source.messages", doc.redacted_messages || 0) })); }
     if (doc.adds) {
       var cost = typeof est.cost_usd === "number" ? t("import.preview.cost", { cost: QM.money(est.cost_usd) })
         : t("import.preview.no_price");
@@ -91,7 +94,7 @@
       lines.push(t("import.preview.basis", { calls: basis.chat_calls_per_add || 3, turns: basis.turns_per_add || 3 }));
     }
     (doc.projects || []).slice(0, 8).forEach(function (row) {
-      lines.push(t("import.preview.project", { project: row.project || "–", sessions: QM.number(row.sessions), turns: QM.number(row.turns) }));
+      lines.push(t("import.preview.project", { project: row.project || "–", sessions: tn("import.sessions", row.sessions), turns: tn("import.turns", row.turns) }));
     });
     return lines;
   }
@@ -99,11 +102,14 @@
   function jobLines(job) {
     var totals = job.totals || {};
     var calls = totals.calls || {};
-    var lines = [t("import.job.progress", { done: QM.number(totals.adds_done || 0), adds: QM.number(totals.adds || 0),
-      stored: QM.number(totals.turns_stored || 0), turns: QM.number(totals.turns || 0), memories: QM.number(totals.memories || 0) })];
+    var held = Number.isSafeInteger(totals.held) && totals.held > 0;
+    var lines = [t(held ? "import.job.withHeld" : "import.job.progress", {
+      done: QM.number(totals.adds_done || 0), adds: tn("import.adds", totals.adds || 0),
+      stored: QM.number(totals.turns_stored || 0), turns: tn("import.turns", totals.turns || 0), memories: tn("memories.n", totals.memories || 0) })];
     var skipped = counts(totals.skipped);
     if (skipped) { lines.push(t("import.preview.skipped", { list: skipped })); }
-    if (totals.failed_adds) { lines.push(t("import.job.failed_adds", { n: QM.number(totals.failed_adds) })); }
+    if (held) { lines.push(QM.tn("held.import", totals.held)); }
+    if (totals.failed_adds) { lines.push(t("import.job.failed_adds", { n: tn("import.adds", totals.failed_adds) })); }
     lines.push(t("import.job.calls", { chat: QM.number(calls.chat || 0), embed: QM.number(calls.embedding || 0) }));
     return lines;
   }
@@ -156,7 +162,7 @@
   function rangePicker(source) {
     var host = source.host;
     var options = lastImport(source) ? ["new"].concat(RANGES) : RANGES;
-    var select = el("select.select", { "aria-label": t("import.range") });
+    var select = el("select.select", { "aria-label": t("import.range"), disabled: !!state.busy[host] });
     options.forEach(function (range) { select.appendChild(el("option", { value: range, text: t("import.range." + range) })); });
     select.value = rangeOf(source);
     select.addEventListener("change", function () { state.ranges[host] = select.value; delete state.previews[host]; draw(); });
@@ -167,7 +173,7 @@
     if (rangeOf(source) !== "dates") { return null; }
     var dates = state.dates[source.host] = state.dates[source.host] || {};
     return el("div.role-fields", ["since", "until"].map(function (name) {
-      var input = el("input.input", { type: "date", value: dates[name] || "", "aria-label": t("import.date_" + name) });
+      var input = el("input.input", { type: "date", value: dates[name] || "", disabled: !!state.busy[source.host], "aria-label": t("import.date_" + name) });
       input.addEventListener("change", function () { dates[name] = input.value; });
       return el("label.field", el("span.field-label", { text: t("import.date_" + name) }), input);
     }));
@@ -181,7 +187,7 @@
     var mark = lastImport(source);
     var doc = state.previews[host];
     var job = jobOf(source, ["running", "paused"]);
-    var about = mark ? t("import.last", { date: QM.absTime(mark.until_ms, false), turns: QM.number(mark.turns), memories: QM.number(mark.memories) }) : null;
+    var about = mark ? t("import.last", { date: lastDay(mark.until_ms), turns: tn("import.turns", mark.turns), memories: tn("memories.n", mark.memories) }) : null;
     var lines = [], under = [], control;
     if (job) {
       var wait = job.wait ? " · " + (QM.i18n.has("import.wait." + job.wait) ? t("import.wait." + job.wait) : t("import.wait.other")) : "";
@@ -191,15 +197,21 @@
         button(t("import.cancel"), function () { controlJob(host, job, "cancel"); }, false, busy)];
     } else {
       var ended = jobOf(source, ["done", "cancelled", "failed"]);
-      if (ended) { lines = [t("import.job.state." + ended.state)].concat(jobLines(ended)); }
-      control = [rangePicker(source), doc ? null : button(t(mark ? "import.preview_new" : "import.preview"), function () { preview(source); }, false, busy)];
-      under.push(datePickers(source));
+      if (ended) {
+        lines = [t("import.job.state." + ended.state)].concat(jobLines(ended));
+        if (!doc && ended.totals && Number.isSafeInteger(ended.totals.held) && ended.totals.held > 0) {
+          under.push(el("button.link-btn.small.import-held", { type: "button", text: t("held.open"),
+            on: { click: function () { QM.held.open(ended.user_id); } } }));
+        }
+      }
+      control = [rangePicker(source), doc ? null : button(t(rangeOf(source) === "new" ? "import.preview_new" : "import.preview"), function () { preview(source); }, false, busy)];
+      if (!doc) { under.push(datePickers(source)); }
     }
     if (doc && !job) {
       lines = previewLines(doc);
       under.push(el("p.tiny.muted", { text: t("import.preview.nothing_sent") }));
       under.push(el("div.form-actions", button(t("import.back"), function () { delete state.previews[host]; draw(); }, false, busy),
-        doc.turns ? button(t("import.confirm", { n: QM.number(doc.turns) }), function () { start(host); }, true, busy)
+        doc.turns ? button(t("import.confirm", { n: tn("import.turns", doc.turns) }), function () { start(host); }, true, busy)
           : el("span.small.muted", { text: t("import.nothing") })));
     }
     lines.forEach(function (line, i) { under.splice(i, 0, el(i ? "p.small.muted" : "p.small", { text: line })); });

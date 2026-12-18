@@ -11,6 +11,8 @@ QuoteMem.app/Contents/Resources, and the build adds the app's Info.plist, launch
       python/        CPython; Lib/site-packages holds the locked dependencies and the wheel
       node/node.exe  Node.js (node/bin/node on macOS)
       app/           the npm tarball unpacked (its package/ folder)
+      photo3d/       macOS only: quotemem-photo3d, which makes a 3D model of a place from
+                     photos (packaging/macos/photo3d, compiled with swiftc at build time)
       QuoteMem.exe   what the user double-clicks: runs launch.pyw with no console window
       QuoteMem Settings.exe   the same, opening the setup page
       Uninstall QuoteMem.exe  the same, asking first, then running --remove
@@ -35,7 +37,10 @@ Commands (Python 3.12 or later, standard library only; run with -I):
         a library missing, and, on the platform it is built for, started once. On Windows the two
         launchers are compiled there (.NET Framework 4's csc.exe). --cross installs on another
         platform what uv picks for the bundle's (to check a macOS tree on Linux); such a tree is
-        not run.
+        not run. On macOS the photo3d helper is compiled into the tree with the platform's macOS
+        target (swiftc of Xcode or its command line tools) and asked once for its capability.
+    build_bundle.py audit-macos <QuoteMem.app>
+        Check the launch preferences and native code in both apps on disk.
     build_bundle.py zip --tree <tree> --out <dir>
         Pack a built Windows tree as <dir>/QuoteMem-<version>-windows-x64.zip, everything inside
         one QuoteMem folder.
@@ -51,6 +56,7 @@ import hashlib
 import io
 import json
 import os
+import plistlib
 import re
 import shutil
 import struct
@@ -59,15 +65,15 @@ import sys
 import tarfile
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 HERE = Path(__file__).resolve().parent
+OUTPUT_TAIL = 6000
 INPUTS = HERE / "inputs.txt"
 LOCKS = HERE / "locks"
 LAUNCHER = HERE / "windows" / "launch.pyw"
@@ -84,6 +90,10 @@ ZIP_FOLDER = "QuoteMem"
 MACOS = HERE / "macos"
 # Made next to QuoteMem.app; it opens the setup page again (packaging/macos/Settings.sh).
 SETTINGS_APP = "QuoteMem Settings.app"
+# The helper that makes a 3D model of a place from photos (RealityKit Object Capture), one Swift
+# file compiled into the macOS tree, beside python/ (the interpreter's parents[2]).
+PHOTO3D_SOURCE = MACOS / "photo3d" / "main.swift"
+PHOTO3D = "photo3d/quotemem-photo3d"
 # The app icon (QuoteMem.app), from the project logo.
 ICON = HERE.parent / "docs" / "images" / "icon.png"
 
@@ -570,13 +580,14 @@ def check_runs(out: Path, platform: Platform, version: str) -> None:
     said = python.stdout.decode("utf-8", errors="replace").strip()
     if python.returncode != 0 or said != version:
         raise BundleError(f"the bundled Python said {said!r} (exit {python.returncode}): "
-                          + python.stderr.decode("utf-8", errors="replace")[-600:])
+                          + python.stderr.decode("utf-8", errors="replace")[-OUTPUT_TAIL:])
     node = subprocess.run([str(out / platform.node),
                            str(out / "app" / "integrations" / "cli" / "quotemem.mjs"),
                            "--version"], capture_output=True, env=env, check=False)
     said = node.stdout.decode("utf-8", errors="replace").strip()
     if node.returncode != 0 or said.split()[-1:] != [version]:
-        raise BundleError(f"the bundled Node CLI said {said!r} (exit {node.returncode})")
+        raise BundleError(f"the bundled Node CLI said {said!r} (exit {node.returncode}): "
+                          + node.stderr.decode("utf-8", errors="replace")[-OUTPUT_TAIL:])
     _say(f"the bundled Python and Node both report {version}")
 
 
@@ -714,18 +725,23 @@ def read_macho(path: Path) -> MachO | None:
     with path.open("rb") as stream:
         magic = stream.read(4)
         offset = 0
-        if magic in FAT_MAGICS:
-            count = int.from_bytes(stream.read(4), "big")
+        if magic in FAT_MAGICS or magic[::-1] in FAT_MAGICS:
+            order = "big" if magic in FAT_MAGICS else "little"
+            count = int.from_bytes(stream.read(4), order)
             if not 0 < count < 32:  # Java class files share the magic
                 return None
-            size = FAT_MAGICS[magic]
+            size = FAT_MAGICS[magic if order == "big" else magic[::-1]]
             arches = [stream.read(size) for _ in range(count)]
-            arm = [a for a in arches if int.from_bytes(a[:4], "big") == CPU_ARM64]
+            arm = [a for a in arches if int.from_bytes(a[:4], order) == CPU_ARM64]
             if not arm:
                 return MachO(False, None, False, (), ())
-            offset = int.from_bytes(arm[0][8:16] if size == 32 else arm[0][8:12], "big")
+            offset = int.from_bytes(arm[0][8:16] if size == 32 else arm[0][8:12], order)
             stream.seek(offset)
             magic = stream.read(4)
+            if magic != MH_MAGIC_64:
+                raise BundleError(f"{path} has an invalid arm64 slice")
+        if magic in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
+            return MachO(False, None, False, (), ())
         if magic != MH_MAGIC_64:
             return None
         header = magic + stream.read(28)
@@ -836,6 +852,59 @@ def foreign_wheels(site: Path) -> list[str]:
     return found
 
 
+def photo3d_command(swiftc: str, tree: Path, platform: Platform) -> list[str]:
+    """The swiftc command that compiles the photo3d helper into ``tree`` for the platform's
+    macOS target (system frameworks only: RealityKit, ModelIO, ImageIO, CoreGraphics)."""
+    if platform.macos_target is None:
+        raise BundleError(f"{platform.name} has no macOS target for the photo3d helper")
+    return [swiftc, "-O", "-parse-as-library",
+            "-target", f"arm64-apple-macos{platform.macos_target}",
+            "-o", str(tree / PHOTO3D), str(PHOTO3D_SOURCE)]
+
+
+def build_photo3d(tree: Path, platform: Platform, run: Runner, swiftc: str) -> None:
+    """Compile the photo3d helper into the tree; it must come out as an arm64 program."""
+    command = photo3d_command(swiftc, tree, platform)
+    (tree / PHOTO3D).parent.mkdir(parents=True, exist_ok=True)
+    run(command)
+    helper = tree / PHOTO3D
+    image = read_macho(helper) if helper.is_file() else None
+    if image is None or not image.arm64:
+        raise BundleError(f"swiftc made no arm64 program at {PHOTO3D}")
+    helper.chmod(0o755)
+
+
+def check_photo3d(tree: Path) -> None:
+    """Ask the compiled helper once what this Mac supports (one JSON line, exit 0)."""
+    try:
+        result = subprocess.run([str(tree / PHOTO3D), "--check"], capture_output=True,
+                                check=False, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise BundleError("the photo3d helper did not answer --check in 60 s") from exc
+    said = result.stdout.decode("utf-8", errors="replace").strip()
+    answer = capability_of(said)
+    if result.returncode != 0 or answer is None:
+        raise BundleError(f"the photo3d helper said {said[-OUTPUT_TAIL:]!r} "
+                          f"(exit {result.returncode}): "
+                          + result.stderr.decode("utf-8", errors="replace")[-OUTPUT_TAIL:])
+    _say(f"the photo3d helper runs; Object Capture supported here: {answer}")
+
+
+def capability_of(said: str) -> bool | None:
+    """``supported`` of the helper's one capability line, or None if the line is not one."""
+    try:
+        answer: object = json.loads(said)
+    except ValueError:
+        return None
+    if not isinstance(answer, dict):
+        return None
+    line = cast("dict[str, object]", answer)
+    supported = line.get("supported")
+    if line.get("event") != "capability" or not isinstance(supported, bool):
+        return None
+    return supported
+
+
 def write_icns(png: Path, target: Path) -> None:
     """A one-image .icns (the 512x512 PNG as its ic09 element); macOS scales it."""
     data = png.read_bytes()
@@ -848,6 +917,40 @@ def write_icns(png: Path, target: Path) -> None:
 def settings_app(app: Path) -> Path:
     """QuoteMem Settings.app, made next to QuoteMem.app; the disk image holds both."""
     return app.with_name(SETTINGS_APP)
+
+
+def audit_macos(app: Path) -> None:
+    """Check the complete apps, including helpers outside the Python and Node tree."""
+    for bundle in (app, settings_app(app)):
+        contents = bundle / "Contents"
+        info = plistlib.loads((contents / "Info.plist").read_bytes())
+        priority = info.get("LSArchitecturePriority")
+        if not isinstance(priority, list) or priority[:1] != ["arm64"]:
+            raise BundleError(f"{bundle.name}: LSArchitecturePriority must start with arm64")
+        if info.get("LSRequiresNativeExecution", True) is not True:
+            raise BundleError(f"{bundle.name}: conflicting LSRequiresNativeExecution")
+        launcher = contents / "MacOS" / bundle.stem
+        if info.get("CFBundleExecutable") != launcher.name or not os.access(launcher, os.X_OK):
+            raise BundleError(f"{bundle.name}: missing or mismatched launcher")
+        images: set[Path] = set()
+        for path in sorted(bundle.rglob("*")):
+            if path.is_symlink():
+                if not path.exists() or not path.resolve().is_relative_to(bundle.resolve()):
+                    raise BundleError(f"{path} does not resolve inside the app")
+                continue
+            if not path.is_file():
+                continue
+            image = read_macho(path)
+            if image is not None:
+                if not image.arm64:
+                    raise BundleError(f"{path} has no arm64 code")
+                images.add(path.resolve())
+        if bundle == app:
+            platform = platform_of("macos-arm64")
+            for runtime in (platform.python, platform.node):
+                if (app / platform.root / runtime).resolve() not in images:
+                    raise BundleError(f"{runtime} is not an arm64 Mach-O file")
+        _say(f"{bundle.name}: arm64 first, {len(images)} Mach-O files, all include arm64")
 
 
 def _app_frame(contents: Path, template: Path, script: Path, executable: str, version: str,
@@ -884,10 +987,11 @@ def make_app(app: Path, version: str, minimum: tuple[int, int, int]) -> None:
 
 def build(*, platform: Platform, dist: Path, out: Path, inputs_dir: Path, entries: Sequence[Input],
           lock: Path, uv: str, run: Runner, sums_sha256: str | None = None,
-          check: bool = True, cross: bool = False) -> dict[str, object]:
+          check: bool = True, cross: bool = False, swiftc: str | None = None) -> dict[str, object]:
     """Build the bundle in ``out``: the tree itself on Windows, QuoteMem.app on macOS (the tree
     is then its Contents/Resources). ``cross``: install the dependencies as uv picks them for
-    the bundle's platform from this one, to check the tree on a machine that cannot run it."""
+    the bundle's platform from this one, to check the tree on a machine that cannot run it.
+    ``swiftc``: the Swift compiler for the macOS photo3d helper (default: the one on PATH)."""
     wheel, tarball, version = check_dist(dist, sums_sha256)
     if out.exists() and any(out.iterdir()):
         raise BundleError(f"{out} is not empty")
@@ -929,6 +1033,15 @@ def build(*, platform: Platform, dist: Path, out: Path, inputs_dir: Path, entrie
         if too_long:
             raise BundleError(f"{len(too_long)} paths exceed {platform.path_limit} characters, "
                               "the longest: " + "; ".join(too_long[:5]))
+    native = not cross and sys.platform == platform.host
+    if platform.host == "darwin" and native:
+        compiler = swiftc or shutil.which("swiftc")
+        if compiler is None:
+            raise BundleError("swiftc is missing: Xcode or its command line tools compile the "
+                              "photo3d helper")
+        build_photo3d(tree, platform, run, compiler)
+    elif platform.host == "darwin":
+        _say(f"photo3d helper not compiled: this is {sys.platform}, it needs {platform.host}")
     if platform.host == "darwin":
         report = check_macho(tree, platform)
         problems = [*foreign_wheels(tree / platform.site_packages), *report.problems]
@@ -936,10 +1049,13 @@ def build(*, platform: Platform, dist: Path, out: Path, inputs_dir: Path, entrie
             raise BundleError(f"{len(problems)} problems with macOS code: "
                               + "; ".join(problems[:5]))
         make_app(out, version, report.minimum)
+        audit_macos(out)
         _say(f"{report.files} Mach-O files, all arm64; macOS "
              f"{'.'.join(map(str, report.minimum))} or later; {len(report.unsigned)} unsigned")
-    if check and not cross and sys.platform == platform.host:
+    if check and native:
         check_runs(tree, platform, version)
+        if platform.host == "darwin":
+            check_photo3d(tree)
     elif check:
         _say(f"not started: this is {sys.platform}, the bundle is for {platform.host}")
     files = [p for p in out.rglob("*") if p.is_file()]
@@ -954,7 +1070,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="backslashreplace")
-    parser = argparse.ArgumentParser(prog="build_bundle.py", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(
+        prog="build_bundle.py", description=(__doc__ or "").split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     fetch_cmd = sub.add_parser("fetch", help="download the pinned inputs")
     fetch_cmd.add_argument("--platform", required=True)
@@ -968,6 +1085,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     build_cmd.add_argument("--sums-sha256")
     build_cmd.add_argument("--uv", default=shutil.which("uv") or "uv")
     build_cmd.add_argument("--no-check", action="store_true", help="do not start the bundle")
+    audit_cmd = sub.add_parser("audit-macos", help="check both apps for native arm64 support")
+    audit_cmd.add_argument("app", type=Path)
     zip_cmd = sub.add_parser("zip", help="pack a built Windows tree as the release zip")
     zip_cmd.add_argument("--tree", type=Path, required=True)
     zip_cmd.add_argument("--out", type=Path, required=True)
@@ -975,6 +1094,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                            help="install for the bundle's platform from this one (a check only)")
     args = parser.parse_args(argv)
     try:
+        if args.command == "audit-macos":
+            audit_macos(args.app.resolve())
+            return 0
         if args.command == "zip":
             made = zip_tree(args.tree.resolve(), args.out.resolve(), zip_time())
             _say(f"{made} ({made.stat().st_size} bytes, SHA-256 {sha256_of(made)})")

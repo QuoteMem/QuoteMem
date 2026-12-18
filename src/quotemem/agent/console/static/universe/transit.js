@@ -958,7 +958,10 @@ export function create(container, state) {
     }
     if (compactLegend() || state.selection) {
       const details = el("details", "transit-legend-fold");
-      details.appendChild(el("summary", "", t("legend.toggle")));
+      const toggle = el("summary", "", t("legend.toggle"));
+      // On a phone the open guide hides the assistant button: if it had the focus, this control takes it.
+      toggle.addEventListener("click", () => { if (phone() && document.activeElement?.matches(".u-fab")) { toggle.focus(); } });
+      details.appendChild(toggle);
       details.appendChild(body);
       legend.appendChild(details);
     } else {
@@ -1016,6 +1019,8 @@ export function create(container, state) {
       };
     };
     window.__qmu_transit_plan = () => lastLine;
+    // drawn and at rest: no frame asked for and no standstill to come (the screenshot tool waits for it)
+    window.__qmu_transit_idle = () => !raf && !restTimer;
     // the median time of n structural renders (both panes planned and drawn), in ms
     window.__qmu_transit_time = (n = 5) => {
       const times = [];
@@ -1101,7 +1106,25 @@ export function create(container, state) {
   fillLegend();
   setTab("line");
 
+  /* Where a memory's station is drawn (its glyph's middle), in page px; null when the map shows no
+     station for it now. A memory on both panes: the station nearest `near` (together.js). */
+  function memoryPoint(id, near) {
+    if (!shown) { return null; }
+    let best = null;
+    let bestD = Infinity;
+    for (const g of root.querySelectorAll(`[data-k="${CSS.escape("m:" + id)}"]`)) {
+      const mark = g.querySelector("circle, rect, path, polygon") || g;
+      const r = mark.getBoundingClientRect();
+      if (!r.width && !r.height) { continue; } // a pane the phone does not show
+      const p = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      const d = near ? Math.hypot(p.x - near.x, p.y - near.y) : 0;
+      if (d < bestD) { best = p; bestD = d; }
+    }
+    return best;
+  }
+
   return {
+    memoryPoint,
     show() {
       shown = true;
       applyTheme();

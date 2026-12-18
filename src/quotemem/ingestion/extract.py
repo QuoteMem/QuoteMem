@@ -4,7 +4,8 @@ The stage persists or reconstructs the frozen context before calling
 ``extract``. The transport owns the only retry loop: network retries and
 schema regenerations share the policy's send count and logical deadline.
 The caller supplies the durable allowance and current grant/lease/privacy
-check. Admission leaves the reply untouched and attaches its record to the
+check. The agent aligns compound proposals before admission. Admission
+leaves its input untouched and attaches its record to the
 result, which is the complete ``llm_output`` content.
 
 `WriterReplies` is the stage's create-once reply storage (``ReplyStore``):
@@ -32,6 +33,7 @@ from pydantic import ValidationError
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import ExtractOutputV12, FactV12, extraction_messages
 from quotemem.core.extraction_policy import (
+    JUDGE_MODES,
     QUESTION_SUPPORT_RULE,
     ExtractionPolicyConfigV2,
     agent_release,
@@ -60,6 +62,7 @@ from quotemem.core.inference import (
     StoredInferenceOutput,
 )
 from quotemem.core.ingestion_limits import MAX_EVIDENCE_PART_BYTES
+from quotemem.core.message_offsets import MessageOffsets
 from quotemem.core.name_check import (
     MAX_CALL_CHECKS,
     MAX_UNIT_CHECKS,
@@ -100,10 +103,9 @@ from quotemem.core.session_rollup import (
 )
 from quotemem.core.statement import fit_statement
 from quotemem.decide.transport import provider_sender
-from quotemem.forget.hidden import HiddenSource
-from quotemem.forget.recall_hide import stage_hidden
 from quotemem.ingestion.context import ExtractionContext, build_request
-from quotemem.ingestion.extraction_admission import Admission, admit
+from quotemem.ingestion.extraction_admission import Admission, admit, split_proposals
+from quotemem.ingestion.sources import RenderedSource
 from quotemem.providers.adapters import ProviderError
 from quotemem.providers.attempts import (
     current_provider_attempt,
@@ -125,8 +127,10 @@ from quotemem.providers.reuse import stored_output, stored_result
 from quotemem.service.forget_hooks import (
     HOOKS,
     AddParseInput,
+    AddReadSource,
     AddTurnSource,
     HookStore,
+    SentenceParse,
     add_parsed,
 )
 
@@ -171,7 +175,7 @@ def request_projection(context: ExtractionContext) -> RequestRanges:
     requests: dict[str, list[tuple[int, int]]] = {}
     for source in context.sources:
         parses = context.request_parses.get(source.source_id)
-        if parses is None:
+        if parses is None or not source.fresh:
             continue
         for part in source.run.parts:
             start = max(part.byte_start, source.run.byte_start)
@@ -216,7 +220,6 @@ class ExtractionResult:
     result: InferenceResult
     admission: Admission
     structure: ReplyStructure | None = None
-    hidden_sources: tuple[HiddenSource, ...] = ()
     request_ranges: RequestRanges = field(default_factory=dict[str, PartRequestRanges])
 
 
@@ -849,11 +852,10 @@ def extract(
             plain_corrections=agent_release(policy), names_rules=agent_release(policy),
         )
 
-    hidden_sources: list[HiddenSource] = []
     if HOOKS.add_parse:
         # The request parse of the sentences the request readers pick in the fresh user
         # sources, which admission reads (``forget_hooks.add_parsed``).
-        context = replace(context, request_parses=add_parsed(AddParseInput(
+        readings = add_parsed(AddParseInput(
             context.scope_id, tuple(
                 (source.source_id, source.text, source.masked.spans) for source in context.sources
                 if source.fresh and source.attribution.authenticated_self),
@@ -861,8 +863,14 @@ def extract(
                 inference_binding_for_policy(policy), concurrency=MAX_JUDGE_CONCURRENCY,
                 read_timeout_ms=extraction_pipeline(
                     policy.parameters.pipeline_version).judge_read_timeout_ms), bind),
-            bind=bind, stage_hidden=hidden_sources.append, store=store,
-            turns=add_turn_sources(context))))
+            bind=bind, store=store,
+            turns=add_turn_sources(context)))
+        context = replace(context, request_parses=support_readings(context, readings, store))
+    if structure is None:
+        output = split_proposals(
+            output, context, agent=agent_release(policy),
+            model_review=policy.parameters.judge_mode != JUDGE_MODES["lean-local"],
+        )
     admission = admitted_reply(output)
     if admission.check_items:
         items = admission.check_items
@@ -885,8 +893,59 @@ def extract(
         policy.parameters.quote_grounding == QUESTION_SUPPORT_RULE) else {}
     return ExtractionResult(
         binding, request, admitted, admission, structure,
-        hidden_sources=tuple(hidden_sources), request_ranges=request_ranges,
+        request_ranges=request_ranges,
     )
+
+
+def _visible_reading(source: RenderedSource, start: int, end: int) -> tuple[SentenceParse, ...]:
+    """Intersect message bytes with visible segments, even across masks and part cuts."""
+    result: list[SentenceParse] = []
+    for segment in source.masked.segments:
+        low = max(segment.msg_byte_start, start)
+        high = min(segment.msg_byte_end, end)
+        if low >= high:
+            continue
+        offset = segment.rendered_char_start
+        data = source.text[offset:segment.rendered_char_end].encode()
+        left = offset + len(data[:low - segment.msg_byte_start].decode())
+        right = offset + len(data[:high - segment.msg_byte_start].decode())
+        result.append(SentenceParse(left, right, refuses=True))
+    return tuple(result)
+
+
+def support_readings(
+    context: ExtractionContext, readings: dict[str, tuple[SentenceParse, ...]],
+    store: HookStore | None,
+) -> dict[str, tuple[SentenceParse, ...]]:
+    """Freeze the answer and earlier request positions without reading the model again."""
+    from quotemem.service.forget_sequence import WriterStore
+    from quotemem.store.forget_ledger import ledger_behind
+
+    if not isinstance(store, WriterStore):
+        return readings
+    ledger = ledger_behind(store)
+    for source in context.sources:
+        if not source.attribution.authenticated_self:
+            continue
+        message = source.run.message
+        key = AddReadSource(source.run.head.forget_turn_binding, message.session_id,
+                            message.request_id, message.ordinal, lambda: None)
+        binding = key.record(store.bind_content)
+        if store.is_answer(context.scope_id, binding):
+            readings[source.source_id] = tuple(
+                SentenceParse(start, end, refuses=True) for start, end in source.readable_ranges())
+        elif not source.fresh and ledger is not None:
+            record = ledger.turn(context.scope_id, ContentBindingDigest(binding))
+            if record is not None and (record.requests or record.unsettled):
+                settled = (span for entry in record.requests if entry.reading is not None
+                           for span in _visible_reading(
+                               source, entry.request_start, entry.reading.end))
+                unclear = (SentenceParse(span.start, span.end, hidden=True)
+                           for part in record.unsettled
+                           for span in _visible_reading(source, part.byte_start, part.byte_end))
+                readings[source.source_id] = tuple(sorted(
+                    (*settled, *unclear), key=lambda span: span.start))
+    return readings
 
 
 def add_turn_sources(context: ExtractionContext) -> dict[str, AddTurnSource]:
@@ -903,6 +962,7 @@ def add_turn_sources(context: ExtractionContext) -> dict[str, AddTurnSource]:
             before = previous.get(message.session_id, "") if readable else None
             turns[source.source_id] = AddTurnSource(
                 binding, message.session_id, message.request_id, message.ordinal, before,
+                MessageOffsets.of(source.masked, source.run.byte_start, source.run.byte_end),
             )
         # The renderer can keep only a prefix or suffix of a message. A short
         # terminal part proves the source ended before the splitter's ceiling.
@@ -1068,7 +1128,6 @@ class WriterReplies:
             return reference
         self.authorize()
         now = self.clock()
-        stage_hidden(self.writer, self.ticket, extraction.hidden_sources, now=now)
         return self.writer.put_logical_artifact(
             self.ticket, "llm_output", body, security_level="restricted", created_at=now,
         )

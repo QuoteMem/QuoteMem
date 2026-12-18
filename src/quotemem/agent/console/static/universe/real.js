@@ -47,23 +47,50 @@ import { createVegetation } from "./real-veg.js";
 import { dressPerson, addScarf, dressAnimal, animalBox, createWardrobe, createCrowd, blinkRig, postureRig, personContact, contactMaterial, SUN_SIDE } from "./real-people.js";
 import { createMemoryLayer } from "./real-memory.js";
 import { strideOf, evenStride, petLegs } from "./real-walk.js";
-import { createStreet, createGreetings } from "./real-meet.js";
+import { createStreet, createGreetings, squareSpot } from "./real-meet.js";
 // the easter egg at the farthest zoom (real-egg.js): handed to web.js with the world
 export { createEgg } from "./real-egg.js";
 import { choosePlace, placeMenu, waterfront } from "./real-places.js";
+import { createPlaceModels, placeFrame } from "./real-models.js";
+import { placeModels, placeModelGlb } from "./data.js";
 
 // Only a ready choice (or a developer address) needs the real place renderer.
-const choice = await choosePlace();
-const TWIN_ASKED = Boolean(choice.search);
-let TWIN_MODULE = null;
+async function twinModule(TWIN_ASKED) {
+  return TWIN_ASKED ? await import("./real-twin.js") : null;
+}
+const initial = await choosePlace();
+const unavailable = new Set();
+let builtIn = null;
 try {
-  TWIN_MODULE = TWIN_ASKED ? await import("./real-twin.js") : null;
-} catch (error) { choice.notice = "fallback"; }
-const TWIN = TWIN_MODULE ? TWIN_MODULE.twinOf(choice.search) : null;
-if (TWIN_ASKED && !TWIN) { choice.notice = "fallback"; }
+  const module = await twinModule(Boolean(initial.search));
+  const twin = module?.twinOf(initial.search);
+  if (twin) { builtIn = { ...twin, module }; }
+} catch (error) { initial.notice = "fallback"; }
+if (initial.search && !builtIn) { initial.notice = "fallback"; }
 
-export function createPlaces(controls, stage, env) {
-  return placeMenu(controls, stage.renderer.getContext(), env.twin, TWIN?.site.name, choice, env.post.firstPicture);
+export function createPlaces(controls, stage, env, choice = initial, replace) {
+  const fallback = (id) => {
+    if (id) { unavailable.add(id); }
+    replace({ notice: id ? "fallback" : "removed", focus: true });
+  };
+  const visit = async (row) => {
+    const module = await twinModule(true);
+    const { site, doc } = row;
+    const pack = module.readPack(doc, site.name);
+    const files = [...pack.chunks.map((c) => c.file), pack.trees,
+      ...pack.keyframes.flatMap((k) => [k.lightmap?.file, k.shadow?.file])];
+    if (!pack.anchor || pack.version !== 2 || !pack.keyframes.length ||
+        !pack.chunks.some((c) => c.role === "ground") ||
+        files.some((file) => !/^[0-9a-f]{64}$/.test(pack.sums.get(file)))) {
+      throw new Error("Incomplete place");
+    }
+    const time = (light) => module.localSun(site, light);
+    const light = "morning";
+    const twin = { site, pack, at: time(light), module, fallback: () => fallback(site.name) };
+    return () => replace({ site, twin, light, time, focus: true });
+  };
+  return placeMenu(controls, stage.renderer.getContext(), env.twin, choice === initial ? builtIn?.site.name : choice.site?.name,
+    choice, env.post.firstPicture, visit, fallback, unavailable);
 }
 // the automatic quality tier and the canvas's resolution (real-budget.js): handed to the stage by web.js
 export { createTierChooser, canvasRatio } from "./real-budget.js";
@@ -142,7 +169,8 @@ function ringTexture() {
 }
 
 /* The world ------------------------------------------------------------------------------------ */
-export function createRealWorld(stage, { positions = [], people = [], toward = new THREE.Vector3(0, 0, 1), open = () => {}, rehover = () => {}, subject = () => ({}), meet = () => {}, words = () => undefined, figure = (id, n) => n } = {}) {
+export function createRealWorld(stage, { choice = initial, positions = [], people = [], toward = new THREE.Vector3(0, 0, 1), open = () => {}, rehover = () => {}, subject = () => ({}), meet = () => {}, words = () => undefined, figure = (id, n) => n, closeCard = () => {}, user = null } = {}) {
+  const TWIN = choice === initial ? builtIn : choice.twin;
   const { scene, renderer, camera } = stage;
   const assets = createAssets();
   const disposables = [];
@@ -156,7 +184,7 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
   const clubs = people.filter((p) => p.type === "organization").map((p) => p.id).sort();
   // Scale the crowd before placing kiosks in metres. Leave room for the row on the gravel.
   const scale = Math.min(6, Math.max(0.2, median / SPACING));
-  const M = TWIN ? TWIN_MODULE.capScale(scale, flat.reduce((r, p) => Math.max(r, p.length()), 0),
+  const M = choice.site ? scale : TWIN ? TWIN.module.capScale(scale, flat.reduce((r, p) => Math.max(r, p.length()), 0),
     TWIN.site.maxPlaza - (clubs.length ? 4 * SPACING : 0)).M : scale;
   // The kiosk's counter faces local +z. Give the kiosks a row on the water side of
   // everybody, facing the opening view throughout the day. Use the whole layout, never
@@ -186,7 +214,7 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
   }
   let reach = 0;
   for (const p of flat) { reach = Math.max(reach, p.length()); }
-  const plazaR = Math.max(16, reach / M + 6); // metres
+  const plazaR = choice.site ? Math.min(choice.site.maxPlaza, Math.max(12, reach / M + 6)) : Math.max(16, reach / M + 6); // metres
   const wardrobe = createWardrobe(people, { avatars: AVATARS, userAvatar: USER_AVATAR, words, figure, hash });
 
   const root = new THREE.Group();
@@ -204,16 +232,28 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
   const env = createEnvironment({
     stage, assets, site, M, plazaR, awayDir, rightDir, flat, keep, disposed: () => disposed, bakeHidden,
     vegetation: createVegetation, // the plants grown in code (real-veg.js), for the place's trees and lawn
-    twin: TWIN ? { ...TWIN, create: TWIN_MODULE.createTwinPlace } : null, // a real place instead of the procedural one
+    twin: TWIN ? { ...TWIN, create: TWIN.module.createTwinPlace,
+      onFailure: () => { if (!disposed) { TWIN.fallback?.(); } },
+    } : null, // a real place instead of the procedural one
   });
   if (env.twin) {
     env.twin.credits(renderer.domElement.parentElement);
     env.twin.guard(stage);
     env.twin.ready.then(() => {
-      if (!disposed && env.twin.failed) { waterfront("fallback"); }
+      if (!disposed && !choice.site && env.twin.failed) { waterfront("fallback"); }
     });
   }
-  const contactMats = { body: keep(contactMaterial(0.42)), foot: keep(contactMaterial(0.55)) };
+  /* the user's own 3D models of this place (real-models.js): asked for once the place is in */
+  const models = createPlaceModels({
+    place: TWIN ? TWIN.site.name : "waterfront", site, stage, env, bakeHidden,
+    container: renderer.domElement.parentElement, cardHost: document.getElementById("card-panel"), closeOthers: closeCard,
+    api: { list: (place, signal) => placeModels(place, user, signal), glb: (id, limit, signal) => placeModelGlb(id, user, limit, signal) },
+    whenReady: env.coreReady,
+    frame: () => (!TWIN ? placeFrame({ waterfront: true, reach: Math.max(4, plazaR - 2) })
+      : env.twin && env.twin.pack && !env.twin.failed ? placeFrame({ site: TWIN.site, pack: env.twin.pack }) : null),
+    ground: env.twin ? (point) => env.twin.under(point) : null,
+  });
+  const contactMats = { body: keep(contactMaterial(choice.site ? 0.68 : 0.42)), foot: keep(contactMaterial(0.55)) };
   const stone = env.stone;
   const crowd = createCrowd(camera, M, env.twin ? 160 : Infinity); // the twin's shadow cascades reach no farther
 
@@ -241,14 +281,19 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
 
   // drawn once its pictures and shaders are ready (real-grow.js), so the page never waits for them
   const arriving = [];
-  function arrive(o) { arriving.push(env.arrivals.bring(o, 1)); }
-  // light in the air waits for the place under it
-  function arriveAfter(o) { o.visible = false; arriving.push(env.coreReady.then(() => env.arrivals.bring(o, 1))); }
+  // Lyon can dress people under the finished sky. A local square first needs
+  // its occupancy grid, then a checked foothold for each person.
+  const start = choice.site ? Promise.all([env.coreReady, env.twin.walkable])
+    : env.twin ? env.skyReady : env.coreReady;
+  const bring = (o) => env.arrivals.bring(o, 1, env.twin && env.coreReady);
+  function arrive(o) { arriving.push(bring(o)); }
+  function arriveAfter(o) { o.visible = false; arriving.push(start.then(() => bring(o))); }
   // a plain figure where a character's file did not come
   function standIn(inner, radius, height, y, color, lying = false) {
     const m = new THREE.Mesh(new THREE.CapsuleGeometry(radius, height, 4, 10), new THREE.MeshStandardMaterial({ color, roughness: 0.8 }));
     if (lying) { m.rotation.z = Math.PI / 2; }
     m.position.y = y; m.castShadow = true; inner.add(m);
+    if (env.twin) { arrive(m); }
   }
   // The scarf, unlike the avatar meshes and their maps, belongs to this rig alone.
   function removeScarf(sub) {
@@ -294,6 +339,14 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
     ring.rotation.x = -Math.PI / 2; ring.position.y = 0.025; ring.renderOrder = 2; ring.visible = false;
     inner.add(ring);
     sub.ring = ring;
+    if (env.twin) {
+      // Contact shadows are siblings of the figure. Hide the entire group
+      // until the ground is ready. A local square reveals it in stand().
+      inner.visible = false;
+      if (!choice.site) { env.coreReady.then(() => { inner.visible = true; }); }
+    }
+    const foothold = choice.site && living(sub)
+      ? new Promise((resolve) => { sub.onGround = resolve; }) : start;
     let radius = 0.75;
     if (type === "person" || type === "user") {
       const outfit = wardrobe.place(ent.id);
@@ -301,7 +354,7 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
         const pick = outfit.pick;
         if (pick === sub.avatar) { return; }
         sub.avatar = pick;
-        Promise.all([avatarBase(pick), clipsReady, env.coreReady]).then(([base]) => env.arrivals.work(() => {
+        Promise.all([avatarBase(pick), clipsReady, foothold]).then(([base]) => env.arrivals.work(() => {
           if (pick !== sub.avatar || disposed) { return; } // another was chosen meanwhile
           if (!base) { if (!sub.person) { standIn(inner, 0.2, 1.2, 0.82, 0x8c8278); } return; }
           undress(sub);
@@ -329,6 +382,7 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
           }
           sub.posture = postureRig(p, h);
           sub.contact = personContact(inner, p, contactMats);
+          if (choice.site) { sub.contact.meshes[0].scale.multiplyScalar(1.25); }
           bakeHidden.push(...sub.contact.meshes);
           if (sub.actions.idle) {
             sub.actions.idle.play();
@@ -355,7 +409,7 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
       radius = 0.85;
     } else if (type === "pet") {
       const pick = h % PETS.length;
-      Promise.all([petBase(pick), env.coreReady]).then(([base]) => env.arrivals.work(() => {
+      Promise.all([petBase(pick), foothold]).then(([base]) => env.arrivals.work(() => {
         if (!base) { standIn(inner, 0.13, 0.4, 0.3, 0x8a6f55, true); return; }
         const p = SkeletonUtils.clone(base);
         dressAnimal(p);
@@ -390,8 +444,7 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
         sub.yaw = Math.atan2(toward.x, toward.z);
       }
       inner.add(thing);
-      thing.visible = false;
-      env.coreReady.then(() => arrive(thing));
+      arriveAfter(thing);
       radius = 0.95;
     }
     sub.body = street.add({ id: ent.id, type, reach: REACH[type] ?? REACH.other, look: () => ownYaw(sub) });
@@ -451,9 +504,17 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
   // they have moved)
   const spot = new THREE.Vector3(); let asking = false;
   function stand(sub) {
+    if (choice.site && !sub.body.homed) { return; }
     sub.inner.parent.getWorldPosition(spot);
     if (!asking && (!sub.stood || spot.distanceTo(sub.stood) > 0.2 * M)) {
       const y = env.twin.under(spot); asking = true;
+      if (choice.site && !sub.stood) {
+        if (y == null) { noRoom(); return; }
+        sub.inner.position.y = y * M;
+        sub.inner.visible = true;
+        sub.onGround?.();
+        sub.onGround = null;
+      }
       if (y !== undefined) { sub.stood = spot.clone(); sub.floor = (y || 0) * M; }
     }
     sub.inner.position.y += ((sub.floor || 0) - sub.inner.position.y) * 0.3;
@@ -489,7 +550,47 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
   let pace = 0;            // the walkers' time step (s), evened out
   let frozen = false;
   let lastReduced = false;
+  // The eye is at the anchor. Spread the web in front of it, preserving
+  // left/right order where possible. Reuse the same foothold on every frame.
+  const homes = new Map();
+  let groundReady = false;
+  if (choice.site) { start.then(() => { groundReady = !disposed && !env.twin.failed; }); }
+  function noRoom() {
+    groundReady = false;
+    queueMicrotask(() => { if (!disposed) { TWIN.fallback(); } });
+  }
+  const right = new THREE.Vector3().crossVectors(UP, toward);
+  const at = new THREE.Vector3();
+  const across = (x, d) => at.copy(right).multiplyScalar(x).addScaledVector(toward, -d);
+  function clear(x, d, radius) {
+    const p = across(x, d);
+    return env.twin.clear(p.x, p.z, radius);
+  }
+  function onSquare(sub, pos) {
+    if (!groundReady) { return; }
+    if (!homes.has(sub)) {
+      const cap = choice.site.maxPlaza;
+      const wide = Math.min(0.91, 0.50 * camera.aspect);
+      const span = Math.max(1, reach);
+      const spot = squareSpot({
+        cap, wide, homes, clear,
+        radius: living(sub) ? 0.4 : sub.body.reach,
+        preferred: pos.dot(right) / span * wide,
+        depth: Math.min(cap * 0.80, 9.6) - pos.dot(toward) / span * 2,
+      });
+      if (!spot) {
+        // There is no room left on clear ground. Leave after this frame.
+        noRoom();
+        return;
+      }
+      homes.set(sub, spot);
+    }
+    const home = homes.get(sub);
+    const p = across(home.x, home.d);
+    pos.x = p.x * M; pos.z = p.z * M;
+  }
   const street = (() => {
+    if (choice.site) { return createStreet({ clear: env.twin.clear }); }
     if (env.twin) { return createStreet(); } // only the waterfront plaza has a fountain
     tmpP.set(env.fountainAt.x, 0, env.fountainAt.y).applyAxisAngle(UP, site.rotation.y);
     return createStreet({ fixed: [{ x: tmpP.x, z: tmpP.z, r: FOUNTAIN + 0.3 }] });
@@ -552,7 +653,7 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
     pace = pace > 0 && dt > 0 ? pace + (dt - pace) * 0.2 : dt;
     const out = new Set(subjects.filter((s) => s.body.out));
     for (const s of subjects) { s.body.present = s.ent.present; s.body.yaw = s.yaw; }
-    street.pick(pickIds, reduced);
+    street.pick(choice.site && !groundReady ? [] : pickIds, reduced);
     street.step(dt > 0 ? pace : 0, reduced);
     const speaker = greet(reduced);
     for (const sub of subjects) {
@@ -621,6 +722,7 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
     }
   }
   function placeMemories(dt, flat) {
+    models.frame(); // their labels over them, once the camera has moved
     mem.frame(dt, { reduced: lastReduced, flat, talkers: pickIds.length > 1 ? pickIds : [], together: group().filter((s) => s.body.place && living(s) && !(s.body.out && s.body.walk.moving)).map((s) => s.ent.k) });
   }
 
@@ -729,6 +831,7 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
   let disposed = false;
   function dispose() {
     disposed = true;
+    models.dispose();
     env.dispose();
     subjects.forEach(removeScarf);
     scene.remove(root);
@@ -768,6 +871,7 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
     holdFrame() { stage.stop(); stage.render(); }, // the still shots: one finished frame, the loop paused while it is captured
     resumeFrames() { stage.start(); },
     setQuality: stage.setQuality, // only reachable through the debug probe
+    models, // the place's 3D models: click(x, y) after the subjects and cards, close(), probe()
     makeSubject, setLooks, frame, frameDistance, birth, dispose, ready, probe, shotCamera, settle, actOn, advance, talk, lineup,
     pickCard: mem.pickCard, hoverCard: mem.hoverCard, cardPoint: mem.cardPoint, flip: mem.flip,
     freeze(on) { frozen = Boolean(on); mem.freeze(on); },
@@ -778,12 +882,20 @@ export function createRealWorld(stage, { positions = [], people = [], toward = n
       const sub = subOf.get(ent.id);
       if (!sub) { return; }
       const b = sub.body;
+      if (choice.site) {
+        onSquare(sub, pos);
+        if (!groundReady) { return; }
+      }
       sub.home.copy(pos); b.home = { x: pos.x / M, z: pos.z / M }; b.homed = true;
       if (b.out) { pos.x = b.walk.x * M; pos.z = b.walk.z * M; }
     },
     hooks(h) { hooks = h || {}; },
     camNow() { return { at: camera.position.toArray(), to: stage.controls.target.toArray(), fov: camera.fov }; },
-    loaded() { return subjects.every((s) => s.type !== "person" && s.type !== "user" && s.type !== "pet" ? true : Boolean(s.person && s.person.visible)); },
-    stats() { const info = renderer.info.render; return { calls: info.calls, triangles: info.triangles, env: env.stats(), shadowCasters: subjects.filter((s) => s.casting).length, farAnimated: subjects.filter((s) => s.far).length, subjects: subjects.length, people: subjects.filter((s) => s.person).length, ...mem.stats(), M, plazaR, ...(env.twin ? { twin: env.twin.stats() } : {}) }; },
+    loaded() {
+      // A local figure outside the current time slice has no foothold yet.
+      return subjects.every((s) => !living(s) || (choice.site && !s.ent.present)
+        || Boolean(s.person && s.person.visible && s.inner.visible));
+    },
+    stats() { const info = renderer.info.render; return { calls: info.calls, triangles: info.triangles, env: env.stats(), shadowCasters: subjects.filter((s) => s.casting).length, farAnimated: subjects.filter((s) => s.far).length, subjects: subjects.length, people: subjects.filter((s) => s.person).length, ...mem.stats(), models: models.stats(), M, plazaR, ...(env.twin ? { twin: env.twin.stats() } : {}) }; },
   };
 }

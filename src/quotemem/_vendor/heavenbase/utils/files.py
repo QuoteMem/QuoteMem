@@ -55,6 +55,14 @@ CopyDirMode = Literal["replace", "skip", "strict", "merge"]
 _WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
+def _local_name(path: PathLike) -> str:
+    """Strip only an extended local drive prefix before applying the URI grammar."""
+    value = os.fspath(path)
+    if os.name == "nt" and value.startswith("\\\\?\\") and _WINDOWS_ABSOLUTE.match(value[4:]):
+        return value[4:]
+    return value
+
+
 def path_to_file_uri(path: PathLike) -> str:
     """Encode one absolute native path as a canonical local-file URI.
 
@@ -68,7 +76,7 @@ def path_to_file_uri(path: PathLike) -> str:
     Raises:
         ValueError: If ``path`` is not an absolute local filesystem path.
     """
-    value = os.fspath(path)
+    value = _local_name(path)
     if not value or value.startswith(("//", "\\\\")):
         raise ValueError("Local file paths must not use a network or UNC location")
     if "\x00" in value:
@@ -123,7 +131,7 @@ def file_uri_to_path(uri: str, *, home: PathLike | None = None, resource: PathLi
             raise ValueError(f"Local file alias {authority!r} requires a stable {name}")
         if not decoded.startswith("/") or decoded in {"", "/"}:
             raise ValueError(f"Local file alias {authority!r} requires a relative path")
-        base = os.fspath(root)
+        base = _local_name(root)
         if not (base.startswith("/") or _WINDOWS_ABSOLUTE.match(base)):
             raise ValueError(f"Local file alias {authority!r} requires an absolute root")
         return _join_file_root(base, decoded[1:])
@@ -133,7 +141,10 @@ def file_uri_to_path(uri: str, *, home: PathLike | None = None, resource: PathLi
         raise ValueError("Legacy file: spellings are not accepted; use canonical file:/// syntax")
     if re.match(r"^/[A-Za-z]:/", decoded):
         normalized = ntpath.normpath(decoded[1:]).replace("\\", "/")
-        return f"{normalized[0].upper()}{normalized[1:]}"
+        local = f"{normalized[0].upper()}{normalized[1:]}"
+        if os.name == "nt" and len(local.encode("utf-16-le")) >= 2 * 248:
+            return "\\\\?\\" + ntpath.normpath(local)
+        return local
     if not decoded.startswith("/") or decoded.startswith("//"):
         raise ValueError("Canonical local file URIs require an absolute local path")
     return os.path.abspath(os.path.normpath(decoded))

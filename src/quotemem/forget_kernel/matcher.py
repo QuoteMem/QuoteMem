@@ -12,18 +12,21 @@ Which needles a view reads:
 
 A ``digits`` hit counts as the needle's class on a whole joined run. A partial run gives
 a general hit. Short codes use only ``digits`` and skip partial runs and hits touching
-cased letters. A ``numeric`` hit must equal a whole value; the month-day of a dated needle
-is general.
+cased letters. A value that is only a group of a longer
+number ("0471" of "020 7946 0471", `in_longer_number`) is a general hit. A ``numeric`` hit
+must equal a whole value; the month-day of a dated needle is general.
 """
 
 from __future__ import annotations
 
+import unicodedata
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Final
 
-from quotemem.core.forget_reword import is_code
+from quotemem.core.forget_reword import in_longer_number, is_code
 from quotemem.forget.targets import short_value_spans
 from quotemem.forget.written_amount import written_amount, written_amount_spans
 from quotemem.forget_kernel.api import Hit, Needle, NeedleClass, NeedleKind, ValueType
@@ -37,6 +40,7 @@ from quotemem.forget_kernel.views import (
     apply,
     digit_value,
     fold,
+    fold_mapped,
     hanfold_text,
     is_cased_letter,
     is_letter_number,
@@ -65,6 +69,8 @@ class _Entry:
     short_code: bool = False
     currency_span: bool = False
     code: bool = False
+    number: bool = False
+    """A numeric value or withheld span subject to whole-number comparison."""
 
 
 def _digits_needle(text: str) -> str | None:
@@ -110,6 +116,19 @@ def view_needles(needle: Needle) -> dict[View, list[tuple[str, NeedleClass]]]:
     return found
 
 
+class PossibleValue(Hit):
+    """A strict value readable on one unresolved interpretation of the same run."""
+
+
+def _number_view(text: str) -> ViewText:
+    """One set of group boundaries for all views, retaining original offsets."""
+    mapped = fold_mapped(text)
+    grouped = "".join(str(value) if (value := digit_value(char)) is not None else
+                      _DASH if unicodedata.category(char) == "Pd" else char
+                      for char in mapped.text)
+    return ViewText(mapped.name, grouped, mapped.starts, mapped.ends)
+
+
 class Matcher:
     """The automata of one needle set, one per view."""
 
@@ -126,9 +145,10 @@ class Matcher:
                     self._currency.setdefault(amount, []).append(needle)
                 continue
             folded = fold(needle.text)
-            numeric_only = _digits_needle(folded) is not None
-            code = not numeric_only and needle.kind in (
-                NeedleKind.SPAN, NeedleKind.VALUE) and is_code(folded)
+            digits = _digits_needle(folded)
+            numeric_only = digits is not None
+            valued = needle.kind in (NeedleKind.SPAN, NeedleKind.VALUE)
+            code = not numeric_only and valued and is_code(folded)
             currency_span = needle.kind is NeedleKind.SPAN and any(
                 written_amount_spans(needle.text))
             for view, texts in view_needles(needle).items():
@@ -140,7 +160,7 @@ class Matcher:
                                                 needle.kind is NeedleKind.SPAN,
                                                 needle.kind is NeedleKind.NAME,
                                                 needle.value_type is ValueType.SHORT_CODE,
-                                                currency_span, code)
+                                                currency_span, code, valued and numeric_only)
                     pairs[view].append((key, text))
         self.pairs: dict[View, list[tuple[str, str]]] = {
             view: items for view, items in pairs.items() if items}
@@ -168,6 +188,7 @@ class Matcher:
         if not row.text:
             return []
         best: dict[tuple[str, int, int], Hit] = {}
+        numbers: ViewText | None = None
         amount_spans = list(written_amount_spans(row.text)) if self._currency else None
         for start, end in amount_spans or ():
             amount = written_amount(row.text[start:end], canonical_grouping=True)
@@ -187,6 +208,7 @@ class Matcher:
             for start, end, key in found:
                 entry = self._entries[key]
                 needle_class = entry.needle_class
+                hit_type = Hit
                 whole = True
                 if name in ALIGNED:
                     whole = _aligned(text, start, end)
@@ -207,6 +229,16 @@ class Matcher:
                     if mapped is None:
                         (mapped,) = apply(row.text, {name})
                     raw_start, raw_end = mapped.raw_span(start, end)
+                    if whole and entry.number:
+                        if numbers is None:
+                            numbers = _number_view(row.text)
+                        low = bisect_right(numbers.ends, raw_start)
+                        high = bisect_left(numbers.starts, raw_end)
+                        embedded = in_longer_number(numbers.text, low, high)
+                        if embedded:
+                            whole, needle_class = False, _G
+                        elif embedded is None and needle_class is _S:
+                            hit_type, needle_class = PossibleValue, _G
                     if entry.currency_span:
                         if amount_spans is None:
                             amount_spans = list(written_amount_spans(row.text))
@@ -215,18 +247,22 @@ class Matcher:
                             continue
                     if entry.short_code:
                         if short_spans is None:
+                            if amount_spans is None:
+                                amount_spans = list(written_amount_spans(row.text))
                             short_spans = {
                                 (low, high) for _, low, high in short_value_spans(row.text)
+                                if not any(a <= low and high <= b for a, b in amount_spans)
                             }
                         if (raw_start, raw_end) not in short_spans:
                             continue
-                hit = Hit.model_construct(
+                hit = hit_type.model_construct(
                     needle_id=entry.needle_id, needle_class=needle_class, surface=row.surface,
                     row_ref=row.ref_at(raw_start), row_seq=row.row_seq, view=name.value,
                     start=raw_start, end=raw_end, whole_run=whole)
                 key_span = (entry.needle_id, raw_start, raw_end)
                 known = best.get(key_span)
-                if known is None or (known.needle_class is _G and needle_class is _S):
+                if known is None or (known.needle_class is _G and (
+                        needle_class is _S or isinstance(hit, PossibleValue))):
                     best[key_span] = hit
         return sorted(best.values(), key=lambda hit: (hit.start, hit.end, hit.needle_id))
 

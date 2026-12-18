@@ -1,0 +1,194 @@
+"""Decide what a request's votes allow, from a table of answers and no text.
+
+A change goes when every vote calls it asked. One thing more is needed for a whole row that
+holds a smaller change, or that replaced an older memory: every vote must have called each of
+those not asked. Measured live, a request for an old value is now and then called a request
+for the whole row by both votes, and a request for the whole row nearly always counts as one
+for the old value too, so two such answers do not say which was meant. A person is asked then.
+With nobody there to answer, the smaller change goes, because either reading contains it.
+
+Details of one memory ("at the pool", "on Mondays") are judged beside what it says without
+them (``units.votes_of``): the whole row is asked for only when no piece of it was refused, and
+then it goes with its details. Otherwise the details every vote asked for go together in one
+change, and without one the person is asked.
+
+A row any vote is unsure of, or has no answer for, becomes one line of a question. Every other
+row is left. A number is taken only when all of its rows are. A row that is taken does not wait
+for one that is unclear.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+
+from quotemem.core.forget_consent import VOTE_ASKED, VOTE_NOT_ASKED, VOTE_UNSURE
+from quotemem.forget.request_record import CUT, REWORD, SENTENCE_ONLY, WHOLE, UnitV1
+from quotemem.forget.told_beside import loses_only_its_words
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    """What the votes allow: unit numbers only."""
+
+    take: tuple[int, ...]
+    """Numbers every vote called asked for each of their rows: carried out now."""
+    ask: tuple[tuple[int, ...], ...]
+    """One tuple per row in doubt: its numbers, least loss first, the whole row last. With
+    nobody there to answer, these are the rows to report as left."""
+    leave: tuple[int, ...]
+    """Numbers nobody asked for: untouched, and they stop nothing."""
+
+
+def _all(units: Iterable[UnitV1], answer: str) -> bool:
+    return all(unit.votes and all(vote == answer for vote in unit.votes) for unit in units)
+
+
+def _whole(unit: UnitV1) -> bool:
+    return unit.change in (WHOLE, SENTENCE_ONLY)
+
+
+def _details(cuts: Sequence[UnitV1], big: UnitV1 | None) -> UnitV1 | None:
+    """The one change that takes every detail the votes asked for. None when there is none, or
+    when the votes want part of the whole row kept and do not say which."""
+    asked = [unit for unit in cuts if _all([unit], VOTE_ASKED)]
+    best = max(asked, key=lambda unit: len(unit.details), default=None)
+    if best is None or big is not None and VOTE_UNSURE in big.votes:
+        return None
+    return best if {d for unit in asked for d in unit.details} <= set(best.details) else None
+
+
+def _detail_lines(cuts: Sequence[UnitV1], big: UnitV1 | None) -> list[int]:
+    """The details to show in a question, the likeliest first: those some vote did not refuse,
+    or each of them when none is and the whole row was not what was meant either."""
+    each = [unit for unit in cuts if len(unit.details) == 1 and unit.votes]
+    open_ = [unit for unit in each if not _all([unit], VOTE_NOT_ASKED)]
+    if not open_ and big is not None and VOTE_UNSURE in big.votes:
+        return []
+    return [unit.n for unit in sorted(open_ or each, key=lambda unit: -unit.votes.count(
+        VOTE_ASKED))]
+
+
+def _everything(whole: Mapping[str, UnitV1], small: Mapping[str, Sequence[UnitV1]]) -> bool:
+    """Whether the votes ask for all that is told of somebody or something: every one called
+    two memories of different facts asked whole, and at least one of them has no smaller
+    change and no older memory, so nothing less of it can have been meant. A memory with a
+    cut counts for nothing: "Forget Cedar Pool." takes the pool's name and leaves the swim."""
+    asked = [unit for unit in whole.values() if _all([unit], VOTE_ASKED)
+             and unit.item is not None and unit.followed_by not in whole and not any(
+                 other.change == CUT and not other.details for other in small[unit.row])]
+    return len(asked) > 1 and any(
+        unit.followed_by is None and not small[unit.row] for unit in asked)
+
+
+def decide(units: Sequence[UnitV1], *, answerable: bool = True) -> Decision:
+    """Apply the table to closed, voted units.
+
+    Args:
+        units: The units of one request as the builder numbered them: for each row its
+            smaller changes first, the whole row last.
+        answerable: Whether a person is there to answer a question.
+    """
+    numbers: dict[int, list[UnitV1]] = {}
+    small: dict[str, list[UnitV1]] = {}
+    """By memory: its own smaller changes, then the older memories it replaced."""
+    whole: dict[str, UnitV1] = {}
+    for unit in units:
+        numbers.setdefault(unit.n, []).append(unit)
+        small.setdefault(unit.row, [])
+        if _whole(unit):
+            whole[unit.row] = unit
+        else:
+            small[unit.row].append(unit)
+    for unit in whole.values():
+        if unit.followed_by in small:
+            small[unit.followed_by].append(unit)
+    agreed = {n for n, members in numbers.items() if _all(members, VOTE_ASKED)}
+    refused = {n for n, members in numbers.items() if _all(members, VOTE_NOT_ASKED)}
+    take = set(agreed)
+    everything = _everything(whole, small)
+    lines: list[tuple[int, ...]] = []
+    for memory_id, smaller in small.items():
+        big = whole.get(memory_id)
+        if big is not None and loses_only_its_words(big, units, take):
+            continue
+        cuts = [unit for unit in smaller if unit.details]
+        smaller = [unit for unit in smaller if not unit.details]
+        wanted = _details(cuts, big)
+        take -= {unit.n for unit in cuts if unit is not wanted}
+        details = _detail_lines(cuts, big)
+        apart = smaller
+        if wanted is not None:
+            smaller = [*smaller, wanted]
+        own = [unit.n for unit in smaller if not _whole(unit) and unit.n in agreed]
+        line = tuple(dict.fromkeys(
+            [unit.n for unit in apart] + details + ([big.n] if big is not None else [])))
+        if big is None or big.n not in agreed:
+            # Each smaller change shows the text left when it alone is made, so one goes.
+            take -= set(own[1:])
+            settled = [unit.n for unit in smaller if unit.n in agreed]
+        elif big.followed_by is not None:
+            # What was replaced holds no current value: the whole of it goes with its parts.
+            take -= {n for n in own if n != big.n}
+            settled = [big.n]
+        elif _all(apart, VOTE_NOT_ASKED) or everything and not any(
+                len(numbers[n]) > 1 for n in own):
+            # Asked for everything, a whole memory contains each smaller change of it, and the
+            # older one it replaced goes by its own votes.
+            take -= {unit.n for unit in cuts} | set(own)
+            settled = [big.n]
+        elif named := [unit.n for unit in smaller if unit.change == REWORD and unit.n in agreed]:
+            # A name is offered only to a request that was read as asking for the name, so
+            # the name is what was meant, and what is known stays.
+            take -= {big.n, *(n for n in own if n != named[0])}
+            settled = named
+        elif all(unit.change == CUT for unit in apart if not _all([unit], VOTE_NOT_ASKED)):
+            # A cut is shown with the text it leaves, and every vote called that change what was
+            # asked. It takes all that was asked, so the rest of the memory stays.
+            take -= {big.n, *own[1:]}
+            settled = own[:1]
+        else:
+            take.discard(big.n)
+            meant = [unit.n for unit in smaller if unit.n in agreed]
+            if answerable:
+                take -= set(meant)
+            else:
+                take -= set(own[1:])
+            settled = []
+        if not settled and any(n not in refused for n in line):
+            lines.append(line)
+    ask: list[tuple[int, ...]] = []
+    for line in lines:
+        rest = tuple(n for n in line if n not in take)
+        if any(n not in refused for n in rest):
+            ask.append(rest)
+    # Every number held back is in one line, and a line inside another says nothing more.
+    shown = {n for line in ask for n in line}
+    shown |= {unit.n for unit in units if unit.details}
+    done = {unit.row for n in take for unit in numbers[n]}
+    ask += [(n,) for n in sorted(agreed - take - shown)
+            if any(unit.row not in done for unit in numbers[n])]
+    ask = [line for at, line in enumerate(ask) if not any(
+        set(line) < set(other) or (line == other and at > first)
+        for first, other in enumerate(ask))]
+    shown = {n for line in ask for n in line}
+    return Decision(tuple(sorted(take)), tuple(ask),
+                    tuple(sorted(numbers.keys() - take - shown)))
+
+
+def still_open(units: Sequence[UnitV1], decision: Decision) -> tuple[Decision, bool]:
+    """What is left to ask about beside a change every vote asked for, and whether that change
+    waits for the answer.
+
+    It waits only when some vote asked for another memory too, or could not tell: the request
+    may mean that one instead. What a vote refused and none asked for stays, and nobody is
+    asked about it.
+    """
+    votes = {n: [set(unit.votes) for unit in units if unit.n == n]
+             for line in decision.ask for n in line}
+    whole = {unit.n for unit in units if _whole(unit)}
+    ask = tuple(line for line in decision.ask if any(
+        VOTE_ASKED in said or VOTE_NOT_ASKED not in said for n in line for said in votes[n]))
+    return replace(decision, ask=ask), any(
+        said & {VOTE_ASKED, VOTE_UNSURE} for line in ask for n in line if n in whole
+        for said in votes[n])

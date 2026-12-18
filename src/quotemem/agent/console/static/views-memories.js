@@ -51,9 +51,16 @@
   }
   QM.quoteBlock = quoteBlock;
 
+  /* What stands where the quotes would: a forget removed the original words of this memory (or
+     of this version of it), and its statement stays. Null for every other one. */
+  function wordsRemoved(m, spec) {
+    return m && m.source_removed === true ? el(spec, { text: t("drawer.source_removed") }) : null;
+  }
+  QM.wordsRemoved = wordsRemoved;
+
   function reasonText(code) {
     if (!code) { return ""; }
-    return QM.i18n.has("reason." + code) ? t("reason." + code) : String(code);
+    return t("reason." + (QM.i18n.has("reason." + code) ? code : "unknown"));
   }
   QM.reasonText = reasonText;
 
@@ -160,10 +167,11 @@
   }
   QM.memoryMatches = matches;
 
-  /* A memory id in a column: its last characters, which differ most between ids. */
+  /* A memory id in a column: its last characters, which differ most between ids. The word joiner
+     keeps a line from breaking after the dots. */
   function shortId(id) {
     id = String(id || "");
-    return id.length > 8 ? "…" + id.slice(-6) : id;
+    return id.length > 8 ? "…\u2060" + id.slice(-6) : id;
   }
   QM.shortMemoryId = shortId;
 
@@ -234,13 +242,13 @@
     var type = labelOf("etype.", sub.entity_type || "other");
     var user = sub.entity_id === "user";
     var tie = sub.tie ? labelOf("tie.", sub.tie) : null;
-    var chip = el("a.subj-chip" + (user ? ".is-user" : ""), { href: webHref(sub.entity_id), "data-entity": sub.entity_id,
+    var chip = el("a.subj-chip" + (user ? ".is-user" : ""), { href: QM.phone ? null : webHref(sub.entity_id), "data-entity": sub.entity_id,
       on: { keydown: function (e) { e.stopPropagation(); } } },
       el("span.subj-mark", { "aria-hidden": "true" }, icon(TYPE_ICON[user ? "user" : sub.entity_type] || "dot", "subj-icon")),
       el("span.subj-name", { text: subjectName(sub) }),
       user ? null : el("span.subj-type" + (wide ? "" : ".sr-only"), { text: type }),
       tie && !wide && tie !== type ? el("span.sr-only", { text: tie }) : null);
-    QM.tip(chip, user ? null : tie ? t("fields.tie", { tie: tie }) : type, t("fields.open_web"));
+    if (!QM.phone) QM.tip(chip, user ? null : tie ? t("fields.tie", { tie: tie }) : type, t("fields.open_web"));
     paintChip(chip);
     return chip;
   }
@@ -384,6 +392,10 @@
   var dom = {};
   var filterTimer = null;
   var PAGE = 50, PAGE_MAX = 200;
+  /* The drawer's current row (s.selected) is independent of these checks. Keep
+     only identities and versions in this tab, never statements or quotes. */
+  var checked = new Map(), selectionLimit = 100, selecting = false;
+  var selectionDialog = null;
   /* The columns in the order a viewer reads them: what the memory says and who it is about, its
      words and when it holds, then where it came from and when, then what fewer people check. */
   var COLUMNS = [
@@ -404,7 +416,7 @@
   var DEFAULT_HIDDEN = ["importance", "sensitivity", "keywords", "values", "versions", "groups", "created", "id"];
   /* The width each column takes once the table is wider than the page, which it is with any field
      column shown: then its box scrolls sideways. */
-  var COLUMN_WIDTH = { status: 108, memory: 320, subjects: 216, quote: 240, time: 228, source: 168, kind: 68,
+  var COLUMN_WIDTH = { status: 140, memory: 320, subjects: 216, quote: 208, time: 228, source: 168, kind: 68,
     changed: 104, said: 96, trust: 156, links: 176, importance: 112, sensitivity: 156, keywords: 196,
     values: 220, versions: 92, groups: 112, created: 116, id: 80 };
   var HIDDEN_PREF = "memories.hidden_columns";
@@ -525,7 +537,12 @@
     takeKept();
     document.addEventListener("click", function (e) {
       var a = e.target && e.target.closest ? e.target.closest('a[href^="universe/"]') : null;
-      if (a && !e.defaultPrevented && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { keepState(); light(a); }
+      if (a && !e.defaultPrevented && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+        clearTimeout(warmTimer);
+        if (window.QMUniverse) { window.QMUniverse.pauseWarm(); }
+        keepState();
+        light(a);
+      }
       /* A click outside the Columns menu closes it. */
       if (s.menuOpen && dom.cols && !(e.target && dom.cols.contains(e.target))) { setMenu(false); }
     });
@@ -548,21 +565,29 @@
   view.mount = function (root) {
     wire(root);
     build();
-    trackTopbar();
     QM.on("user", function () {
+      resetSelection();
       s.linked = null;  /* a memory linked for the user shown before */
       if (!root.hidden) { reload(); } else { s.loadedFor = null; }
       clearAsk();
     });
     QM.on("users", renderOthers);
-    QM.on("lang", function () { build(); renderList(); });
+    QM.on("held-count", function (count) {
+      if (count.user === QM.state.user) { heldRead++; showHeld(count.total); }
+    });
+    QM.on("lang", function () { build(); renderList(); if (!root.hidden) { readHeld(); } });
     QM.on("serving", function () { if (s.error && !root.hidden) { reload(); } });
-    var changed = function () {
+    var changed = function (detail) {
+      resetSelection();
       /* Rows read before a change may name a memory it forgot (in a link's statement, a
          subject's name or tie); a drawer's read started before it is dropped (memoryGen). */
       QM.state.memoryCache = {};
       QM.state.memoryGen = (QM.state.memoryGen || 0) + 1;
-      if (!root.hidden) { reload(); } else { s.loadedFor = null; }
+      if (root.hidden) {
+        s.gen += 1; s.items = []; s.cursor = null;
+        QM.clear(dom.list);
+      }
+      if (!root.hidden) { reload(detail && detail.skipHeldRead); } else { s.loadedFor = null; }
       clearAsk();  /* its hits may quote what was just forgotten or changed */
     };
     QM.on("memories-changed", changed);
@@ -576,6 +601,7 @@
     /* Shown again from the back/forward cache (app.js): read the list again where it stands. A
        restore still pending when the page was left keeps its targets, not the half-loaded list. */
     QM.on("page-restored", function () {
+      resetSelection();
       buildSwitch();  /* the link that was followed is lit */
       try { window.sessionStorage.removeItem(KEPT); } catch (e) { /* storage may be unavailable */ }
       QM.state.memoryCache = {};  /* rows read before the page was left */
@@ -591,6 +617,7 @@
   };
   view.show = function () {
     takeLink();
+    if (s.loadedFor === QM.state.user + "|" + s.filter) { readHeld(); }
     openLinked();
   };
 
@@ -635,15 +662,6 @@
     }
   }
 
-  /* The table header sticks below the sticky top bar, whose height changes with its wrapping. */
-  function trackTopbar() {
-    var bar = document.querySelector(".topbar");
-    if (!bar || typeof window.ResizeObserver !== "function") { return; }
-    new window.ResizeObserver(function () {
-      document.documentElement.style.setProperty("--qm-topbar-h", bar.offsetHeight + "px");
-    }).observe(bar);
-  }
-
   /* The line shown when other users hold memories the apps did not write (the default user
      is the apps' one; QM.state.otherCounts, app.js), else "". */
   function othersLine() {
@@ -660,6 +678,22 @@
     dom.others.hidden = !text;
   }
 
+  var heldRead = 0;
+  function showHeld(total) {
+    var text = Number.isSafeInteger(total) && total > 0 ? tn("held.count", total) : "";
+    if (dom.held.textContent !== text) { dom.held.textContent = text; }
+    if (!text && document.activeElement === dom.held) { dom.text.focus(); }
+    dom.held.hidden = !text;
+    dom.root.classList.toggle("has-notice", !!text || !!dom.pending.textContent);
+  }
+  function readHeld() {
+    var user = QM.state.user, read = ++heldRead;
+    if (!user) { showHeld(0); return; }
+    QM.held.count(user).then(function (total) {
+      if (read === heldRead && user === QM.state.user) { showHeld(total); }
+    });
+  }
+
   /* The four ways to look at memories: this list (whose Table/Cards switch is below), and the
      memory universe page's three views, from wide to close. They open in this tab, which keeps
      the page key. The switch sits in the top bar, the same box, labels and icons as the one on
@@ -672,7 +706,7 @@
   ];
   function buildSwitch() {
     var nav = document.getElementById("mem-views");
-    if (!nav) { return; }
+    if (!nav || QM.phone) { return; }
     QM.clear(nav);
     VIEW_LINKS.forEach(function (link) {
       var name = link[0];
@@ -718,7 +752,7 @@
         el("p.mem-head-title", { "aria-hidden": "true", text: t("nav.memories") }),
         el("p.page-sub", { text: t("sub.memories") }))));
     /* Ask memory */
-    dom.askInput = el("input.input", { type: "search", maxlength: "2000", autocomplete: "off",
+    dom.askInput = el("input.input", { type: "search", "data-typed": "ask", maxlength: "2000", autocomplete: "off",
       placeholder: t("ask.placeholder"), "aria-label": t("ask.label") });
     dom.askBtn = el("button.btn.btn-primary", { type: "submit" }, el("span", { text: t("ask.button") }));
     dom.askResults = el("div.ask-results", { "aria-live": "polite" });
@@ -736,7 +770,7 @@
     dom.seg = el("div.seg", { role: "group", "aria-label": t("memories.filter") });
     ["all", "current", "past", "possibly_outdated"].forEach(function (f) {
       var btn = el("button", { type: "button", "aria-pressed": String(s.filter === f),
-        on: { click: function () { if (s.filter !== f) { s.filter = f; updateSeg(); reload(); } } } },
+        on: { click: function () { if (s.filter !== f) { s.filter = f; updateSeg(); reload(false, true); } } } },
         el("span", { text: t("filter." + f) }), el("span.count", { "data-count": f }));
       dom.seg.appendChild(btn);
     });
@@ -756,11 +790,17 @@
           icon("plus"), el("span", { text: t("memories.add") })),
         el("button.btn.btn-secondary", { type: "button", on: { click: function () { QM.openForget(null); } } },
           icon("eraser"), el("span", { text: t("memories.forget") })),
-        el("button.icon-btn.export-btn", { type: "button", title: t("memories.export") + " · " + t("memories.export_hint"),
+        QM.phone ? null : el("button.icon-btn.export-btn", { type: "button", title: t("memories.export") + " · " + t("memories.export_hint"),
           "aria-label": t("memories.export"), on: { click: exportJson } }, icon("download")))));
 
     dom.pending = el("span.mem-notice", { role: "status" });
-    dom.notices = el("div.mem-notices", dom.pending);
+    dom.held = el("button.link-btn.mem-notice", { type: "button", hidden: true,
+      on: { click: function () {
+        QM.held.open(QM.state.user, function () {
+          if (dom.held.hidden && !dom.root.hidden) { dom.text.focus(); }
+        });
+      } } });
+    dom.notices = el("div.mem-notices", dom.pending, dom.held);
     root.appendChild(dom.notices);
     /* The count line, the sort control (for cards and narrow screens) and the layout switch */
     dom.count = el("div.mt-count", { role: "status" });
@@ -776,17 +816,33 @@
         on: { click: function () { setLayout(name); } } }, icon(name, "icon-sm"), el("span", { text: t("memories.layout_" + name) })));
     });
     dom.cols = buildColumnsMenu();
-    dom.bar = el("div.mt-bar", el("div.mt-summary", dom.count, dom.countActions),
+    dom.select = el("button.link-btn.mt-select", { type: "button", on: { click: function () {
+      if (selecting || checked.size) { checked.clear(); selecting = false; }
+      else { selecting = true; }
+      updateSelection();
+    } } });
+    dom.bar = el("div.mt-bar", el("div.mt-summary", dom.count, dom.countActions, dom.select),
       el("div.mt-tools", el("div.mt-sort", el("span.mt-sort-label", { "aria-hidden": "true", text: t("memories.sort_by") }), dom.sortKey, dom.sortDir),
         dom.cols, dom.layout));
     root.appendChild(dom.bar);
+    dom.forgetChecked = el("button.btn.btn-danger-quiet", { type: "button", on: { click: function () {
+      if (checked.size) { QM.openForget({ memory_ids: Array.from(checked.values()) }); }
+    } } });
+    dom.limit = el("span.small.muted", { id: "mt-limit", text: t("memories.limit") });
+    dom.selection = el("div.mt-selection", { hidden: true, "aria-live": "polite" }, dom.forgetChecked,
+      el("button.btn.btn-ghost", { type: "button", text: t("common.clear"), on: { click: function () {
+        checked.clear();
+        updateSelection();
+        if (dom.select.offsetWidth) { dom.select.focus(); } else { dom.text.focus(); }
+      } } }), dom.limit);
+    root.appendChild(dom.selection);
 
     dom.list = el("div.mem-body", { "aria-busy": "false" });
     dom.more = el("div.load-more");
     root.appendChild(dom.list);
     root.appendChild(dom.more);
     /* The system data switch in the heading row, and its store list when on (views-system.js). */
-    if (QM.systemData) { QM.systemData.attach(root); }
+    if (!QM.phone && QM.systemData) { QM.systemData.attach(root); }
     updateSeg();
     updateTools();
   }
@@ -874,9 +930,74 @@
     });
   }
 
-  function reload() {
+  function resetSelection() {
+    checked.clear();
+    selecting = false;
+    if (selectionDialog) {
+      QM.clear(selectionDialog.body);
+      selectionDialog.close();
+    }
+  }
+
+  function memoryCheck(m) {
+    if (!m.memory_id || (m.status !== "current" && m.status !== "possibly_outdated") ||
+        m.held || (QM.held && QM.held.isHeld(m))) { return null; }
+    var input = el("input.mt-pick", { type: "checkbox", value: m.memory_id,
+      "data-version": m.versions, "data-revision": m.revision_id,
+      "aria-label": t("memories.pick", { statement: m.statement }),
+      on: { change: function () { setChecked(input, input.checked); updateSelection(); } } });
+    return el("label.mt-check", input);
+  }
+
+  function setChecked(input, on) {
+    var id = input.value;
+    if (!on) { checked.delete(id); return; }
+    if (checked.size >= selectionLimit || checked.has(id)) { return; }
+    checked.set(id, { memory_id: id, versions: Number(input.dataset.version), expected_revision_id: input.dataset.revision });
+  }
+
+  function togglePage(event) {
+    var add = event.target.checked && checked.size < selectionLimit;
+    dom.list.querySelectorAll(".mt-pick").forEach(function (input) { setChecked(input, add); });
+    updateSelection();
+  }
+
+  /* Keep the focused checkbox in place. Filtering changes the header's scope,
+     but the count and the limit include checked rows outside that scope. */
+  function updateSelection() {
+    var full = checked.size >= selectionLimit;
+    var boxes = dom.list.querySelectorAll(".mt-pick"), count = 0;
+    boxes.forEach(function (input) {
+      input.checked = checked.has(input.value);
+      if (input.checked) { count++; }
+      input.disabled = full && !input.checked;
+      if (input.disabled) { input.setAttribute("aria-describedby", dom.limit.id); }
+      else { input.removeAttribute("aria-describedby"); }
+      input.parentNode.title = input.disabled ? dom.limit.textContent : "";
+    });
+    var page = dom.list.querySelector(".mt-page");
+    if (page) {
+      page.disabled = !boxes.length || (full && !count);
+      if (full) { page.setAttribute("aria-describedby", dom.limit.id); }
+      else { page.removeAttribute("aria-describedby"); }
+      page.checked = count > 0 && count === boxes.length;
+      page.indeterminate = count > 0 && !page.checked;
+      page.parentNode.title = full ? dom.limit.textContent : t("memories.select_page");
+    }
+    var active = selecting || checked.size > 0;
+    dom.list.classList.toggle("is-selecting", active);
+    dom.select.hidden = !active && !boxes.length;
+    dom.select.textContent = t(active ? "common.cancel" : "memories.select");
+    dom.selection.hidden = !checked.size;
+    dom.limit.hidden = !full;
+    dom.forgetChecked.textContent = t("memories.forget_checked", { n: checked.size });
+  }
+
+  function reload(skipHeldRead, filtering) {
+    if (!filtering) { resetSelection(); }
     if (QM.state.user) { loadHues(QM.state.user); }
-    if (!s.loadedFor || s.loadedFor.split("|")[0] !== QM.state.user) { s.pending = false; }
+    if (!s.loadedFor || s.loadedFor.split("|")[0] !== QM.state.user) { s.pending = false; showHeld(0); }
+    if (skipHeldRead !== true) { readHeld(); }
     s.items = []; s.cursor = null; s.error = null; s.loadingAll = false; s.counts = s.counts && s.loadedFor &&
       s.loadedFor.split("|")[0] === QM.state.user ? s.counts : null;
     s.loadedFor = QM.state.user + "|" + s.filter;
@@ -998,11 +1119,12 @@
   function renderList() {
     if (!dom.list) { return; }
     var list = QM.clear(dom.list);
+    updateSelection();
     var more = QM.clear(dom.more);
     list.setAttribute("aria-busy", String(s.loading));
     dom.bar.hidden = !QM.state.user || !!(s.error && !s.items.length);
     var notice = !dom.bar.hidden && s.pending ? t("notice.pending") : "";
-    dom.root.classList.toggle("has-notice", !!notice);
+    dom.root.classList.toggle("has-notice", !!notice || !dom.held.hidden);
     if (dom.pending.textContent !== notice) { dom.pending.textContent = notice; }
     if (!QM.state.user) {
       renderCount();
@@ -1049,6 +1171,7 @@
       shown.forEach(function (m) { cards.appendChild(memoryCard(m)); });
       list.appendChild(cards);
     }
+    updateSelection();
     if (s.cursor) {
       more.appendChild(el("button.btn.btn-secondary", { type: "button", disabled: s.loading,
         on: { click: function () { load(true); } } },
@@ -1066,6 +1189,10 @@
     columns.forEach(function (col) {
       colgroup.appendChild(el("col.c-" + col.key));
       var th = el("th.c-" + col.key, { scope: "col", role: "columnheader" });
+      if (col.key === "status") {
+        th.appendChild(el("label.mt-check", el("input.mt-page", { type: "checkbox", disabled: true,
+          "aria-label": t("memories.select_page"), on: { change: togglePage } })));
+      }
       if (col.sort) {
         var active = s.sort.key === col.sort;
         th.setAttribute("aria-sort", active ? (s.sort.dir === "asc" ? "ascending" : "descending") : "none");
@@ -1235,13 +1362,13 @@
       var links = linkText(m);
       var selected = !!(m.memory_id && m.memory_id === s.selected);
       var cells = {
-        status: function () { return el("td.c-status", { role: "cell" }, statusDot(m.status)); },
+        status: function () { return el("td.c-status", { role: "cell" }, memoryCheck(m), statusDot(m.status)); },
         memory: function () {
           return el("td.c-memory", { role: "cell" }, el("button.cell-open", { type: "button",
             tabindex: (focusId ? m.memory_id === focusId : i === 0) ? "0" : "-1",
             "aria-label": t("memories.open", { statement: statement }) + (links ? " · " + links : "") },
             el("span.cell-memory", links ? el("span.row-link", { title: links, "aria-hidden": "true" }, icon("link", "icon-sm")) : null,
-              QM.memoryPhotos ? QM.memoryPhotos.badge(m.memory_id) : null,
+              !QM.phone && QM.memoryPhotos ? QM.memoryPhotos.badge(m.memory_id) : null,
               el("span", { text: statement }))));
         },
         source: function () { return el("td.c-source", { role: "cell" }, QM.sourceTag(m.source)); },
@@ -1249,7 +1376,7 @@
         quote: function () {
           return el("td.c-quote", { role: "cell" }, q ? el("div.cell-quote",
             el("span.cell-quote-text", { text: String(typeof q.text === "string" ? q.text : "") }),
-            quotes.length > 1 ? el("span.cell-more", { title: tn("memories.more_quotes", quotes.length - 1), text: "+" + (quotes.length - 1) }) : null) : null);
+            quotes.length > 1 ? el("span.cell-more", { title: tn("memories.more_quotes", quotes.length - 1), text: "+" + (quotes.length - 1) }) : null) : wordsRemoved(m, "span.small.muted"));
         },
         said: function () { return el("td.c-said", { role: "cell" }, dateCell(q ? q.said_at_ms : null)); },
         created: function () { return el("td.c-created", { role: "cell" }, dateCell(created)); },
@@ -1262,7 +1389,7 @@
         "data-id": m.memory_id || null, "aria-current": selected ? "true" : null,
         on: { click: function (e) {
           /* A subject chip is a link to the memory web: it opens that, not the drawer. */
-          if (e.target && e.target.closest && e.target.closest("a")) { return; }
+          if (e.target && e.target.closest && e.target.closest("a, .mt-check")) { return; }
           openRow(tr, m);
         } } });
       columns.forEach(function (col) {
@@ -1356,7 +1483,7 @@
       "aria-label": t("memories.open", { statement: String(m.statement || "") }),
       on: { click: open, keydown: function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } } } },
       el("div.memory-top", statusChip(m.status), kindChip(m.kind),
-        QM.memoryPhotos ? QM.memoryPhotos.badge(m.memory_id) : null,
+        !QM.phone && QM.memoryPhotos ? QM.memoryPhotos.badge(m.memory_id) : null,
         QM.sepLine("span.memory-dates", [
           el("span", el("span", { text: t("memories.remembered") + " " }), QM.timeEl(m.created_at_ms, "date")),
           m.updated_at_ms && m.updated_at_ms !== m.created_at_ms
@@ -1364,12 +1491,12 @@
           QM.sourceName(m.source) ? QM.sourceTag(m.source) : null])),
       el("div.memory-statement", { text: String(m.statement || "") }),
       aboutLine(m),
-      quotes.length ? quoteBlock(quotes[0]) : null,
+      quotes.length ? quoteBlock(quotes[0]) : wordsRemoved(m, "p.small.muted"),
       otherLines(m),
       (quotes.length > 1 || m.superseded_by) ? el("div.memory-more",
         quotes.length > 1 ? el("span", { text: tn("memories.more_quotes", quotes.length - 1) }) : null,
         m.superseded_by ? el("span.link", { text: t("memories.replaced") }) : null) : null);
-    return card;
+    return el("div.mt-card", memoryCheck(m), card);
   }
 
   function exportJson() {
@@ -1382,18 +1509,28 @@
   }
 
   /* Ask memory ---------------------------------------------------------------- */
-  function clearAsk() { if (dom.askResults) { QM.clear(dom.askResults); } }
+  var askGeneration = 0;
+  function clearAsk() {
+    askGeneration++;
+    if (dom.askResults) { QM.clear(dom.askResults); dom.askBtn.disabled = false; }
+  }
   function ask() {
     var q = dom.askInput.value.trim();
     if (!q || !QM.state.user) { return; }
     var box = QM.clear(dom.askResults);
+    var generation = ++askGeneration;
     box.appendChild(QM.skeletonLines(3));
     dom.askBtn.disabled = true;
-    QM.api.search(QM.state.user, q, 10).then(function (data) {
+    var gen = QM.state.memoryGen, user = QM.state.user;
+    QM.api.search(user, q, 10).then(function (data) {
+      if (generation !== askGeneration) { return; }
       dom.askBtn.disabled = false;
+      if (gen !== QM.state.memoryGen || user !== QM.state.user) { return; }
       renderHits(q, Array.isArray(data.data) ? data.data : []);
     }, function (error) {
+      if (generation !== askGeneration) { return; }
       dom.askBtn.disabled = false;
+      if (gen !== QM.state.memoryGen || user !== QM.state.user) { return; }
       QM.clear(box);
       box.appendChild(el("div.note.note-danger", icon("alert"), el("span", { text: QM.describeError(error) })));
     });
@@ -1444,6 +1581,279 @@
     });
   }
 
+  /* The memory's neighbourhood (api/neighbourhood) ------------------------------------------ */
+  /* The drawer's small picture of the memory: the memory in the middle, its subjects around it,
+     and the memories said in the same message, changing it or sharing a subject. At most NB_MAX
+     nodes (the memory and up to NB_SUBJECTS subjects among them); the rest is "+N more". SVG, no
+     WebGL; keyboards and screen readers get the same nodes as a list. */
+  var NB_MAX = 25, NB_SUBJECTS = 6;
+  var NB_W = 360, NB_H = 232;
+  var NB_KINDS = ["message", "change", "subject"];
+  var NB_LABEL = 14;  /* characters of a subject's name the picture writes */
+
+  /* The answer's neighbours, each once: the same message's first, then the changes, then those
+     sharing a subject. */
+  function nbNeighbours(nb, selfId) {
+    var seen = {}, out = [];
+    seen[selfId] = true;
+    [["message", nb && nb.same_message], ["change", nb && nb.changes], ["subject", nb && nb.same_subject]].forEach(function (pair) {
+      listOf(pair[1]).forEach(function (m) {
+        if (!m || typeof m.memory_id !== "string" || !m.memory_id || seen[m.memory_id]) { return; }
+        seen[m.memory_id] = true;
+        out.push({ id: m.memory_id, kind: pair[0], statement: typeof m.statement === "string" ? m.statement : "",
+          status: typeof m.status === "string" ? m.status : null,
+          relation: typeof m.relation === "string" ? m.relation : null,
+          subjects: listOf(m.subject_ids).filter(function (x) { return typeof x === "string"; }) });
+      });
+    });
+    return out;
+  }
+  /* The memory's subjects, each once, the user's own named as everywhere else ("You"). */
+  function nbSubjects(nb) {
+    var seen = {};
+    return listOf(nb && nb.subjects).filter(function (x) {
+      if (!x || typeof x.subject_id !== "string" || !x.subject_id || seen[x.subject_id]) { return false; }
+      seen[x.subject_id] = true;
+      return true;
+    }).map(function (x) {
+      var user = x.subject_id === "user" || x.kind === "user";
+      return { id: x.subject_id, user: user,
+        name: user ? t("etype.user") : typeof x.name === "string" && x.name ? x.name : labelOf("etype.", x.kind || "other") };
+    });
+  }
+  /* Where each node stands: the memory in the middle, the subjects on an inner ring, the
+     neighbours on an outer one (from the top, clockwise: the same message's, the changes, then
+     those sharing a subject, grouped by the subject they hang from: a named one before the
+     user's own), each subject turned towards its own group. */
+  function nbLayout(subjects, items) {
+    var cx = NB_W / 2, cy = NB_H / 2;
+    var shownSubjects = subjects.slice(0, NB_SUBJECTS);
+    var shown = items.slice(0, Math.max(0, NB_MAX - 1 - shownSubjects.length));
+    var index = {};
+    shownSubjects.forEach(function (sub, i) { index[sub.id] = i; });
+    function home(item) {
+      var known = item.subjects.filter(function (id) { return Object.prototype.hasOwnProperty.call(index, id); });
+      var named = known.filter(function (id) { return !shownSubjects[index[id]].user; });
+      return named.length ? index[named[0]] : known.length ? index[known[0]] : shownSubjects.length;
+    }
+    var direct = shown.filter(function (item) { return item.kind !== "subject"; });
+    var shared = shown.filter(function (item) { return item.kind === "subject"; })
+      .map(function (item, i) { return { item: item, home: home(item), i: i }; })
+      .sort(function (a, b) { return a.home - b.home || a.i - b.i; });
+    var ordered = direct.map(function (item) { return { item: item, home: -1 }; }).concat(shared), n = ordered.length;
+    var placed = ordered.map(function (x, i) {
+      var a = -Math.PI / 2 + 2 * Math.PI * (i + 0.5) / Math.max(n, 1);
+      var sub = x.home >= 0 && x.home < shownSubjects.length ? shownSubjects[x.home].id : null;
+      return { item: x.item, home: sub, a: a, x: cx + 148 * Math.cos(a), y: cy + 92 * Math.sin(a) };
+    });
+    var k = shownSubjects.length;
+    var angles = shownSubjects.map(function (sub, j) {
+      var sx = 0, sy = 0;
+      placed.forEach(function (p) {
+        if (p.home === sub.id) { sx += Math.cos(p.a); sy += Math.sin(p.a); }
+      });
+      return sx * sx + sy * sy > 1e-6 ? Math.atan2(sy, sx) : Math.PI / 2 + 2 * Math.PI * j / Math.max(k, 1);
+    });
+    /* Keep subjects apart: a few passes push each away from its nearest neighbour on the ring. */
+    var gap = Math.min(2 * Math.PI / Math.max(k, 1), 0.95);
+    for (var pass = 0; pass < 8 && k > 1; pass++) {
+      for (var p1 = 0; p1 < k; p1++) {
+        for (var p2 = 0; p2 < k; p2++) {
+          if (p1 === p2) { continue; }
+          var d = Math.atan2(Math.sin(angles[p1] - angles[p2]), Math.cos(angles[p1] - angles[p2]));
+          if (Math.abs(d) < gap) { angles[p1] += (d >= 0 ? 1 : -1) * (gap - Math.abs(d)) / 2; }
+        }
+      }
+    }
+    var subjectsAt = shownSubjects.map(function (sub, j) {
+      var a = angles[j];
+      return { sub: sub, a: a, x: cx + 74 * Math.cos(a), y: cy + 46 * Math.sin(a) };
+    });
+    return { cx: cx, cy: cy, subjects: subjectsAt, items: placed,
+      more: items.length - shown.length + subjects.length - shownSubjects.length };
+  }
+  function nbKindLabel(kind) { return t("nb.kind." + kind); }
+  function nbShort(text) { return text.length > NB_LABEL ? text.slice(0, NB_LABEL - 1) + "…" : text; }
+  function nbLine(x1, y1, x2, y2, cls) {
+    return QM.svg("line", { x1: x1.toFixed(1), y1: y1.toFixed(1), x2: x2.toFixed(1), y2: y2.toFixed(1), "class": cls });
+  }
+  /* A neighbour's mark: a dot for the same message, a diamond for a change, a ring for a shared
+     subject (the legend shows the same three). */
+  function nbShape(kind, x, y, r) {
+    if (kind === "change") {
+      return QM.svg("path", { d: "M" + x.toFixed(1) + " " + (y - r - 1).toFixed(1) + "l" + (r + 1) + " " + (r + 1) +
+        "l-" + (r + 1) + " " + (r + 1) + "l-" + (r + 1) + " -" + (r + 1) + "z", "class": "nb-shape" });
+    }
+    return QM.svg("circle", { cx: x.toFixed(1), cy: y.toFixed(1), r: kind === "subject" ? r - 1.5 : r, "class": "nb-shape" });
+  }
+  function nbText(x, y, text, cls, anchor) {
+    var node = QM.svg("text", { x: x.toFixed(1), y: y.toFixed(1), "class": cls, "text-anchor": anchor || "middle" });
+    node.textContent = text;
+    return node;
+  }
+  /* The picture. Pointing at a neighbour names it; a click opens it (the list below does the same
+     for a keyboard). */
+  function nbPicture(layout, open, more) {
+    var root = QM.svg("svg", { viewBox: "0 0 " + NB_W + " " + NB_H, "class": "nb-graph", "aria-hidden": "true", focusable: "false" });
+    var edges = QM.svg("g", { "class": "nb-edges" }), nodes = QM.svg("g", { "class": "nb-nodes" });
+    root.appendChild(edges);
+    root.appendChild(nodes);
+    var at = {};
+    layout.subjects.forEach(function (p) {
+      at[p.sub.id] = p;
+      edges.appendChild(nbLine(layout.cx, layout.cy, p.x, p.y, "nb-e nb-e-about"));
+    });
+    layout.items.forEach(function (p) {
+      var item = p.item;
+      if (p.home && at[p.home]) {
+        edges.appendChild(nbLine(at[p.home].x, at[p.home].y, p.x, p.y, "nb-e nb-e-subject"));
+      } else {
+        edges.appendChild(nbLine(layout.cx, layout.cy, p.x, p.y, "nb-e nb-e-" + item.kind));
+      }
+      var g = QM.svg("g", { "class": "nb-node nb-k-" + item.kind + (item.status === "past" ? " is-past" : ""), "data-memory": item.id });
+      g.appendChild(nbShape(item.kind, p.x, p.y, 7));
+      g.addEventListener("click", function () { open(item); });
+      QM.tip(g, item.statement || item.id, nbKindLabel(item.kind) + (item.relation ? " · " + labelOf("link.", item.relation) : ""));
+      nodes.appendChild(g);
+    });
+    layout.subjects.forEach(function (p) {
+      var g = QM.svg("g", { "class": "nb-subject" + (p.sub.user ? " is-user" : "") });
+      var dot = QM.svg("circle", { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: 6.5 });
+      var hue = hueOf(p.sub.id);
+      if (hue && dot.style) { dot.style.setProperty("--nb-hue", hue); g.setAttribute("class", "nb-subject has-hue"); }
+      g.appendChild(dot);
+      var below = p.y >= layout.cy;
+      g.appendChild(nbText(p.x, p.y + (below ? 19 : -11), nbShort(p.sub.name), "nb-name"));
+      nodes.appendChild(g);
+    });
+    var self = QM.svg("g", { "class": "nb-self" });
+    self.appendChild(QM.svg("circle", { cx: layout.cx, cy: layout.cy, r: 15, "class": "nb-ring" }));
+    self.appendChild(QM.svg("circle", { cx: layout.cx, cy: layout.cy, r: 10, "class": "nb-dot" }));
+    nodes.appendChild(self);
+    if (layout.more > 0) {
+      var plus = nbText(NB_W - 4, NB_H - 6, t("nb.more", { n: layout.more }), "nb-more" + (more ? " is-link" : ""), "end");
+      if (more) { plus.addEventListener("click", more); }
+      nodes.appendChild(plus);
+    }
+    return root;
+  }
+  /* The legend: one swatch per kind of node the picture shows. */
+  function nbSwatch(kind) {
+    var root = QM.svg("svg", { viewBox: "0 0 28 14", "class": "nb-swatch", "aria-hidden": "true", focusable: "false" });
+    if (kind === "self") {
+      root.appendChild(QM.svg("circle", { cx: 14, cy: 7, r: 5, "class": "nb-self-dot" }));
+      return root;
+    }
+    if (kind === "about") {
+      root.appendChild(QM.svg("circle", { cx: 14, cy: 7, r: 4.5, "class": "nb-subject-dot" }));
+      return root;
+    }
+    root.appendChild(nbLine(1, 7, 20, 7, "nb-e nb-e-" + kind));
+    var g = QM.svg("g", { "class": "nb-node nb-k-" + kind });
+    g.appendChild(nbShape(kind, 21, 7, 4.5));
+    root.appendChild(g);
+    return root;
+  }
+  function nbLegend(layout) {
+    var kinds = ["self"].concat(layout.subjects.length ? ["about"] : [], NB_KINDS.filter(function (kind) {
+      return layout.items.some(function (p) { return p.item.kind === kind; });
+    }));
+    return el("ul.nb-legend", kinds.map(function (kind) {
+      return el("li", nbSwatch(kind), el("span", { text: kind === "self" ? t("nb.this") : kind === "about" ? t("nb.subject") : nbKindLabel(kind) }));
+    }));
+  }
+  /* A neighbour as a row of the drawer: its status (or how it changes this memory) and statement. */
+  function nbRow(item, open, subjectNames) {
+    var chip = item.kind === "change" && item.relation ? QM.chip(labelOf("link.", item.relation), "hl") : statusChip(item.status);
+    var note = item.kind === "subject" && subjectNames ? subjectNames(item) : "";
+    return el("button.mem-link.nb-row", { type: "button", "data-memory": item.id, on: { click: function () { open(item); } } }, chip,
+      el("span.mem-link-text", note ? el("span.mem-link-kind", { text: note }) : null, el("span", { text: item.statement || item.id })),
+      icon("chevron", "icon-sm"));
+  }
+  /* The picture's nodes as a list, for a keyboard or a screen reader. */
+  function nbList(layout, open, more) {
+    var names = {};
+    layout.subjects.forEach(function (p) { names[p.sub.id] = p.sub.name; });
+    function shares(item) {
+      var named = item.subjects.filter(function (id) { return names[id]; }).map(function (id) { return names[id]; });
+      return named.length ? t("nb.shares", { names: named.join(", ") }) : "";
+    }
+    var box = el("details.nb-list", el("summary", { text: t("nb.as_list") }));
+    if (layout.subjects.length) {
+      box.appendChild(el("p.nb-list-subjects", { text: t("nb.subjects", { names: layout.subjects.map(function (p) { return p.sub.name; }).join(", ") }) }));
+    }
+    NB_KINDS.forEach(function (kind) {
+      var rows = layout.items.filter(function (p) { return p.item.kind === kind; });
+      if (!rows.length) { return; }
+      box.appendChild(el("div.nb-list-group", el("h4", { text: nbKindLabel(kind) }),
+        el("div.links", rows.map(function (p) { return nbRow(p.item, open, shares); }))));
+    });
+    if (layout.more > 0) {
+      box.appendChild(more ? el("button.link-btn.nb-more-btn", { type: "button", on: { click: more } },
+        icon("universe", "icon-sm"), el("span", { text: t("nb.more_open", { n: layout.more }) }))
+        : el("p.muted.small", { text: t("nb.more", { n: layout.more }) }));
+    }
+    return box;
+  }
+
+  /* "Open the universe here": the memory universe over this page in a frame, this memory
+     selected (as the universe page frames its assistant, universe/assist.js), with a close
+     button, Esc (in the frame too) and a link to the page itself. Focus goes back to the control
+     that opened it. Full screen at 760 px or narrower (app.css).
+     This page refuses to be framed, so the framed page's links back to it (its List tab, its
+     brand, "Open in the table", its sign-in link) are not followed in the frame: the page asks
+     (CONSOLE_LINK, universe/data.js), and the frame closes and this page follows the link,
+     one to this page only. The drawer the frame opened over (under) closes with it: the link
+     opens what it names ("Open in the table": that memory's drawer, the same memory's too), so
+     the page never shows two drawers. */
+  var CONSOLE_LINK = "quotemem.console.link";
+  function openUniverseHere(memoryId, from, under) {
+    var href = "universe/#view=universe&sel=m:" + encodeURIComponent(memoryId);
+    if (from && from.focus) { from.focus(); }  /* the overlay gives focus back to what had it */
+    var follow = function (event) {
+      var data = event.data, home = new URL("./", location.href).href;
+      if (event.source !== frame.contentWindow || event.origin !== location.origin) { return; }
+      if (!data || data.type !== CONSOLE_LINK || typeof data.href !== "string") { return; }
+      var rest = data.href.indexOf(home) === 0 ? data.href.slice(home.length) : null;
+      if (rest === null || !(rest === "" || rest.charAt(0) === "#")) { return; }
+      dialog.close();
+      if (under) { under.close(); }
+      location.assign(data.href);
+    };
+    var dialog = QM.dialog({ title: t("memories.show_universe"), wide: true,
+      onClose: function () { window.removeEventListener("message", follow); } });
+    window.addEventListener("message", follow);
+    dialog.panel.classList.add("dialog-frame");
+    dialog.backdrop.classList.add("backdrop-frame");
+    var frame = el("iframe.nb-frame", { src: href, title: t("nb.frame") });
+    frame.addEventListener("load", function () {
+      /* Esc pressed inside the frame (same origin) closes it too, before the page's own keys. */
+      try {
+        frame.contentWindow.addEventListener("keydown", function (e) {
+          if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); dialog.close(); }
+        }, true);
+      } catch (e) { /* a page of another origin: the close button and Esc outside still work */ }
+    });
+    dialog.body.appendChild(frame);
+    var page = el("a.link-btn.nb-page", { href: href }, icon("universe", "icon-sm"), el("span", { text: t("nb.new_page") }));
+    page.addEventListener("click", function () { dialog.close(); });
+    dialog.footer.appendChild(page);
+    return dialog;
+  }
+  QM.openUniverseHere = openUniverseHere;
+
+  /* The open drawer's neighbourhood reads again after a change (an Add, a forget, a change in
+     another tab of this browser): what it showed is dropped at once. */
+  var nbLive = null, nbWatching = false;
+  function nbWatch() {
+    if (nbWatching) { return; }
+    nbWatching = true;
+    var again = function () { if (nbLive) { nbLive(); } };
+    if (QM.on) { QM.on("memories-changed", again); }
+    window.addEventListener("storage", function (event) { if (event.key === CHANGED_STORE) { again(); } });
+  }
+  QM.neighbourhoodLayout = { layout: nbLayout, neighbours: nbNeighbours, subjects: nbSubjects, max: NB_MAX };
+
   /* The memory drawer ------------------------------------------------------------- */
   var CHANGE_TONE = { retract: "danger", correct: "warn", correct_history: "warn", privacy_erase: "danger", privacy_requote: "warn" };
   var CHANGE_ICON = { create: "plus", update: "refresh", correct: "pencil", retract: "close", add_support: "quote",
@@ -1454,8 +1864,17 @@
     var user = QM.state.user;
     var labelId = "drawer-title";
     var closed = false;
+    /* The drawer's reads of its memory, History and Why (reads) and the neighbourhood
+       (nbReads): cancelled when it closes, and when a forget of its memory is confirmed (their
+       answer could only be that the memory is gone, or that the service is busy erasing it).
+       While that forget runs (forgetting) a change reads no neighbourhood; when it does not
+       finish, the drawer reads all three again. */
+    var reads = null, nbReads = null, forgetting = false;
     var entry = QM.drawer({ labelId: labelId, onClose: function () {
       closed = true;
+      if (reads) { reads.abort(); }
+      if (nbReads) { nbReads.abort(); }
+      if (nbLive === readNeighbourhood) { nbLive = null; }
       if (options && options.onClose) { options.onClose(); }
     } });
     var memory = hint || {};
@@ -1473,7 +1892,9 @@
         entry.close(); QM.openAdd(t("add.correction_prefix"), { correction: true, statement: memory.statement });
       } } }, icon("pencil"), el("span", { text: t("drawer.correct") })),
       el("button.btn.btn-danger-quiet", { type: "button", on: { click: function () {
-        QM.openForget({ memory_id: memoryId, statement: memory.statement }, function () { entry.close(); });
+        QM.openForget({ memory_id: memoryId, statement: memory.statement,
+          onConfirm: stopReads, onKept: readAgain },
+        function () { entry.close(); });
       } } }, icon("eraser"), el("span", { text: t("drawer.forget") })));
     entry.panel.appendChild(head);
     entry.panel.appendChild(body);
@@ -1491,11 +1912,13 @@
     }
     var knownSource = Object.prototype.hasOwnProperty.call(memory, "source");
     if (knownSource) { showSource(memory.source); }
-    /* The drawer's links: the memory universe, then each other section's control
-       (QM.memoryDrawerHooks): each hook gets the memory and returns a node or null. */
-    var actions = el("div.drawer-actions",
-      el("a.link-btn.drawer-universe", { href: "universe/#view=universe&sel=m:" + encodeURIComponent(memoryId) },
-        icon("universe", "icon-sm"), el("span", { text: t("memories.show_universe") })));
+    /* The drawer's links: the memory universe over this page (not on a phone, which has no
+       universe), then each other section's control (QM.memoryDrawerHooks): each hook gets the
+       memory and returns a node or null. */
+    var universeHere = QM.phone ? null : el("button.link-btn.drawer-universe", { type: "button", "aria-haspopup": "dialog",
+      on: { click: function () { openUniverseHere(memoryId, universeHere, entry); } } },
+      icon("universe", "icon-sm"), el("span", { text: t("memories.universe_here") }));
+    var actions = el("div.drawer-actions", universeHere);
     QM.memoryDrawerHooks.forEach(function (hook) {
       try {
         var node = hook({ memoryId: memoryId, memory: fields || memory, close: function () { entry.close(); } });
@@ -1510,9 +1933,9 @@
     var quoteList = el("div");
     quotes.appendChild(quoteList);
     if (Array.isArray(memory.quotes) && memory.quotes.length) { renderQuotes(quoteList, memory.quotes, listedGroups(memory)); }
-    else { quoteList.appendChild(QM.skeletonLines(2)); }
+    else { quoteList.appendChild(wordsRemoved(memory, "p.small.muted") || QM.skeletonLines(2)); }
     body.appendChild(quotes);
-    if (QM.memoryPhotos) { body.appendChild(QM.memoryPhotos.panel(memoryId)); }
+    if (!QM.phone && QM.memoryPhotos) { body.appendChild(QM.memoryPhotos.panel(memoryId)); }
 
     /* Opened without its listed row (from Original text, Ask or Overview), the drawer reads the
        fields from the listing narrowed to this one memory, with the same rules as the list. */
@@ -1564,42 +1987,138 @@
       }, function () { /* the drawer stays as it is without the fields */ });
     }
 
+    /* The neighbourhood: the other memories of the same message, then the picture (hidden while
+       there is nothing to show). An answer read before a change or for a drawer already closed
+       is dropped; a change reads it again (nbWatch). */
+    var siblings = el("section.drawer-section.nb-siblings", { hidden: true },
+      el("h3", icon("quote"), el("span", { text: t("nb.same_message") })));
+    var siblingList = el("div.links");
+    siblings.appendChild(siblingList);
+    var near = el("section.drawer-section.nb-near", { hidden: true },
+      el("h3", icon("universe"), el("span", { text: t("nb.title") })));
+    var nearBody = el("div.nb-body");
+    near.appendChild(nearBody);
+    body.appendChild(siblings);
+    body.appendChild(near);
+    var nbRead = 0;
+    function openNeighbour(item) {
+      var cached = QM.state.memoryCache && QM.state.memoryCache[item.id];
+      entry.close();
+      QM.openMemory(item.id, cached || { statement: item.statement, status: item.status });
+    }
+    function drawNeighbourhood(nb) {
+      var items = nbNeighbours(nb, memoryId);
+      items.filter(function (item) { return item.kind === "message"; }).forEach(function (item) {
+        siblingList.appendChild(nbRow(item, openNeighbour));
+      });
+      siblings.hidden = !siblingList.children.length;
+      var subjects = nbSubjects(nb);
+      if (!items.length) { return; }
+      var layout = nbLayout(subjects, items);
+      var more = QM.phone ? null : function () { openUniverseHere(memoryId, universeHere, entry); };
+      nearBody.appendChild(nbPicture(layout, openNeighbour, more));
+      nearBody.appendChild(nbLegend(layout));
+      nearBody.appendChild(nbList(layout, openNeighbour, more));
+      near.hidden = false;
+    }
+    function readNeighbourhood() {
+      var read = ++nbRead;
+      if (nbReads) { nbReads.abort(); nbReads = null; }
+      siblings.hidden = true;
+      near.hidden = true;
+      QM.clear(siblingList);
+      QM.clear(nearBody);
+      if (closed || forgetting || !user || !QM.api.neighbourhood) { return; }
+      /* After a change the read waits for this turn's listeners (memoryGen moves on in one). */
+      setTimeout(function () {
+        if (closed || forgetting || read !== nbRead) { return; }
+        var gen = QM.state.memoryGen || 0;
+        nbReads = new AbortController();
+        var signal = nbReads.signal;
+        QM.api.neighbourhood(user, memoryId, signal).then(function (doc) {
+          if (signal.aborted || closed || read !== nbRead || gen !== (QM.state.memoryGen || 0) || user !== QM.state.user) { return; }
+          if (!doc || doc.memory_id !== memoryId) { return; }
+          drawNeighbourhood(doc);
+        }, function (error) {
+          /* A memory forgotten meanwhile (404) has no neighbourhood: nothing to show, as for a
+             read a change, a forget of this memory or a closed drawer cancelled or left
+             behind. Any other failure says so. */
+          if (signal.aborted || closed || read !== nbRead || (error && error.status === 404)) { return; }
+          QM.clear(nearBody).appendChild(el("div.note.note-danger", icon("alert"),
+            el("span", { text: QM.describeError(error) })));
+          near.hidden = false;
+        });
+      }, 0);
+    }
+    nbWatch();
+    nbLive = readNeighbourhood;
+    readNeighbourhood();
+
     var history = el("section.drawer-section", el("h3", icon("history"), el("span", { text: t("drawer.history") })), QM.skeletonLines(3));
     var why = el("section.drawer-section", el("h3", icon("why"), el("span", { text: t("drawer.why") })), QM.skeletonLines(3));
     body.appendChild(history);
     body.appendChild(why);
+    loadReads();
 
-    QM.api.history(user, memoryId).then(function (doc) {
-      var data = doc && doc.data ? doc.data : {};
-      var entries = Array.isArray(data.entries) ? data.entries : [];
-      if (!knownSource) { showSource(Object.prototype.hasOwnProperty.call(data, "source") ? data.source : null); }
-      var headVersion = entries.filter(function (v) { return v.memory_id === memoryId; })[0];
-      if (headVersion && !memory.statement && headVersion.statement) {
-        statement.textContent = headVersion.statement;
-        memory.statement = headVersion.statement;
+    /* A forget of this memory is confirmed: no read of it may answer about it. */
+    function stopReads() {
+      forgetting = true;
+      if (reads) { reads.abort(); }
+      readNeighbourhood();
+    }
+    /* That forget did not finish: the memory may still be there. */
+    function readAgain() {
+      forgetting = false;
+      loadReads();
+      readNeighbourhood();
+    }
+
+    function loadReads() {
+      if (closed) { return; }
+      if (reads) {
+        [history, why].forEach(function (section) {
+          var h = section.firstChild;
+          QM.clear(section);
+          section.appendChild(h);
+          section.appendChild(QM.skeletonLines(3));
+        });
       }
-      /* History holds every readable quote of the current version, each with its support group
-         (a listing shows at most four), so the quotes are drawn again from it. */
-      var headQuotes = headVersion && Array.isArray(headVersion.quotes) ? headVersion.quotes : [];
-      if (headQuotes.length) {
-        QM.clear(quoteList);
-        renderQuotes(quoteList, headQuotes, headQuotes.map(function (q) { return typeof q.group === "number" ? q.group : null; }));
-      } else if (headVersion && !(Array.isArray(memory.quotes) && memory.quotes.length)) {
-        QM.clear(quoteList);
-        quoteList.appendChild(el("p.muted.small", { text: t("drawer.no_quotes") }));
-      }
-      if (!memory.superseded_by && Array.isArray(data.successors) && data.successors.length) {
-        data.successors.forEach(function (link) { if (link && link.memory_id) { addLink("link.superseded_by", link.memory_id, null, link.relation); } });
-      }
-      renderHistory(history, entries, memoryId, data.completeness, entry);
-    }, function (error) {
-      sectionError(history, "drawer.history", error);
-      if (!knownSource) { sourceRow.hidden = true; }
-      if (!(Array.isArray(memory.quotes) && memory.quotes.length)) { QM.clear(quoteList); }
-    });
-    QM.api.provenance(user, memoryId).then(function (doc) {
-      renderWhy(why, doc, entry, memoryId);
-    }, function (error) { sectionError(why, "drawer.why", error); });
+      reads = new AbortController();
+      var signal = reads.signal;
+      QM.api.history(user, memoryId, signal).then(function (doc) {
+        if (signal.aborted) { return; }
+        var data = doc && doc.data ? doc.data : {};
+        var entries = Array.isArray(data.entries) ? data.entries : [];
+        if (!knownSource) { showSource(Object.prototype.hasOwnProperty.call(data, "source") ? data.source : null); }
+        var headVersion = entries.filter(function (v) { return v.memory_id === memoryId; })[0];
+        if (headVersion && !memory.statement && headVersion.statement) {
+          statement.textContent = headVersion.statement;
+          memory.statement = headVersion.statement;
+        }
+        /* History holds every readable quote of the current version, each with its support group
+           (a listing shows at most four), so the quotes are drawn again from it. */
+        var headQuotes = headVersion && Array.isArray(headVersion.quotes) ? headVersion.quotes : [];
+        if (headQuotes.length) {
+          QM.clear(quoteList);
+          renderQuotes(quoteList, headQuotes, headQuotes.map(function (q) { return typeof q.group === "number" ? q.group : null; }));
+        } else if (headVersion && !(Array.isArray(memory.quotes) && memory.quotes.length)) {
+          QM.clear(quoteList);
+          quoteList.appendChild(wordsRemoved(headVersion, "p.small.muted") || el("p.muted.small", { text: t("drawer.no_quotes") }));
+        }
+        if (!memory.superseded_by && Array.isArray(data.successors) && data.successors.length) {
+          data.successors.forEach(function (link) { if (link && link.memory_id) { addLink("link.superseded_by", link.memory_id, null, link.relation); } });
+        }
+        renderHistory(history, entries, memoryId, data.completeness, entry);
+      }, function (error) {
+        if (signal.aborted) { return; }
+        sectionError(history, "drawer.history", error);
+        if (!knownSource) { sourceRow.hidden = true; }
+        if (!(Array.isArray(memory.quotes) && memory.quotes.length)) { QM.clear(quoteList); }
+      });
+      QM.api.provenance(user, memoryId, signal).then(function (doc) {
+        if (!signal.aborted) { renderWhy(why, doc, entry, memoryId); }
+      }, function (error) { if (!signal.aborted) { sectionError(why, "drawer.why", error); } });
+    }
   };
 
   /* Each listed quote's support group: the first group of the listing's support_groups (indexes
@@ -1772,7 +2291,7 @@
             other ? el("button.link-btn.tiny", { type: "button", on: { click: function () { entry.close(); QM.openMemory(v.memory_id, null); } } },
               el("span", { text: t("drawer.earlier_memory") }), icon("chevron", "icon-sm")) : null),
           el("div.tl-statement", { text: v.redacted ? t("drawer.redacted") : String(v.statement || "") }),
-          Array.isArray(v.quotes) && v.quotes.length ? el("div.tl-quotes", v.quotes.map(quoteBlock)) : null,
+          Array.isArray(v.quotes) && v.quotes.length ? el("div.tl-quotes", v.quotes.map(quoteBlock)) : wordsRemoved(v, "div.tl-quotes.small.muted"),
           source ? QM.sourceRow("div.tl-source", source) : null));
       list.appendChild(item);
     });
@@ -1851,6 +2370,8 @@
      fact (an update also names the memory it ends; an in-place correction names only the one
      it revised), and "others", the memories it ended or contradicted, or was compared with. */
   function itemMemories(it) {
+    /* Diary attachments also use this helper. Held items are never photo targets. */
+    if (QM.held && QM.held.isHeld(it)) { return { named: false, own: [], others: [] }; }
     var ids = idList(it.memory_ids), targets = idList(it.target_memory_ids);
     var own = ids.filter(function (id) { return targets.indexOf(id) < 0; });
     if (!own.length) { own = ids; }
@@ -1873,16 +2394,6 @@
   }
   QM.addSummary = addSummary;
 
-  /* The counts of an in-chat forget the Add carried out: the memories it forgot, then the other
-     sentences restating the fact that it withheld, only when there are any (withheld_spans
-     leaves out the forgotten memories' own quotes, which are withheld with them). */
-  function forgetCounts(f) {
-    var parts = [tn("forget.n_memories", f.forgotten || 0)];
-    if (f.withheld_spans > 0) { parts.push(tn("forget.n_more_sentences", f.withheld_spans)); }
-    return parts.join(" · ");
-  }
-  QM.forgetCounts = forgetCounts;
-
   /* The sentences a forget by statement withheld, from its outcomes when the answer has no
      withheld_spans: the count of its one counting outcome (a forget of the sentences alone, or a
      receipt's). The outcomes count per target, so with two or more a sentence two targets quote
@@ -1895,6 +2406,82 @@
     return counts.length === 1 ? counts[0] : null;
   }
   QM.forgetSentences = forgetSentences;
+
+  /* What a forget's answer says happened, read against the memories it was asked to forget
+     (targets: its plan's targets, the selected rows, the one memory) and the plan's targets that
+     also say something else (bundled: forgotten whole, as the plan showed "forget.bundled").
+     state is one of:
+     - "done": verified, nothing left;
+     - "whole": a bundled target was taken whole now and nothing is left: verified, or the
+       service's own outcome for that loss, {memory_id: target, outcome: "taken_whole"} (the
+       forget owner's distinct outcome; the reader trusts it once it is sent);
+     - "whole_check": a bundled target was taken whole now, and the answer also has a
+       left_readable outcome with no memory id (or the leftover marker beside a bundle, a
+       "plan" remain of kind "unchecked"). Until the service sends taken_whole, its answer for
+       a bundled take carries that same null-id left_readable whether or not something is
+       really still readable, so the console cannot tell the two apart and says both;
+     - "partly": anything else left (another remain, a memory left readable, a possible match,
+       a changed target), or an incomplete answer nothing above explains.
+     A target is never listed as its own dependent: its "unreadable"/"forgotten" entries in
+     affected are dropped; a part the answer keeps ("requoted", "reworded") stays listed.
+     A plan by id is answered per memory, each with its own status and remains. */
+  function forgetResult(res, targets, bundled, plan) {
+    if (allAnnounced(res, plan)) { return { state: "done", ok: true, affected: [] }; }
+    var ids = {};
+    listOf(targets).forEach(function (id) { if (typeof id === "string" && id) { ids[id] = true; } });
+    var outcomes = listOf(res && res.outcomes), remains = listOf(res && res.remains);
+    var affected = listOf(res && res.affected).filter(function (a) {
+      return a && !(ids[a.memory_id] === true && a.effect !== "requoted" && a.effect !== "reworded");
+    });
+    var kept = {};
+    affected.forEach(function (a) { if (a.effect === "requoted" || a.effect === "reworded") { kept[a.memory_id] = true; } });
+    function takenNow(id) {
+      return outcomes.some(function (o) { return o && o.memory_id === id && (o.outcome === "verified" || o.outcome === "taken_whole"); });
+    }
+    var own = remains.filter(function (r) {
+      return r && r.kind === "bundled" && r.surface === "memory_head" && ids[r.row_ref] === true;
+    });
+    var markers = remains.filter(function (r) { return r && r.surface === "plan" && r.kind === "unchecked"; });
+    var others = remains.length - own.length - markers.length;
+    var said = outcomes.filter(function (o) { return o && o.outcome === "taken_whole" && ids[o.memory_id] === true; });
+    var whole = {};
+    said.map(function (o) { return o.memory_id; }).concat(own.map(function (r) { return r.row_ref; }), listOf(bundled))
+      .forEach(function (id) { if (ids[id] === true && takenNow(id) && !kept[id]) { whole[id] = true; } });
+    var wholeTaken = Object.keys(whole).length > 0;
+    var nullLeft = outcomes.some(function (o) {
+      return o && o.outcome === "left_readable" && !o.memory_id && !listOf(o.possible_matches).length;
+    });
+    var hardLeft = outcomes.some(function (o) {
+      return o && (o.outcome === "changed" || o.outcome === "left_readable" && (o.memory_id || listOf(o.possible_matches).length));
+    });
+    var status = res && res.status, state;
+    if (hardLeft || others > 0) { state = "partly"; }
+    else if (nullLeft || markers.length) { state = wholeTaken ? "whole_check" : "partly"; }
+    else if (wholeTaken && (status === "verified" || status === "incomplete" && (own.length || said.length))) { state = "whole"; }
+    else { state = status === "verified" ? "done" : "partly"; }
+    return { state: state, ok: state === "done" || state === "whole", affected: affected };
+  }
+  QM.forgetResult = forgetResult;
+
+  /* Whether what one memory's answer still names are only memories that the plan said would be
+     forgotten with it. The service names each as "bundled" (taken whole, it said something else
+     too) and counts the answer as incomplete, but they are gone, as shown before the consent. */
+  function announcedOnly(left, plan) {
+    var said = {};
+    listOf(plan && plan.affected).forEach(function (a) { if (a && a.effect === "forgotten") { said[a.memory_id] = true; } });
+    return listOf(left).every(function (r) {
+      return r && r.kind === "bundled" && r.surface === "memory_head" && said[r.row_ref] === true;
+    });
+  }
+  function gone(outcome, plan) {
+    return outcome.status === "verified" ||
+      outcome.status === "incomplete" && listOf(outcome.remains).length > 0 && announcedOnly(outcome.remains, plan);
+  }
+  function allAnnounced(res, plan) {
+    var outcomes = listOf(res && res.outcomes);
+    return res && res.status === "incomplete" && outcomes.length > 0 && announcedOnly(res.remains, plan) &&
+      outcomes.every(function (o) { return o && gone(o, plan); });
+  }
 
   /* Reads the statements of an Add's memories through the console's own reads: one page of the
      newest memories (where what the Add wrote is), then the history of each memory not on it.
@@ -2010,7 +2597,9 @@
     var defaultUser = QM.state.defaultUser;
     var other = !QM.state.multiUser && !!defaultUser && user !== defaultUser;
     var confirmed = false;
-    var d = QM.dialog({ title: t(options.correction ? "add.title_correct" : "add.title"), icon: options.correction ? "pencil" : "plus" });
+    var review = null;
+    function closeReview() { if (review) { review.close(); review = null; } }
+    var d = QM.dialog({ onClose: closeReview, title: t(options.correction ? "add.title_correct" : "add.title"), icon: options.correction ? "pencil" : "plus" });
     var area = el("textarea.textarea", { maxlength: "20000", autofocus: true, placeholder: t("add.placeholder"), "aria-label": t("add.title") });
     area.value = prefill || "";
     var submit = el("button.btn.btn-primary", { type: "button", on: { click: send } }, icon("check"), el("span", { text: t("add.submit") }));
@@ -2021,6 +2610,7 @@
     });
 
     function form() {
+      closeReview();
       QM.clear(d.body); QM.clear(d.footer);
       d.body.appendChild(el("p.lead", { text: t("add.lead", { user: user }) }));
       d.body.appendChild(el("p.small", el("strong", { text: t("add.target") + " " }), el("span", { text: user }),
@@ -2030,7 +2620,7 @@
           el("div", { text: t("add.correct_explain") }),
           options.statement ? el("div.small.section-gap", el("strong", { text: t("add.correcting") + " " }), el("span", { text: String(options.statement) })) : null)));
       }
-      if (!options.correction && QM.diaryFields) {
+      if (!QM.phone && !options.correction && QM.diaryFields) {
         diary = diary || QM.diaryFields(area);
         d.body.appendChild(diary.root);
       } else { d.body.appendChild(area); }
@@ -2045,6 +2635,7 @@
     }
 
     function send() {
+      if (d.busy) { return; }
       var text = area.value.trim();
       if (!text || (options.correction && text === t("add.correction_prefix").trim())) { area.focus(); return; }
       var dated = diary && diary.enabled.checked;
@@ -2067,35 +2658,47 @@
         el("div.progress-bar"), el("div.tiny.muted", waited)));
       QM.api.add(user, text, dated ? diary.date.value : null).then(function (res) {
         clearInterval(tick); d.setBusy(false);
-        result(res);
-        QM.emit("memories-changed");
+        var ordinary = result(res);
+        QM.emit("memories-changed", { skipHeldRead: ordinary });
         QM.refreshOverview();
         if (dated) { diary.attach(user, res, d.body); }
         diary = null;
       }, function (error) {
         clearInterval(tick); d.setBusy(false);
         form();
-        QM.clear(errorBox).appendChild(el("div.note.note-danger", icon("alert"), el("span", { text: QM.describeError(error) })));
+        /* A saved Add whose model did not answer is finished later by the service itself. */
+        var later = error.code === "provider_unavailable" && error.status === 429;
+        QM.clear(errorBox).appendChild(el("div.note" + (later ? ".note-hl" : ".note-danger"), icon("alert"),
+          el("span", { text: later ? t("add.provider_busy") : QM.describeError(error) })));
       });
     }
 
     function result(res) {
+      if (d.backdrop.classList.contains("out")) { return; }
       QM.clear(d.body); QM.clear(d.footer);
       var agent = res && res.agent ? res.agent : null;
       var outcome = res && res.outcome ? res.outcome : {};
       var items = agent && Array.isArray(agent.items) ? agent.items : null;
-      var pending = res && res.status === "pending";
+      var held = items ? items.filter(QM.held.isHeld) : [];
+      var pending = !held.length && res && res.status === "pending";
       var formal = (outcome.added || 0) + (outcome.corrected || 0) + (outcome.supplemented || 0);
       var tone = pending ? "ink" : agent && agent.status === "partial" ? "warn" : formal ? "ok" : "neutral";
       var titleKey = pending ? "add.r_pending" : agent && agent.status === "partial" ? (formal ? "add.r_partial" : "add.r_none_stored") : formal ? "add.r_stored" : "add.r_nothing_new";
-      d.body.appendChild(el("div.result-head",
-        el("div.result-badge" + (tone === "warn" ? ".warn" : ""), icon(tone === "warn" ? "alert" : tone === "ok" ? "check" : "info")),
-        el("div", el("div.result-title", { text: t(titleKey) }),
-          el("div.small.muted", { text: pending ? t("add.r_pending_line") : addSummary(outcome) }))));
+      if (!held.length || formal) {
+        d.body.appendChild(el("div.result-head",
+          el("div.result-badge" + (tone === "warn" ? ".warn" : ""), icon(tone === "warn" ? "alert" : tone === "ok" ? "check" : "info")),
+          el("div", el("div.result-title", { text: t(titleKey) }),
+            el("div.small.muted", { text: pending ? t("add.r_pending_line") : addSummary(outcome) }))));
+      }
       var list = el("div.items");
       if (items && items.length) {
-        var read = memoryReader(user, items), facts = factReader(user, res);
-        items.forEach(function (it) { list.appendChild(itemRow(it, read, facts)); });
+        var ordinary = items.filter(function (it) { return !QM.held.isHeld(it); });
+        var read = memoryReader(user, ordinary), facts = factReader(user, res);
+        ordinary.forEach(function (it) { list.appendChild(itemRow(it, read, facts)); });
+        if (held.length) {
+          area.value = "";
+          review = QM.held.review(d, user, held);
+        }
       } else if (!pending) {
         ["added", "corrected", "supplemented", "unchanged", "rejected", "unresolved"].forEach(function (cat) {
           if (outcome[cat]) {
@@ -2114,32 +2717,200 @@
       var forgets = agent && Array.isArray(agent.forgets) ? agent.forgets : [];
       forgets.forEach(function (f) {
         d.body.appendChild(el("div.note.note-hl", icon("eraser"), el("div",
-          el("div", { text: t(f.status === "which_one" ? "forget.which_line" : "add.r_forget_" + (f.status === "forgotten" ? "done" : f.status === "nothing_matched" ? "none" : "pending")) }),
-          f.request ? el("div.small", { text: "“" + String(f.request) + "”" }) : null,
-          f.status === "forgotten" ? el("div.tiny.muted", { text: forgetCounts(f) }) : null)));
+          el("div", { text: QM.forgetReport(f) }),
+          f.request ? el("div.small", { text: "“" + String(f.request) + "”" }) : null)));
+        var still = stillMentioned(f, function () { d.close(); });
+        if (still) { d.body.appendChild(still); }
         if (QM.memoryPhotos) { QM.memoryPhotos.report(d.body, f); }
       });
       d.footer.appendChild(el("button.btn.btn-ghost", { type: "button", on: { click: function () { area.value = ""; options = {}; d.title.textContent = t("add.title"); form(); } } },
         el("span", { text: t("add.another") })));
       d.footer.appendChild(el("button.btn.btn-primary", { type: "button", autofocus: true, on: { click: function () { d.close(); } } }, el("span", { text: t("common.done") })));
-      d.footer.lastChild.focus();
+      if (review) { review.focus(); }
+      else { d.footer.lastChild.focus(); }
+      // A completed Add without a hold or a forget leaves the review count alone.
+      return !pending && !held.length && !forgets.length;
     }
 
     form();
   };
 
   /* Forget ----------------------------------------------------------------------- */
+  /* List carries the version number. Resolve it to the readable History head
+     in bounded groups, refusing the whole selection if any version moved. */
+  async function selectedPlan(user, rows, dialog) {
+    var ids = [], changed = [];
+    async function resolve(row) {
+      var id = row.memory_id, head;
+      if (row.expected_revision_id) { return { memory_id: id, expected_revision_id: row.expected_revision_id }; }
+      try {
+        var doc = await QM.api.history(user, id);
+        head = listOf(doc.data && doc.data.entries).find(function (entry) { return entry.memory_id === id; });
+      } catch (error) {
+        if (error.status !== 404) { throw error; }
+      }
+      if (!head || head.redacted || !head.revision_id || head.version !== row.versions) {
+        changed.push(id);
+        return null;
+      }
+      return { memory_id: id, expected_revision_id: head.revision_id };
+    }
+    for (var i = 0; i < rows.length; i += 6) {
+      if (dialog !== selectionDialog) { return; }
+      ids = ids.concat(await Promise.all(rows.slice(i, i + 6).map(resolve)));
+    }
+    if (dialog !== selectionDialog) { return; }
+    if (changed.length) { throw new QM.ApiError(409, "revision_changed", "", { memory_ids: changed }); }
+    var plan = await QM.api.forgetPrepare({ user_id: user, memory_ids: ids });
+    var selected = listOf(plan.selected), pinned = listOf(plan.confirmation && plan.confirmation.memory_ids);
+    if (selected.length !== ids.length || pinned.length !== ids.length || !ids.every(function (entry, index) {
+      var shown = selected[index], confirmed = pinned[index];
+      return shown.statement && shown.memory_id === entry.memory_id && shown.revision_id === entry.expected_revision_id &&
+        confirmed.memory_id === entry.memory_id && confirmed.expected_revision_id === entry.expected_revision_id;
+    })) { throw new Error(t("memories.plan_missing")); }
+    return plan;
+  }
+
+  function selectedName(rows, id) {
+    var index = rows.findIndex(function (row) { return row.memory_id === id; });
+    return index < 0 ? shortId(id) : t("memories.numbered", { n: index + 1, id: shortId(id) });
+  }
+
+  function changedSelection(dialog, user, rows, ids) {
+    dialog.body.appendChild(el("p.note.note-danger", { role: "alert", text: t("memories.changed_selection") }));
+    var items = new Map();
+    rows.forEach(function (row) {
+      if (ids.indexOf(row.memory_id) < 0) { return; }
+      var item = el("div.item-body", { text: selectedName(rows, row.memory_id) });
+      dialog.body.appendChild(el("div.item", item));
+      items.set(row.memory_id, item);
+    });
+    dialog.footer.appendChild(el("button.btn.btn-primary", { type: "button", text: t("memories.refresh"),
+      on: { click: function () { dialog.close(); QM.emit("memories-changed"); dom.text.focus(); } } }));
+    dialog.footer.lastChild.focus();
+    /* The old statement may already be gone. Name only what List still shows. */
+    if (!items.size) { return; }
+    QM.api.memories({ user_id: user, status: "all", memory_ids: Array.from(items.keys()), limit: items.size })
+      .then(function (data) {
+        if (selectionDialog !== dialog || user !== QM.state.user) { return; }
+        listOf(data.memories).forEach(function (m) {
+          if (items.has(m.memory_id)) { items.get(m.memory_id).appendChild(el("div.item-sub", { text: m.statement })); }
+        });
+      }, function () { /* The preview numbers and short ids still identify the changed rows. */ });
+  }
+
+  function selectionReceipt(dialog, rows, res, plan) {
+    var list = el("div.items.mt-verdicts"), verified = 0;
+    var outcomes = new Map();
+    listOf(res.outcomes).forEach(function (o) { outcomes.set(o.memory_id, gone(o, plan) ? "verified" : o.status); });
+    rows.forEach(function (row) {
+      var ok = outcomes.get(row.memory_id) === "verified";
+      if (ok) { verified++; }
+      list.appendChild(el("div.item", el("span.item-icon." + (ok ? "ok" : "warn"), icon(ok ? "check" : "alert")),
+        el("div.item-body", { text: selectedName(rows, row.memory_id) + " · " + t(ok ? "forget.done" : "forget.incomplete") })));
+    });
+    dialog.body.appendChild(el("p.small.mt-totals", { role: "status",
+      text: t("memories.verified_total", { n: verified, total: rows.length }) }));
+    dialog.body.appendChild(list);
+  }
+
+  /* Memories that can still be read and mention what was forgotten: named by the service,
+     kept because nobody asked for them. Each opens, and can be forgotten by its own plan; its
+     result lists the others again (`still`). */
+  function stillMentioned(answer, close) {
+    var rows = listOf(answer && answer.still_mentions).filter(function (m) {
+      return m && typeof m.memory_id === "string" && typeof m.statement === "string" && m.statement.trim();
+    });
+    if (!rows.length) { return null; }
+    var more = answer.still_mentions_more;
+    return el("div.forget-still", el("div.group-title", { text: t("forget.still") }), el("p.small.muted", { text: t("forget.still_line") }),
+      el("div.items", rows.map(function (m) {
+        return el("div.item", el("span.item-icon.ink", icon("info")),
+          el("button.item-mem.forget-still-open", { type: "button", on: { click: function () { close(); QM.openMemory(m.memory_id, { memory_id: m.memory_id, statement: m.statement }); } } },
+            el("span.item-mem-text", { text: m.statement }), icon("chevron", "icon-sm")),
+          el("button.btn.btn-ghost.btn-sm", { type: "button", "aria-label": t("forget.too_named", { statement: m.statement }), on: { click: function () {
+            close();
+            QM.openForget({ memory_id: m.memory_id, statement: m.statement, still: rows.filter(function (other) { return other !== m; }) });
+          } } }, el("span", { text: t("forget.too") })));
+      })),
+      typeof more === "number" && more > 0 ? el("p.small.muted", { text: t("forget.still_more", { n: more }) }) : null);
+  }
+
+  /* How a forget ended: "done", "whole", "whole_check" or "partly" (forgetResult), or
+     "unfinished". The head names it in data-forgot, with the ids of what still mentions it and no
+     text, so the memory universe can show it again (showForgotten) after it loads itself anew. */
+  function forgotHead(state, answer) {
+    var rest = state === "partly" && answer ? answer.rest || restOf(answer) : null;
+    var ok = state === "done" || state === "whole", whole = state === "whole" || state === "whole_check";
+    var title = whole ? "forget.whole_title" : ok ? "forget.done" : state === "unfinished" ? "forget.unfinished" : "forget.incomplete";
+    var line = state === "whole_check" ? "forget.whole_check_line" : ok ? "forget.done_line"
+      : state === "unfinished" ? "forget.unfinished_line" : rest ? "forget.rest_" + rest : "forget.incomplete_line";
+    var said = { state: state, rest: rest || undefined, still: listOf(answer && answer.still_mentions).map(function (m) { return m && m.memory_id; }).filter(Boolean),
+      more: answer && answer.still_mentions_more };
+    return el("div.result-head", { role: state === "unfinished" ? "status" : null, "data-forgot": JSON.stringify(said) },
+      el("div.result-badge" + (ok ? "" : ".warn"), icon(ok ? "check" : "alert")),
+      el("div", el("div.result-title", { text: t(title) }),
+        el("div.small.muted", { text: t(line) })));
+  }
+  /* What is left besides the plan's targets, all of which are gone (QM.forgetRest), or null.
+     Memories count only when the answer names them, as the line points to their list. An outcome
+     left_readable without a memory id is the check's word for that same rest. */
+  function restOf(res) {
+    var rest = QM.forgetRest(res);
+    var targets = listOf(res.outcomes).filter(function (o) {
+      return !o || o.outcome !== "left_readable" || o.memory_id || listOf(o.possible_matches).length;
+    });
+    var gone = targets.length ? targets.every(function (o) {
+      return o && (o.outcome === "verified" || o.outcome === "taken_whole");
+    }) : res.receipt && res.receipt.status === "verified";
+    return gone && (rest === "messages" || rest && listOf(res.still_mentions).length) ? rest : null;
+  }
+  QM.showForgotten = function (kept) {
+    var said = JSON.parse(kept), user = QM.state.user;
+    var answer = { still_mentions: said.still.map(function (id) { return { memory_id: id }; }), still_mentions_more: said.more, rest: said.rest };
+    var d = QM.dialog({ title: t("forget.title"), icon: "eraser", tone: "danger", wide: true });
+    d.body.appendChild(forgotHead(said.state, answer));
+    if (said.state !== "unfinished") { d.body.appendChild(el("p.tiny.muted", { text: t("forget.not_covered") })); }
+    d.footer.appendChild(el("button.btn.btn-primary", { type: "button", autofocus: true, on: { click: function () { d.close(); } } }, el("span", { text: t("common.done") })));
+    if (!said.still.length) { return; }
+    QM.api.memories({ user_id: user, status: "all", memory_ids: said.still, limit: said.still.length }).then(function (data) {
+      if (!d.body.isConnected || user !== QM.state.user) { return; }
+      answer.still_mentions = data.memories;
+      var still = stillMentioned(answer, function () { d.close(); });
+      if (still) { d.body.insertBefore(still, d.body.lastChild); }
+    }, function () { /* the result itself is shown */ });
+  };
+
   QM.openForget = function (target, onForgotten) {
     var user = QM.state.user;
     if (!user) { QM.toast("info", t("memories.no_user")); return; }
     var byId = !!(target && target.memory_id);
-    var d = QM.dialog({ title: t(byId ? "forget.title_memory" : "forget.title"), icon: "eraser", tone: "danger", wide: true });
-    var area = el("textarea.textarea", { maxlength: "2000", autofocus: true, placeholder: t("forget.placeholder"), "aria-label": t("forget.title") });
+    var prepared = target && target.prepared;
+    var rows = target && target.memory_ids;
+    var conversation = target && target.conversation;
+    var title = rows ? t("memories.forget_checked", { n: rows.length })
+      : t(conversation ? "source.forget" : byId ? "forget.title_memory" : "forget.title");
+    var d = QM.dialog({ title: title, icon: "eraser", tone: "danger", wide: true });
+    var area = el("textarea.textarea", { maxlength: "2000", autofocus: true, placeholder: t("forget.placeholder"), "aria-label": t("forget.title"),
+      on: { keydown: function (e) { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); prepare(); } } } });
     var errorBox = el("div");
     var countdown = null, revised = false;
+    /* target.onConfirm runs before the first confirmation is sent, target.onKept when the
+       dialog then closes without the forget having finished (the memory drawer cancels and
+       reads again its reads of the memory). */
+    var confirming = false, settled = false;
+    /* The plan last shown: its preview names a part the answer keeps (requoted, reworded),
+       which the answer itself names by id only. */
+    var shownPlan = null;
     function stopCountdown() { if (countdown) { clearInterval(countdown); countdown = null; } }
     var originalClose = d.close;
-    d.close = function () { stopCountdown(); originalClose(); };
+    d.close = function () {
+      if (selectionDialog === d) { selectionDialog = null; }
+      stopCountdown();
+      originalClose();
+      if (confirming && !settled && target && target.onKept) { confirming = false; target.onKept(); }
+      if (rows && !checked.size && dom.text && !dom.root.hidden) { dom.text.focus(); }
+    };
 
     function ask() {
       QM.clear(d.body); QM.clear(d.footer);
@@ -2149,7 +2920,6 @@
       d.body.appendChild(errorBox);
       d.footer.appendChild(el("button.btn.btn-ghost", { type: "button", on: { click: function () { d.close(); } } }, el("span", { text: t("common.cancel") })));
       d.footer.appendChild(el("button.btn.btn-primary", { type: "button", on: { click: prepare } }, el("span", { text: t("forget.find") })));
-      area.addEventListener("keydown", function (e) { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); prepare(); } });
       setTimeout(function () { area.focus(); }, 30);
     }
 
@@ -2161,26 +2931,48 @@
     }
 
     function prepare() {
+      if (rows) {
+        selectionDialog = d;
+        busy("forget.preparing", "forget.preparing_line");
+        selectedPlan(user, rows, d).then(function (plan) {
+          if (selectionDialog !== d) { return; }
+          d.setBusy(false);
+          showPlan(plan);
+        }, function (error) {
+          if (selectionDialog === d) { d.setBusy(false); failed(error); }
+        });
+        return;
+      }
       var body = { user_id: user };
       if (byId) { body.memory_id = target.memory_id; }
+      else if (conversation) { body.conversation = conversation; }
+      else if (prepared) { body = target.request; }
       else {
         var text = area.value.trim();
         if (!text) { area.focus(); return; }
         body.statement = text;
       }
-      busy("forget.preparing", "forget.preparing_line");
+      busy("forget.preparing", conversation ? "source.preparing" : "forget.preparing_line");
       QM.api.forgetPrepare(body).then(function (plan) { d.setBusy(false); showPlan(plan); }, function (error) {
         d.setBusy(false);
-        if (byId) { failed(error); return; }
-        ask();
-        QM.clear(errorBox).appendChild(el("div.note.note-danger", icon("alert"), el("span", { text: QM.describeError(error) })));
+        if (byId || conversation || prepared) { failed(error); return; }
+        refused(error);
       });
     }
 
+    /* Each step replaces the controls, and the focused one with them: a keyboard goes on from
+       `button`, with the dialog's text still at its top. */
+    function goOnFrom(button) { button.focus({ preventScroll: true }); }
+
     function failed(error) {
       QM.clear(d.body); QM.clear(d.footer);
+      if (rows && error.code === "revision_changed") {
+        changedSelection(d, user, rows, listOf(error.body && error.body.memory_ids));
+        return;
+      }
       d.body.appendChild(el("div.note.note-danger", icon("alert"), el("span", { text: QM.describeError(error) })));
       d.footer.appendChild(el("button.btn.btn-primary", { type: "button", on: { click: function () { d.close(); } } }, el("span", { text: t("common.close") })));
+      goOnFrom(d.footer.lastChild);
     }
 
     function group(titleKey, iconName, tone, rows) {
@@ -2193,43 +2985,159 @@
       return el("div", el("div.group-title", { text: t(titleKey) + " · " + rows.length }), list);
     }
 
+    /* Several memories fit the words: the service lists them and takes numbers as the answer
+       (choose_ref is good for one). Nothing is selected before that; its plan comes next.
+       Where the words name only a part of a memory, the rows are the ways to answer: one. */
+    function choose(plan) {
+      var boxes = [];
+      var notice = QM.forgetNotice(plan);
+      if (notice) { d.body.appendChild(el("p.note", { text: notice })); }
+      var one = QM.forgetTakes.one(plan.choices);
+      var go = el("button.btn.btn-primary", { type: "button", disabled: true, on: { click: function () {
+        var numbers = boxes.filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
+        if (one && plan.choices[Number(numbers[0]) - 1].takes === "nothing") { d.close(); return; }
+        busy("forget.preparing", "forget.preparing_line");
+        QM.api.forgetPrepare({ user_id: user, statement: numbers.join(" and "), choose_ref: plan.choose_ref })
+          .then(function (next) { d.setBusy(false); showPlan(next); }, refused);
+      } } }, el("span", { text: t("forget.choose_go") }));
+      d.body.appendChild(el("div.result-head", el("div.result-badge", icon("info")),
+        el("div", el("div.result-title", { text: t(one ? "forget.takes_which" : "forget.which") }),
+          el("div.small.muted", { text: t(one ? "forget.takes_line" : "forget.choose_line") }))));
+      var bodies = [];
+      d.body.appendChild(el("div.items", plan.choices.map(function (row) {
+        var box = el("input", { type: one ? "radio" : "checkbox", name: "forget-choice", value: String(row.n), on: { change: function () {
+          go.disabled = !boxes.some(function (b) { return b.checked; });
+        } } });
+        boxes.push(box);
+        var takes = QM.forgetTakes.key(row);
+        var earlier = QM.forgetTakes.earlier(plan.choices, row);
+        bodies.push(el("span.item-body", takes ? el("strong", { text: t(takes) + " " }) : null, String(row.statement || ""),
+          earlier ? el("div.item-sub", { text: t(earlier) }) : null));
+        return el("label.item.forget-choice", box, bodies[bodies.length - 1]);
+      })));
+      QM.tellApart(user, plan.choices, function (index, line) { bodies[index].appendChild(el("div.item-sub", { text: line })); });
+      d.footer.appendChild(el("button.btn.btn-ghost", { type: "button", on: { click: ask } }, el("span", { text: t("forget.try_other") })));
+      d.footer.appendChild(go);
+      boxes[0].focus();
+    }
+
+    function refused(error) {
+      d.setBusy(false);
+      ask();
+      QM.clear(errorBox).appendChild(el("div.note.note-danger", icon("alert"), el("span", { text: QM.describeError(error) })));
+    }
+
+    /* Each change gets a fresh preview, including the source and photo warnings.
+       The client sends only ids. It never supplies a replacement statement. */
+    function offerEdits(plan) {
+      var pinned = plan.confirmation, boxes = [];
+      function update() {
+        var body = { user_id: user, reword: boxes.filter(function (box) {
+          return box.checked;
+        }).map(function (box) { return box.value; }) };
+        if (rows) { body.memory_ids = pinned.memory_ids; }
+        else { body.memory_id = pinned.memory_id; body.expected_revision_id = pinned.expected_revision_id; }
+        stopCountdown();
+        busy("forget.preparing", "forget.preparing_line");
+        QM.api.forgetPrepare(body).then(function (next) {
+          if (user !== QM.state.user || !d.body.isConnected) { return; }
+          d.setBusy(false);
+          showPlan(next);
+        }, function (error) { d.setBusy(false); failed(error); });
+      }
+      d.body.appendChild(el("div.group-title", { text: t("forget.edit_also") }));
+      d.body.appendChild(el("p.small.muted", { text: t("forget.edit_hint") }));
+      d.body.appendChild(el("div.items", plan.edits.map(function (edit) {
+        var box = el("input", { type: "checkbox", value: edit.memory_id, on: { change: update } });
+        box.checked = listOf(pinned.reword).indexOf(edit.memory_id) >= 0;
+        boxes.push(box);
+        return el("label.item.forget-choice", box, el("span.item-body",
+          el("span", { text: edit.statement }), el("div.item-sub", { text: edit.after })));
+      })));
+    }
+
     function showPlan(plan) {
       QM.clear(d.body); QM.clear(d.footer);
+      if (plan && plan.status === "choose" && plan.choose_ref && listOf(plan.choices).length) { choose(plan); return; }
+      shownPlan = plan;
+      if (plan && plan.status === "completed" && plan.receipt) { receipt(plan.receipt, null); return; }
+      var summary = conversation && QM.views.source.forgetSummary(plan && plan.conversation);
+      if (conversation) {
+        if (!summary || !plan.confirmation || plan.status !== "confirmation_required") {
+          d.body.appendChild(el("p.note.note-danger", { role: "alert", text: t("source.no_preview") }));
+          d.footer.appendChild(el("button.btn.btn-secondary", { type: "button", text: t("common.close"),
+            on: { click: function () { d.close(); } } }));
+          goOnFrom(d.footer.lastChild);
+          return;
+        }
+        var scope = QM.views.source.sittingLine && QM.views.source.sittingLine(target.sitting, plan.conversation.messages);
+        if (scope) { d.body.appendChild(scope); }
+        d.body.appendChild(summary);
+      }
+      if (plan && plan.continuing) {
+        d.body.appendChild(el("p.note", { text: t("forget.series", { total: plan.continuing }) }));
+      }
       if (plan && QM.memoryPhotos) { QM.memoryPhotos.report(d.body, plan); }
       if (!plan || plan.status === "nothing_matched" || !plan.confirmation) {
+        var notice = plan && QM.forgetNotice(plan);
+        var which = plan && plan.status === "which_one";
+        var none = plan && plan.status === "nothing_matched" && !notice && !plan.earlier;
+        /* The service's own question is the title. The general one above it would ask twice. */
+        var asks = which && /[?\uff1f]$/.test(notice);
         d.body.appendChild(el("div.result-head", el("div.result-badge", icon("info")),
-          el("div", el("div.result-title", { text: t(plan && plan.status === "which_one" ? "forget.which" : "forget.nothing") }), el("div.small.muted", { text: t(plan && plan.status === "which_one" ? "forget.which_line" : "forget.nothing_line") }))));
+          el("div", el("div.result-title", { text: asks ? notice : which ? t("forget.which") : none ? t("forget.nothing")
+            : plan ? QM.forgetReport(plan) : t("forget.unfinished") }),
+          which && !asks || none ? el("div.small.muted", { text: notice || t(which ? "forget.which_line" : "forget.nothing_line") }) : null)));
         var looked = Array.isArray(plan && plan.candidates) ? plan.candidates : [];
         var g = group("forget.looked_at", "check", "ink", looked.map(function (c) { return { text: String(c.statement || ""), sub: roleText(c.role) }; }));
         if (g) { d.body.appendChild(g); }
-        if (plan && plan.earlier && plan.earlier.in_chat === "forgotten") {
+        if (plan && plan.earlier && plan.earlier.in_chat === "forgotten" && (which || notice)) {
           d.body.appendChild(el("div.note.note-hl", icon("info"), el("span", { text: t("forget.earlier_in_chat") })));
         }
-        d.footer.appendChild(el("button.btn.btn-ghost", { type: "button", on: { click: function () { if (byId) { d.close(); } else { ask(); } } } }, el("span", { text: t(byId ? "common.close" : "forget.try_other") })));
+        var closeOnly = byId || prepared;
+        d.footer.appendChild(el("button.btn.btn-ghost", { type: "button", on: { click: function () { if (closeOnly) { d.close(); } else { ask(); } } } }, el("span", { text: t(closeOnly ? "common.close" : "forget.try_other") })));
+        goOnFrom(d.footer.lastChild);
         return;
       }
       var goes = [], sentences = [], affected = [], stays = [];
+      listOf(plan.still_mentions).forEach(function (m) {
+        stays.push({ text: m.statement, sub: t("forget.mentions_detail") });
+      });
       if (byId) {
-        goes.push({ text: String(target.statement || target.memory_id) });
+        goes.push({ text: String(target.statement || t("forget.this_memory")) });
+      }
+      /* A plan by id names what goes in `selected`: for ticked rows, a numbered answer, and
+         words that are exactly one memory's. The single memory of `byId` is named above. */
+      var selected = !byId && !conversation && Array.isArray(plan.selected);
+      if (selected) {
+        plan.selected.forEach(function (m) {
+          goes.push({ text: m.statement, sub: rows ? selectedName(rows, m.memory_id) : null });
+        });
       }
       var affectedIds = {};
       (Array.isArray(plan.affected) ? plan.affected : []).forEach(function (a) { affectedIds[a.memory_id] = true; });
       (Array.isArray(plan.candidates) ? plan.candidates : []).forEach(function (c) {
         if (!c.target && affectedIds[c.memory_id]) { return; }
         if (c.target) { goes.push({ text: String(c.statement || ""), sub: c.bundled ? t("forget.bundled") : null }); }
-        else { stays.push({ text: String(c.statement || ""), sub: c.excluded ? t("forget.excluded") : roleText(c.role) }); }
+        else { stays.push({ text: String(c.statement || ""), sub: c.excluded ? t("forget.excluded")
+          : c.role === "same_fact" ? t("forget.maybe_meant") : roleText(c.role) }); }
       });
-      (Array.isArray(plan.spans) ? plan.spans : []).forEach(function (sp) { if (sp.target) { sentences.push({ text: String(sp.text || ""), quote: true }); } });
+      (!conversation && Array.isArray(plan.spans) ? plan.spans : []).forEach(function (sp) { if (selected || sp.target) { sentences.push({ text: String(sp.text || ""), quote: true }); } });
       (Array.isArray(plan.affected) ? plan.affected : []).forEach(function (a) {
+        if (a.effect === "requoted") {
+          stays.push({ text: String(a.statement || t("forget.kept_part")), sub: t(conversation ? "source.requoted" : "effect.requoted") });
+          return;
+        }
         var cached = QM.state.memoryCache && QM.state.memoryCache[a.memory_id];
-        var text = a.statement || (cached && cached.statement) || a.memory_id;
+        var text = a.statement || (!rows && !conversation && cached && cached.statement) || t("forget.related");
         affected.push({ text: String(text), sub: t("effect." + (a.effect || "unreadable")) });
       });
-      d.body.appendChild(el("p.lead", { text: t("forget.plan_lead") }));
+      if (!conversation) { d.body.appendChild(el("p.lead", { text: t("forget.plan_lead") })); }
       [group("forget.goes", "eraser", "danger", goes), group("forget.withheld", "quote", "warn", sentences),
         group("forget.affected", "alert", "warn", affected), group("forget.stays", "check", "ok", stays)]
         .forEach(function (g) { if (g) { d.body.appendChild(g); } });
-      d.body.appendChild(el("div.note", icon("lock"), el("span", { text: t("forget.tombstone") })));
+      if ((rows || byId) && listOf(plan.edits).length) { offerEdits(plan); }
+      if (!conversation) { d.body.appendChild(el("div.note", icon("lock"), el("span", { text: t("forget.tombstone") }))); }
       var left = el("span.countdown");
       var expires = QM.toMs(plan.expires_at);
       var confirm = el("button.btn.btn-danger", { type: "button", on: { click: function () { doConfirm(plan.confirmation); } } },
@@ -2246,6 +3154,8 @@
       }
       d.footer.appendChild(el("button.btn.btn-ghost", { type: "button", on: { click: function () { d.close(); } } }, el("span", { text: t("common.cancel") })));
       d.footer.appendChild(confirm);
+      d.body.scrollTop = 0;
+      goOnFrom(d.footer.firstChild);
       confirm.classList.add("media-confirm");
       confirm.disabled = true;
       function unavailable() {
@@ -2254,23 +3164,53 @@
       if (QM.memoryPhotos) {
         QM.memoryPhotos.warning(plan).then(function (warning) {
           if (!confirm.isConnected || user !== QM.state.user) { return; }
-          if (warning) { d.body.insertBefore(warning, d.body.firstChild); }
+          if (warning) { d.body.insertBefore(warning, summary ? summary.nextSibling : d.body.firstChild); }
           if (revised) {
-            d.body.insertBefore(el("p.note.note-hl", { role: "status", text: t("media.updated") }), d.body.firstChild);
+            d.body.insertBefore(el("p.note.note-hl", { role: "status", text: t("media.updated") }), summary ? summary.nextSibling : d.body.firstChild);
           }
           confirm.disabled = !!expires && expires - QM.now() < 500;
         }, unavailable);
       } else { unavailable(); }
     }
 
+    /* The assistant already has a keyed preview. Keep retries bound to the same request. */
+    if (prepared) {
+      showPlan(prepared);
+      return d;
+    }
+
     function roleText(role) { return role && QM.i18n.has("frole." + role) ? t("frole." + role) : role ? String(role) : null; }
+
+    function finished(verified) {
+      settled = true;
+      var forgotten = conversation && verified && user === QM.state.user;
+      if (forgotten) {
+        d.body.appendChild(el("div.note", icon("lock"), el("span", { text: t("source.reimport") })));
+      }
+      QM.emit("memories-changed", forgotten ? { forgottenConversation: conversation } : undefined);
+      QM.refreshOverview();
+      if (onForgotten) { onForgotten(); }
+    }
 
     function doConfirm(confirmation, attempt = 0) {
       stopCountdown();
+      if (!confirming && target && target.onConfirm) { confirming = true; target.onConfirm(); }
       if (!attempt) { busy("forget.confirming", "forget.confirming_line"); }
+      /* From here a change closes no plan: it may be this forget's own, and its answer is due. */
+      if (selectionDialog === d) { selectionDialog = null; }
       QM.api.forgetConfirm(user, confirmation).then(function (res) {
+        if (rows && user === QM.state.user) {
+          s.query = dom.text.value = dom.askInput.value = "";
+        }
+        if (res.progress) {
+          d.setBusy(false);
+          unfinished(res.progress);
+          if (!conversation || res.progress.status === "pending") { QM.emit("memories-changed"); }
+          return;
+        }
         if (res.photos_pending) {
           /* Memory is committed. Finish the same request, never submit a new forget. */
+          settled = true;
           if (!attempt) { QM.emit("memories-changed"); }
           if (res.retryable && attempt < 3) {
             if (!attempt) { busy("media.pending", "media.pending_line"); }
@@ -2285,14 +3225,12 @@
             QM.memoryPhotos.report(d.body, res);
             d.footer.appendChild(el("button.btn.btn-primary", { type: "button", text: t("common.retry"),
               on: { click: function () { doConfirm(confirmation); } } }));
+            goOnFrom(d.footer.lastChild);
           }
           return;
         }
         d.setBusy(false);
-        receipt(res);
-        QM.emit("memories-changed");
-        QM.refreshOverview();
-        if (onForgotten) { onForgotten(); }
+        finished(receipt(res, confirmation).ok);
       }, function (error) {
         d.setBusy(false);
         if (error.status === 422 && error.code === "operation_conflict") { revised = true; prepare(); return; }
@@ -2301,21 +3239,63 @@
       });
     }
 
-    /* A very large forget stops part way. This plan is spent: only a new one goes on. */
-    function unfinished() {
-      QM.clear(d.body).appendChild(el("div.result-head", { role: "status" },
-        el("div.result-badge.warn", icon("alert")),
-        el("div", el("div.result-title", { text: t("forget.unfinished") }),
-          el("div.small.muted", { text: t("forget.unfinished_line") }))));
+    function unfinished(progress) {
+      if (selectionDialog === d) { selectionDialog = null; }
+      if (progress) {
+        var running = progress.status === "pending";
+        var checked = progress.status === "verified" && progress.forgotten === progress.total;
+        var line = el("p.lead", { role: "status", text: t("forget.progress", progress) });
+        QM.clear(d.body).appendChild(line);
+        d.body.appendChild(el("p.small.muted", { text: t(running ? "forget.running" : checked ? "forget.done" : "forget.incomplete_line") }));
+        QM.clear(d.footer).appendChild(el("button.btn.btn-ghost", { type: "button", text: t("common.close"),
+          on: { click: function () { d.close(); } } }));
+        goOnFrom(d.footer.lastChild);
+        function visible() { return line.isConnected && user === QM.state.user && !QM.state.ended; }
+        function poll() {
+          if (!visible()) { return; }
+          QM.api.forgetProgress(user, progress.plan_binding).then(function (res) {
+            if (visible()) { unfinished(res.progress); }
+          }, function (error) {
+            if (!visible()) { return; }
+            if (error.status === 429) { setTimeout(poll, 4000); return; }
+            d.footer.appendChild(el("button.btn.btn-primary", { type: "button", text: t("common.retry"),
+              on: { click: function () { unfinished(progress); } } }));
+          });
+        }
+        if (running) { setTimeout(poll, 4000); }
+        else { finished(checked); }
+        return;
+      }
+      QM.clear(d.body).appendChild(forgotHead("unfinished"));
       QM.clear(d.footer).appendChild(el("button.btn.btn-ghost", { type: "button", on: { click: function () { d.close(); } } }, el("span", { text: t("common.close") })));
       d.footer.appendChild(el("button.btn.btn-primary", { type: "button", on: { click: prepare } }, el("span", { text: t("forget.go_on") })));
+      goOnFrom(d.footer.lastChild);
       QM.emit("memories-changed");
       QM.refreshOverview();
     }
 
-    function receipt(res) {
+    /* The result of a confirmed forget, read with forgetResult against what it was asked to
+       forget; returns that reading. */
+    function receipt(res, confirmation) {
       QM.clear(d.body); QM.clear(d.footer);
-      var ok = res && res.status === "verified";
+      var asked = listOf(confirmation && confirmation.targets).concat(listOf(confirmation && confirmation.memory_ids))
+        .map(function (x) { return x && x.memory_id; })
+        .concat(listOf(rows).map(function (r) { return r && r.memory_id; }), byId ? [target.memory_id] : []);
+      var result = forgetResult(res, asked, confirmation && confirmation.bundled, shownPlan);
+      var kept = {};
+      result.affected.forEach(function (a) { if (a.effect === "requoted" || a.effect === "reworded") { kept[a.memory_id] = true; } });
+      /* What a kept part now says: the answer's own statement, else the plan's preview of it
+         (the service previews a kept part with what it will say, never the forgotten words),
+         else a plain "the part you kept". Any other entry is named by the answer's statement
+         outside a selection, else as a related memory: never by its id. */
+      var previews = {};
+      listOf(shownPlan && shownPlan.affected).forEach(function (a) {
+        if (a && typeof a.statement === "string" && a.statement.trim() && (a.effect === "requoted" || a.effect === "reworded")) { previews[a.memory_id] = a.statement; }
+      });
+      function named(a, stays) {
+        if (stays) { return a.statement || previews[a.memory_id] || t("forget.kept_part"); }
+        return !rows && a.statement || t("forget.related");
+      }
       var memories = typeof res.forgotten === "number" ? res.forgotten : null;
       /* withheld_spans counts each sentence the confirmation withheld once, a sentence two
          memories quote included (their receipts each count it). A service that does not send it:
@@ -2333,30 +3313,42 @@
           tombstones = (tombstones || 0) + o.receipt.counts.tombstones_written;
         }
       });
-      d.body.appendChild(el("div.result-head",
-        el("div.result-badge" + (ok ? "" : ".warn"), icon(ok ? "check" : "alert")),
-        el("div", el("div.result-title", { text: t(ok ? "forget.done" : "forget.incomplete") }),
-          el("div.small.muted", { text: t(ok ? "forget.done_line" : "forget.incomplete_line") }))));
+      /* Never a plain "Forgotten" while the answer says something may still be readable. */
+      /* A forget begun from such a list lists its other rows again, after what this answer names. */
+      var told = asked.concat(listOf(confirmation && confirmation.reword),
+        result.affected.map(function (a) { return a.effect === "forgotten" ? a.memory_id : null; }),
+        listOf(res.still_mentions).map(function (m) { return m && m.memory_id; }));
+      var others = listOf(target && target.still).filter(function (m) { return told.indexOf(m.memory_id) < 0; });
+      var answer = others.length ? Object.assign({}, res, { still_mentions: listOf(res.still_mentions).concat(others) }) : res;
+      d.body.appendChild(forgotHead(result.state, answer));
       var list = el("div.items");
-      if (memories !== null) { list.appendChild(el("div.item", el("span.item-icon.danger", icon("eraser")), el("div.item-body", { text: tn("forget.n_memories", memories) }))); }
-      if (sentences !== null) { list.appendChild(el("div.item", el("span.item-icon.warn", icon("quote")), el("div.item-body", { text: tn("forget.n_sentences", sentences) }))); }
-      if (tombstones !== null) { list.appendChild(el("div.item", el("span.item-icon.ink", icon("lock")), el("div.item-body", { text: tn("forget.n_tombstones", tombstones) }))); }
-      (Array.isArray(res.affected) ? res.affected : []).forEach(function (a) {
-        list.appendChild(el("div.item", el("span.item-icon.warn", icon("alert")),
-          el("div.item-body", el("div", { text: String(a.statement || a.memory_id) }), el("div.item-sub", { text: t("effect." + (a.effect || "unreadable")) }))));
+      if (rows) { selectionReceipt(d, rows, res, shownPlan); }
+      else {
+        if (memories !== null) { list.appendChild(el("div.item", el("span.item-icon.danger", icon("eraser")), el("div.item-body", { text: tn("forget.n_memories", memories) }))); }
+        if (sentences !== null) { list.appendChild(el("div.item", el("span.item-icon.warn", icon("quote")), el("div.item-body", { text: tn("forget.n_sentences", sentences) }))); }
+        if (tombstones !== null) { list.appendChild(el("div.item", el("span.item-icon.ink", icon("lock")), el("div.item-body", { text: tn("forget.n_tombstones", tombstones) }))); }
+      }
+      (conversation ? [] : result.affected).forEach(function (a) {
+        var stays = kept[a.memory_id] === true;
+        list.appendChild(el("div.item", el("span.item-icon." + (stays ? "ok" : "warn"), icon(stays ? "check" : "alert")),
+          el("div.item-body", el("div", { text: String(named(a, stays)) }), el("div.item-sub", { text: t("effect." + (a.effect || "unreadable")) }))));
       });
       if (list.childNodes.length) { d.body.appendChild(list); }
+      var still = stillMentioned(answer, function () { d.close(); });
+      if (still) { d.body.appendChild(still); }
       if (QM.memoryPhotos) { QM.memoryPhotos.report(d.body, res); }
       if (res.scope_state === "maintenance_pending") { d.body.appendChild(el("div.note", icon("info"), el("span", { text: t("forget.maintenance") }))); }
       d.body.appendChild(el("p.tiny.muted", { text: t("forget.not_covered") }));
       d.footer.appendChild(el("button.btn.btn-primary", { type: "button", on: { click: function () { d.close(); } } }, el("span", { text: t("common.done") })));
       setTimeout(function () { d.footer.lastChild.focus(); }, 30);
+      return result;
     }
 
-    if (byId) {
+    if (rows || conversation) { prepare(); }
+    else if (byId) {
       QM.clear(d.body);
       d.body.appendChild(el("p.lead", { text: t("forget.lead_memory") }));
-      d.body.appendChild(el("div.items", el("div.item", el("span.item-icon.danger", icon("eraser")), el("div.item-body", { text: String(target.statement || target.memory_id) }))));
+      d.body.appendChild(el("div.items", el("div.item", el("span.item-icon.danger", icon("eraser")), el("div.item-body", { text: String(target.statement || t("forget.this_memory")) }))));
       d.body.appendChild(el("div.note", icon("shield"), el("span", { text: t("forget.safe") })));
       d.footer.appendChild(el("button.btn.btn-ghost", { type: "button", on: { click: function () { d.close(); } } }, el("span", { text: t("common.cancel") })));
       d.footer.appendChild(el("button.btn.btn-primary", { type: "button", autofocus: true, on: { click: prepare } }, el("span", { text: t("forget.show_plan") })));

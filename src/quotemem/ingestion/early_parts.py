@@ -77,7 +77,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.extraction_policy import CHAT_FORGET_COMPLETE
 from quotemem.core.platform_files import open_private_file
 from quotemem.core.recall_snapshot import ScopeFence, SourceRowV2
 from quotemem.core.run_inputs import InputMessageV1
@@ -201,11 +200,11 @@ def early_search_enabled(environment: Mapping[str, str]) -> bool:
 
 def asks_forget(messages: Sequence[InputMessageV1], rule: str | None) -> bool:
     """Whether a user message of ``messages`` asks to forget something, as the in-chat forget
-    under ``rule`` reads it (``forget_requests``, complete for the ``agent`` mode's rule);
+    under ``rule`` reads it (``forget_requests``);
     with no rule given, a request either form of the finder reads counts."""
     if rule is None:
         return any(forget_requests(messages, complete=complete) for complete in (True, False))
-    return bool(forget_requests(messages, complete=rule == CHAT_FORGET_COMPLETE))
+    return bool(forget_requests(messages, complete=True))
 
 
 @dataclass(frozen=True, slots=True)

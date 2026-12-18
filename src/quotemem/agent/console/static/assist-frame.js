@@ -3,7 +3,8 @@
    The universe page (universe/assist.js) frames this page beside its 3D view and talks to it
    with postMessage, from this origin only: it says which user it shows, the language and what
    to open ({type: "assist-open", user, lang, memoryId, label, subjects, question, saidMs, page,
-   view}), and what is selected since then ({type: "assist-context", the same selection});
+   view, and forgot: the result of a forget that the page was showing before it loaded itself
+   again}), and what is selected since then ({type: "assist-context", the same selection});
    this page answers "assist-ready" once it can open, "assist-closed" when the viewer closes the
    panel, "assist-drag" while its heading is dragged (when "assist-shape" said it floats) and
    "assist-select" with a memory id when a memory in an answer is clicked, which the
@@ -27,6 +28,7 @@
     openMemory: function (id) { post({ type: "assist-select", memoryId: String(id) }); },
   };
   QM.openMemory = function (id) { QM.assistEmbed.openMemory(id); };
+  QM.refreshOverview = function () { post({ type: "assist-changed" }); };
 
   function text(value, limit) { return typeof value === "string" ? value.slice(0, limit) : null; }
 
@@ -45,9 +47,8 @@
 
   function setLang(lang) {
     if ((lang === "en" || lang === "zh") && lang !== QM.i18n.lang) {
-      QM.i18n.apply(lang);
+      QM.i18n.turn(lang);
       document.title = QM.t("assist.frame_title");
-      QM.emit("lang", lang);
     }
   }
 
@@ -71,12 +72,18 @@
     var sel = selectionOf(data);
     QM.assist.open({ memoryId: sel.memory_id, subjects: sel.subjects, statement: sel.label, saidMs: sel.said_ms,
       page: sel.page, view: sel.view, question: text(data.question, 4000) || "" });
+    if (user && typeof data.forgot === "string") { QM.showForgotten(data.forgot); }
   });
 
   document.addEventListener("DOMContentLoaded", function () {
     var saved = null;
     try { saved = window.localStorage.getItem("quotemem.console.lang"); } catch (e) { saved = null; }
+    try {
+      var theme = window.localStorage.getItem("quotemem.console.theme");
+      if (theme === "light" || theme === "dark") { document.documentElement.setAttribute("data-theme", theme); }
+    } catch (e) { /* follow the system theme */ }
     QM.i18n.init(saved);
+    QM.memoryPhotos.wire();
     document.title = QM.t("assist.frame_title");
     QM.loadIcons();
     post({ type: "assist-ready" });

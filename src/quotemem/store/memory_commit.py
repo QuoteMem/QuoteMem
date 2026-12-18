@@ -54,12 +54,15 @@ from quotemem.core.forget_state import ReplyEchoV1
 from quotemem.core.identity import ArtifactId, IntegrityDigest, integrity_digest, new_ulid
 from quotemem.core.outcome_table import outcome_rule
 from quotemem.core.privacy import support_words
+from quotemem.core.query import ScopeV1
 from quotemem.core.readability import Readability
 from quotemem.core.review_rounds import RoundNo
 from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL
 from quotemem.core.semantic import ScopeKind
 from quotemem.core.statement import MAX_MEMORY_SPANS, MAX_WITHHELD_SPANS
 from quotemem.ingestion.reentry import ReentryTouchV1
+from quotemem.store.add_outcome import completed_result, request_key
+from quotemem.store.add_review import offer_review
 from quotemem.store.entity_ops import TxnRows, restore_support
 from quotemem.store.indexed import CandidateRows
 from quotemem.store.request_completion import require_owner_budget
@@ -170,6 +173,19 @@ def _status(code: ReasonCode, stored: Row | None) -> str:
     return statuses[0]
 
 
+def fresh_part(txn: TxnRows, evidence_id: str) -> bool:
+    """An Add's prefix includes earlier receipts. Only uncompleted requests in that
+    prefix belong to this owner (the split in ``add_outcome.completion_requests``).
+    A re-entered proposal may cite a whole group from a completed request.
+    """
+    row = txn.get("evidence", evidence_id)
+    if row is None:
+        raise QuoteMemError("reference_missing", "An Add cites missing Evidence")
+    scope = ScopeV1(scope_kind=txn.scope_kind, scope_id=txn.scope_id)
+    key = request_key(txn.writer, scope, row["session_id"], row["request_id"])
+    return completed_result(txn.writer, scope, key) is None
+
+
 def candidate_row(
     txn: TxnRows, position: PositionV1, *, code: ReasonCode, entity_id: str | None,
     memory_id: str | None = None, revision_id: str | None = None,
@@ -221,10 +237,22 @@ def candidate_row(
         "last_input_digest": None, "last_wake_digest": None, "reentry_count": 0,
         "created_commit_seq": txn.commit_seq, "created_at": txn.now,
     }
+    held: list[str] | None = None
+    if pending and hold_evidence:
+        # A hold keeps message parts out of Search. A new one covers only the parts this
+        # Add delivered; the row still cites every part, so a forget of the older one finds
+        # it. Re-entry continues a hold and never starts one over an earlier Add's words.
+        if stored is None:
+            fresh = [key for key in base["evidence_ids"] if fresh_part(txn, key)]
+            hold_evidence = bool(fresh)
+            held = fresh if fresh and fresh != base["evidence_ids"] else None
+        else:
+            hold_evidence, held = stored["hold_evidence"], stored["held_evidence_ids"]
     row: Row = {
         **base, "entity_id": entity_id, "status": status, "reason_code": code,
         "judge_result_ref": judge_result_ref, "memory_id": memory_id, "revision_id": revision_id,
         "target_memory_ids": sorted(set(targets)), "hold_evidence": hold_evidence and pending,
+        "held_evidence_ids": held,
         "commit_seq": txn.commit_seq, "terminal_at": None if pending else txn.now,
     }
     if touch is not None:
@@ -281,11 +309,18 @@ class _Header:
                          for span in row["withheld_spans"]))
 
 
-def readability(txn: TxnRows) -> Readability:
+def readability(
+    txn: TxnRows, *, headers: Mapping[str, Row | None] | None = None,
+) -> Readability:
     """The predicates over the Evidence rows as this transaction leaves them."""
 
     def evidence(evidence_id: str) -> _Header | None:
-        row = txn.get("evidence", evidence_id)
+        key = ("evidence", evidence_id)
+        if (headers is not None and evidence_id in headers and key not in txn.written
+                and key not in txn.deleted):
+            row = headers[evidence_id]
+        else:
+            row = txn.get("evidence", evidence_id)
         return None if row is None else _Header.of(row)
 
     return Readability(txn.scope_kind, txn.scope_id, txn.now, evidence)
@@ -321,6 +356,7 @@ def _bounded(spans: list[Row], part: tuple[int, int]) -> list[Row]:
         if merged and span["byte_start"] <= merged[-1]["byte_end"]:
             last = merged[-1]
             last.pop("echoes", None)
+            last.pop("review", None)
             last["byte_end"] = max(last["byte_end"], span["byte_end"])
             last["reason"] = _stronger(last["reason"], span["reason"])
             last["run_id"] = min(last["run_id"], span["run_id"])
@@ -337,7 +373,8 @@ def _bounded(spans: list[Row], part: tuple[int, int]) -> list[Row]:
 
 def withhold_spans(
     txn: TxnRows, spans: Iterable[QuoteSpanV1], *, reason: WithheldReason, run_id: str,
-    echoes: Sequence[ReplyEchoV1] = (),
+    echoes: Sequence[ReplyEchoV1] = (), review: str | None = None,
+    whole_conversation: bool = False,
 ) -> set[str]:
     """Withhold located spans in their Evidence rows.
 
@@ -355,6 +392,8 @@ def withhold_spans(
             (``core.forgotten_values``); the first and the last are filled and sealed at
             once.
         run_id: The Run that withholds them.
+        review: The digest of the refused statement. Sealed separately from the
+            user's words so a repeat forget can match either wording.
         echoes: Reply sentences matched by this review, each with its tombstone.
 
     Returns:
@@ -363,6 +402,12 @@ def withhold_spans(
     wanted: dict[str, set[tuple[int, int]]] = {}
     for span in spans:
         wanted.setdefault(span.evidence_id, set()).add((span.byte_start, span.byte_end))
+    if reason != "forgotten" and wanted:
+        # Both settlement and component review can refuse a fact citing context.
+        # Only a forget itself may withhold bytes from an earlier Add.
+        wanted = {key: ranges for key, ranges in wanted.items() if fresh_part(txn, key)}
+        if not wanted:
+            return set()
     changed: set[str] = set()
     for evidence_id, ranges in sorted(wanted.items()):
         row = txn.get("evidence", evidence_id)
@@ -370,9 +415,24 @@ def withhold_spans(
             raise QuoteMemError("reference_missing", "A withheld span lies in no Evidence")
         if row["state"] != "active":
             continue
-        written = withheld_row(row, ranges, reason=reason, run_id=run_id,
-                               seal=txn.writer.withheld_seal)
+        if whole_conversation:
+            # Replace partial cuts and outstanding review offers, including a prior
+            # full cut. Keep the seal until the forget scrubs the remaining bytes.
+            start, end = row["byte_start"], row["byte_end"]
+            if ranges != {(start, end)}:
+                raise QuoteMemError("operation_conflict", "Expected a whole message part")
+            written = {**row, "withheld_spans": place_seal([{
+                "byte_start": start, "byte_end": end, "reason": "forgotten",
+                "run_id": run_id, "whole_conversation": True}], sealed_of(row))}
+        else:
+            written = withheld_row(row, ranges, reason=reason, run_id=run_id,
+                                   seal=txn.writer.withheld_seal)
         if written is not None:
+            if review:
+                for held in written["withheld_spans"]:
+                    if (held["run_id"] == run_id and held["reason"] == reason
+                            and (held["byte_start"], held["byte_end"]) in ranges):
+                        offer_review(txn.writer, row, held, review)
             if echoes and row["role"] in {MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL}:
                 for held in written["withheld_spans"]:
                     if held["run_id"] != run_id:
@@ -483,7 +543,8 @@ def expire_unusable(
         status = "expired" if stored is not None and stored["status"] == "pending" else "rejected"
         txn.put("candidate", {
             **row, "status": status, "reason_code": "evidence_invalidated",
-            "hold_evidence": False, "commit_seq": txn.commit_seq, "terminal_at": txn.now,
+            "hold_evidence": False, "held_evidence_ids": None, "commit_seq": txn.commit_seq,
+            "terminal_at": txn.now,
         })
         expired.append(row["object_id"])
         if len(expired) == limit:
@@ -714,7 +775,7 @@ def _settled_entry(position: SettledPositionV1, *, owner_run_id: str) -> ChunkEn
 
     def build(txn: TxnRows) -> set[str]:
         changed = withhold_spans(txn, position.withheld, reason="restated_forgotten",
-                                 run_id=owner_run_id)
+                                 run_id=owner_run_id, review=position.statement_digest)
         revision_id: str | None = None
         new_id = new_ulid()
         if position.code == "merged_support":
@@ -1032,7 +1093,8 @@ def expire_row(txn: TxnRows, position: PositionV1, reason: CandidateExpiryReason
         raise QuoteMemError("binding_mismatch", "A rebuild expires its own pending row")
     return txn.put("candidate", {
         **stored, "status": "expired", "reason_code": reason,
-        "hold_evidence": False, "last_wake_digest": None, "commit_seq": txn.commit_seq,
+        "hold_evidence": False, "held_evidence_ids": None, "last_wake_digest": None,
+        "commit_seq": txn.commit_seq,
         "terminal_at": txn.now,
     })
 
@@ -1138,7 +1200,8 @@ def _rejection_entry(entry: RejectionEntryV1, *, run_id: str) -> ChunkEntryV1:
             touch_row(txn, entry.position, entry.touch)
             return set()
         changed = withhold_spans(txn, entry.withheld, reason="restated_forgotten",
-                                 run_id=run_id)
+                                 run_id=run_id, review=entry.position.statement_digest
+                                 if disposition.code == "denied_by_forget" else None)
         write_disposition(txn, entry.position, disposition, touch=entry.touch)
         assert mirror is not None
         for follower in entry.followers:

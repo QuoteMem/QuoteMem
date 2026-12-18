@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
 
 import httpx
 
@@ -15,6 +16,14 @@ from quotemem.providers.adapters import (
 from quotemem.providers.config import ProviderConfig, ProviderCredentials
 from quotemem.providers.contracts import EmbeddingProvider, StructuredInferenceProvider
 from quotemem.providers.deadline_transport import AsyncClientFactory
+
+
+@runtime_checkable
+class _EmbeddingTimeout(Protocol):
+    """A routed client's local process timeout for ordinary embedding calls."""
+
+    @property
+    def embedding_timeout_ms(self) -> int | None: ...
 
 
 @dataclass(frozen=True)
@@ -51,7 +60,10 @@ def create_providers(
         async_client_factory=async_client_factory,
     )
     return Providers(
-        embedding=ModelStudioEmbedding(studio),
+        embedding=ModelStudioEmbedding(
+            studio, timeout_ms=client.embedding_timeout_ms if isinstance(
+                client, _EmbeddingTimeout) else None,
+        ),
         inference=ChatCompletionsInference(
             gateway, config.inference_provider, extract_effort=extract_request_effort(),
             profile=lambda role: ChatModelProfile.from_environment(chat, role),

@@ -156,3 +156,51 @@ test('which_one asks for a detail without looking up or displaying either mailbo
   assert.match(note, /Ask the user which one/);
   assert.doesNotMatch(note, /@/);
 });
+
+test('a question about a part of one memory asks which words to remove', async () => {
+  const { forgetNote } = await import(pathToFileURL(path.join(CORE, 'format.mjs')).href);
+  let mark = true;
+  const server = await serve({
+    '/memory/forget/prepare': () => ({ body: {
+      status: 'which_one', part_only: mark, confirmation: null, candidates: [], decision: null,
+      message: 'Which part should I forget?\nThe mailbox is ana@example.com.',
+      possible_matches: ['The mailbox is ana@example.com.'],
+    } }),
+  });
+  const settings = await testSettings(server.url, tempDir());
+  const result = await runForget(settings, { ...BODY, statement: 'my old mailbox' });
+  assert.deepEqual(result, { status: 'which_one', part_only: true });
+  const note = forgetNote('my old mailbox', result);
+  assert.match(note, /A stored memory fits, but the user asked to forget only a part of it\. Nothing was forgotten\./);
+  assert.match(note, /which words to remove, and say that the rest stays/);
+  assert.doesNotMatch(note, /Several memories|@/);
+  // Only the closed value counts; anything else is the question about several memories.
+  mark = 'ana@example.com';
+  const other = await runForget(settings, { ...BODY, statement: 'my old mailbox' });
+  assert.deepEqual(other, { status: 'which_one' });
+  assert.match(forgetNote('my old mailbox', other), /Several memories fit\. .*Ask the user which one/);
+});
+
+test('progress honors the final verdict without preparing or confirming again', async () => {
+  const progress = { status: 'pending', plan_binding: 'a'.repeat(64), forgotten: 12, total: 600 };
+  let status = 'incomplete';
+  const server = await serve({
+    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
+    '/memory/forget/confirm': () => ({ body: { status: 'pending', progress } }),
+    '/memory/forget/read': () => ({ body: {
+      progress: { ...progress, status, forgotten: 600 },
+    } }),
+  });
+  const settings = await testSettings(server.url, tempDir());
+  const first = await runForget(settings, BODY, { substitute: false });
+  assert.equal(first.progress.forgotten, 12);
+  const last = await runForget(settings, BODY, { carry: first.carry });
+  assert.equal(last.progress.forgotten, 600);
+  assert.equal(last.status, 'incomplete');
+  status = 'verified';
+  const complete = await runForget(settings, BODY, { carry: first.carry });
+  assert.equal(complete.status, 'forgotten');
+  assert.equal(server.of('/memory/forget/prepare').length, 1);
+  assert.equal(server.of('/memory/forget/confirm').length, 1);
+  assert.equal(server.of('/memory/forget/read').length, 2);
+});

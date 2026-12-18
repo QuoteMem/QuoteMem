@@ -122,6 +122,7 @@
     var key = info.api_key === "set" ? "settings.has_key" : "settings.no_key";
     var value = el("div.set-value", follows ? el("span", { text: t("settings.judge_same") }) : [
       el("span.set-value-main", { text: info.model || "–" }),
+      info.provider === "local" ? el("span.set-value-sub", { text: t("settings.local") }) :
       el("span.set-value-sub" + (info.api_key === "set" ? "" : ".is-missing"), { text: (info.provider ? info.provider + " · " : "") + t(key) })]);
     var open = editing === role;
     var change = el("button.btn.btn-secondary.btn-sm", { type: "button", "aria-expanded": String(open), "aria-controls": "set-role-" + role,
@@ -147,12 +148,15 @@
     function keep(name) { return role + ":" + name; }
     var provider = el("select.select", { "data-keep": keep("provider"), "aria-label": t("settings.provider") });
     (catalog.providers || []).forEach(function (p) { provider.appendChild(el("option", { value: p.provider, text: p.provider })); });
+    if (role === "embed" && catalog.local_embedding) {
+      provider.appendChild(el("option", { value: "local", text: t("settings.local") }));
+    }
     provider.value = info.provider || "dashscope";
     inputs.provider = provider;
     inputs.model = el("input.input", { type: "text", "data-keep": keep("model"), autocomplete: "off", spellcheck: "false", list: listId,
       value: info.model || "", "aria-label": t("settings.model"), readonly: role === "embed" });
     inputs.base_url = el("input.input", { type: "url", "data-keep": keep("base_url"), autocomplete: "off", spellcheck: "false",
-      value: info.base_url || "", "aria-label": t("settings.base_url") });
+      value: info.provider === "local" ? "" : info.base_url || "", "aria-label": t("settings.base_url") });
     inputs.api_key = el("input.input", { type: "password", "data-keep": keep("api_key"), autocomplete: "off",
       placeholder: t(info.api_key === "set" ? "settings.key_set" : "settings.key_missing"), "aria-label": t("settings.api_key") });
     inputs.model_pattern = el("input.input", { type: "text", "data-keep": keep("model_pattern"), autocomplete: "off", spellcheck: "false",
@@ -165,16 +169,33 @@
       role === "embed" ? null : el("label.field", el("span.field-label", { text: t("settings.model_pattern") }), inputs.model_pattern),
       role === "chat" && info.resolved_model ? el("p.tiny.muted", { text: t("settings.resolved", { model: info.resolved_model }) }) : null,
       role === "embed" ? el("p.tiny.muted", { text: t("settings.embed_bound") }) : null);
+    var save = el("button.btn.btn-primary.btn-sm", { type: "submit" }, el("span", { text: t("settings.models_save") }));
+    var blocked = false;
+    if (role === "embed" && catalog.local_embedding) {
+      var note = el("p.tiny.muted", { text: t("settings.local_note") });
+      body.appendChild(note);
+      function selectEmbedding() {
+        var local = provider.value === "local";
+        note.hidden = !local;
+        inputs.model.value = local ? catalog.local_embedding : info.model;
+        inputs.base_url.parentNode.hidden = inputs.api_key.parentNode.hidden = local;
+        blocked = local && info.model !== catalog.local_embedding;
+        save.disabled = blocked;
+      }
+      provider.addEventListener("change", selectEmbedding);
+      selectEmbedding();
+    }
     var same = null;
     if (role === "judge") {
       same = el("input", { type: "checkbox", "data-keep": keep("same"), checked: follows });
       body.hidden = follows;
       same.addEventListener("change", function () { body.hidden = same.checked; });
     }
-    var save = el("button.btn.btn-primary.btn-sm", { type: "submit" }, el("span", { text: t("settings.models_save") }));
     return el("form.set-form", { id: "set-role-" + role, "aria-label": t("settings.role_" + role), on: { submit: function (e) {
       e.preventDefault();
-      var change = changeOf(inputs, info, same, follows);
+      if (blocked) { return; }
+      var change = provider.value === "local" ? (info.provider === "local" ? {} : { provider: "local" }) : changeOf(inputs, info, same, follows);
+      if (info.provider === "local" && provider.value !== "local") { change.model = info.model; }
       if (!Object.keys(change).length) { QM.toast("ok", t("settings.models_unchanged")); return; }
       var request = {};
       request[role] = change;
@@ -183,7 +204,14 @@
         QM.state.providers = res;
         QM.toast("ok", t(res && res.saved ? "settings.models_saved" : "settings.models_applied"));
         if (editing === role) { edit(null, role); } else { render(true); } // another form may be open by now
-      }, function (error) { save.disabled = false; QM.errorToast(error, "settings.models_failed"); });
+      }, function (error) {
+        save.disabled = false;
+        /* A failed check names the model and why, in English: the page's words for the same. */
+        var check = /^The (chat|embedding) check failed \((\w+)\)/.exec(error && error.message || "");
+        if (check && QM.i18n.lang === "zh") {
+          QM.toast("error", t("settings.models_failed"), t("state.probe_failed", { role: t("provider." + check[1]), code: check[2] }));
+        } else { QM.errorToast(error, "settings.models_failed"); }
+      });
     } } },
       same ? el("label.check", same, el("span", { text: t("settings.judge_same") })) : null, body,
       el("div.form-actions", el("button.btn.btn-secondary.btn-sm", { type: "button", on: { click: function () { edit(null, role); } } },
@@ -399,6 +427,101 @@
     });
   }
 
+  // Keep the link in this view only. Stop polling and discard it when leaving Settings.
+  var phoneTimer, link, until, selected, deviceIds;
+  view.hide = function () {
+    clearTimeout(phoneTimer);
+    link = null;
+    if (dom.phone) { QM.clear(dom.phone); dom.phone = null; }
+  };
+  function phoneRows(redraw) {
+    // Building the page again keeps the panel, as it keeps the import's: it only reads its status again.
+    if (dom.phone) { dom.phoneAgain(redraw); return dom.phone; }
+    clearTimeout(phoneTimer);
+    var panel = dom.phone = el("div.set-pad.phone-panel", QM.skeletonLines(2));
+    var serial = 0;
+    var previous = "";
+    var acting = false;
+    function load(action, id) {
+      var request = ++serial;
+      acting = action !== "status";
+      clearTimeout(phoneTimer);
+      if (action === "off") {
+        link = null;
+        panel.querySelector(".phone-pair")?.remove();
+      }
+      QM.api.phoneAccess({ action: action, address: selected, id: id }).then(function (data) {
+        if (request !== serial || dom.phone !== panel || dom.root.hidden) { return; }
+        acting = false;
+        var ids = data.devices.map(function (device) { return device.id; }).join();
+        if (!data.active || ids !== deviceIds || Date.now() >= until) { link = null; }
+        deviceIds = ids;
+        if (data.link) { link = data; until = Date.now() + 120000; }
+        var signature = JSON.stringify([data.enabled, data.active, data.host, data.devices, !!link]);
+        if (action !== "status" || previous !== signature) { draw(data); }
+        previous = signature;
+        if (data.enabled) { phoneTimer = setTimeout(function () { load("status"); }, 5000); }
+      }, function () {
+        if (request !== serial || dom.phone !== panel) { return; }
+        acting = false;
+        previous = "";
+        link = null;
+        QM.clear(panel).append(el("p", { role: "alert", text: t("phone.error") }), button("refresh", "status"));
+      });
+    }
+    function button(label, action, id) {
+      return el("button.btn.btn-sm." + (action === "on" ? "btn-primary" : "btn-secondary"),
+        { type: "button", text: t("phone." + label), on: { click: function () { load(action, id); } } });
+    }
+    function draw(data) {
+      var tools = el("div.phone-tools");
+      QM.clear(panel).appendChild(tools);
+      if (data.enabled) {
+        tools.appendChild(el("strong", { text: data.host || t("phone.paused") }));
+        if (!data.active && data.addresses.indexOf(data.address) >= 0) {
+          selected = data.address;
+          tools.appendChild(button("on", "on"));
+        }
+        tools.appendChild(button("off", "off"));
+      } else if (!data.addresses.length) {
+        tools.appendChild(el("span", { text: t("phone.unsafe") }));
+        tools.appendChild(button("refresh", "status"));
+      } else {
+        if (data.addresses.indexOf(selected) < 0) { selected = data.addresses[0]; }
+        var pick = el("select.select", { "aria-label": t("phone.address"),
+          on: { change: function () { selected = pick.value; } } },
+          data.addresses.map(function (address) {
+            return el("option", { text: address, value: address, selected: selected === address });
+          }));
+        tools.append(el("label", t("phone.address"), " ", pick), button("on", "on"));
+      }
+      if (!data.enabled) { return; }
+      if (data.active) { tools.appendChild(button("pair", "pair")); }
+      if (link) {
+        panel.appendChild(el("div.phone-pair",
+          el("img", { src: link.qr, alt: t("phone.scan"), width: 222, height: 222 }),
+          el("div.phone-info", el("strong", { text: t("phone.scan") }),
+            el("div.phone-link", el("code", { text: link.link }), QM.copyButton(link.link)),
+            el("p.small", { text: t("phone.warning") }),
+            el("code.tiny.muted", { text: "SHA-256 " + data.fingerprint }))));
+      }
+      panel.appendChild(el("strong", { text: t("phone.devices") }));
+      if (!data.devices.length) { panel.appendChild(el("span.small.muted", { text: t("phone.empty") })); }
+      data.devices.forEach(function (d) {
+        panel.appendChild(el("div.phone-tools", el("div", el("b", { text: d.browser }),
+          el("div.small.muted", { text: t("phone.seen", { first: QM.absTime(d.first * 1000), last: QM.absTime(d.last * 1000) }) })),
+          button("remove", "remove", d.id)));
+      });
+    }
+    dom.phoneAgain = function (redraw) {
+      if (link && Date.now() >= until) { link = null; panel.querySelector(".phone-pair")?.remove(); }
+      if (redraw) { previous = ""; } // another language: the next answer is drawn even if nothing changed
+      if (!acting) { load("status"); }
+    };
+    load("status");
+    return panel;
+  }
+
   function render(force) {
     var doc = QM.state.overview;
     var sig = JSON.stringify([doc && doc.console, doc && doc.tray, doc && doc.spend && doc.spend.spent_usd, doc && doc.controls, doc && doc.version]);
@@ -412,6 +535,7 @@
     var groups = [
       group("general", "settings", "settings.general", generalRows(doc)),
       group("models", "chip", "settings.models", modelRows(), modelsLine()),
+      group("phone", "monitor", "phone.title", phoneRows(force), t("phone.intro")),
       group("privacy", "shield", "settings.privacy", privacyRow(doc.controls || {})),
       QM.importRows ? group("import", "download", "import.title", QM.importRows("settings"), t("import.intro")) : null,
       group("service", "database", "settings.service", serviceRows(doc)),

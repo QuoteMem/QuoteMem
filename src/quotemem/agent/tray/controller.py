@@ -442,6 +442,14 @@ class TrayController:
         except Exception as error:  # noqa: BLE001
             self._fail_once("hide", error)
 
+    def open_console(self, section: str | None = None) -> bool:
+        """Open a console window on ``section`` (None: the first page) with a fresh code, as
+        a click on the icon does: the host that shows the icon starts the browser. False
+        when no icon shows now or nothing could be opened."""
+        with self._lock:
+            shown = self._visible and self._running()
+        return shown and self._open(section)
+
     def close(self) -> None:
         """End the host and stop refreshing, for good (the service is stopping)."""
         try:
@@ -523,11 +531,10 @@ class TrayController:
                 return False
         return True
 
-    def _send(self, op: Mapping[str, object]) -> None:
+    def _send(self, op: Mapping[str, object]) -> bool:
         with self._lock:
             process = self._process
-        if process is not None:
-            self._write(process, op)
+        return process is not None and self._write(process, op)
 
     def _read(self, process: subprocess.Popen[bytes]) -> None:
         stream = cast(IO[bytes], process.stdout)
@@ -644,7 +651,7 @@ class TrayController:
         elif item == "hide":
             threading.Thread(target=self.hide, name="quotemem-tray-hide", daemon=True).start()
 
-    def _open(self, section: str | None = None) -> None:
+    def _open(self, section: str | None = None) -> bool:
         try:
             if section is not None and self._section_link is not None:
                 url = self._section_link(section)
@@ -652,10 +659,9 @@ class TrayController:
                 url = self._link()
         except Exception as error:  # noqa: BLE001
             self._fail_once("link", error)
-            return
+            return False
         argv = open_app_window(url, self._environ, platform=self._platform)
-        if argv is not None:
-            self._send({"op": "launch", "argv": argv})
+        return argv is not None and self._send({"op": "launch", "argv": argv})
 
     def _sync(self) -> None:
         sync_now = self._sync_now

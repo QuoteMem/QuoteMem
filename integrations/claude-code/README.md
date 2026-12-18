@@ -14,7 +14,8 @@ anyone calling a tool:
 - **Silent forget.** When you ask to forget something ("please forget that my
   sister is called Ana", "把我住在里斯本这件事忘掉"), the turns before it are saved
   first, then QuoteMem forgets the matching memories. The model gets one short
-  note so it can confirm.
+  note so it can confirm. If your request is unclear, the note holds numbered
+  choices, and you answer with a number in your next message.
 - **Explicit tools.** The QuoteMem MCP server is included for explicit
   requests: search again, history, provenance, a list of what is remembered
   (`quotemem_memories`), and forget through prepare and confirm.

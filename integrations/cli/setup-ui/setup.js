@@ -12,6 +12,10 @@ const TEXT = {
     models: 'Models',
     presetFast: 'Fast (recommended): DeepSeek V4.1 Flash with thinking off, Qwen3.7 embeddings. Saves memories in seconds.',
     presetDefault: 'Careful: the same models with thinking on. Slower and costs more.',
+    localWait: 'Preparing Qwen3 embeddings. Keep this window open for up to 25 minutes of downloads (about 665 MB). QuoteMem retries automatically and can switch to ModelScope for the weights. If interrupted, check again to resume.',
+    presetLocal: 'Local Qwen3 0.6B embeddings (about 665 MB on first use). DeepSeek chat still uses Model Studio.',
+    localChoice: 'Run Qwen3 0.6B embeddings here (about 665 MB download)',
+    localBinding: 'Local Qwen requires a new or rebuilt store with 1,024 dimensions. Remove any embedding command and enable dimensions.',
     presetCustom: 'Custom: your own OpenAI-compatible endpoints',
     key: 'Alibaba Cloud Model Studio (Bailian) API key',
     keySaved: 'A key is saved. Leave this empty to keep it.',
@@ -31,8 +35,10 @@ const TEXT = {
     checkArrears: 'The Alibaba Cloud account is overdue. Top it up, then check again.',
     checkRate: 'The provider is rate limiting or out of quota. Try again later.',
     checkConfig: 'These settings were refused.',
-    checkRuntime: 'The check could not run.',
-    checkOther: 'The check failed.',
+    checkRuntime: 'The check could not run.', checkTimeout: 'The check took too long. Try again.',
+    checkAccess: 'The provider does not allow this. Activate the model, and check that your account and key may use it.',
+    checkUnavailable: 'The model could not be reached or downloaded. Check the internet connection, then try again.',
+    checkOther: 'The check failed.', checkChat: 'chat model', checkEmbedding: 'embedding model',
     apps: 'Connect your apps',
     appsHint: 'Ticked apps get a "quotemem" entry in their MCP settings (the file is shown). Untick an app to take QuoteMem out of it again.',
     noApps: 'No supported app was found on this computer (WorkBuddy, Claude Desktop, Cherry Studio, Cursor). Install and open one once, then open this page again from QuoteMem.',
@@ -41,27 +47,60 @@ const TEXT = {
     rule: 'Let WorkBuddy use memory on its own (adds a rule file: {file})',
     ruleOther: '{file} exists and is not QuoteMem\'s; it is kept.',
     paste: 'Add this entry yourself: Settings > MCP Servers > Add Server > Import from JSON.',
-    problem: 'This file cannot be changed safely: {problem}. Add this entry yourself:',
+    problem: 'This file cannot be changed safely. {why}Add this entry yourself:',
     copy: 'Copy', copied: 'Copied',
     autostart: 'Start at sign-in',
     autostartLabel: 'Start QuoteMem when I sign in to this computer',
     autostartOther: 'The current entry starts QuoteMem from another folder: {target}. Saving points it here.',
     save: 'Save and start', saving: 'Saving and starting the memory service...',
-    close: 'Close without saving',
+    close: 'Close without saving', closeSaved: 'Close',
     closed: 'You can close this window.',
     fix: 'Please fix the fields marked in red.',
     missing: 'needed', invalid: 'not valid', url: 'an https URL without a user name or password', fixed: 'cannot change for an existing store',
     saved: 'Settings saved to {file}.',
-    appConnected: '{name}: connected.', appRemoved: '{name}: QuoteMem taken out.', appFailed: '{name}: not changed. {detail}',
+    appConnected: '{name}: connected.', appRemoved: '{name}: QuoteMem taken out.', appFailed: '{name}: not changed. {why}',
     nextWorkBuddy: 'In WorkBuddy: open Settings > MCP, click Trust for quotemem, then restart WorkBuddy.',
     nextClaude: 'Quit Claude Desktop fully (also from the tray) and start it again.',
     nextCursor: 'Restart Cursor.',
     running: 'The memory service is running.',
-    notRunning: 'The memory service did not start: {detail}',
+    notRunning: 'The memory service did not start. {why}',
     opening: 'Opening the memory console...',
-    openFailed: 'The console did not open: {detail}',
+    openFailed: 'The console did not open. {why}',
+    openNext: 'To open it, click the QuoteMem icon in the tray or menu bar, or run `quotemem open` in a terminal. You can close this window.',
+    openNextApp: 'To open it, click the QuoteMem icon in the tray or menu bar, or open QuoteMem again. You can close this window.',
     done: 'Done. QuoteMem is running; you can close this window.',
-    error: 'Something went wrong: {detail}',
+    autostartFailed: 'The start at sign-in could not be changed.',
+    error: 'Something went wrong.',
+    // What the server reports, by its code: the service, the sign-in entry, an app's file, this page.
+    'service-settings': 'A QUOTEMEM_ setting on this computer (the address or the token) is not valid. `quotemem doctor` names it.',
+    'service-remote': 'QUOTEMEM_URL names another computer. Start and open QuoteMem there.',
+    'service-no-setup': 'QuoteMem is not set up yet. Choose the models, enter the key, and save.',
+    'service-disabled': 'Automatic start is off (QUOTEMEM_AUTOSTART=0). Start the service with `quotemem serve`.',
+    'service-paused': 'QuoteMem was stopped, or is still stopping. Wait a moment, then try again.',
+    'service-record': 'QuoteMem could not write to its settings folder. Check that you may change that folder.',
+    'service-interrupted': 'The wait was stopped. The service may still be starting.',
+    'service-port': 'Another program, or an older QuoteMem, answers at {url}. Stop it, then try again.',
+    'service-stopped': 'It stopped soon after it started. The log says why: {log}',
+    'service-no-uvx': 'uv is missing, and QuoteMem needs it here. Install uv (https://docs.astral.sh/uv/), or use the QuoteMem desktop app.',
+    'service-other-url': 'Another app already started the service at a different address. Use the same QUOTEMEM_URL everywhere, or none.',
+    'service-failed': 'The log may say why: {log}',
+    'service-slow': 'The service does not answer yet after {seconds} seconds. It may still be starting: wait a minute, then try again. Log: {log}',
+    'service-unreachable': 'The service at {url} does not answer. Wait a minute, then try again.',
+    'service-old': 'The service at {url} is an older release without a console. Stop it, then try again.',
+    'service-token': 'The service refused the token of this computer. `quotemem doctor` says why.',
+    'service-answer': 'The service answered with an error. The log may say why: {log}',
+    'service-no-browser': 'No browser could be opened on this computer.',
+    'autostart-on': 'QuoteMem starts when you sign in.', 'autostart-off': 'QuoteMem no longer starts when you sign in.',
+    'autostart-kept': 'The sign-in entry does not start QuoteMem, so it is kept.',
+    'autostart-no-app': 'The start at sign-in was not set: the QuoteMem desktop app was not found.',
+    'autostart-unsupported': 'The start at sign-in works on Windows and macOS only.',
+    'app-not-json': 'The file is not plain JSON. It may have comments or a trailing comma.',
+    'app-not-object': 'The file does not hold a JSON object.',
+    'app-bad-servers': 'In the file, "mcpServers" is not an object.',
+    'app-not-found': 'The app was not found. Open it once, then save again.',
+    'page-busy': 'Another step is still running. Wait until it ends, then try again.',
+    'page-ended': 'This page has ended. Close this window and open the setup page again.',
+    'page-fault': 'QuoteMem could not finish this step. Try again, or close this window and open the setup page again.',
     transient: 'QuoteMem is running from a temporary copy (inside the zip file, or from the disk image). Unzip the whole folder first (on a Mac: drag QuoteMem to Applications), then open QuoteMem from there.',
     uninstall: 'Uninstall',
     uninstallHint: 'Remove QuoteMem from this computer. Your memories and settings are kept.',
@@ -72,14 +111,14 @@ const TEXT = {
     and: ' and ',
     uninstalling: 'Uninstalling...',
     uninstalled: 'QuoteMem is uninstalled and is in the Trash. Your memories and settings stay in {settings} and {data}. You can close this window.',
-    uninstallLeft: 'QuoteMem is out of sign-in and your apps, and the memory service is stopped, but {apps} could not be moved to the Trash ({why}). A Finder window shows it: drag it to the Trash (Finder may ask for an administrator\'s password). Your memories and settings stay in {settings} and {data}.',
+    uninstallLeft: 'QuoteMem is out of sign-in and your apps, and the memory service is stopped, but {apps} could not be moved to the Trash{why}. A Finder window shows it: drag it to the Trash (Finder may ask for an administrator\'s password). Your memories and settings stay in {settings} and {data}.',
     uninstallKept: 'Kept, because another QuoteMem uses it: {items}',
     uninstallFailed: 'QuoteMem could not finish uninstalling, so nothing was moved to the Trash. It could not change: {steps}. You can try again.',
     uninstallSettingsElsewhere: 'QuoteMem Settings was not beside QuoteMem; if you keep it elsewhere, drag it to the Trash.',
     uninstallHandedOff: 'Uninstall QuoteMem is open: click Yes to remove QuoteMem. Then delete the folder {folder}. Your memories and settings stay in {settings} and {data}.',
     uninstallNotStarted: 'Uninstall QuoteMem could not be opened. Double-click Uninstall QuoteMem.exe in the folder {folder}.',
-    stepAutostart: 'the start at sign-in', stepApps: 'the connected apps', stepService: 'the memory service', stepRuntime: 'the runtime record',
-    whyNotWritable: 'you cannot change the folder it is in',
+    stepAutostart: 'the start at sign-in', stepApps: 'the connected apps', stepService: 'the memory service', stepRuntime: 'the runtime record', stepWorkers: 'a QuoteMem program that is still running',
+    whyNotWritable: ' (you cannot change the folder it is in)',
   },
   zh: {
     title: '设置',
@@ -87,6 +126,10 @@ const TEXT = {
     models: '模型',
     presetFast: '快速（推荐）：DeepSeek V4.1 Flash（不思考）+ Qwen3.7 向量模型，几秒内存好记忆。',
     presetDefault: '细致：同样的模型，打开思考。更慢，费用更高。',
+    localWait: '正在准备 Qwen3 向量模型，首次下载约 665 MB，最多下载 25 分钟。请保持窗口打开。下载失败时会自动重试，模型文件可切换到魔搭下载。若中断，请再次检查以续传。',
+    presetLocal: '本机运行 Qwen3 0.6B 向量模型（首次下载约 665 MB）。DeepSeek 对话仍使用百炼。',
+    localChoice: '在本机运行 Qwen3 0.6B 向量模型（下载约 665 MB）',
+    localBinding: '本机 Qwen 需要新建或重建为 1024 维的记忆库。请移除自定义向量命令并开启维度参数。',
     presetCustom: '自定义：你自己的 OpenAI 兼容接口',
     key: '阿里云百炼（Model Studio）API Key',
     keySaved: '已保存一个 Key，留空则保留。',
@@ -106,8 +149,10 @@ const TEXT = {
     checkArrears: '阿里云账号欠费，请充值后再检查。',
     checkRate: '服务商限流或额度用完，请稍后再试。',
     checkConfig: '这些设置被拒绝。',
-    checkRuntime: '无法运行检查。',
-    checkOther: '检查失败。',
+    checkRuntime: '无法运行检查。', checkTimeout: '检查超时，请再试一次。',
+    checkAccess: '服务商不允许使用。请开通这个模型，并检查账号和 Key 是否有权限。',
+    checkUnavailable: '无法连接或下载模型。请检查网络后再试。',
+    checkOther: '检查失败。', checkChat: '对话模型', checkEmbedding: '向量模型',
     apps: '连接你的应用',
     appsHint: '勾选的应用会在 MCP 设置中加入 "quotemem"（下方显示文件位置）。取消勾选会把 QuoteMem 从该应用中移除。',
     noApps: '这台电脑上没有找到支持的应用（WorkBuddy、Claude Desktop、Cherry Studio、Cursor）。请先安装并打开一次，再从 QuoteMem 重新打开本页面。',
@@ -116,27 +161,59 @@ const TEXT = {
     rule: '让 WorkBuddy 自动使用记忆（添加规则文件：{file}）',
     ruleOther: '{file} 已存在且不是 QuoteMem 写的，保持不变。',
     paste: '请手动添加：设置 > MCP 服务器 > 添加服务器 > 从 JSON 导入。',
-    problem: '这个文件无法安全修改：{problem}。请手动添加以下条目：',
+    problem: '这个文件无法安全修改。{why}请手动添加以下条目：',
     copy: '复制', copied: '已复制',
     autostart: '开机启动',
     autostartLabel: '登录这台电脑时自动启动 QuoteMem',
     autostartOther: '当前的开机启动项指向另一个文件夹：{target}。保存后改为这里。',
     save: '保存并启动', saving: '正在保存并启动记忆服务……',
-    close: '不保存，关闭',
+    close: '不保存，关闭', closeSaved: '关闭',
     closed: '可以关闭这个窗口了。',
     fix: '请修改标红的项目。',
     missing: '必填', invalid: '格式不对', url: '需要 https 地址，且不含用户名和密码', fixed: '已有记忆库，不能修改',
     saved: '设置已保存到 {file}。',
-    appConnected: '{name}：已连接。', appRemoved: '{name}：已移除 QuoteMem。', appFailed: '{name}：未修改。{detail}',
+    appConnected: '{name}：已连接。', appRemoved: '{name}：已移除 QuoteMem。', appFailed: '{name}：未修改。{why}',
     nextWorkBuddy: '在 WorkBuddy 中：打开 设置 > MCP，为 quotemem 点击「信任」，然后重启 WorkBuddy。',
     nextClaude: '完全退出 Claude Desktop（包括托盘图标），再重新打开。',
     nextCursor: '重启 Cursor。',
     running: '记忆服务已在运行。',
-    notRunning: '记忆服务没有启动：{detail}',
+    notRunning: '记忆服务没有启动。{why}',
     opening: '正在打开记忆控制台……',
-    openFailed: '控制台没有打开：{detail}',
+    openFailed: '控制台没有打开。{why}',
+    openNext: '要打开它，请点托盘或菜单栏里的 QuoteMem 图标，或在终端运行 `quotemem open`。这个窗口可以关闭了。',
+    openNextApp: '要打开它，请点托盘或菜单栏里的 QuoteMem 图标，或再打开一次 QuoteMem。这个窗口可以关闭了。',
     done: '完成。QuoteMem 正在运行，可以关闭这个窗口了。',
-    error: '出错了：{detail}',
+    autostartFailed: '开机启动没能修改。',
+    error: '出错了。',
+    'service-settings': '这台电脑上的某个 QUOTEMEM_ 设置（地址或令牌）无效。运行 `quotemem doctor` 可以看到是哪一个。',
+    'service-remote': 'QUOTEMEM_URL 指向另一台电脑。请在那台电脑上启动并打开 QuoteMem。',
+    'service-no-setup': 'QuoteMem 还没有设置好。请选择模型、填写 Key，然后保存。',
+    'service-disabled': '自动启动已关闭（QUOTEMEM_AUTOSTART=0）。请用 `quotemem serve` 启动服务。',
+    'service-paused': 'QuoteMem 已停止，或正在停止。请稍等片刻再试。',
+    'service-record': 'QuoteMem 无法写入它的设置文件夹。请检查你是否有修改这个文件夹的权限。',
+    'service-interrupted': '等待被中断，服务可能仍在启动。',
+    'service-port': '{url} 上运行着另一个程序，或旧版 QuoteMem。请先停止它，再试一次。',
+    'service-stopped': '服务启动后很快就停止了。原因见日志：{log}',
+    'service-no-uvx': '这里需要 uv，但没有找到。请安装 uv（https://docs.astral.sh/uv/），或使用 QuoteMem 桌面应用。',
+    'service-other-url': '另一个应用已经用不同的地址启动了服务。请在所有应用中使用同一个 QUOTEMEM_URL，或都不设置。',
+    'service-failed': '原因可能在日志里：{log}',
+    'service-slow': '等了 {seconds} 秒，服务还没有响应，可能仍在启动。请等一分钟再试。日志：{log}',
+    'service-unreachable': '{url} 上的服务没有响应。请等一分钟再试。',
+    'service-old': '{url} 上的服务是旧版本，没有控制台。请先停止它，再试一次。',
+    'service-token': '服务拒绝了这台电脑的令牌。运行 `quotemem doctor` 可以查看原因。',
+    'service-answer': '服务返回了错误。原因可能在日志里：{log}',
+    'service-no-browser': '这台电脑上没能打开浏览器。',
+    'autostart-on': '登录时会自动启动 QuoteMem。', 'autostart-off': '登录时不再自动启动 QuoteMem。',
+    'autostart-kept': '现有的开机启动项启动的不是 QuoteMem，因此保持不变。',
+    'autostart-no-app': '没有设置开机启动：找不到 QuoteMem 桌面应用。',
+    'autostart-unsupported': '开机启动只支持 Windows 和 macOS。',
+    'app-not-json': '这个文件不是标准 JSON，可能有注释或多余的逗号。',
+    'app-not-object': '这个文件的内容不是 JSON 对象。',
+    'app-bad-servers': '文件中的 "mcpServers" 不是对象。',
+    'app-not-found': '没有找到这个应用。请先打开它一次，再保存。',
+    'page-busy': '另一个步骤还在运行。请等它结束再试。',
+    'page-ended': '这个页面已经失效。请关闭窗口，再重新打开设置页面。',
+    'page-fault': 'QuoteMem 没能完成这一步。请再试一次，或关闭窗口后重新打开设置页面。',
     transient: 'QuoteMem 正在临时位置运行（在 zip 压缩包里，或在磁盘映像里）。请先把整个文件夹解压出来（Mac 上把 QuoteMem 拖到“应用程序”），再从那里打开 QuoteMem。',
     uninstall: '卸载',
     uninstallHint: '从这台电脑移除 QuoteMem。记忆和设置会保留。',
@@ -147,14 +224,14 @@ const TEXT = {
     and: ' 和 ',
     uninstalling: '正在卸载……',
     uninstalled: 'QuoteMem 已卸载，已移到废纸篓。记忆和设置保留在 {settings} 和 {data}。可以关闭这个窗口了。',
-    uninstallLeft: 'QuoteMem 已从登录项和应用中移除，记忆服务已停止，但 {apps} 没能移到废纸篓（{why}）。Finder 窗口里显示了它：请把它拖到废纸篓（Finder 可能要求输入管理员密码）。记忆和设置保留在 {settings} 和 {data}。',
+    uninstallLeft: 'QuoteMem 已从登录项和应用中移除，记忆服务已停止，但 {apps} 没能移到废纸篓{why}。Finder 窗口里显示了它：请把它拖到废纸篓（Finder 可能要求输入管理员密码）。记忆和设置保留在 {settings} 和 {data}。',
     uninstallKept: '另一个 QuoteMem 正在使用，保持不变：{items}',
     uninstallFailed: 'QuoteMem 没能完成卸载，因此没有移到废纸篓。未能修改：{steps}。可以再试一次。',
     uninstallSettingsElsewhere: 'QuoteMem Settings 不在 QuoteMem 旁边；如果放在别处，请自己把它拖到废纸篓。',
     uninstallHandedOff: '“Uninstall QuoteMem” 已打开：点“是”移除 QuoteMem，然后删除文件夹 {folder}。记忆和设置保留在 {settings} 和 {data}。',
     uninstallNotStarted: '没能打开 Uninstall QuoteMem。请双击文件夹 {folder} 里的 Uninstall QuoteMem.exe。',
-    stepAutostart: '开机启动', stepApps: '已连接的应用', stepService: '记忆服务', stepRuntime: '运行时记录',
-    whyNotWritable: '没有修改它所在文件夹的权限',
+    stepAutostart: '开机启动', stepApps: '已连接的应用', stepService: '记忆服务', stepRuntime: '运行时记录', stepWorkers: '仍在运行的 QuoteMem 程序',
+    whyNotWritable: '（没有修改它所在文件夹的权限）',
   },
 };
 
@@ -163,11 +240,42 @@ let token = new URLSearchParams(location.hash.slice(1)).get('k') || '';
 history.replaceState(null, '', '/');
 let lang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
 let state = null;
+let closed = false;
 // The app choices made on this page: {tool: {on, rule}}.
 const chosen = {};
+// What the page says now, drawn again when the language changes: the fields marked in red, and
+// for each message box what draws its message.
+let marked = [];
+const shown = new Map();
+// What runs: one at a time, as the server takes them. A save that finished stays here: the page is done with.
+const running = { check: false, save: false };
 
 const $ = (id) => document.getElementById(id);
 const t = (name, vars = {}) => (TEXT[lang][name] ?? TEXT.en[name] ?? name).replace(/\{(\w+)\}/g, (_, k) => String(vars[k] ?? ''));
+
+/**
+ * Why something failed, in the page's words: the text of the code a report carries, with its
+ * facts (an address, a log file, seconds). {why}, or {why: '', raw} for a code the page does not
+ * know: the original text, shown in a smaller line.
+ */
+function reason(group, report, raw = '') {
+  const name = `${group}-${report?.code}`;
+  return Object.hasOwn(TEXT.en, name) ? { why: t(name, report) } : { why: '', raw };
+}
+
+/** A message that says why, as lines in red: `name`'s text with the reason in it, then what is raw. */
+function failed(name, { why, raw }, vars = {}) {
+  return [[t(name, { ...vars, why }).trim(), 'bad'], raw ? [raw, 'raw'] : null];
+}
+
+// The server's answers that mean the page has ended; the others it knows are faults.
+const PAGE_CODES = { busy: 'busy', code: 'ended', stopped: 'ended' };
+
+/** A request that failed, as lines. An Error without `known` is not the server's: its text is shown. */
+function errorLines(error) {
+  if (!error.known) return [[t('error'), 'bad'], [error.message, 'raw']];
+  return [[t(`page-${PAGE_CODES[error.message] ?? 'fault'}`), 'bad']];
+}
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -185,6 +293,8 @@ function translate() {
   document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
   for (const node of document.querySelectorAll('[data-t]')) node.textContent = t(node.dataset.t);
   $('lang').textContent = lang === 'zh' ? 'English' : '中文';
+  markProblems(marked);
+  for (const draw of shown.values()) draw();
   if (state) {
     $('key').placeholder = state.saved.hasKey ? t('keySaved') : '';
     $('chatKey').placeholder = state.saved.hasKey ? t('keySaved') : '';
@@ -195,6 +305,27 @@ function translate() {
   }
 }
 
+/** Draw a message into the box `id` and keep what draws it; `fix`: it points at the fields in red. */
+function show(id, draw, { fix = false } = {}) {
+  const drawn = () => draw($(id));
+  drawn.fix = fix;
+  shown.set(id, drawn);
+  drawn();
+}
+
+/** The label of the Close button: the settings may be written from the moment a save is sent. */
+function closeLabel(name) {
+  $('close').dataset.t = name;
+  $('close').textContent = t(name);
+}
+
+/** A running check or save keeps the server busy: what it would refuse is off until then. */
+function showRunning() {
+  const busy = closed || !state || running.check || running.save;
+  for (const id of ['check', 'uninstall', 'uninstallGo']) $(id).disabled = busy;
+  $('save').disabled = busy || Boolean(state?.transient);
+}
+
 async function api(route, body) {
   const options = { headers: { 'x-quotemem-setup': token } };
   if (body !== undefined) {
@@ -202,34 +333,54 @@ async function api(route, body) {
     options.headers['content-type'] = 'application/json';
     options.body = JSON.stringify(body);
   }
-  const response = await fetch(route, options);
+  const known = (code) => Object.assign(new Error(code), { known: true });
+  const response = await fetch(route, options).catch(() => { throw known('stopped'); });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  if (!response.ok) throw known(data.error || 'internal');
   return data;
 }
 
 const preset = () => document.querySelector('input[name="preset"]:checked')?.value ?? 'fast';
 
+function usesLocalModel() {
+  return preset() === 'local' || (preset() === 'custom' && $('local').checked);
+}
+
 function form() {
   const value = (id) => $(id).value;
   return {
-    preset: preset(), key: value('key'), review: value('review'),
+    preset: preset(), local: $('local').checked, key: value('key'), review: document.querySelector('input[name="review"]:checked')?.value,
     chatUrl: value('chatUrl'), chatModel: value('chatModel'), chatKey: value('chatKey'),
     structured: value('structured'), reasoning: value('reasoning'),
     embedUrl: value('embedUrl'), embedModel: value('embedModel'), embedKey: value('embedKey'),
   };
 }
 
+/** Another choice of models shows other fields: what was marked in red is not asked for now. */
+function changePreset() {
+  markProblems();
+  showPreset();
+}
+
 function showPreset() {
   const custom = preset() === 'custom';
   $('custom').hidden = !custom;
   $('presetKey').hidden = custom;
+  $('remoteEmbed').hidden = $('local').checked;
 }
 
 function markProblems(problems) {
   for (const node of document.querySelectorAll('.wrong')) node.classList.remove('wrong');
   for (const node of document.querySelectorAll('.why')) node.remove();
-  for (const { field, code: why } of problems ?? []) {
+  marked = problems ?? [];
+  if (marked.length === 0) {
+    for (const [id, draw] of shown) {
+      if (!draw.fix) continue;
+      shown.delete(id);
+      $(id).replaceChildren();
+    }
+  }
+  for (const { field, code: why } of marked) {
     const input = $(field) ?? $(field === 'preset' ? 'models' : field);
     if (!input) continue;
     input.classList.add('wrong');
@@ -264,7 +415,11 @@ function renderApps() {
       }
     } else {
       box.append(el('div', { class: 'name', text: app.name }));
-      box.append(el('p', { class: 'hint', text: app.problem ? t('problem', { problem: app.problem }) : t(app.missing ? 'missingWorkBuddy' : 'paste') }));
+      if (app.problem) {
+        const { why, raw } = reason('app', { code: app.problemCode }, app.problem);
+        box.append(el('div', { class: 'file', text: app.file }), el('p', { class: 'hint', text: t('problem', { why: why && lang === 'en' ? `${why} ` : why }) }));
+        if (raw) box.append(el('p', { class: 'raw', text: raw }));
+      } else box.append(el('p', { class: 'hint', text: t(app.missing ? 'missingWorkBuddy' : 'paste') }));
       const pre = el('pre', { text: app.snippet });
       const copy = el('button', { type: 'button', class: 'link', text: t('copy') });
       copy.addEventListener('click', async () => {
@@ -308,75 +463,125 @@ function appChoices() {
   return out;
 }
 
-function say(lines, cls = '') {
-  const box = $('result');
-  box.replaceChildren(...lines.filter(Boolean).map((line) => el('p', { class: cls, text: line })));
+/** Show the result lines: `draw` gives them in the page's language, each a text or [text, class]. */
+function say(draw, options) {
+  show('result', (box) => box.replaceChildren(...draw().filter(Boolean).map((line) => {
+    const [text, cls] = Array.isArray(line) ? line : [line, ''];
+    return el('p', { class: cls, text });
+  })), options);
+}
+
+function sayCheck(draw, { cls = '', raw = '', fix = false } = {}) {
+  show('checkResult', (out) => {
+    out.textContent = draw();
+    out.className = cls;
+    if (raw) out.append(el('small', { class: 'raw', text: raw }));
+  }, { fix });
+}
+
+/** What a failed check says: the kind's text, then the model and the provider's code. */
+function checkText({ kind, model, what }) {
+  if (what === 'timeout') return t('checkTimeout');
+  const name = t({ key: 'checkKey', arrears: 'checkArrears', rate: 'checkRate', config: 'checkConfig', access: 'checkAccess', unavailable: 'checkUnavailable', runtime: 'checkRuntime' }[kind] ?? 'checkOther');
+  if (kind === 'runtime') return name;
+  const at = [model ? t(model === 'chat' ? 'checkChat' : 'checkEmbedding') : null, what].filter(Boolean).join(', ');
+  return at ? `${name} (${at})` : name;
 }
 
 async function check() {
-  const out = $('checkResult');
-  out.className = '';
-  out.textContent = t('checking');
-  $('check').disabled = true;
+  const wait = usesLocalModel() ? 'localWait' : 'checking';
+  sayCheck(() => t(wait));
+  running.check = true;
+  showRunning();
   try {
     const result = await api('/api/check', { form: form() });
     markProblems(result.problems);
-    if (result.problems) {
-      out.textContent = t('fix');
-      out.className = 'bad';
-    } else if (result.ok) {
-      out.textContent = t('checkOk');
-      out.className = 'good';
-    } else {
-      const name = { key: 'checkKey', arrears: 'checkArrears', rate: 'checkRate', config: 'checkConfig', runtime: 'checkRuntime' }[result.kind] ?? 'checkOther';
-      out.textContent = `${t(name)} (${[result.model, result.what].filter(Boolean).join(', ')})`;
-      out.title = result.detail ?? '';
-      out.className = 'bad';
+    if (result.problems) sayCheck(() => t('fix'), { cls: 'bad', fix: true });
+    else if (result.ok) sayCheck(() => t('checkOk'), { cls: 'good' });
+    else {
+      // These kinds do not tell why; the check's own words do.
+      const raw = ['config', 'unavailable', 'other'].includes(result.kind) && result.what !== 'timeout' ? result.detail : '';
+      sayCheck(() => checkText(result), { cls: 'bad', raw });
     }
   } catch (error) {
-    out.textContent = t('error', { detail: error.message });
-    out.className = 'bad';
+    sayCheck(() => (closed ? '' : errorLines(error)[0][0]), { cls: 'bad', raw: closed ? '' : errorLines(error)[1]?.[0] });
   } finally {
-    $('check').disabled = false;
+    running.check = false;
+    showRunning();
   }
 }
 
 async function save() {
-  $('save').disabled = true;
-  say([t('saving')]);
+  const before = $('close').dataset.t;
+  running.save = true;
+  showRunning();
+  closeLabel('closeSaved');
+  const wait = usesLocalModel() ? 'localWait' : 'saving';
+  say(() => [t(wait)]);
   try {
     const body = { form: form(), apps: appChoices() };
     if (state.autostart.supported) body.autostart = $('autostart').checked;
     const result = await api('/api/save', body);
     markProblems(result.problems);
     if (!result.ok) {
-      say([t(result.transient ? 'transient' : 'fix')], 'bad');
-      $('save').disabled = false;
+      closeLabel(before); // nothing was written
+      say(() => [[t(result.transient ? 'transient' : 'fix'), 'bad']], { fix: !result.transient });
+      running.save = false;
       return;
     }
-    const lines = [t('saved', { file: result.envFile })];
-    const next = [];
-    for (const app of result.apps) {
-      if (app.done === 'connected') {
-        lines.push(t('appConnected', { name: app.name }));
-        next.push(t({ workbuddy: 'nextWorkBuddy', 'claude-desktop': 'nextClaude', cursor: 'nextCursor' }[app.tool]));
-      } else if (app.done === 'removed') lines.push(t('appRemoved', { name: app.name }));
-      else lines.push(t('appFailed', { name: app.name, detail: app.lines.join(' ') }));
-    }
-    if (result.autostart) lines.push(result.autostart.message);
-    lines.push(result.service.code === 0 ? t('running') : t('notRunning', { detail: result.service.message }));
-    say([...lines, ...next, result.service.code === 0 ? t('opening') : null]);
-    if (result.service.code !== 0) {
-      $('save').disabled = false;
+    const started = result.service.code === 0;
+    say(() => [...savedLines(result), started ? t('opening') : null]);
+    if (!started) {
+      running.save = false;
       return;
     }
-    const opened = await api('/api/open', {});
-    say([...lines, ...next, opened.code === 0 ? t('done') : t('openFailed', { detail: opened.message })]);
+    const opened = await api('/api/open', {}).catch((error) => ({ code: 1, error }));
+    if (opened.code !== 0) {
+      if (closed) return;
+      // The settings are saved and the service runs: the page stays usable, and says how to open the console.
+      const next = state.autostart.supported ? 'openNextApp' : 'openNext'; // the desktop app has no command
+      say(() => [...savedLines(result), ...openFailed(opened), t(next)]);
+      running.save = false;
+      return;
+    }
+    say(() => [...savedLines(result), t('done')]);
     for (const node of document.querySelectorAll('input, select, button')) node.disabled = true;
   } catch (error) {
-    say([t('error', { detail: error.message })], 'bad');
-    $('save').disabled = false;
+    if (closed) return;
+    say(() => errorLines(error));
+    running.save = false;
+  } finally {
+    if (!running.save) showRunning();
   }
+}
+
+/** Why the console did not open: the service's report, or the request that failed. */
+function openFailed({ reason: report, message, error }) {
+  if (!error) return failed('openFailed', reason('service', report, message));
+  const [[why], raw] = errorLines(error);
+  return failed('openFailed', { why, raw: raw?.[0] });
+}
+
+/** What a save did, in the page's language; what failed is in red. */
+function savedLines(result) {
+  const lines = [t('saved', { file: result.envFile })];
+  const next = [];
+  for (const app of result.apps) {
+    if (app.done === 'connected') {
+      lines.push(t('appConnected', { name: app.name }));
+      next.push(t({ workbuddy: 'nextWorkBuddy', 'claude-desktop': 'nextClaude', cursor: 'nextCursor' }[app.tool]));
+    } else if (app.done === 'removed') lines.push(t('appRemoved', { name: app.name }));
+    else lines.push(...failed('appFailed', reason('app', app, app.lines.join(' ')), { name: app.name }));
+  }
+  if (result.autostart) {
+    const { ok, message } = result.autostart;
+    const { why, raw } = reason('autostart', result.autostart, message);
+    if (why) lines.push([why, ok ? '' : 'bad']);
+    else lines.push(ok ? null : [t('autostartFailed'), 'bad'], [raw, 'raw']);
+  }
+  if (result.service.code === 0) lines.push(t('running'));
+  else lines.push(...failed('notRunning', reason('service', result.service.reason, result.service.message)));
+  return [...lines, ...next];
 }
 
 // --- uninstall: the desktop app only (state.uninstall: trash on a Mac, exe on Windows) ---
@@ -401,13 +606,15 @@ function renderUninstall() {
   $('uninstallConfirmText').textContent = apps.includes('QuoteMem Settings') ? confirm : `${confirm} ${t('uninstallSettingsElsewhere')}`;
 }
 
-function showUninstall(lines, detail = null) {
-  const out = lines.filter(Boolean).map(([text, cls]) => el('p', { class: cls ?? '', text }));
-  if (detail) out.push(el('pre', { text: detail }));
-  $('uninstallResult').replaceChildren(...out);
+function showUninstall(draw, detail = null) {
+  show('uninstallResult', (box) => {
+    const out = draw().filter(Boolean).map(([text, cls]) => el('p', { class: cls ?? '', text }));
+    if (detail) out.push(el('pre', { text: detail }));
+    box.replaceChildren(...out);
+  });
 }
 
-const STEP_TEXT = { autostart: 'stepAutostart', apps: 'stepApps', service: 'stepService', runtime: 'stepRuntime' };
+const STEP_TEXT = { autostart: 'stepAutostart', apps: 'stepApps', service: 'stepService', runtime: 'stepRuntime', workers: 'stepWorkers' };
 
 /** The lines of a Mac uninstall's report (desktop.mjs uninstallDesktop). */
 function reportLines(report) {
@@ -421,8 +628,8 @@ function reportLines(report) {
     lines.push([t('uninstallLeft', {
       ...folders,
       apps: report.left.map((item) => item.path.split('/').pop()).join(', '),
-      why: report.left.map((item) => (item.why === 'not-writable' ? t('whyNotWritable') : item.why)).join('; '),
-    }), 'bad']);
+      why: report.left.some((item) => item.why === 'not-writable') ? t('whyNotWritable') : '',
+    }), 'bad'], ...report.left.filter((item) => item.why !== 'not-writable').map((item) => [item.why, 'raw']));
   } else lines.push([t('uninstalled', folders), 'good']);
   if (kept.length > 0) lines.push([t('uninstallKept', { items: kept.map((item) => `${name(item)} (${item.kept})`).join('; ') })]);
   if (report.notes.includes('settings-elsewhere')) lines.push([t('uninstallSettingsElsewhere')]);
@@ -433,23 +640,23 @@ async function uninstall() {
   const box = state.uninstall;
   $('uninstallConfirm').hidden = true;
   const unlock = lockPage();
-  showUninstall([[t('uninstalling')]]);
+  showUninstall(() => [[t('uninstalling')]]);
   try {
     const result = await api('/api/uninstall', { confirm: true });
     if (box.kind === 'exe') {
-      if (result.handedOff) showUninstall([[t('uninstallHandedOff', { folder: result.folder, settings: box.settingsDir, data: box.dataDir })]]);
+      if (result.handedOff) showUninstall(() => [[t('uninstallHandedOff', { folder: result.folder, settings: box.settingsDir, data: box.dataDir })]]);
       else {
-        showUninstall([[t('uninstallNotStarted', { folder: result.folder }), 'bad']]);
+        showUninstall(() => [[t('uninstallNotStarted', { folder: result.folder }), 'bad']]);
         unlock();
       }
       return;
     }
     // Uninstalled: the page's server has stopped, so the page stays as it is (every control off).
     const failedLines = result.steps.filter((item) => !item.ok).flatMap((item) => item.lines);
-    showUninstall(reportLines(result), result.code === 1 ? failedLines.join('\n') : null);
+    showUninstall(() => reportLines(result), result.code === 1 ? failedLines.join('\n') : null);
     if (result.code === 1) unlock();
   } catch (error) {
-    showUninstall([[t('error', { detail: error.message }), 'bad']]);
+    showUninstall(() => errorLines(error));
     unlock();
   }
 }
@@ -457,24 +664,28 @@ async function uninstall() {
 async function load() {
   translate();
   if (!token) {
-    $('fatal').textContent = t('error', { detail: 'no code' });
+    show('fatal', (box) => { box.textContent = t('page-ended'); });
     $('fatal').hidden = false;
+    showRunning();
     return;
   }
   try {
     state = await api('/api/state');
     token = state.session;
   } catch (error) {
-    $('fatal').textContent = t('error', { detail: error.message });
+    show('fatal', (box) => { box.textContent = errorLines(error).map(([text]) => text).join(' '); });
     $('fatal').hidden = false;
+    showRunning();
     return;
   }
   if (state.transient) {
-    $('fatal').textContent = t('transient');
+    show('fatal', (box) => { box.textContent = t('transient'); });
     $('fatal').hidden = false;
-    $('save').disabled = true;
+    showRunning();
   }
   const saved = state.saved;
+  $('local').checked = saved.local === true;
+  $('local').addEventListener('change', changePreset);
   const start = saved.preset ?? 'fast';
   const radio = document.querySelector(`input[name="preset"][value="${start}"]`);
   if (radio) radio.checked = true;
@@ -488,7 +699,7 @@ async function load() {
     $('embedUrl').value = saved.embedUrl === saved.chatUrl ? '' : saved.embedUrl;
     $('embedModel').value = saved.embedModel;
   }
-  $('review').value = saved.review;
+  for (const option of $('review').elements) option.checked = option.value === saved.review;
   $('review').disabled = saved.reviewFixed;
   $('reviewFixed').hidden = !saved.reviewFixed;
   loadAutostart();
@@ -497,7 +708,7 @@ async function load() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-  for (const radio of document.querySelectorAll('input[name="preset"]')) radio.addEventListener('change', showPreset);
+  for (const radio of document.querySelectorAll('input[name="preset"]')) radio.addEventListener('change', changePreset);
   $('lang').addEventListener('click', () => {
     lang = lang === 'zh' ? 'en' : 'zh';
     translate();
@@ -512,9 +723,10 @@ document.addEventListener('DOMContentLoaded', () => {
   $('uninstallGo').addEventListener('click', uninstall);
   $('uninstallCancel').addEventListener('click', () => { $('uninstallConfirm').hidden = true; });
   $('close').addEventListener('click', async () => {
+    closed = true; // a check or save that still runs loses its answer
     try { await api('/api/close', {}); } catch { /* already stopped */ }
     for (const node of document.querySelectorAll('input, select, button')) node.disabled = true;
-    say([t('closed')]);
+    say(() => [t('closed')]);
   });
   load();
 });

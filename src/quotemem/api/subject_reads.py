@@ -144,6 +144,7 @@ class SubjectReads:
                     and any(cut.byte_start < span.byte_end and cut.byte_end > span.byte_start
                             for cut in part.withheld_spans)
                     for span in doc.snapshot.quote_spans))
+        planned = plan.cuts if plan else []
         targets: dict[str, str | None] = {}
         effects = {row.memory_id: row for row in plan.affected} if plan else {}
         if plan:
@@ -172,7 +173,12 @@ class SubjectReads:
             memory_id = memory.document.memory_id
             quoted: set[str] = set()
             locators: set[Locator] = set()
+            effect = effects.get(memory_id)
+            cut_parts: set[str] = ({part.evidence_id for part in plan.confirmation.spans}
+                       if plan and effect and effect.effect == PlanEffect.REQUOTED else set())
             for span in snapshot.quote_spans:
+                if span.evidence_id in cut_parts:
+                    continue
                 source = root.get_source(span.evidence_id)
                 if source is None or (source.scope_kind, source.scope_id) != (
                         scope.scope_kind, scope.scope_id):
@@ -188,17 +194,17 @@ class SubjectReads:
                         source.expires_at is not None and source.expires_at <= now):
                     continue
                 passage = Locator(key, span.byte_start, span.byte_end)
-                locators.update(passage.excluding(
-                    (part.byte_start, part.byte_end) for part in source.withheld_spans))
+                locators.update(passage.excluding((part.byte_start, part.byte_end) for part in (
+                    *source.withheld_spans, *(cut for cut in planned
+                                              if cut.evidence_id == span.evidence_id))))
             if not quoted:
                 continue
             anchors = {*(snapshot.anchors or (USER,)), *snapshot.about_entity_ids}
             revision = memory.document.row.current_revision_id
             dropped: set[str] = set()
-            effect = effects.get(memory_id)
             if memory_id in targets and revision == targets[memory_id]:
                 continue
-            cut = plan and any(
+            cut = plan and not planned and any(
                 part.evidence_id == span.evidence_id and part.byte_start < span.byte_end
                 and span.byte_start < part.byte_end for span in snapshot.quote_spans
                 for part in plan.confirmation.spans)
@@ -216,7 +222,7 @@ class SubjectReads:
             elif effect and plan and plan.confirmation.memory_id:
                 # The target takes this side memory's evidence with it.
                 continue
-            elif cut and (not picked or not picked.isdisjoint(anchors)):
+            elif cut and not cut_parts and (not picked or not picked.isdisjoint(anchors)):
                 # Withholding a named passage removes this support for tags.
                 # The memory itself may be held pending a complete confirmation.
                 pending.add(memory_id)

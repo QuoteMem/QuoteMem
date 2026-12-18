@@ -67,6 +67,7 @@ from quotemem.core.recall_snapshot import AddViewCarry
 from quotemem.core.run_inputs import FinalizeOwnerRunInputV1
 from quotemem.core.technical_types import MessageRangeKeyV2
 from quotemem.core.timing import FinalizeCompletion
+from quotemem.ingestion.add_read_index import add_read_index
 from quotemem.ingestion.context import (
     ExtractionContext,
     PreviousBatch,
@@ -87,6 +88,7 @@ from quotemem.ingestion.finalize_receipts import FinalizeReceipt, inspect_finali
 from quotemem.ingestion.owner_pipeline import OwnerSession, RoundsCensus
 from quotemem.ingestion.segment import checkpoint_partitions, message_chunk_index, message_order
 from quotemem.ingestion.sources import LabelView, word_count
+from quotemem.ingestion.speaker_labels import dialogue_labels
 from quotemem.ingestion.tombstone_index import TombstoneIndex
 from quotemem.ingestion.units import StorageBudget, Unit
 from quotemem.providers.adapters import ProviderError
@@ -137,7 +139,7 @@ def _receipt_message_keys(receipts: Sequence[FinalizeReceipt]) -> tuple[MessageK
     sessions: dict[str, int | None] = {}
     chunks: dict[tuple[str, str], tuple[int, int, str, int | None]] = {}
     received: dict[tuple[str, str], tuple[int, bool]] = {}
-    headers = [(receipt, receipt.headers) for receipt in receipts]
+    headers = [(receipt, receipt.parts) for receipt in receipts]
     for receipt, parts in headers:
         observed = [part.source_observed_at for part in parts
                     if part.source_observed_at is not None]
@@ -210,6 +212,7 @@ class _Completed:
     rounds: RoundsCensus | None
 
 
+_EVIDENCE: Final = "evidence"
 _PENDING: Final = object()
 
 
@@ -305,10 +308,7 @@ class _WriterExtractionOwner:
         self.mark(phase)
 
     def publish(self, committed: CommittedRows) -> None:
-        sessions = self.session.sessions
-        sessions.publisher.publish_commit(sessions.writer, committed)
-        if shadow_enabled():
-            observe_commit(committed.written)
+        self.session.publish(committed)
 
     def clock(self) -> int:
         return self.session.sessions.clock()
@@ -383,8 +383,10 @@ class _WriterSession:
     )
     _scan: ScopeRequests | None = None
     _previous_lock: threading.Lock = field(default_factory=threading.Lock)
+    review_parts: set[str] = field(default_factory=set[str])
     view_carry: AddViewCarry = field(default_factory=AddViewCarry)
-    """The records this invocation's views of its scope reuse from each other."""
+    """The records the views of this scope reuse: this invocation's from each other, and
+    from the scope's earlier owners (``StoreReadModel.add_view_carry``)."""
 
     @property
     def owner_run_id(self) -> str:
@@ -411,9 +413,10 @@ class _WriterSession:
 
         The view starts with no previous-batch selection (``previous_batch``).
         """
-        self.view = view
-        self._previous = {}
-        self._scan = None
+        with self._previous_lock:
+            self.view = view
+            self._previous = {}
+            self._scan = None
         messages: list[MessageRecord] = []
         for key in self.keys:
             message = view.message(key)
@@ -434,10 +437,19 @@ class _WriterSession:
 
     def labels(self) -> LabelView:
         """Label the frozen prefix and its previous batch at the owner pin."""
-        self.label_view = run_source_labels(
-            _LabelOwner(self), self.messages, self._previous_batch(),
+        owner = _LabelOwner(self)
+        previous = self._previous_batch()
+        written = run_source_labels(
+            owner, self.messages, previous,
             user_self=self.policy.parameters.self_identity is not None,
         )
+        # The second person of a conversation is read in the ``agent`` Add mode, whose
+        # user messages are the user's own; the benchmark modes attribute as before.
+        self.label_view = written if self.policy.parameters.self_identity is None else (
+            dialogue_labels(
+                (*previous, *self.messages), written, owner.read, self.view.scope_id,
+                self.view.entities, self.view.participant,
+            ))
         return self.label_view
 
     def previous_batch(self, unit: Unit) -> PreviousBatch | None:
@@ -452,20 +464,24 @@ class _WriterSession:
         owner pin or a request.
         """
         key = unit.session_id, unit.request_id
+        self.check()
         with self._previous_lock:
-            if key in self._previous:
-                self.check()
-                return self._previous[key]
+            previous, scan, view = self._previous, self._scan, self.view
+            if key in previous:
+                return previous[key]
+        # The scan and the selection can both read the workspace. Only
+        # publish to the cache of the view from which the read started.
+        if scan is None:
+            scan = scan_scope_requests(self.sessions.writer, view, check_valid=self.check)
+        batch = select_previous_batch(
+            self.sessions.writer, view, unit, check_valid=self.check, scan=scan,
+        )
+        with self._previous_lock:
+            if self._previous is not previous:
+                raise QuoteMemError("binding_mismatch", "The previous batch left its owner pin")
             if self._scan is None:
-                self.check()
-                self._scan = scan_scope_requests(
-                    self.sessions.writer, self.view, check_valid=self.check,
-                )
-            batch = select_previous_batch(
-                self.sessions.writer, self.view, unit, check_valid=self.check, scan=self._scan,
-            )
-            self._previous[key] = batch
-            return batch
+                self._scan = scan
+            return previous.setdefault(key, batch)
 
     def _previous_batch(self) -> tuple[MessageRecord, ...]:
         """Select the previous-batch messages the label stage covers.
@@ -522,6 +538,9 @@ class _WriterSession:
 
     def publish(self, committed: CommittedRows) -> None:
         self.sessions.publisher.publish_commit(self.sessions.writer, committed)
+        self.review_parts.update(row["object_id"] for kind, row in committed.written
+                                 if kind == _EVIDENCE and any(
+                                     span.get("review") for span in row["withheld_spans"]))
         if shadow_enabled():
             observe_commit(committed.written)
 
@@ -601,8 +620,37 @@ class _WriterSession:
                  rounds: RoundsCensus | None = None) -> FinalizeCompletion:
         # Recording and release run after the view callback (``WriterOwnerSessions.run``):
         # the release publishes the owner's root, which must not happen under its pin.
+        if self.review_parts:
+            self._review_remainders()
         self.completed = _Completed(phases, outcome, rounds)
         return FinalizeCompletion(self.scope_id, self.owner_run_id, self.cycle, 0)
+
+    def _review_remainders(self) -> None:
+        """Use the same readable rest and vector check as a forget. Only after the
+        final review, so every withheld byte is already cut from the provider input."""
+        from quotemem.store.entity_ops import TxnRows
+        from quotemem.store.forget_admission import EMBED_FAILURES
+        from quotemem.store.forget_run import ForgetOwner, readable_remainder, workspace_embedding
+
+        writer = self.writer
+        for part in sorted(self.review_parts):
+            row = writer.get_row("evidence", part)
+            if row is None or (text := readable_remainder(row)) is None:
+                continue
+            self.check()
+            try:
+                space, (vector,) = workspace_embedding(writer, self.embedder, [text])
+            except QuoteMemError as error:
+                if error.code not in EMBED_FAILURES:
+                    raise
+                continue
+            self.check()
+            with writer.write_scope():
+                txn = TxnRows(writer, self.scope.scope_kind, self.scope_id,
+                              writer.get_counter("commit_seq") + 1, self.clock(), self.run_id)
+                if ForgetOwner.keep_prefilled(txn, {part: (text, list(vector), space)}):
+                    writer.commit_rows(self.write_ticket, txn.row_writes(), updated_at=txn.now,
+                                       publish=self.publish)
 
 
 @dataclass
@@ -682,6 +730,9 @@ class WriterOwnerSessions:
             clock=clock,
         )
         scope = ScopeV1(scope_kind="user", scope_id=ticket.scope_id)
+        # A build of this scope's read state that is under way reads what the freeze
+        # below reads; it ends first, and none starts after this owner.
+        add_read_index(writer).enter(ticket.scope_id, cancellation)
         if ticket.state == "preparing":
             writer.close_finalize_drain(ticket, clock=clock)
         writer.hold_finalize(ticket, self.publisher, clock=clock)
@@ -795,6 +846,7 @@ class WriterOwnerSessions:
             _extraction_policy(writer, selected.extraction_policy_release_ref),
             attempt=int(run["attempt"]), deadline_at=int(value["deadline_at"]),
             whole_run=whole_run, cancellation=cancellation, keys=tuple(keys),
+            view_carry=self.publisher.add_view_carry(scope.scope_id),
         )
 
     def _complete(self, session: _WriterSession, completed: _Completed) -> FinalizeCompletion:

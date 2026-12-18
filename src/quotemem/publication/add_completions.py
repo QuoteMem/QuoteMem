@@ -9,10 +9,9 @@ read's guarded rows, so the delivery recheck covers every record:
 2. that owner's completion record (``result_index:add_completion``, the owner's
    ``result_ref``, chunked with ``part`` when large) and the request's frozen
    items (``core.add_outcome.CompletedRequestV1``);
-3. per item, its candidate row (ids and codes only), found by the
-   position's own key through a declared candidate index, for a formal item's
-   written revision. Why's verdict is the item's own frozen ``judge_result_ref``,
-   never the row's current one.
+3. per item, its candidate row (ids and codes only), read through the candidates'
+   unique position key, for a formal item's written revision. Why's verdict is the
+   item's own frozen ``judge_result_ref``, never the row's current one.
 
 The record's ids are historical locators: a forget or erasure leaves them in
 place, and the readers drop forgotten, absent and unreadable objects.
@@ -40,12 +39,9 @@ from quotemem.publication.add_items import FrozenAddItem, FrozenCompletion
 from quotemem.publication.history import MemoryRows
 from quotemem.store.add_outcome import request_key
 from quotemem.store.domain import CandidateRowV2
-from quotemem.store.indexed import MAX_PAGE_SIZE, CandidateRows
+from quotemem.store.indexed import CandidatePosition
 
-__all__ = ["MAX_CANDIDATE_PAGES", "StoredAddCompletions", "frozen_completion"]
-
-MAX_CANDIDATE_PAGES: Final = 64
-"""The most index pages one item's candidate lookup reads before it fails closed."""
+__all__ = ["StoredAddCompletions", "frozen_completion"]
 
 _CANDIDATE: Final[TypeAdapter[CandidateRowV2]] = TypeAdapter(CandidateRowV2)
 
@@ -63,43 +59,33 @@ def _result(rows: MemoryRows, key: str) -> CompletedAddOutcomeV1 | None:
 def _candidate(rows: MemoryRows, item: CompletedItemV1) -> CandidateRowV2 | None:
     """Find the position's candidate row by its key, or None when it has none.
 
-    A resolved position's row is under its primary anchor (``ix_candidate_entity``);
-    any other is under one of its code's statuses (``ix_candidate_status``). A row
-    re-entered and re-resolved since the completion may sit elsewhere, and a
-    position admission refused has none; it is then not found, and the item
-    names no candidate and no written revision.
+    The row is read through the candidates' unique position key. It is the item's while
+    it sits where the completion left it: in the read's scope, under the item's primary
+    anchor when the position resolved, or in one of its code's statuses. A row re-entered
+    and re-resolved since the completion sits elsewhere, and a position admission refused
+    has none; the item then names no candidate and no written revision.
     """
-    rule = outcome_rule(item.reason_code)
+    found = _find(rows, item)
+    if found is None:
+        return None
+    try:
+        return _CANDIDATE.validate_python(rows.row("candidate", found))
+    except ValidationError:
+        raise QuoteMemError("schema_invalid", "A stored candidate is malformed") from None
+
+
+def _find(rows: MemoryRows, item: CompletedItemV1) -> str | None:
+    """The id of the row holding the item's position, when it sits where `_candidate` says."""
+    owner, unit, position = item.position_key
     scope = rows.scope
-    queries = [
-        CandidateRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id, entity_id=entity)
-        for entity in item.entity_ids[:1]
-    ] + [
-        CandidateRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id, status=status)
-        for status in sorted(rule.statuses)
-    ]
-    for query in queries:
-        found = _find(rows, query, item)
-        if found is not None:
-            try:
-                return _CANDIDATE.validate_python(rows.row("candidate", found))
-            except ValidationError:
-                raise QuoteMemError("schema_invalid", "A stored candidate is malformed") from None
+    statuses = outcome_rule(item.reason_code).statuses
+    for raw in rows.page(CandidatePosition(owner_run_id=owner, unit_no=unit, position=position),
+                         cap=1):
+        if (raw["scope_kind"], raw["scope_id"]) != (scope.scope_kind, scope.scope_id):
+            continue
+        if raw["entity_id"] in item.entity_ids[:1] or raw["status"] in statuses:
+            return raw["object_id"]
     return None
-
-
-def _find(rows: MemoryRows, query: CandidateRows, item: CompletedItemV1) -> str | None:
-    """Page one candidate index until the item's position, bounded by ``MAX_CANDIDATE_PAGES``."""
-    after: str | None = None
-    for _ in range(MAX_CANDIDATE_PAGES):
-        found = rows.page(query, after=after, limit=MAX_PAGE_SIZE)
-        for raw in found:
-            if (raw["owner_run_id"], raw["unit_no"], raw["position"]) == item.position_key:
-                return raw["object_id"]
-        if len(found) < MAX_PAGE_SIZE:
-            return None
-        after = found[-1]["object_id"]
-    raise QuoteMemError("parity_mismatch", "An item's candidate lookup exceeds its bound")
 
 
 def frozen_item(item: CompletedItemV1, candidate: CandidateRowV2 | None) -> FrozenAddItem:

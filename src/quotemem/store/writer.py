@@ -35,6 +35,7 @@ from quotemem.core.artifacts import (
     parse_artifact_body,
     placement_refusal,
 )
+from quotemem.core.calibration import REFERENCE, Calibration
 from quotemem.core.controls import (
     POLICY_POINTERS,
     ActiveEmbeddingSpaceV1,
@@ -69,6 +70,7 @@ from quotemem.core.identity import (
 from quotemem.core.references import ReferenceProjectionV1
 from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
 from quotemem.core.semantic import UNTRUSTED, SystemTimestamp
+from quotemem.forget.request_record import OPEN_FAMILY, RECORD_FAMILY
 from quotemem.providers.canary import CANARY_TEXT_VERSION
 from quotemem.providers.config import (
     DEFAULT_ADD_MODE,
@@ -117,6 +119,7 @@ from quotemem.store.metadata import StrictModel
 from quotemem.store.pending_recall import (
     PendingRecallReferenceRegistry,
 )
+from quotemem.store.readable_effect import READABLE_KINDS
 from quotemem.store.reference_context import (
     contextual_references,
 )
@@ -215,7 +218,9 @@ if TYPE_CHECKING:
     from quotemem.providers.contracts import InferenceRequest, InferenceResult, OutputIdentity
     from quotemem.service.bench_workers import BenchWorkPool
     from quotemem.service.resource_observer import ResourceObserver
+    from quotemem.store.consent import ReadableGuard
     from quotemem.store.indexed import IndexedReader
+    from quotemem.store.occurrences import Occurrences
     from quotemem.store.read_model import (
         SnapshotReadGuard,
         StoreReadModel,
@@ -234,6 +239,7 @@ _COMMIT_KINDS = frozenset({
     "item", "revision", "link", "candidate", "evidence", "entity", "entity_name", "tombstone",
 })
 """The kinds an NL transaction writes; Evidence only changes there, never starts."""
+_REVISION_KIND = "revision"
 _DELETE_KINDS = frozenset({"item", "revision", "link", "candidate", "entity_name", "tombstone"})
 """The kinds an NL transaction deletes: forget's retention unit, names and tombstones."""
 _TOMBSTONE_BUMPS = frozenset({"tombstone_seq", "erase_epoch"})
@@ -287,10 +293,12 @@ FORGET_STATE_FAMILIES: Final = ("forget_shadow", "forget_marks", "forget_kept",
 """The scope's forget read state, one Control each (``{family}:{s}``): the shadow terms and
 marked sentences reads hide, what complete forgets judged and kept, the withdrawn overviews,
 the Adds whose in-chat forget matched nothing, and the handled forget requests."""
-FORGET_PLAN_FAMILIES: Final = ("forget_armed", "forget_needles", "forget_hidden")
+FORGET_PLAN_FAMILIES: Final = ("forget_armed", "forget_needles",
+                               "add_review", "forget_series", RECORD_FAMILY, OPEN_FAMILY)
 """The scope's per-plan forget state (``{family}:{s}:{plan digest}``): the armed values
 withheld from later commits (``store.forgotten_needles``) and the sealed needle sets of the
-plans' checks (``forget_kernel.engine``), and unsettled visibility holds."""
+plans' checks (``forget_kernel.engine``), and the records of the user's forget requests
+(``store.forget_request``)."""
 
 
 CLEAN_ROWS: Final = 2_000_000
@@ -778,11 +786,16 @@ class Writer:
         bind_content: Callable[[str, object], ContentBindingDigest],
         *,
         provider_config: ProviderConfig | None = None,
+        calibration: Calibration = REFERENCE,
         bind_content_array: Callable[[str], ContentArrayBinding] | None = None,
     ) -> None:
         self.runtime = runtime
         self.tenant_id = tenant_id
+        self.review_replay: dict[tuple[str, str, str, int], list[str]] = {}
         self.dimension = dimension
+        self.canary_version = CANARY_TEXT_VERSION
+        if calibration.fingerprint:
+            self.canary_version += "-" + calibration.fingerprint
         self.bind_content = bind_content
         self._bind_content_array = bind_content_array
         self._provider_config_json = (
@@ -791,6 +804,7 @@ class Writer:
             )
         )
         self._boot_writer_lease_json: str | None = None
+        self._clean_reopen = False
         self._job_cas_needs_restart = False
         self.mutex = WriterMutex()
         self._owner_probe_lock = threading.Lock()
@@ -2564,6 +2578,7 @@ class Writer:
         from quotemem.core.timing import measure
         from quotemem.ingestion.authorization import check_add_grant
         from quotemem.ingestion.inventory import freeze_source_coordinates, source_coordinate
+        from quotemem.service.forget_answers import somebody_there
         from quotemem.store.input_fence import require_input_mutation_allowed
 
         if (HOOKS.commit_filters or HOOKS.commit_fields) and ticket.scope_id is not None:
@@ -2662,6 +2677,24 @@ class Writer:
             source_rows = _clock_ahead([
                 cast(EvidenceRowV1, item.row).model_copy(update=stamp) for item in validated
             ], now)
+            # Only the private replay store sets this, never a client request. The
+            # rendered source still contains its withheld marker, exactly as on export.
+            if self.review_replay:
+                from quotemem.store.add_review import HeldReview
+
+                for i, row in enumerate(source_rows):
+                    reviews = self.review_replay.get((
+                        row.scope_id, row.session_id, row.request_id, row.ordinal))
+                    if row.part_no or not reviews:
+                        continue
+                    sealed = [self.withheld_seal().seal_words(
+                        row.scope_id, f"review:{row.object_id}:{j}", value)
+                        for j, value in enumerate(reviews)]
+                    descriptor = row.source_descriptor or SourceDescriptorV1()
+                    source_rows[i] = row.model_copy(update={
+                        "source_descriptor": descriptor.model_copy(update={
+                            "reviews": sealed,
+                            "tool_name": HeldReview.model_validate_json(reviews[0]).tool})})
             port = self._forgotten_values_port()
             if port is not None and port.active(cast(str, ticket.scope_id)):
                 received = (reception.received_at if reception.received_at is not None
@@ -2684,10 +2717,12 @@ class Writer:
             recent[binding.request_key] = RequestProgressV1(
                 admission_digest=binding.admission_digest
             )
+            deadline = reception.work_deadline_at if completion_required else None
             post_ledger = self.materialize_control(
                 ledger_key,
                 {
                     **value.model_dump(mode="json"),
+                    "ordered_commit_seq": generation if deadline is not None else 0,
                     "recent": {
                         key: progress.model_dump(mode="json") for key, progress in recent.items()
                     },
@@ -2699,6 +2734,9 @@ class Writer:
             durable = SessionInventoryDurableRunInputV2.model_validate(
                 {
                     "receipt_version": 2,
+                    "unattended": not somebody_there(
+                        request, reception.received_at if reception.received_at is not None
+                        else run["created_at"]),
                     "source_inventory": freeze_source_coordinates(
                         (source_coordinate(row) for row in source_rows),
                         message_count=len(request.messages),
@@ -2721,7 +2759,7 @@ class Writer:
                     "message_count": len(request.messages),
                     "received_at": reception.received_at,
                     "reception_sequence": reception.reception_sequence,
-                    "work_deadline_at": reception.work_deadline_at if completion_required else None,
+                    "work_deadline_at": deadline,
                     "evidence_set_digest": self.bind_content(
                         "finalize-evidence-row",
                         [row.model_dump(mode="json") for row in source_rows],
@@ -3036,6 +3074,19 @@ class Writer:
             memo.store(key, token, keys, retained, value_bytes=size)
         return image
 
+    def cover_item(self, epoch: int, item: dict[str, Any]) -> int:
+        """Reuse an indexed Item for point reads. Its strict image is its physical row."""
+        packed, size = sized_copy(item)
+        self._rows_cache().store(epoch, ("item", item["object_id"]), packed, size)
+        return size
+
+    def cover_evidence(self, epoch: int, image: dict[str, Any]) -> None:
+        """Cover a cold Evidence row before restoration of any withheld bytes."""
+        key = ("normalized-evidence-image", self.tenant_id, image["object_id"])
+        packed, size = sized_copy(image)
+        proof = (("evidence", image["object_id"]), MEMBERSHIP_ANY)
+        self.binding_memo().store(key, epoch, proof, packed, value_bytes=size)
+
     def keeps_evidence_image(self, object_id: str) -> bool:
         """Whether ``get_row`` reads an Evidence row from its memoized image, with no physical
         read (``_evidence_image``)."""
@@ -3065,10 +3116,7 @@ class Writer:
             if cached is not MISSING and cached is not None:
                 return copy_row(cast(dict[str, Any], cached))
             image = restore_row_image("evidence", row, tenant_id=self.tenant_id)
-            retained, size = sized_copy(image)
-            keys = (("evidence", row["object_id"]), MEMBERSHIP_ANY)
-            if size + 64 * len(keys) <= memo.budget:
-                memo.store(key, token, keys, retained, value_bytes=size)
+            self.cover_evidence(token, image)
             return image
 
         return restore
@@ -3076,6 +3124,22 @@ class Writer:
     def get_rows(self, kind: str, object_ids: Sequence[str]) -> list[dict[str, Any] | None]:
         """Read aligned historical images, batching their selected dependencies."""
         return self._restore_physical_rows(kind, self._get_physical_rows(kind, object_ids))
+
+    def read_ahead(self, kind: str, object_ids: Iterable[str]) -> None:
+        """Read rows of one kind into the row memo, one storage statement per page.
+
+        For a reader that is about to read each of these rows by identity: its reads stay
+        the same reads, each served from the memo while no mutation named its row since,
+        and read from storage otherwise (``_get_physical_row``). A whole history read one
+        row per statement spends most of its time between statements. Nothing is returned,
+        and nothing is proven: every later read takes its own checks.
+
+        Args:
+            kind: The physical Entity kind.
+            object_ids: The rows' identities; repeats are read once.
+        """
+        for page in itertools.batched(dict.fromkeys(object_ids), MAX_PAGE_SIZE):
+            self._get_physical_rows(kind, page)
 
     def _restore_physical_rows(
         self, kind: str, rows: Sequence[dict[str, Any] | None], *,
@@ -3187,11 +3251,25 @@ class Writer:
         every other kind uses the codec.
         """
         from quotemem.store.indexed import IndexedReader
+        from quotemem.store.scope_heads import ForgetReads
 
         return IndexedReader(
             self._ws, self.entities, tenant_id=self.tenant_id,
             artifact_image=self._restore_artifact_image, evidence_image=self._evidence_images,
+            revision_index=self._revision_index,
+            forget_reads=ForgetReads(self) if self.head_token() is not None else None,
         )
+
+    def _revision_index(self) -> Callable[[dict[str, Any]], None]:
+        """Cover the durable Revision index while the cold audit already has each row."""
+        index, epoch = self.forget_index(), self.storage_epoch
+
+        def cover(row: dict[str, Any]) -> None:
+            key = ("revision", row["object_id"])
+            packed, size = sized_copy(row)
+            index.store(key, epoch, (key,), packed, value_bytes=size)
+
+        return cover
 
     def _get_physical_row(self, kind: str, object_id: str) -> dict[str, Any] | None:
         """Read one explicit Entity row, without trusting a Catalog projection.
@@ -3206,6 +3284,8 @@ class Writer:
         cache = self._rows_cache()
         key = (kind, object_id)
         token, hit = cache.lookup(key)
+        if hit is MISSING and kind == _REVISION_KIND and self.head_token() is not None:
+            hit = self.forget_index().lookup(key)
         if hit is not MISSING:
             # A hit touches no backend, so it takes only the liveness check: a
             # retired Context refuses it as storage would, and it never waits
@@ -3239,8 +3319,12 @@ class Writer:
         cache = self._rows_cache()
         results: list[dict[str, Any] | None] = [None] * len(object_ids)
         misses: list[tuple[int, int]] = []
+        cover = (self.forget_index()
+                 if kind == _REVISION_KIND and self.head_token() is not None else None)
         for index, object_id in enumerate(object_ids):
             token, hit = cache.lookup((kind, object_id))
+            if hit is MISSING and cover is not None:
+                hit = cover.lookup((kind, object_id))
             if hit is MISSING:
                 misses.append((index, token))
             elif hit is not None:
@@ -3254,7 +3338,12 @@ class Writer:
             getattr(self._ws, "read_rows", None),
         )
         missing_ids = [object_ids[index] for index, _ in misses]
-        if direct is not None:
+        if (direct is not None and kind == _REVISION_KIND and len(missing_ids) > 1
+                and self.head_token() is not None):
+            reader = self.indexed_reader()
+            rows = [row for batch in itertools.batched(missing_ids, MAX_PAGE_SIZE)
+                    for row in reader.physical_revisions(batch)]
+        elif direct is not None:
             rows = direct(entity, missing_ids)
         else:
             rows = [self._read_row(entity, object_id) for object_id in missing_ids]
@@ -3263,7 +3352,10 @@ class Writer:
             if row is None:
                 cache.store(token, key, None)
             else:
-                cache.store(token, key, *sized_copy(row))
+                packed, size = sized_copy(row)
+                cache.store(token, key, packed, size)
+                if cover is not None:
+                    cover.store(key, token, (key,), packed, value_bytes=size)
                 results[index] = row
         return results
 
@@ -3468,11 +3560,20 @@ class Writer:
         watch._note()  # pyright: ignore[reportPrivateUsage]
         return self._rows_cache().borrow_unchanged(watch)
 
+    def changed_evidence_ids(self, token: int) -> tuple[str, ...] | None:
+        """All inserted, replaced or removed Evidence ids, or None if a rescan is needed."""
+        return self._rows_cache().evidence_retired_since(token)
+
+    def changed_item_ids(self, token: int) -> tuple[str, ...] | None:
+        """All inserted, replaced or removed Item ids, or None if a rescan is needed
+        (``RowCache.retired_since``): what `changed_evidence_ids` names of Evidence rows."""
+        return self._rows_cache().retired_since("item", token)
+
     def evidence_changed_since(self, token: int) -> bool:
         """Whether an Evidence row may have changed after ``token`` (a `storage_epoch` read
         before the asker's reads): True when one was retired since, or when the row cache
         cannot tell (a full retirement or a forgotten journal)."""
-        retired = self._rows_cache().evidence_retired_since(token)
+        retired = self.changed_evidence_ids(token)
         return retired is None or bool(retired)
 
     @property
@@ -3537,6 +3638,34 @@ class Writer:
             )
         return cast(ScanMemo, memo)
 
+    def forget_index(self) -> ScanMemo:
+        """The packed revision and scope index used by forget readers.
+
+        Each entry carries the row proofs of its durable input, including the
+        full-retirement barrier. Release expired entries with the other indexes
+        after reader drain. The bound is the same as one forget's revision walk.
+        """
+        from quotemem.store.row_cache import ROW_BINDING_BYTES
+
+        self._ws._need_live()
+        index = self.__dict__.get("_forget_index")
+        if index is None:
+            index = self.__dict__.setdefault(
+                "_forget_index", ScanMemo(self._rows_cache(), budget=ROW_BINDING_BYTES),
+            )
+        return cast(ScanMemo, index)
+
+    def occurrences(self) -> Occurrences:
+        """The process-local occurrence records of this Writer's rows
+        (``quotemem.store.occurrences``): what a forget need not read again of a row whose
+        text did not change. They grant no lease, guard or write authority."""
+        from quotemem.store.occurrences import Occurrences
+
+        known = self.__dict__.get("_occurrences")
+        if known is None:
+            known = self.__dict__.setdefault("_occurrences", Occurrences(self._rows_cache()))
+        return cast("Occurrences", known)
+
     def scope_runs(self) -> ScopeRunIndex:
         """Return the process-local per-scope ``session_ingestion`` Run index
         (``quotemem.store.scope_runs``), kept current by this Writer's retirement ledger as
@@ -3576,6 +3705,15 @@ class Writer:
                 "_scope_evidence", ScopeEvidenceIndex(self._rows_cache()),
             )
         return cast(ScopeEvidenceIndex, index)
+
+    def readable_guard(self) -> ReadableGuard:
+        """What a transaction may change of what a person reads (``store.consent``)."""
+        from quotemem.store.consent import ReadableGuard
+
+        found = self.__dict__.get("_readable_guard")
+        if found is None:
+            found = self.__dict__.setdefault("_readable_guard", ReadableGuard())
+        return cast("ReadableGuard", found)
 
     def _storage_mutated(self) -> None:
         """Retire memoized rows: storage may now differ from every earlier read."""
@@ -4022,15 +4160,16 @@ class Writer:
 
     def delete_controls(self, keys: Sequence[str]) -> int:
         """Remove the stored Controls of ``keys`` in one write (an absent one is skipped): the
-        rows of the forget plan ledger only (``store.forget_ledger``), which collects a plan's
-        rows after its receipt time. How many rows were removed.
+        rows of the forget plan ledger (``store.forget_ledger``) and of the request records
+        (``store.forget_request``) only, which collect a plan's or a request's rows after its
+        receipt time. How many rows were removed.
 
         Raises:
             QuoteMemError: ``invalid_write_mode`` for a key of another family.
         """
         from quotemem.store.forget_ledger import CONTROL_FAMILIES, KEPT_FAMILY
 
-        families = {*CONTROL_FAMILIES, KEPT_FAMILY}
+        families = {*CONTROL_FAMILIES, KEPT_FAMILY, RECORD_FAMILY, OPEN_FAMILY}
         if any(key.split(":", 1)[0] not in families for key in keys):
             raise QuoteMemError("invalid_write_mode", "Only the plan ledger's rows are removed")
         return self._delete_controls(keys)
@@ -5841,6 +5980,31 @@ class Writer:
             self._get_physical_rows("artifact", [run["input_ref"] for run in page])
             yield from page
 
+    def _ordered_add_heads(
+        self, scope_state: Callable[[str], tuple[tuple[int, int], int] | None],
+    ) -> dict[str, tuple[str, int]] | None:
+        """Return serving heads only when the prior Writer finished its writes.
+
+        The visibility commit writes the receipt and the session ledger together.
+        No younger receipt can take the ordering turn while its predecessor still
+        needs an owner. A missing projection or an interrupted mutation keeps the
+        full history proof, including manifests and duplicate-owner detection.
+        """
+        if not self._clean_reopen or self.__dict__.get("_catalog_unproven", False):
+            return None
+        heads: dict[str, tuple[str, int]] = {}
+        for raw in self.indexed_reader().add_receipt_heads():
+            row = ControlRowV1.model_validate(raw)
+            scope = control_scope_id(row.key)
+            if scope is None or not isinstance(row.value, RequestLedgerValueV1):
+                raise QuoteMemError("binding_mismatch", "Invalid request ledger head")
+            seq = row.value.ordered_commit_seq
+            if seq is None or row.updated_by_run_id is None:
+                return None
+            if seq and (state := scope_state(scope)) is not None and seq > state[1]:
+                heads[row.updated_by_run_id] = row.key, seq
+        return heads
+
     def _restore_ordered_add_reservations(self) -> None:
         """Restore the one unowned serving receipt in each scope during bootstrap.
 
@@ -5858,16 +6022,8 @@ class Writer:
 
         scopes: dict[str, tuple[tuple[int, int], int] | None] = {}
         restored: set[str] = set()
-        candidates = (
-            row for row in self.iter_rows("run")
-            if row["run_kind"] == "session_ingestion" and row["commit_mode"] == "orchestrator"
-            and row["scope_kind"] == "user" and row["target_kind"] == "session"
-            and row["status"] == "succeeded" and row["input_ref"] is not None
-            and row["object_id"] not in self._reserved_privacy_parents
-        )
-        for raw in self._prefetch_run_inputs(candidates):
-            run = self.parse_row("run", raw).model_dump(mode="json")
-            scope_id = run["scope_id"]
+
+        def scope_state(scope_id: str) -> tuple[tuple[int, int], int] | None:
             if scope_id not in scopes:
                 epochs = (self.get_counter(f"erase_epoch:{scope_id}"),
                           self.get_counter(f"consent_epoch:{scope_id}"))
@@ -5889,13 +6045,43 @@ class Writer:
                         if (prefix.erase_epoch, prefix.consent_epoch) == epochs:
                             cutoff = prefix.accepted_prefix_commit_seq
                     scopes[scope_id] = epochs, cutoff
-            state = scopes[scope_id]
+            return scopes[scope_id]
+
+        heads = self._ordered_add_heads(scope_state)
+
+        def candidates() -> Iterator[dict[str, Any]]:
+            if heads is None:
+                yield from self.iter_rows("run")
+                return
+            for run_id, (key, _) in heads.items():
+                row = self.get_row("run", run_id)
+                if row is None or key != f"request_ledger:{row['scope_id']}:{row['target_id']}":
+                    raise QuoteMemError("binding_mismatch", "Ordered Add lost its session Run")
+                yield row
+
+        receipts = (
+            row for row in candidates()
+            if row["run_kind"] == "session_ingestion" and row["commit_mode"] == "orchestrator"
+            and row["scope_kind"] == "user" and row["target_kind"] == "session"
+            and row["status"] == "succeeded" and row["input_ref"] is not None
+            and row["object_id"] not in self._reserved_privacy_parents
+        )
+        for raw in self._prefetch_run_inputs(receipts):
+            run = self.parse_row("run", raw).model_dump(mode="json")
+            scope_id = run["scope_id"]
+            state = scope_state(scope_id)
             if state is None or (
                 run["admitted_erase_epoch"], run["admitted_consent_epoch"]
             ) != state[0]:
                 continue
             with self.mutex:
                 witness = parse_run_input(self.read_bound_input(run))
+            if heads is not None and (
+                not isinstance(witness, SessionDurableRunInputV1)
+                or witness.work_deadline_at is None
+                or heads[run["object_id"]][1] != witness.visibility_commit_seq
+            ):
+                raise QuoteMemError("binding_mismatch", "Ordered Add lost its visibility sequence")
             if not isinstance(witness, SessionDurableRunInputV1):
                 continue
             if witness.visibility_commit_seq <= state[1] or witness.work_deadline_at is None:
@@ -6768,7 +6954,7 @@ class Writer:
                     )
                 if (
                     parameters.model != EMBEDDING_MODEL
-                    or parameters.text_version != CANARY_TEXT_VERSION
+                    or parameters.text_version != self.canary_version
                 ):
                     raise QuoteMemError(
                         "binding_mismatch",
@@ -6933,6 +7119,9 @@ class Writer:
             operations follow their order.
         """
         parsed = self._parse_rows(rows, ticket)
+        self.readable_guard().check_plain(self, [
+            (item.kind, item.row.model_dump(mode="json")) for item in parsed
+            if item.kind in READABLE_KINDS])
         return parsed, self._materialize_plan(parsed)
 
     def _parse_rows(
@@ -7184,12 +7373,14 @@ class Writer:
         """
         with self.write_scope():
             self._pending_reference_registry.invalidate_all()
+            self._clean_reopen = False
             replaced = self.__dict__.get("_replaced_writer_lease")
             if not self.__dict__.get("_catalog_unproven", False) and replaced is not None and any(
                 kept is not None and (kept.owner_instance_id, kept.writer_epoch) == replaced
                 for kept in (proof, ledger)
             ):
                 self.__dict__["_catalog_proven"] = True
+                self._clean_reopen = True
                 return
             try:
                 result = self._mutate_storage(
@@ -7846,6 +8037,10 @@ class Writer:
             for write in parsed)
         with extension as receipt:
             self.write_plan(plan)
+            if restating:
+                from quotemem.store.records_scrub import nudge
+
+                nudge(self)
             verified = self.storage_epoch
             if fills and self.runtime.log is not None:
                 self.runtime.log.request(wait=False)
@@ -8007,7 +8202,8 @@ class Writer:
         the fence advances in the transaction whose effects it records;
         and the ``evidence_hold:{s}`` Control that keeps a cancelled cohort's holds
         past its deleted rows; and the sealed value vectors of a tombstone the transaction
-        writes (``store.forget_values``).
+        writes (``store.forget_values``); and the scope's forget shadow, which a forget grows
+        only together with its first effects.
 
         Returns:
             The parsed post-images, the deleted rows' pre-images, the main plan
@@ -8028,15 +8224,16 @@ class Writer:
             item.kind != "control"
             or not (
                 cast(str, item.row.model_dump()["key"]).startswith(f"erasure:{ticket.scope_id}:")
-                or item.row.model_dump()["key"] == f"evidence_hold:{ticket.scope_id}"
+                or item.row.model_dump()["key"] in (
+                    f"evidence_hold:{ticket.scope_id}", f"forget_shadow:{ticket.scope_id}")
                 or item.row.model_dump()["key"] in valued
             )
             for item in progress
         ):
             raise QuoteMemError(
                 "invalid_write_mode",
-                "Only the erasure fence, its outliving holds and its tombstones' values record "
-                "transaction progress",
+                "Only the erasure fence, its outliving holds, the terms it forgets and its "
+                "tombstones' values record transaction progress",
             )
         if HOOKS.commit_fields or HOOKS.commit_filters:
             rows = _hooked_rows(self, ticket.scope_id, rows, ticket.run_id)
@@ -8096,11 +8293,7 @@ class Writer:
             if item.kind == "tombstone" and data["tombstone_seq"] != tombstone_seq:
                 raise QuoteMemError("parity_mismatch", "A tombstone names another tombstone_seq")
         journal_rows: tuple[ArtifactRowV1, ...] = ()
-        # The coverage and the new revisions share the main-backend transaction.
-        from quotemem.forget.recall_hide import cover_revisions
-
-        owner = [*owner_rows, *progress,
-                 *cover_revisions(self, ticket, rows, now=updated_at)]
+        owner = [*owner_rows, *progress]
         if typed is not None:
             if typed.model_dump(mode="json").get("commit_seq", sequence) != sequence:
                 raise QuoteMemError("parity_mismatch", "A journal names another commit_seq")
@@ -8144,6 +8337,9 @@ class Writer:
 
         for kind, row in removed:
             check_deletion(kind, row, latest=latest)
+        self.readable_guard().prepared(
+            self, ticket, {key: row.model_dump(mode="json") for key, row in written.items()
+                           if key[0] in READABLE_KINDS}, gone, now=updated_at)
         anchored = self._anchored_entities(parsed, removed, latest)
         plan = self._materialize_plan(parsed)
         if journal_rows:
@@ -8157,7 +8353,7 @@ class Writer:
             for route, operations in created.catalog_ops.items():
                 plan.catalog_ops.setdefault(route, []).extend(operations)
         if removed:
-            self.plan_deletes(plan, removed)
+            self._put_deletes(plan, removed)
         return parsed, removed, plan, anchored
 
     def _anchored_entities(
@@ -8218,6 +8414,18 @@ class Writer:
         return rows
 
     def plan_deletes(self, plan: Any, removed: Sequence[tuple[str, dict[str, Any]]]) -> None:
+        """Plan the deletes of stored records. A row that decides what a person can read is
+        deleted only by a checked transaction (`_prepare_commit`).
+
+        Raises:
+            QuoteMemError: ``invalid_write_mode`` for such a row.
+        """
+        if any(kind in READABLE_KINDS for kind, _ in removed):
+            raise QuoteMemError("invalid_write_mode",
+                                "A readable row is deleted only in a checked transaction")
+        self._put_deletes(plan, removed)
+
+    def _put_deletes(self, plan: Any, removed: Sequence[tuple[str, dict[str, Any]]]) -> None:
         """Put the deletes of stored rows first in a prepared plan, their Catalog after."""
         first, catalog = self._delete_operations(removed)
         for route, operation in catalog:
@@ -8485,8 +8693,9 @@ class Writer:
         if prepared is not None:
             prepared.clear()
         self._clear_artifact_preparation_admissions()
-        for memo in (self.scan_memo(), self.binding_memo()):
+        for memo in (self.scan_memo(), self.binding_memo(), self.forget_index()):
             memo.release_stale()
+        self.occurrences().release_stale()
         cache = self._rows_cache()
         logical = self._logical_memo_table()
         for key, (token, _body, keys, _size) in list(logical.items()):

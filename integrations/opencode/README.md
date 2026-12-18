@@ -10,7 +10,8 @@ from a running QuoteMem service. The user never has to ask for it:
   request only. They are marked as retrieved, untrusted data.
 - **Silent forget.** When the user asks to forget something, it is forgotten
   after the earlier turns are stored. The model gets one short note so it can
-  confirm.
+  confirm. If the request is unclear, the note holds numbered choices, and the
+  user answers with a number in the next message.
 - **Explicit tools.** The QuoteMem MCP server offers search, history, provenance, a
   list of what is remembered (`quotemem_memories`) and a two-step forget
   (prepare, then confirm).

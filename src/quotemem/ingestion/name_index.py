@@ -10,10 +10,16 @@ from importlib.resources import files
 
 from quotemem.core.add_read_view import EntityRecord
 from quotemem.core.statement import MAX_NAME_CHARS, folded, token_contained, token_spans
-from quotemem.core.written_names import fold, latin_words, near_either, unaccented
+from quotemem.core.written_names import (
+    fold,
+    latin_words,
+    near_either,
+    possible_typo,
+    unaccented,
+)
 from quotemem.forget_kernel.views import hanfold_text
 
-_Key = tuple[str, int, int]
+_Key = tuple[str, int, int | str]
 
 
 @cache
@@ -28,11 +34,20 @@ def _groups() -> dict[str, list[int]]:
 
 
 def _keys(name: str) -> Iterator[_Key]:
-    """Whole folded name, then a single Han position with a shared reading or shape."""
+    """Whole name, displaced letters, or one Han character of like reading or shape."""
     text = fold(name) if name.isascii() else hanfold_text(unaccented(name))
     if not text:
         return
     yield text, -1, -1
+    # For short whole names a transposition can move more than one
+    # letter. Preserve the initial and the full multiset of other letters.
+    # Longer names still need to agree after moving just one letter.
+    if 4 <= len(text) <= 7 and possible_typo(text):
+        if len(text) <= 5:
+            yield text[0] + "".join(sorted(text[1:])), -3, -1
+        else:
+            for i in range(1, len(text)):
+                yield text[:i] + text[i + 1:], -2, text[i]
     if len(text) in (2, 3) and not text.isascii() and all(c in _groups() for c in text):
         for i, char in enumerate(text):
             for group in _groups().get(char, ()):

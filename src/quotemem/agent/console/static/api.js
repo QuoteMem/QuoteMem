@@ -6,14 +6,15 @@
 (function () {
   "use strict";
   var QM = window.QM = window.QM || {};
+  QM.phone = window.location?.protocol === "https:";
   var BASE = "api/";
   var KEY_STORE = "quotemem.console.key";
   var key = null;
-  try { key = window.sessionStorage.getItem(KEY_STORE); } catch (e) { key = null; }
+  try { key = (QM.phone ? window.localStorage : window.sessionStorage).getItem(KEY_STORE); } catch (e) { key = null; }
   function setKey(value) {
     key = typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null;
     try {
-      if (key) { window.sessionStorage.setItem(KEY_STORE, key); } else { window.sessionStorage.removeItem(KEY_STORE); }
+      if (key) { (QM.phone ? window.localStorage : window.sessionStorage).setItem(KEY_STORE, key); } else { (QM.phone ? window.localStorage : window.sessionStorage).removeItem(KEY_STORE); }
     } catch (e) { /* storage may be unavailable: the key stays in memory */ }
   }
 
@@ -27,13 +28,16 @@
   var listeners = { session: [], starting: [], ready: [] };
   function emit(kind, detail) { listeners[kind].forEach(function (fn) { fn(detail); }); }
 
-  function request(method, route, body) {
+  /* signal (optional): an AbortSignal that cancels the request; it then rejects with code
+     "aborted" and nothing is reported. */
+  function request(method, route, body, signal) {
     var init = {
       method: method,
       credentials: "same-origin",
       cache: "no-store",
       headers: { "Accept": "application/json" },
     };
+    if (signal) { init.signal = signal; }
     if (key && route !== "session") { init.headers["x-quotemem-console"] = key; }
     if (method === "POST") {
       init.headers["Content-Type"] = "application/json";
@@ -57,17 +61,25 @@
         throw error;
       });
     }, function () {
-      throw new ApiError(0, "network_error", "");
+      throw new ApiError(0, signal && signal.aborted ? "aborted" : "network_error", "");
     });
   }
 
+  /* What an error says: the page's words for its code, then the service's own message. The
+     service writes in English, so a Chinese page shows only a message that is in Chinese.
+     When neither says anything, plain words for what the code or the status means. */
   function describeError(error) {
     if (!error) { return ""; }
     if (error instanceof ApiError) {
       var known = QM.i18n && QM.i18n.has("code." + error.code) ? QM.t("code." + error.code) : null;
+      var said = QM.i18n && QM.i18n.lang === "zh" && !/[\u4e00-\u9fff]/.test(error.message) ? "" : error.message;
       var parts = [];
       if (known) { parts.push(known); }
-      if (error.message && error.message !== known) { parts.push(error.message); }
+      if (said && said !== known) { parts.push(said); }
+      if (!parts.length) {
+        parts.push(QM.t("refused." + (QM.i18n.has("refused." + error.code) ? error.code
+          : error.status === 429 || error.status === 503 ? "busy" : "failed")));
+      }
       parts.push("(" + error.code + (error.status ? " · " + error.status : "") + ")");
       return parts.join(" ");
     }
@@ -82,6 +94,32 @@
     return data;
   }
 
+  /* One console sitting: the notes added from this page together are one conversation
+     (session_id console-<32 hex>), so a note reads the notes before it as context ("she" finds
+     the note naming her) and a correction typed right after stays ordered behind its original.
+     The id is made when the page loads and lives in this page's memory only (no other frame
+     of the tab makes Adds): a reload starts a new sitting, and so does an Add after
+     SITTING_IDLE_MS without one or on another local day, so a sitting never reaches back to
+     another day. A diary entry is a conversation of its own and takes no sitting. */
+  var SITTING_IDLE_MS = 30 * 60 * 1000;
+  function newSitting(now) {
+    var bytes = new Uint8Array(16), random = window.crypto || (typeof crypto === "undefined" ? null : crypto);
+    if (random && random.getRandomValues) { random.getRandomValues(bytes); }
+    else { for (var i = 0; i < bytes.length; i++) { bytes[i] = Math.floor(Math.random() * 256); } }
+    var hex = Array.prototype.map.call(bytes, function (b) { return (b < 16 ? "0" : "") + b.toString(16); }).join("");
+    return { id: "console-" + hex, last: now };
+  }
+  function localDay(ms) { var d = new Date(ms); return d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate(); }
+  var sitting = newSitting(Date.now());
+  function sittingId() {
+    var now = Date.now();
+    if (now - sitting.last >= SITTING_IDLE_MS || now < sitting.last || localDay(now) !== localDay(sitting.last)) {
+      sitting = newSitting(now);
+    }
+    sitting.last = now;
+    return sitting.id;
+  }
+
   QM.ApiError = ApiError;
   QM.describeError = describeError;
   QM.api = {
@@ -91,9 +129,13 @@
     session: function (code) {
       return request("POST", "session", { code: code }).then(function (data) { setKey(data.key); return data; });
     },
+    /* A stale link's page asks the service for a fresh sign-in: the tray icon opens a new window
+       with a new code. The answer holds no code. */
+    reopen: function (code) { return request("POST", "reopen", { code: code }); },
     logout: function () { return request("POST", "logout", {}).then(function (data) { setKey(null); return data; }); },
-    overview: function () { return request("GET", "overview"); },
-    clients: function () { return request("GET", "clients"); },
+    phoneAccess: function (body) { return request("POST", "phone", body); },
+    overview: function () { if (QM.phone) { return QM.api.users().then(function () { return { phase: "serving" }; }); } return request("GET", "overview"); },
+    clients: function () { if (QM.phone) { return Promise.resolve({}); } return request("GET", "clients"); },
     activity: function (after, limit) {
       return request("GET", "activity?after=" + encodeURIComponent(String(after || 0)) +
         "&limit=" + encodeURIComponent(String(limit || 500)));
@@ -102,8 +144,11 @@
     memories: function (body) { return request("POST", "memories", body).then(QM.diarySources); },
     /* The user's memory graph, as the memory universe reads it (the subjects' hues). */
     graph: function (userId) { return request("POST", "graph", { schema_version: 1, user_id: userId }); },
-    history: function (userId, memoryId) { return request("POST", "history", { user_id: userId, memory_id: memoryId }); },
-    provenance: function (userId, memoryId) { return request("POST", "provenance", { user_id: userId, memory_id: memoryId }); },
+    history: function (userId, memoryId, signal) { return request("POST", "history", { user_id: userId, memory_id: memoryId }, signal); },
+    provenance: function (userId, memoryId, signal) { return request("POST", "provenance", { user_id: userId, memory_id: memoryId }, signal); },
+    /* A memory's neighbourhood (the memory drawer): its subjects, the other memories of its
+       message, those sharing a subject and its change links. */
+    neighbourhood: function (userId, memoryId, signal) { return request("POST", "neighbourhood", { user_id: userId, memory_id: memoryId }, signal); },
     /* The Why of an Add item that wrote no memory: its cited words a read still shows. */
     itemProvenance: function (userId, item) { return request("POST", "provenance", { user_id: userId, item: item }); },
     search: function (userId, query, topK) { return request("POST", "search", { user_id: userId, query: query, top_k: topK || 10 }); },
@@ -111,10 +156,21 @@
       // Read the offset on the entry's day, which may be on the other side of a clock change.
       var at = diaryDate ? new Date(diaryDate + "T12:00") : new Date();
       var body = { user_id: userId, text: text, utc_offset_minutes: -at.getTimezoneOffset() };
-      if (diaryDate) { body.diary_date = diaryDate; }
+      if (diaryDate) { body.diary_date = diaryDate; } else { body.session_id = sittingId(); }
       return request("POST", "add", body).then(changed);
     },
+    heldItems: function (userId, limit, offset) {
+      return request("POST", "add-held", { user_id: userId, limit: limit, offset: offset });
+    },
+    addReview: function (userId, ref, action) {
+      var body = Array.isArray(ref) ? { user_id: userId, item_refs: ref, action: "drop" }
+        : { user_id: userId, item_ref: ref, action: action };
+      return request("POST", "add-review", body).then(changed);
+    },
     forgetPrepare: function (body) { return request("POST", "forget/prepare", body); },
+    forgetProgress: function (userId, binding) {
+      return request("POST", "forget/confirm", { user_id: userId, progress: binding });
+    },
     forgetConfirm: function (userId, confirmation) {
       return request("POST", "forget/confirm", { user_id: userId, confirmation: confirmation }).then(changed);
     },

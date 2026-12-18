@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from operator import attrgetter
-from typing import cast
+from typing import Final, cast
 from weakref import ReferenceType, ref
 
 
@@ -103,6 +103,10 @@ class CheckedLock:
         self.release()
 
 
+_ABSENT: Final = object()
+"""No object: what `IdentityMemo.keep_only` compares a key it was not given with."""
+
+
 class IdentityMemo[K, V]:
     """Remember one value per live object, by identity, until that object dies.
 
@@ -179,6 +183,22 @@ class IdentityMemo[K, V]:
             released = [*self._entries.values()]
             self._entries.clear()
             self._dead.clear()
+        released.clear()
+
+    def keep_only(self, keys: Iterable[K]) -> None:
+        """Forget every entry but those of ``keys``, which are live objects; the values are
+        released after the memo's lock, as `clear` releases them.
+
+        Args:
+            keys: The live objects whose values stay.
+        """
+        wanted = {id(key): key for key in keys}
+        with self._lock:
+            released = self._take_dead()
+            for identity in [*self._entries]:
+                entry = self._entries[identity]
+                if entry[0]() is not wanted.get(identity, _ABSENT):
+                    released.append(self._entries.pop(identity))
         released.clear()
 
     def _purge(self, *, blocking: bool = True) -> None:

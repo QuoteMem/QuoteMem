@@ -137,8 +137,8 @@ class Settlement:
             order ``(σ, position_key)``.
         records (tuple[DigestSettlementV1, ...]): The positions settlement
             settle, in canonical order.
-        withheld (tuple[QuoteSpanV1, ...]): The located spans of every
-            rejection, which the settlement transaction withholds.
+        withheld (tuple[QuoteSpanV1, ...]): Only the fresh spans of rejected facts.
+            Earlier support remains readable.
         groups (dict[PositionKey, tuple[tuple[QuoteSpanV1, ...], ...]]): The
             groups of each representative that duplicates joined: its own, then
             theirs in canonical order.
@@ -288,6 +288,11 @@ def settle(units: Sequence[UnitFacts], view: AddReadView, *, owner_run_id: str,
         QuoteMemError: ``binding_mismatch`` when a span cites Evidence outside the
             scope.
     """
+    fresh = frozenset(parts)
+
+    def own(spans: Sequence[QuoteSpanV1]) -> tuple[QuoteSpanV1, ...]:
+        return tuple(span for span in spans if span.evidence_id in fresh)
+
     changed: dict[PositionKey, AdmittedFact] = {}
     refused: dict[PositionKey, str] = {}
     cut: dict[PositionKey, tuple[QuoteSpanV1, ...]] = {}
@@ -304,7 +309,8 @@ def settle(units: Sequence[UnitFacts], view: AddReadView, *, owner_run_id: str,
             told[key] if (key := (owner_run_id, unit.unit_no, fact.position)) in written
             else fact for fact in unit.facts)) for unit in units]
         changed = {key: fact for key, fact in changed.items() if key not in written}
-        cut = {key: spans for key, spans in cut.items() if key not in written}
+        cut = {key: kept for key, spans in cut.items()
+               if key not in written and (kept := own(spans))}
         refused = {**refused, **written}
     positions = sorted((
         _Position((owner_run_id, unit.unit_no, fact.position), unit.unit_no, fact,
@@ -453,7 +459,7 @@ def settle(units: Sequence[UnitFacts], view: AddReadView, *, owner_run_id: str,
     return Settlement(
         order=tuple(position.key for position in positions),
         records=tuple(settled[position.key] for position in positions if position.key in settled),
-        withheld=tuple(withheld.values()),
+        withheld=own(tuple(withheld.values())),
         groups={key: tuple(groups) for key, groups in joined.items()},
         sensitivity={key: tuple(sorted(found)) for key, found in classes.items()},
         concerns=concerns,

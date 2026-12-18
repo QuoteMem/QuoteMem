@@ -60,7 +60,7 @@ Or install it from a packed tarball of a clone (`npm pack` in the clone's root
 writes `quotemem-<version>.tgz`):
 
 ```console
-dsh plugin --profile quotemem add file:/path/to/quotemem-0.6.0.tgz
+dsh plugin --profile quotemem add file:/path/to/quotemem-0.6.1.tgz
 ```
 
 ### 1. Set up the memory service, once
@@ -97,7 +97,7 @@ and point `QUOTEMEM_DATA_DIR` in `~/.quotemem/service.env` at the new
 directory (with `npx quotemem setup --review full`).
 
 From then on the plugin starts the service by itself
-(`uvx --from quotemem==0.6.0 quotemem serve`, on 127.0.0.1:28765) when DSH
+(`uvx --from quotemem==0.6.1 quotemem serve`, on 127.0.0.1:28765) when DSH
 first needs memory, so [uv](https://docs.astral.sh/uv/) must be installed.
 The service keeps its data in `~/.local/share/quotemem` (a
 `QUOTEMEM_DATA_DIR` line in `~/.quotemem/service.env` moves it), and creates
@@ -238,8 +238,11 @@ before the model answers:
    - Only what the service verified counts: the memories forgotten, and the
      sentences forgotten when no memory stated the fact. What was gone
      already, or changed meanwhile, is never counted.
-   - A memory that also held other facts goes whole; the note quotes it, so
-     the model can tell the user what else went.
+   - If a memory also holds other facts, only the part the user named goes
+     where the service can tell it apart. A memory that went whole is quoted,
+     so the model can tell the user what else went.
+   - When the request is unclear, the note holds numbered choices. The user
+     answers with a number in the next message.
    - A look-alike the service kept (about another person, or saying the
      opposite) is named, and never forgotten.
    - When the forget cannot be confirmed, the note says so, and neither
@@ -370,7 +373,10 @@ A write through `quotemem_add` returns only after the new memories are
 stored and searchable, which usually takes tens of seconds, sometimes
 minutes. Its result holds the store's `status` (`stored`, or `partial` when
 some facts did not become memories) and `reasons` (the reason code of each
-such fact, with its count). A user message is the user's own words, so its
+such fact, with its count). When the messages ask to forget something,
+`forgets` says what was done and `next` what to tell or ask the user; an answer
+to a numbered list goes back as the next `quotemem_add` of the same session.
+A user message is the user's own words, so its
 "I" is the user; `speaker` names the assistant on assistant messages only.
 Automatic saving runs in the background instead: it asks for an
 early acknowledgement (`Prefer: respond-async`) and reads each batch's result
@@ -417,7 +423,7 @@ To keep DSH's state out of your home directory, set `DSH_HOME` and
 `DSH_AGENTS_HOME` to private folders and disable telemetry with
 `DSH_TELEMETRY_DISABLED=1` before these commands. On the day a version is
 published, DSH's pnpm may refuse it as too new; pin it, for example
-`dsh plugin --profile quotemem add quotemem@0.6.0`.
+`dsh plugin --profile quotemem add quotemem@0.6.1`.
 
 ## Other MCP clients
 

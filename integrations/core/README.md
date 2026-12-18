@@ -287,53 +287,23 @@ the chat's start notes when it began and how much its transcript held then.
 - The place moves only after the batches are queued, so a failed queue
   write loses nothing.
 
-**Forgets applied again.** Every forget the user asked for is kept: one a
-hook ran, and one the model carried out through the MCP tools next to an
-adapter (confirmed, or one that found nothing because the words were not
-saved yet; never a plan prepared and left). It is the user's statement,
-redacted of secrets but in their words, kept locally in
-`~/.quotemem/forgotten/<owner>.json` (mode 600 in a 700 folder, one file per
-user and service) only to re-apply the forget. It is kept for a week: the
-longest a turn said before it can still wait unsaved, since a session file
-is closed, and its turns queued, a week after it was last touched. A batch
-queued later that holds the user's words from before a forget gets that
-forget again right behind it, waiting until the batch is stored. So words
-said before a forget and saved after it get that forget too: a turn read
-late from a transcript, or a run of Cursor's CLI, which is saved only when
-it ends.
-Words known to be said after it are kept: a batch whose turn was said after
-the previous transcript reading, or after the chat began, when the forget
-came before that. A turn whose time shows it was said a minute or more
-before the forget gets it whatever its bound says (a clock set back). Where
-the order is unknown the forget applies: within one run and one minute
-(Cursor's times have minutes only) whether a turn came after the forget
-cannot be told; a
-chat whose plugin state was lost, or resumed where its sessionStart was
-not seen, has no bound; nor has one whose transcript `begin` could not
-read, or one whose sessionEnd names another file than its sessionStart. A
-missing transcript at the start means a new chat only for Cursor's CLI,
-whose sessionStart runs for new chats only. The start's bound holds for
-turns after the last turn the transcript held then, so a `turn_ended` line
-Cursor moves on its next rewrite changes nothing. A forget through the MCP
-tools also queues this
-user's pending turns in every state folder at once (`QUOTEMEM_STATE_DIR`
-and each agent's folder in `~/.quotemem`), as a prompt hook's forget does
-in its own. The file is kept in `~/.quotemem/forgotten`, and also in
-`QUOTEMEM_STATE_DIR` when the environment sets it; both are read. So an MCP
-server given its own `QUOTEMEM_STATE_DIR` and hooks without it still share
-the forgets. At most 200 forgets are kept. On Windows the file has
-no POSIX mode: it takes the user profile's access rights.
+**Late messages.** The adapter sends each pending batch with its original
+dates. It never repeats a forget when an earlier batch arrives. Only the
+service can decide whether a request applies to that batch. The plugin
+records the time of the forget for recent-message recall.
 
 **No memory text on disk.** A forget's outcome keeps memory text (closest
 statements, the matched or bundled memory) only while the hook that asked
 may still be waiting to quote it in its note; past its forget deadline it
 is written as counts only (`whole` counts the memories forgotten whole),
 and an outcome no hook read in time is reduced to counts on the next
-flusher run. A forget applied again, or read from a transcript, is written
+flusher run. A forget read from a transcript is written
 as counts at once. A retry's carry in the queue file holds the plan (ids
 and hashes), ids and counts, but no statements; only a forget of a stored
 statement found by search keeps that statement while it waits, since the
-retry prepares it again.
+retry prepares it again. The memories a forget kept although they still mention
+the value (`still_mentions`) wait encrypted until the note that shows them, and
+are left out of it when a later forget of the plugin removed something.
 
 **`sweep()`** queues what idle sessions left; `prompt` already calls it.
 
@@ -565,9 +535,8 @@ every adapter lists its own folder when it is elsewhere (`listFolder`).
 None is given:
 
 - For a week (`FORGOTTEN_KEEP_MS`) after a forget that these folders and
-  `~/.quotemem/forgotten` hold: one kept to apply again, one carried out
-  through an MCP server that saves no chat (only its time is kept, in
-  `forgotten/<owner>.time.json`: `noteForgetTime`), one finished, one still
+  `~/.quotemem/forgotten` record, including one noted by its time alone
+  (`forgotten/<owner>.time.json` via `noteForgetTime`), one finished, one still
   running when its note was given, and one the service reported when it
   stored a batch. A message said after a forget may state again what the
   forget took, in other words than the request's, and the service may
@@ -626,9 +595,9 @@ stored.
 A service that cannot read requests (it answers 404) gets no forget from a message: the
 plugin reads no request itself, and logs once that it could not read.
 
-When a prepare finds nothing, the plugin looks the words up with `/memory/search` and
-forgets a stored statement only when it says the same thing (`sameFact`). It never
-forgets a memory because its quoted message shares words with the request.
+A prepare that finds nothing ends the job. Late batches replay the service-issued
+request key separately for each Add. Only memories quoted entirely from that Add
+and told before the forget can be selected.
 
 ### The flow
 
@@ -649,10 +618,31 @@ forgotten words.
 
 ### In-chat forgets of the service
 
-The `agent` Add mode can also process forget requests in saved conversation turns.
+Every Add mode can also process forget requests in saved conversation turns.
 Read `agent.forgets` on the Add response for its status and counts. The plugin can report
 those counts with a later message. The plugin matches reports from its own forget and the
-Add to avoid counting the same removal twice.
+Add to avoid counting the same removal twice. For a `which_one` with `part_only: true`,
+the plugin asks which words to forget and says that the rest of the memory stays.
+
+A row of `choices` may say what its number does in `takes`: `part` removes only the asked
+detail and `statement` is the text that stays, `whole` forgets a memory that says more,
+and `nothing` changes nothing. A list with a `part` or `nothing` row asks for one number.
+The plugin refuses a list with any other value.
+
+`still_mentions` names up to five readable memories that mention the forgotten value and
+were kept, because the user did not ask to forget them; `still_mentions_more` counts the
+others. The note shows them and asks whether they should go too.
+
+A sentence the service could not read or carry out for sure (`not_done`) gives one line for
+all of them. It asks the app's model to mention it only if the user really asked to forget
+something, and is left out when the same Add reports another outcome for that request.
+
+A request inside a longer message can end as `left`: the service did what was clear and
+asks nothing. The note gives the counts, says that the rest was unclear and names what
+still mentions the value.
+
+A memory with `source_removed: true` stays although a forget removed the words it came
+from. The recall block shows it without a quote.
 
 ### Request identity
 
@@ -681,10 +671,13 @@ mode 0700 and each file 0600.
 | `idle/<hash>.lock` | The one flusher that waits for the idle chats of one service and credential (host, boot time, pid), refreshed at each wake |
 | `owners/<owner>/owner.json` | An owner whose idle chats that flusher saves: its user, its settings without the token, and a hash of its credential |
 | `state.key` | A random key of the state folder (0600): hashes of a token kept in the folder are HMACs under it |
+| `forgotten/<owner>.json` (+ `.lock`) | Up to 200 request times, word counts and keyed hashes of folded requests. The encrypted redacted request is dropped after pending turns drain and any expected transcript arrives. Hooks remove expired entries after a week, including for inactive owners. |
+| `forgotten/<owner>.time.json` | Time only for a tools-only forget. Local user erasure removes both files for that service and user. Uninstall removes both kinds for all owners in the configured folders. |
+| `forgotten/state.key` | Random key (0600) for the owner-specific hashes and encrypted requests. Anyone with the profile can read a pending request. |
 | `owners/<owner>/forgets.json` | This owner's forgets still running when their note was given |
 | `owners/<owner>/results/<key>.json` | A forget's outcome (counts only once its note was given), kept for a day |
 | `owners/<owner>/chat-forgets.json` | What the service's in-chat forget did, counts and request-word hashes only, until the next message reports it |
-| `sessions/<hash>.json` (+ `.lock`) | A session's open turn, pending turns and recall memory, and when the user or the assistant last stated or announced a password, a key, a token or a code in it (`secretAt`); the hash covers the owner (the user and the service URL), so a session is never sent as another user's, nor to another service |
+| `sessions/<hash>.json` (+ `.lock`) | A session's open turn, pending turns, encrypted previous prompt (cleared at session end) and recall memory, and when the user or the assistant last stated or announced a password, a key, a token or a code in it (`secretAt`); the hash covers the owner (the user and the service URL), so a session is never sent as another user's, nor to another service |
 | `owners/<owner>/secrets.json` | `{kept, at}`: the service keeps secrets (see **Secrets** above) |
 | `secrets.key` | This folder's salt for the digests of forgotten secret values (0600) |
 | `recall-breaker.json` | When recall may be tried again |
@@ -935,13 +928,13 @@ All functions are exported from `index.mjs`.
 | `listener.mjs` | `checkListener(settings, {timeoutMs, signal, connection})` → `{ok, url}` or `{ok: false, kind, why}` (`older`, `foreign`, `no-token`, `no-answer`) or `{ok: false, refused}`: whether the program on the port of a service on this computer (`onThisComputer`: `localhost`, any `127.` address, `[::1]`, 0.0.0.0, `[::]`) proves it holds the token (`GET /agent/listener` and `listenerProof(token, address, port, challenge)`), and the one URL a request must use (`pinnedUrl`: `localhost` and 0.0.0.0 are 127.0.0.1, `[::]` is ::1); `refused`: nothing listens, send nothing. `describeRefusal(settings, verdict)` (doctor and status: reads the owner of the port), `listenerAddress`, `plainAddress` (IPv4-mapped IPv6 as IPv4), `thisComputerHost`, `OWNER_LOOKUP_MS`. Every request that carries the token is checked; no verdict is kept. `listenerConnection(url)` → `{agent, close}`: one connection for a check and the requests it guards; `requestOn(connection, url, init)` → `{status, headers, body}` sends on it, and fails with `ELISTENER_CLOSED` (nothing sent) once that connection closed. `onThisComputer` also covers `localhost.` and names under `localhost` |
 | `capture.mjs` | `newCaptureState()`, `recordTurn(settings, state, {users, assistant, turn, completed}, {label}) → due`, `cutBatch(settings, state, sessionId, {untimed}) → jobs`, `buildJobs(settings, sessionId, first, last, messages, now, {untimed})` (`untimed`: a request id from the words only, for turns read again from a transcript), `wireMessage` (a timed message carries `utc_offset_minutes`, this machine's offset then, unless it is UTC), `localOffset(ms)`, `textOf`, `sha16` |
 | `recall.mjs` | `recallQuery(settings, text, {statements}) → query \| null`, `searchRecall(settings, query, {signal, skipIds, breaker, log, report, recent}) → block \| null` (`report.unavailable` when the service could not answer; `recent`: `readRecent`'s function, given the answer's `x-quotemem-forgets` header), `searchBody` (asks for `SEARCH_HITS` = 20), `recallBlock`, `RecallBreaker`, `newRecallMemo`, `recallTurn`, `recentIds`, `rememberIds`; and `recent.mjs`: `recentWords({settings, env, session, asked, forgets}) → [{text, at, key}]` (the user's recent messages the service cannot search yet, newest first; none unless `forgets`, the header of a search answer, is `none`), `readRecent({settings, env, session, asked}) → (forgets) → [{text, at, key}]` (the same, read before the search and given by its answer), `leansOnReplies(job)`, `listStateFolder(env, dir)`, `noteForgetTime(env, {url, userId})` (a forget's time, no words, for an MCP server that saves no chat), `mayAskToForget(text)`, `namesSecret(text)`, `RECENT_MAX`, `RECENT_CHARS`, `RECENT_MAX_AGE_MS`, `RECENT_READ_MS` |
-| `forget.mjs` | `forgetBody(settings, sessionId, turnKey, statement, {requestKey})`, `forgetRequestId`, `requestKey(words)` (a hash of a request's words that matches the service's in-chat outcome of it), `noteForgotten(env, {url, userId}, statement, at)`, `forgottenOf(env, {url, userId})`, `forgottenFile`, `FORGOTTEN_KEEP_MS` (forgets to apply again, kept a week), `carryOnDisk(carry)`, `runForget(settings, body, {signal, substitute, carry}) → {status: 'forgotten' \| 'already' \| 'incomplete' \| 'nothing', forgotten, sentences, earlier, changed, bundled, excluded, matched?, closest?} \| {status: 'retry', code, carry} \| {status: 'auth' \| 'failed', code}`, `statementsOf(hits)`, `sameFact(words, statement)`, `forgetReadBody(settings, sessionId, turnKey, text, previous)`, `readForgetRequests(settings, body, {signal}) → {status: 'requests' \| 'none' \| 'unsure', requests: [{statement, requestKey, refersBack, keepsRest}], hideUntil} \| {status: 'absent'} \| {status: 'retry' \| 'auth' \| 'failed', code, sent?}` (`sent`: the read reached the service, which is still answering it), `readRequestId`, `FORGET_READ_ROUTE` |
+| `forget.mjs` | `forgetBody(settings, sessionId, turnKey, statement, {requestKey})`, `forgetRequestId`, `requestKey(words)` (a hash of a request's words that matches the service's in-chat outcome of it), `forgottenFile`, `FORGOTTEN_KEEP_MS` (recent chat withheld for a week), `carryOnDisk(carry)`, `runForget(settings, body, {signal, carry}) → {status: 'forgotten' \| 'already' \| 'incomplete' \| 'nothing', forgotten, sentences, earlier, changed, bundled, excluded, matched?, closest?} \| {status: 'retry', code, carry} \| {status: 'auth' \| 'failed', code}`, `statementsOf(hits)`, `forgetReadBody(settings, sessionId, turnKey, text, previous)`, `readForgetRequests(settings, body, {signal}) → {status: 'requests' \| 'none' \| 'unsure', requests: [{statement, requestKey, refersBack, keepsRest}], unsettled} \| {status: 'absent'} \| {status: 'retry' \| 'auth' \| 'failed', code, sent?}` (`sent`: the read reached the service, which is still answering it), `readRequestId`, `FORGET_READ_ROUTE` |
 | `send.mjs` | `sendAdd(settings, job, signal) → stored \| pending \| deferred \| retry \| …`, `deferMs`, `pollDelayMs`, `ADD_HEADERS`, `rotateJob`, `backoffMs`, `validJob` |
 | `diskqueue.mjs` | `DiskQueue` (`enqueue`, `entries`, `has`, `result`, `markResultRead`, `waitResult`, `startFlusher({env})`, `flusherRunning`, `noteContact`, `contactAt`, `probedAt`), `PROBE_EVERY_MS`, `ACCEPTED_READ_TIMEOUT_MS`, `ACCEPTED_MAX_WAIT_MS`, `FORGET_CONFLICT_ATTEMPTS`, `runFlusher(settings, log, {signal})`, `FLUSHER_PATH` |
 | `lock.mjs` | `tryLock`, `releaseLock`, `touchLock`, `lockHeld`, `withLock(file, fn, {timeoutMs, staleMs})`, `writeFileAtomic`, `readJson` |
 | `proc.mjs` | `homeDir(env)` (the one home every part uses, as Python's Path.home(): USERPROFILE, then HOMEDRIVE+HOMEPATH on Windows; HOME elsewhere; then the OS's), `spawnDetached(command, args, {env, cwd, logFile, label})` → `{pid, via, on}` (a detached process that holds none of this process's handles; on Windows started through WMI, else `Start-Process`), `spawnDetachedAsync` and `settleLaunches(ms)` (the same without holding the caller up; wait before exiting), `launcherCheck`, `powershellEnv(env)` (the environment for Windows PowerShell: its own module folders first), `userPort`, `portOwner`, `portOwnerAsync(port, address, {timeoutMs, signal})` (doctor and status only), `alive(pid)`, `ownerRecord`, `ownerGone`, `bootTime`, `hostName` |
 | `log.mjs` | `makeLog(settings, write)`, `fileSink(file)` |
-| `hooks.mjs` | `HookMemory` (`prompt`, `reply`, `begin`, `catchUp`, `end`, `endSync`, `sweep`, `flush`, `reached`, `withForgetsAgain`, `openTurn`), `alignTurns(heads, seen)`, `queueOwnerSessions(env)` |
+| `hooks.mjs` | `HookMemory` (`prompt`, `reply`, `begin`, `catchUp`, `end`, `endSync`, `sweep`, `flush`, `reached`, `openTurn`), `alignTurns(heads, seen)`, `queueOwnerSessions(env)` |
 | `native.mjs` | `markNative(env, host)`, `nativeInstalled(env, host)`, `nativeMarkers(env)` (markers in `QUOTEMEM_STATE_DIR` when set, else `~/.quotemem/native`), `foreignHost(payload, env)` (`cursor` or `devin`), `nativeAdapterFor(host, env, payload)`: keep a turn from being saved twice when one host also runs another host's hooks (Cursor: hook files or a recent marker; Devin: hook files in the project, the folders above it up to the repository root, or the user config); `cursorPromptContext(mode, version)`, `CURSOR_CONTEXT_VERSION` (the app), `CURSOR_CLI_CONTEXT_VERSION` (the CLI): whether a Cursor prompt hook may add context; `cursorCliVersion(version)`: a version of Cursor's CLI (numbered by date) |
 | `transcript.mjs` | `lastAssistantReply(file, {head, after}) → {text, time} \| null`, `lastAssistantText(file, {head, after})`, `replyFromLines(lines, {head, after})`, `replyFromSteps(document, {head, after})`, `promptHead(text)`: the turn's last assistant reply from a JSONL (Claude Code) or ATIF transcript. With `head` (the `promptHead` of the turn's user message), a reply is returned only when it answers that message, so a transcript that lags gives null, not an earlier turn's reply; a reply time before `after` is dropped. `readConversation(file, {from, guard})` (the turns added since a byte offset, `CONVERSATION_MAX_BYTES` at most), `conversationTurns(file)`, `turnsFromLines(lines)`: every user turn of a whole conversation with its final reply, from Cursor's agent transcript (the `<timestamp>` and `<user_query>` wrappers stripped; `cursorStampTime(text)` reads the local time) or Claude Code's JSONL |
 | `flusher.mjs` | The background flusher's entry point (not imported) |

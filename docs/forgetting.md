@@ -3,9 +3,18 @@
 Ask QuoteMem to forget a fact, a name or everything about someone. You can ask in chat,
 choose a memory in the console, or prepare and confirm a forget through the API.
 
-A forget removes matching memories from Search, History, Provenance and the memory list.
-It also withholds the words that supported them. When a memory can keep its other facts
-with a valid quote, QuoteMem can reword it or withhold only the relevant part of the quote.
+QuoteMem decides about each memory and each sentence by itself. It takes
+what you clearly asked for. If it isn't sure, it asks you or leaves the
+memory and names it. This is the same in chat, in the console and through a
+plugin, with every [review](configuration.md#review).
+
+If two memories share a sentence, forgetting one leaves the other in the
+list, in Search and on the map. Open the surviving memory to see its quote.
+You may see a shorter quote or a note that the original words were removed
+at your request. The statement stays readable even when the quote is gone.
+
+Read [the limits](#limits) for what can go wrong
+and what you can do then.
 
 Your chat tool keeps its own transcript. OpenCode, DSH, Gemini CLI and
 OpenClaw can mask matching text on the way to the model when the
@@ -15,11 +24,18 @@ leaves the tool's history in place. Start a new chat to leave it behind.
 
 ## Before you confirm
 
-Read the preview, especially when a sentence contains several facts or
-names several people. QuoteMem can keep a companion's part of a shared
-memory. If other facts have to go too, the answer identifies the affected
-memories. Check that a replacement value is still there. If several old
-values fit, specify which one you mean.
+Read the preview in **Memories**. Check which memories will go and
+how the others will read. A request in chat can take effect directly.
+
+Suppose your favorite color changed from turquoise to lavender.
+Ask to forget turquoise to keep lavender. Ask to forget lavender
+alone and turquoise stays in the past. To remove both, name both.
+Removing a memory in **Memories** removes its earlier versions too.
+A correction to a mistake works differently. Removing the correction
+also keeps the mistaken version out of view.
+
+If another memory still gives the answer, the reply shows it. You can
+open that memory and decide whether to remove it too.
 
 The preview lists [photos](service.md#photos-on-memories) to delete and
 photos needing review separately. Forgetting a person deletes the whole
@@ -46,34 +62,67 @@ and which words say what to forget. The model must ground its answer in the word
 given. A forget by statement can use that reading to choose what to look for. Ask for a
 specific fact when you want to keep other facts about the same person or thing.
 
-> When you save a message with an Add, a sentence that QuoteMem recognizes as a forget
-> request does not become a memory of its own. Facts stated outside that request can
-> still be saved. This rule never refuses a fact that gives your own name. New memories
-> that quote an unsettled request stay out of recall for up to 30 minutes.
+You can ask to forget several things in one message. Put each in a sentence
+of its own. QuoteMem gives each request its own result. It can carry out one while it asks about
+another. The words asking it to forget do not become a new memory.
+Other facts in the message can still be saved. If a request cannot be
+carried out, the reply says so, and the message is saved all the same. The
+assistant in the console takes one request per message and tells you if it
+finds more.
 
 A plugin can recognize "Please forget my cat's name" and send it as a forget by statement.
 A question such as "What did I ask you to forget?" is a request to recall information.
 
+### Answer a question in chat
+
+Answer in your next message in the same chat, within ten minutes. If
+QuoteMem asks for a detail, name it. If it offers numbered choices, read
+what each choice does. There are up to four, and one more that changes
+nothing.
+
+- For one memory, you may see the words you would keep, an option to
+  leave it alone, or an option to remove it all. Pick one number.
+- For separate memories, you can give several numbers together.
+
+If you write about something else, the question ends and the memories it
+asked about stay. Ask again if you still want them gone. While the question
+is open, they stay visible. A part of the request that was clear can
+already be gone. The reply then says so.
+
+### When nobody can answer
+
+An import, a conversation sent as a whole and a message dated more than 30
+days from when it arrives have nobody who could answer. QuoteMem then asks
+nothing. It reads what is in doubt once more and does what most readings
+agree on. Removing a whole memory needs more agreement than taking out a
+detail. What still isn't clear stays, and the result names it. For your own
+scripts, set `QUOTEMEM_UNATTENDED=1` for the service or send
+`"unattended": true` with an Add or a prepare. The benchmark service
+(`quotemem bench serve`) works this way unless you set it to `0`.
+
 ## Prepare and confirm
 
-The prepare step shows what the forget would take. It returns `confirmation_required` for
-a plan or `nothing_matched` when there is nothing to confirm. The response lists candidates
-and other affected memories. An effect can be `forgotten`, `unreadable` or `reworded`.
-Prepare leaves the stored memories and messages in place.
+Prepare leaves memories and messages in place. A plan returns
+`confirmation_required` with the candidates and any other affected
+memories. A question asks you to narrow the request or choose from
+a list. `nothing_matched` means there is nothing to confirm.
 
 Each plan has its own record. Any number of plans can wait at once. Confirm within
 10 minutes by sending the plan's `confirmation` unchanged. A statement confirmation
 checks messages and memory changes saved between prepare and the start of confirmation.
-It can withhold matching text before it returns the result.
+If the proposed changes grow, review the new choices.
 
 A forget returns `verified` when both the checks for the request and the additional scan
 for readable copies clear it. An `incomplete` answer with `remains` is a final result.
-The entries give a location, a row reference, a kind and a count. They omit the forgotten
-words. Some memories may already have been removed when you receive this answer. If a
+Each entry gives a location, a row reference, a kind and a count.
+The reply can separately show a current memory that still mentions the
+fact. Some memories may already have been removed when you receive this answer. If a
 confirmation is still in progress or the connection was lost, send the same confirmation.
 Repeating a completed confirmation for the same request gives the same verdict.
+If the service is stopped in the middle of a forget, the next start finishes it or
+leaves everything as it was. A preview you had not confirmed may need a new one.
 
-See [Run the memory service](service.md) for the HTTP routes and response versions.
+See [Forget replies](service.md#forget-replies) for the fields a client can display.
 
 A request covering several hundred memories can stop partway through.
 If the console says **Not finished yet**, choose **Continue**. It prepares
@@ -86,9 +135,9 @@ QuoteMem protects your own name when you ask to forget other facts. A plan that 
 remove all the memories that give one of your names can stop before changing anything
 and list it as `protected`. To remove your name, ask to forget the name itself.
 
-When a memory holds the requested fact together with another fact, QuoteMem may need to
-remove the whole memory. The result is then `incomplete` with a `bundled` entry. The
-entry tells you the memory was removed with its other facts.
+If one memory contains both the detail you named and a fact you want
+to keep, check the proposed wording. Choose the whole memory only
+if you want both facts removed.
 
 A name request follows confirmed links to the same person. QuoteMem tries to keep
 other people’s facts. It flags unresolved name corrections and similar
@@ -103,11 +152,10 @@ When one message asks for several forgets, Add reports each result in
 every request succeeded. A request that matched nothing leaves the
 combined result `incomplete`. The Add's own status describes storage.
 
-When you ask to forget a person, QuoteMem also withholds the other words of each sentence that
-names them, even if no memory was made from those words. Words that another memory quotes stay.
-A sentence that names someone else as well loses only the forgotten person's name. If the rest
-may still be about that person, the result is `incomplete` and names the message. Asking to forget
-only the name can leave the other words readable.
+Forgetting a person can also withhold words in messages that produced
+no memory. Asking to forget only the name can leave the other words
+readable. If QuoteMem finds a possible match it cannot settle, review
+the message named in the result.
 
 ## What verification checks
 
@@ -155,7 +203,7 @@ whole sentences follow the name and fact checks above.
 
 ## Kept secrets
 
-When [Secrets](configuration.md#secrets) are kept, a forget through the API or in chat can
+When [secrets](configuration.md#privacy-data) are kept, a forget through the API or in chat can
 sweep the values it took. The sweep removes other current memories holding those values
 and withholds matching text in the user's earlier messages. It reads each message whole,
 including values that cross the boundaries between stored parts.
@@ -221,11 +269,62 @@ reviews need can stay until those reviews settle.
 The store keeps Search records for its own checks. When a user's forget waits or runs, or
 they have a forget on record, later Search records omit query and answer-choice text.
 
-Chat plugins use your request's wording for up to a week to cover late messages,
-but the words can stay longer in files private to your account in
-`~/.quotemem/forgotten` and, if set, `$QUOTEMEM_STATE_DIR/forgotten` until
-another forget updates those files or you delete them.
+Chat plugins keep keyed hashes of your request for a week to recognize late
+messages. While earlier turns can still arrive, they also keep an encrypted copy
+of the request. The files are private to your account, in `~/.quotemem/forgotten`
+and, if set, `$QUOTEMEM_STATE_DIR/forgotten`
+([more on these files](agents.md#saving-and-recalling-turns)).
 
 `quotemem delete-user` removes the user's data. A separate backup or export, a host agent's
 transcript and a provider's records can still contain copies. Use an encrypted disk when
 you need to protect the local data folder and its backups.
+
+## Limits
+
+**Look in Memories after a forget.** Rarely, it can take a fact you did not
+ask about, or say “forgotten” while another memory still tells the fact.
+
+- If a fact is missing, tell QuoteMem again in a new message. It counts as a
+  new fact from you ([how this works](#when-something-is-said-again)).
+- If a fact is still there, choose it in **Memories** and remove it.
+
+What you will notice most:
+
+- **It asks back.** QuoteMem often asks although your request seems clear. A
+  question shows up to four choices. Ask again to reach the others. Through a
+  plugin, an answer in other words than a number counts as a new message.
+- **A memory stays.** A memory you named can stay. The reply then says
+  `incomplete` or that nothing matched. This happens more often with a whole
+  topic or a month, such as “everything about events from August”. QuoteMem
+  reads about 60 memories for such a request. Send it again, or remove the
+  rest in **Memories**.
+- **`incomplete` although all is gone.** This is common, above all with
+  thousands of memories. Search for the fact to make sure.
+- **Two things in one sentence.** If one sentence names two things, such as
+  “Forget my locker number and my shoe size”, QuoteMem often forgets only one
+  of them, even when the reply says “forgotten”. Ask for one thing in each
+  sentence.
+- **One detail of a memory.** QuoteMem may ask for the exact words or offer
+  only the whole memory or nothing. Choose nothing to keep the memory.
+- **“No longer”.** If you say that something is no longer true and ask to
+  forget it, a new memory can stay that says it ended.
+
+Some other things to know:
+
+- If no memory holds what you want to forget, nothing is forgotten. The words
+  stay readable in **Original text** and Search, and so does your request.
+- Another wording or a translation of the fact can stay in an earlier
+  message without being named. Check **Original text**.
+- Words next to the forgotten ones can be hidden in **Original text** too,
+  also single words in old messages that you import after a forget.
+- A request that only points back, such as “forget that too”, can find
+  nothing. Name the thing you mean.
+- If you forget one thing and tell a new one in the same sentence, check that
+  the new one was saved. The reply to the save reports what was left out.
+- QuoteMem is made mainly for English. Most everyday requests in Chinese work,
+  but it asks back or leaves a memory in place more often.
+- With more than a thousand memories, saving a message that asks to forget
+  something can take two to four minutes.
+- When you resume or import a chat, an unfamiliar wording or translation can
+  still reach a model. Tools connected only through MCP keep their own
+  history. Start a new chat to leave it behind.

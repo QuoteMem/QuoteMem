@@ -1,6 +1,6 @@
 # QuoteMem documentation
 
-**0.6.0 starts with an empty folder. Import your conversations.**
+**0.6.1 starts with an empty folder. Import your conversations.**
 
 [Start fresh](service.md#start-fresh) before replacing an earlier installation.
 Read [how to import saved chats](service.md#import-past-conversations)
@@ -11,8 +11,8 @@ QuoteMem stores memories in English, whatever language you write in.
 Names and quotes stay as you wrote them. Each memory links to the exact
 words it came from. When a fact changes, the old version is kept and
 marked as replaced. A user can ask the
-agent to forget something: the memories the request matches are taken out of
-reads, the words the forget removes are withheld, and later Adds are checked
+agent to forget something. The memories that tell it are taken out of
+reads, the words that support them are withheld, and later Adds are checked
 against a tombstone of the fact.
 
 ## What it does
@@ -22,11 +22,13 @@ against a tombstone of the fact.
   support it.
 - **Versioned supersession.** An update or correction writes a new version and
   closes the old one. History stays readable through `/memory/history`.
-- **Forgetting with tombstones.** Forgetting is a two-step prepare/confirm
-  call. A forgotten fact leaves a record for checking later Adds. The
+- **Forgetting with tombstones.** A person asks in chat or confirms a preview.
+  An API client prepares a forget and then confirms it. If a request is
+  unclear, QuoteMem asks with numbered choices.
+  A forgotten fact leaves a record for checking later Adds. The
   review model can compare a new statement with the forgotten one. A
   direct statement by the user after the forget can count as a new fact.
-  See [Forgetting](forgetting.md) for the limits of these checks.
+  See [the limits](forgetting.md#limits) of these checks.
 - **Recorded review decisions.** Before a new memory is written, a review step
   compares it with the existing memories it may update. Each decision is
   stored with a record of the neighbours it was made against (their ids and
@@ -42,9 +44,10 @@ against a tombstone of the fact.
   - `fast` reviews with local rules only;
   - `full` sends every new memory to a judge model.
 
-  The benchmark Add modes of `quotemem bench serve` are `lean-local` (local
-  rules, its default) and `full` (a judge model for every candidate). The Add
-  mode and the review are fixed when a store is created.
+  `quotemem bench serve` has two Add modes of its own, `lean-local` (local
+  rules, its default) and `full` (a judge model for every candidate). They are
+  only there to repeat older benchmarks. The Add mode and the review are fixed
+  when a store is created.
 
 [How QuoteMem works](architecture.md) explains each step of an Add, a read and
 a forget, and what each file and table of a store holds.
@@ -64,7 +67,7 @@ the conversation.
 | [How QuoteMem works](architecture.md) | A store's files and tables, an Add, reads, forgets |
 | [Run the memory service](service.md) | Install, `quotemem serve`, the HTTP routes |
 | [Configuration](configuration.md) | The review, and every setting of `quotemem serve` and `quotemem bench serve` |
-| [Forgetting](forgetting.md) | Prepare and confirm, tombstones, what stays |
+| [Forgetting](forgetting.md) | Questions in chat, prepare and confirm, tombstones, what stays, the limits |
 | [Commands and the memory list](cli.md) | The `quotemem` command, reaching the service, listing memories |
 | [Use with your agents](agents.md) | Setup, the install matrix, what each agent does |
 | [The desktop app](desktop.md) | The Windows zip and the Mac app: no Python or Node; WorkBuddy, Claude Desktop, Cherry Studio |

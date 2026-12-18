@@ -137,6 +137,7 @@
 
 import * as THREE from "./three.js";
 import { GLTFLoader } from "./three-gltf-loader.js";
+import { siteFrame } from "./place-frame.js";
 import { hashString } from "./real-veg-grow.js";
 import { CROWNS, crownFor } from "./real-twin-crown.js";
 import { createTwinTrees } from "./real-twin-trees.js";
@@ -158,7 +159,7 @@ export const SITES = Object.freeze({
     bearing: 300,               // the default view's bearing (deg from true north): toward Fourviere
     zone: "Europe/Paris",
     maxPlaza: 85,               // m: the layout radius cap (the open gravel is about 300 by 200 m)
-    source: { en: "Métropole de Lyon, 2018 to 2023", zh: "大里昂都会区，2018 至 2023 年" }, // the credit's one line: who the data is from, and its dates
+    source: { en: "Métropole de Lyon and IGN, 2018 to 2026", zh: "大里昂都会区和 IGN，2018 至 2026 年" },
   }),
 });
 
@@ -173,6 +174,38 @@ export function twinOf(search) {
   const raw = params.get("twinAt");
   const ms = raw ? Date.parse(raw) : NaN;
   return { site: SITES[name], at: Number.isFinite(ms) ? ms : null, stats: params.get("twinStats") === "1" };
+}
+
+// Hold noon and evening near the equinox so even a high-latitude square
+// has both. Solar noon follows longitude and the equation of time.
+// The zone supplies the civil clock in credits, never the sun direction.
+export function localSun(site, light) {
+  if (light === "now") { return null; }
+  const year = new Date().getUTCFullYear();
+  const at = (month, hours) => {
+    const mean = Date.UTC(year, month, 20, 12) - site.lon * 240000;
+    const noon = mean - solarPosition(mean, site.lat, site.lon).eqTime * 60000;
+    return Math.round(noon + hours * 3600000);
+  };
+  if (light !== "morning") {
+    const ms = at(2, { noon: 0, sunset: 5.5, dusk: 6.25 }[light]);
+    // Near the poles the sun can still be visible a quarter hour after six.
+    return light === "dusk" && solarPosition(ms, site.lat, site.lon).elevation >= 0 ? at(2, 7.5) : ms;
+  }
+  // If equinox light falls along the street, try a summer or winter
+  // morning. Choose a real instant, never rotate the sun off its path.
+  let best = at(2, site.maxPlaza < 15 ? -3 : -3.5);
+  const side = (sun) => Math.abs(Math.sin((sun.azimuth - site.bearing) * RAD));
+  let score = side(solarPosition(best, site.lat, site.lon));
+  const north = site.lat >= 0;
+  const ceiling = Math.min(38, 88 - Math.abs(site.lat)); // below equinox noon even at high latitudes
+  for (const ms of [at(north ? 5 : 11, -5), at(north ? 11 : 5, -2.25)]) {
+    const sun = solarPosition(ms, site.lat, site.lon);
+    if (sun.elevation >= 20 && sun.elevation <= ceiling && side(sun) > score + 0.10) {
+      best = ms; score = side(sun);
+    }
+  }
+  return best;
 }
 
 /* capScale(M, reach, maxPlaza) → { M, plazaR }: the layout's metres per unit tightened so the plaza
@@ -381,37 +414,9 @@ export function lightLeft(maps, keyframes, gone, azimuth, elevation, light, ex) 
 }
 
 /* Frames -------------------------------------------------------------------------------------- */
-/* siteFrame(site, pack) → { yaw, anchor: [x, z], toSite(e, n) → [x, z], sunSite(azimuth, elevation) →
-   [x, y, z] }: the pack's frame placed in the plaza's own frame (real.js `site`: metres, y up, -z the
-   default view's direction). The anchor (the pack's own, in its frame's metres; else the site's
-   lon/lat in the pack's frame, on a local tangent plane) lands at the origin; the site's bearing
-   turns to -z. */
-export function siteFrame(site, pack) {
-  const north = (pack && Number.isFinite(pack.north_deg) ? pack.north_deg : 0) * RAD;
-  const origin = pack && pack.origin ? pack.origin : { lon: site.lon, lat: site.lat };
-  let ae; let an;
-  if (pack && pack.anchor) {
-    ae = pack.anchor.e; an = pack.anchor.n;
-  } else { // the anchor in true east/north metres from the frame's origin, then in the frame's own axes
-    const te = (site.lon - origin.lon) * RAD * EARTH_R * Math.cos(origin.lat * RAD);
-    const tn = (site.lat - origin.lat) * RAD * EARTH_R;
-    ae = te * Math.cos(north) - tn * Math.sin(north);
-    an = te * Math.sin(north) + tn * Math.cos(north);
-  }
-  // a frame bearing b (from the frame's north) is the true bearing b + north_deg: turn the true
-  // view bearing back into the frame, then that frame direction (sin, 0, -cos) onto -z
-  const yaw = site.bearing * RAD - north;
-  const c = Math.cos(yaw); const s = Math.sin(yaw);
-  const rot = (x, z) => [x * c + z * s, -x * s + z * c];
-  const [ax, az] = rot(ae, -an);
-  function toSite(e, n) { const [x, z] = rot(e, -n); return [x - ax, z - az]; }
-  function sunSite(azimuth, elevation) {
-    const a = azimuth * RAD - north; const h = elevation * RAD; // true azimuth into the frame
-    const [x, z] = rot(Math.sin(a) * Math.cos(h), -Math.cos(a) * Math.cos(h));
-    return [x, Math.sin(h), z];
-  }
-  return { yaw, anchor: [ax, az], toSite, sunSite };
-}
+// siteFrame(site, pack): the pack's frame placed in the plaza's own frame (place-frame.js, shared with
+// the place models and the place menu, which need it without the scene)
+export { siteFrame };
 
 /* The pack -------------------------------------------------------------------------------------- */
 /* readPack(doc, siteName) → the pack (checked, with its defaults) or throws: what the console reads
@@ -531,6 +536,86 @@ export function gridAt(g, layer, x, z) {
   if (i < 0 || j < 0 || i >= g.nx || j >= g.nz) { return -Infinity; }
   return g[layer][j * g.nx + i];
 }
+// A rotated façade can have a bounding box as wide as the whole street.
+// Keep cells intersecting the triangle in plan, including thin vertical walls.
+function markSolid(g, a, b, c) {
+  const lo = (v, origin) => Math.max(0, Math.floor((v - origin) / g.cell));
+  const i0 = lo(Math.min(a.x, b.x, c.x), g.x0), j0 = lo(Math.min(a.z, b.z, c.z), g.z0);
+  const i1 = Math.min(g.nx - 1, lo(Math.max(a.x, b.x, c.x), g.x0));
+  const j1 = Math.min(g.nz - 1, lo(Math.max(a.z, b.z, c.z), g.z0));
+  const y = Math.max(a.y, b.y, c.y);
+  const outside = (p, q, r, x, z) => {
+    const dx = q.x - p.x, dz = q.z - p.z;
+    const side = dx * (r.z - p.z) - dz * (r.x - p.x);
+    const d = dx * (z - p.z) - dz * (x - p.x);
+    const pad = (Math.abs(dx) + Math.abs(dz)) * g.cell / 2;
+    return d < Math.min(0, side) - pad || d > Math.max(0, side) + pad;
+  };
+  for (let j = j0; j <= j1; j++) {
+    const z = g.z0 + (j + 0.5) * g.cell;
+    for (let i = i0; i <= i1; i++) {
+      const k = j * g.nx + i;
+      if (g.top[k] >= y) { continue; }
+      const x = g.x0 + (i + 0.5) * g.cell;
+      if (!outside(a, b, c, x, z) && !outside(b, c, a, x, z) && !outside(c, a, b, x, z)) { g.top[k] = y; }
+    }
+  }
+}
+
+// The paving has continuous UV0 across each square ring. The grass and
+// asphalt borders are the painted kerbs, water is never a standing place.
+function markEdges(g, mesh) {
+  const image = mesh.material.map?.image;
+  if (!image) { return; }
+  const geometry = mesh.geometry;
+  geometry.computeBoundingBox();
+  // The outside ring extends beyond the data with clamped edge texels.
+  const half = Math.min(geometry.boundingBox.max.x, g.nx * g.cell / 2);
+  const n = Math.round(2 * half / g.cell);
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = n;
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(image, 0, 0, n, n);
+  const pixels = ctx.getImageData(0, 0, n, n).data;
+  markPaving(g, pixels, n);
+}
+
+// Compare the two sides of a shoe-sized step. On asphalt the brightness
+// varies across the aggregate, so require contrast across a kerb too.
+export function markPaving(g, pixels, n) {
+  const offset = Math.round((g.nx - n) / 2);
+  const surface = new Uint8Array(n * n);
+  const value = new Uint16Array(n * n);
+  for (let i = 0; i < surface.length; i++) {
+    const r = pixels[4 * i], green = pixels[4 * i + 1], b = pixels[4 * i + 2];
+    value[i] = r + green + b;
+    surface[i] = b > r + 30 ? 3 : green > r + 6 && green > b + 12 ? 2 : value[i] < 340 ? 1 : 0;
+  }
+  const border = (a, b) => surface[a] !== surface[b] &&
+    (surface[a] > 1 || surface[b] > 1 || Math.abs(value[a] - value[b]) > 55);
+  for (let j = 1; j < n - 1; j++) {
+    for (let i = 1; i < n - 1; i++) {
+      const k = j * n + i;
+      const edge = surface[k] === 3 || border(k - 1, k + 1) || border(k - n, k + n);
+      g.edge[(j + offset) * g.nx + i + offset] = Number(edge);
+    }
+  }
+}
+
+export function clearGround(g, x, z, radius) {
+  const i0 = Math.floor((x - radius - g.x0) / g.cell), i1 = Math.floor((x + radius - g.x0) / g.cell);
+  const j0 = Math.floor((z - radius - g.z0) / g.cell), j1 = Math.floor((z + radius - g.z0) / g.cell);
+  if (i0 < 0 || j0 < 0 || i1 >= g.nx || j1 >= g.nz) { return false; }
+  for (let j = j0; j <= j1; j++) {
+    for (let i = i0; i <= i1; i++) {
+      const k = j * g.nx + i;
+      if (!finite(g.floor[k]) || g.top[k] > g.floor[k] + 0.04 || g.edge?.[k]) { return false; }
+    }
+  }
+  return true;
+}
+
 /* clampOrbit(grid, target, cam, { margin, near, floorMargin, outward }) → { cam, pulled, lifted }: a camera
    kept out of what stands in the grid (frame metres, [x, y, z]): walking out from the target toward
    the camera, the first point less than `margin` above anything (past `near` metres) brings the
@@ -691,7 +776,7 @@ export function eveningShare(elevation) { return smooth(-7, -1, elevation); }
 /* meterAnchor(card) → log2 of the brightness the meter finds where the hour's own exposure is right (card: the grey card's
    irradiance now): in the plaza's own view the brighter fifth lies one stop over the card, morning, noon and evening alike */
 export function meterAnchor(card) { return Math.log2(Math.max(1e-6, (0.18 * card) / Math.PI)) + 1; }
-export function createDaySky({ rotation }) {
+export function createDaySky({ rotation, local = false }) {
   const W = 512; const H = 256;
   // clouds: smooth noise on a small lattice, read several times over
   const N = 64; const lattice = new Uint8Array(N * N); let seed = 20230713; for (let i = 0; i < lattice.length; i++) { seed = (Math.imul(seed ^ (seed >>> 15), 2246822519) + 0x9e3779b9) >>> 0; lattice[i] = seed >>> 24; }
@@ -722,7 +807,11 @@ export function createDaySky({ rotation }) {
         // fair-weather clouds: flat-bottomed heaps on a plane above, brighter toward the sun; before a low sun their edges glow
         vec2 q = d.xz / (e + 0.17) * 1.35 + 3.0; float heap = billow(q); float cloud = smoothstep(0.50, 0.74, heap) * smoothstep(0.03, 0.17, e) * 0.86;
         float lit = clamp(0.62 + 3.2 * (heap - billow(q + uSunH * 0.16)), 0.0, 1.0); float back = smoothstep(0.3, 1.0, toward);
-        if (uWeight > 0.0) { // a summer day's sky is never one blue: a thin veil drawn out by the wind, fields of small broken puffs, then the heaps
+        ${local ? `// Clear blue above the warm air at street level. Keep the sun's glare.
+        float clear = smoothstep(0.02, 0.34, e) * (1.0 - smoothstep(0.72, 1.0, c));
+        day *= mix(vec3(0.78, 0.86, 1.0), vec3(0.38, 0.66, 1.0), clear);
+        eve *= mix(vec3(1.0), vec3(0.50, 0.72, 1.0), clear * uEve);
+        ` : ""}if (uWeight > 0.0) { // a summer day's sky is never one blue: a thin veil drawn out by the wind, fields of small broken puffs, then the heaps
           float veil = smoothstep(0.38, 0.82, billow(vec2(q.x * 1.3 + q.y * 0.6, q.y * 0.42 - q.x * 0.16) + 21.0)) * smoothstep(0.02, 0.22, e);
           float field = 0.6 * lump(q * 0.62 + 5.3) + 0.4 * lump(q * 1.4 + 1.7); float puffs = billow(q * 3.4 + 9.0);
           float broken = smoothstep(0.44, 0.68, field) * smoothstep(0.43, 0.62, puffs + 0.22 * (field - 0.5)) * smoothstep(0.07, 0.28, e);
@@ -750,7 +839,10 @@ export function createDaySky({ rotation }) {
     dome, horizon: [0, 0, 0], weight: 0, get texture() { return texture; },
     air: new THREE.Color(), // an evening's and a night's haze, as the fog takes it
     toward(sun) { uniforms.uSunH.value.set(sun.x, sun.z).normalize(); uniforms.uSun3.value.copy(sun).normalize(); }, // the sun in the world
-    shown(on) { uniforms.uGain.value = sky * (on ? DAY_SKY.shown : 1); uniforms.uEveGain.value = sky * (on ? 1.15 : 0.62); },
+    shown(on) {
+      uniforms.uGain.value = sky * (on ? (local ? 1.5 : DAY_SKY.shown) : 1);
+      uniforms.uEveGain.value = sky * (on ? (local ? 0.78 : 1.15) : 0.62);
+    },
     update(light, u = 0.5) {
       day.weight = dayWeight(light.elevation);
       uniforms.uWeight.value = day.weight; sky = light.sky; day.shown(true);
@@ -840,13 +932,15 @@ async function sha256(buffer) {
   return Array.from(d, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function fetchChecked(url, want) {
-  const r = await fetch(url, { cache: "no-cache", credentials: "same-origin" });
-  if (!r.ok) { throw new Error(`${r.status} for ${url}`); }
+async function fetchFile(url, want, local) {
+  const r = await fetch(url, local
+    ? { cache: "no-store", credentials: "same-origin", redirect: "error" }
+    : { cache: "no-cache", credentials: "same-origin" });
+  if (!r.ok) { throw new Error("Place file unavailable"); }
   const buffer = await r.arrayBuffer();
   if (want) {
     const got = await sha256(buffer);
-    if (got !== null && got !== String(want).toLowerCase()) { throw new Error(`checksum mismatch for ${url}`); }
+    if (got !== null && got !== String(want).toLowerCase()) { throw new Error("Place checksum mismatch"); }
   }
   return buffer;
 }
@@ -883,6 +977,14 @@ export function createTwinPlace({ twin, site, renderer = null, keep, bakeHidden 
   const group = new THREE.Group();
   group.name = "twin";
   site.add(group);
+  const local = Boolean(twin.pack);
+  const fetchChecked = (url, want) => fetchFile(url, want, local);
+  function warn(...args) { if (!local) { console.warn(...args); } }
+  function incomplete(error) {
+    failed = local ? "Incomplete place" : error.message;
+    warn("twin:", failed);
+    if (local) { twin.onFailure(); }
+  }
   const base = new URL(`../__twin/${S.name}/`, window.location.href); // the pack lives beside the page, outside the versioned modules
   const loaded = { chunks: 0, failed: 0, bytes: 0, triangles: 0, trees: 0, columns: 0, statues: 0, facades: 0, lightmapped: 0, masked: 0, detailed: 0, blocks: 0, keyframes: 0 };
   const shadowCasters = [];
@@ -994,7 +1096,7 @@ uniform vec3 uQmMist; uniform float uQmMistK; uniform vec3 ${mistAt}; varying ve
       const tex = new THREE.CompressedTexture(p.levels, p.width, p.height, THREE.RGB_S3TC_DXT1_Format, THREE.UnsignedByteType);
       tex.generateMipmaps = false; tex.minFilter = THREE.LinearMipmapLinearFilter; tex.magFilter = THREE.LinearFilter;
       return tex;
-    } catch (e) { console.warn("twin: picture in blocks", e.message); return null; } // the plain picture instead
+    } catch (e) { warn("twin: picture in blocks", e.message); return null; } // the plain picture instead
   }
   async function rgbmTexture(ref) {
     const buffer = await fetchChecked(new URL(ref.file, base).href, ref.sha256);
@@ -1071,7 +1173,7 @@ uniform vec3 uQmMist; uniform float uQmMistK; uniform vec3 ${mistAt}; varying ve
     if (!set.maps.length) { return null; }
     const b = leftOf(set);
     const jobs = [];
-    const lost = (key, e) => { if (!gone.has(key)) { gone.add(key); console.warn("twin: light", key, e.message); } };
+    const lost = (key, e) => { if (!gone.has(key)) { gone.add(key); if (local) { incomplete(e); } else { warn("twin: light", key, e.message); } } };
     const fetchInto = (list, i, key, make) => { if (!list[i] && !gone.has(key)) { jobs.push(once(key, make).then((tex) => arrivals.picture(tex, 2).then(() => { list[i] = tex; })).catch((e) => lost(key, e))); } };
     for (const { i, w } of b.slots) {
       if (w < 0.02 && b.slots.length > 1) { continue; } // too little to fetch it for
@@ -1088,7 +1190,9 @@ uniform vec3 uQmMist; uniform float uQmMistK; uniform vec3 ${mistAt}; varying ve
     const P = part ? PARTS[part] : null;
     const maps = geometry.attributes.uv1 ? mapsFor(pack, chunk) : [];
     const useLm = maps.length > 0;
-    const useMask = useLm && maskChunk !== null && maps.every((m) => m.shadow || m.tree);
+    // Local masks project three fixed bearings. Use the actual sun's still
+    // map instead so a wall and its shadow meet at every hour.
+    const useMask = useLm && !(local && still) && maskChunk !== null && maps.every((m) => m.shadow || m.tree);
     const set = { maps, lm: maps.map(() => null), mask: maps.map(() => null) };
     for (let w = wanted(set, useMask); w; w = wanted(set, useMask)) { await w; } // the sun's hours now (one that fails: the next nearest); the others when it nears them (relight)
     const ownMap = src.map || null;
@@ -1122,6 +1226,7 @@ uniform vec3 uQmMist; uniform float uQmMistK; uniform vec3 ${mistAt}; varying ve
     if (part === "iron") { mat.alphaToCoverage = true; }
     const glass = role === "facade" && Boolean(ownMap); // the panes in a photographed wall, its darkest parts, mirror the sky
     const flags = `${role === "statue" || role === "thing" ? "S" : ""}${useLm ? "L" : ""}${useMask ? "M" : ""}${detail ? "D" : ""}${glass ? "G" : ""}${part ? "-" + part : ""}`;
+    const street = local && still && role === "facade";
     const worn = Boolean(geometry.attributes._ao); // the build's own shade in the corners
     mat.onBeforeCompile = (sh) => {
       Object.assign(sh.uniforms, u, STILL);
@@ -1148,7 +1253,14 @@ ${worn ? "varying float vQmAo;" : ""}
 ${still ? "varying vec3 vQmStillP; varying vec3 vQmStillN;" + QM_STILL_GLSL : ""}
 ${P ? `${uses("uQmSunF") ? "uniform vec3 uQmSunF;\n" : ""}${P.pars}\n${P.extra || ""}` : ""}`)
         .replace("#include <map_fragment>", `${P && P.sharper ? MAP_SHARPER : "#include <map_fragment>"}
-${P ? P.albedo : ""}
+${P ? P.albedo : ""}${street ? `
+  // The distance of the wall plane from the pack origin is constant
+  // across its triangles. Let each front weather a little differently.
+  float plane = dot(vQmStillP.xz, vQmStillN.xz);
+  float height = max(vQmStillP.y, 0.0);
+  float age = sin(plane * 1.73) * 0.09 + sin(height * 1.6 + plane) * 0.035;
+  float foot = 0.55 + 0.45 * smoothstep(0.0, 1.15, height);
+  diffuseColor.rgb *= foot * (0.81 + age + 0.19 * smoothstep(0.0, 12.0, height));` : ""}
 #ifdef QM_DETAIL
   {
     // what the ground's picture cannot hold (under a hand's breadth): the grain and the relief of its two surfaces, the sand's laid
@@ -1220,7 +1332,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
               }` : ""}
             #endif`);
     };
-    mat.customProgramCacheKey = () => `twin-lit-${flags}`;
+    mat.customProgramCacheKey = () => `twin-lit-${flags}${street ? "-street" : ""}`;
     if (useLm) { litSets.push({ ...set, useMask, u, mat }); }
     mat.userData.pictures = [...(useLm ? set.lm : []), ...(useMask ? set.mask : []), ...(detail || [])]; // sent to the GPU before it is drawn
     src.dispose();
@@ -1245,7 +1357,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     const buffer = await fetchChecked(url.href, chunk.sha256);
     loaded.bytes += buffer.byteLength;
     if (LIT.has(chunk.role)) { advance(); }
-    const loader = bytesImages(new GLTFLoader(), chunk.role === "statue" ? null : inBlocks); // (the monument's lettering stays whole)
+    const loader = bytesImages(new GLTFLoader(), chunk.role === "statue" || (local && TREADS.has(chunk.role)) ? null : inBlocks); // (the monument's lettering stays whole)
     const gltf = await loader.parseAsync(buffer, new URL("./", url).href);
     const root = gltf.scene;
     root.name = chunk.file;
@@ -1350,9 +1462,16 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   const grown = []; // { e, n, y, height, radius } in the frame, for the camera's grid
   async function loadTrees() {
     if (!pack || !pack.trees) { return []; }
-    const r = await fetch(new URL(pack.trees, base).href, { cache: "no-cache", credentials: "same-origin" });
-    if (!r.ok) { throw new Error(`${r.status} for ${pack.trees}`); }
-    const doc = await r.json();
+    const url = new URL(pack.trees, base).href;
+    let doc;
+    if (local) {
+      const bytes = await fetchChecked(url, pack.sums.get(pack.trees));
+      doc = JSON.parse(new TextDecoder().decode(bytes));
+    } else {
+      const r = await fetch(url, { cache: "no-cache", credentials: "same-origin" });
+      if (!r.ok) { throw new Error(`${r.status} for ${pack.trees}`); }
+      doc = await r.json();
+    }
     const out = [];
     for (const t of treesIn(Array.isArray(doc) ? doc : doc && doc.trees, pack.treesWithin)) {
       const [x, z] = frame.toSite(t.e, t.n);
@@ -1377,10 +1496,14 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   }
 
   let failed = null;
-  const packReady = fetch(new URL("pack.json", base).href, { cache: "no-cache", credentials: "same-origin" })
-    .then((r) => { if (!r.ok) { throw new Error(`no twin pack (${r.status})`); } return r.json(); })
-    .then((doc) => {
-      pack = readPack(doc, S.name);
+  const manifest = local ? Promise.resolve(twin.pack) :
+    fetch(new URL("pack.json", base).href, { cache: "no-cache", credentials: "same-origin" })
+      .then(async (r) => {
+        if (!r.ok) { throw new Error("No twin pack"); }
+        return readPack(await r.json(), S.name);
+      });
+  const packReady = manifest.then((data) => {
+      pack = data;
       ex = pack.exposure;
       loaded.keyframes = pack.keyframes.length;
       frame = siteFrame(S, pack);
@@ -1392,7 +1515,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     });
   // the near chunks first (what stands round the plaza, on its ground), each drawn once its pictures and
   // shaders are ready, then the rest of the town
-  const chunksOf = (list) => Promise.all(list.map((c) => loadChunk(c).then((root) => ({ c, root })).catch((e) => { loaded.failed += 1; console.warn("twin: chunk", c.file, e.message); return null; }))).then((all) => all.filter(Boolean));
+  const chunksOf = (list) => Promise.all(list.map((c) => loadChunk(c).then((root) => ({ c, root })).catch((e) => { loaded.failed += 1; warn("twin: chunk", c.file, e.message); return null; }))).then((all) => all.filter(Boolean));
   // the square's own things, where the pack has them (a balustrade, lamps, benches: real-twin-things.js), once the place round
   // them stands; lit as the monument is, and casting in the near still map
   let things = null;
@@ -1420,19 +1543,20 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     relight();
     await arrivals.work(() => castStill(null), 2);
     await Promise.all(roots.map((x) => arrivals.bring(x.root, 2)));
-  }).catch((e) => { failed = e.message; console.warn("twin:", e.message); });
+  }).catch(incomplete);
   const ready = near.then(async () => {
     if (failed) { return; }
-    const credits = loadAttribution().catch((e) => { console.warn("twin: attribution", e.message); });
+    const credits = local ? null : loadAttribution().catch((e) => { warn("twin: attribution", e.message); });
     // the rise's coarse tiles are not drawn yet (module comment)
     await Promise.all((await chunksOf(pack.chunks.filter((c) => !LIT.has(c.role) && c.role !== "rise"))).map((x) => arrivals.bring(x.root, 0)));
     await arrivals.work(() => castStill(plants), 0);
-    await furnish().catch((e) => { console.warn("twin: things", e.message); });
+    if (local) { await furnish(); }
+    else { await furnish().catch((e) => { warn("twin: things", e.message); }); }
     if (packer) { packer.stop(); } // (a light map or mask wanted later starts it again)
     await credits;
     if (loaded.failed) { throw new Error("Incomplete place"); }
-  }).catch((e) => { failed = e.message; console.warn("twin:", e.message); });
-  const trees = near.then(() => (failed ? [] : loadTrees())).catch((e) => { console.warn("twin: trees", e.message); return []; });
+  }).catch(incomplete);
+  const trees = near.then(() => (failed ? [] : loadTrees())).catch((e) => { if (local) { incomplete(e); } else { warn("twin: trees", e.message); } return []; });
 
   /* the light now: the exposure, the photographs' relighting, the lightmaps' blend */
   const q = new THREE.Quaternion();
@@ -1447,6 +1571,13 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   function planted(list) { plants = list; return castStill(plants); }
   function relight() {
     lit = exposureAt(sun.elevation, ex, toneExposure);
+    if (local) {
+      // Keep the low sun warm past sunrise. The same light reaches the
+      // leaves, the walkers and the white balance of the baked bounce.
+      const warm = smooth(8, 22, sun.elevation) * (1 - smooth(38, 60, sun.elevation));
+      lit.color[1] *= 1 - 0.065 * warm;
+      lit.color[2] *= 1 - 0.18 * warm;
+    }
     const p = ex.photo;
     worldDir(PHOTO.uQmSunW.value, sun.azimuth, Math.max(sun.elevation, 0));
     worldDir(PHOTO.uQmCapW.value, p.captureAzimuth, p.captureElevation);
@@ -1547,7 +1678,9 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   const guardStats = { pulled: 0, lifted: 0, cells: 0 };
   async function buildGrid() {
     const [ax, az] = pack && pack.anchor ? [pack.anchor.e, -pack.anchor.n] : [0, 0];
-    const g = makeGrid(ax - 450, ax + 450, az - 450, az + 450, 4);
+    // Style 2 has small street furniture. Resolve a bench, not a four-metre block.
+    const g = local ? makeGrid(-S.radius, S.radius, -S.radius, S.radius, 0.25)
+      : makeGrid(ax - 450, ax + 450, az - 450, az + 450, 4);
     group.updateMatrixWorld(true);
     const inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
     const m = new THREE.Matrix4();
@@ -1563,7 +1696,8 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
           for (let i = from; i + 2 < Math.min(n, from + GRID_SLICE * 3); i += 3) {
             const i0 = idx ? idx.getX(i) : i; const i1 = idx ? idx.getX(i + 1) : i + 1; const i2 = idx ? idx.getX(i + 2) : i + 2;
             a.fromBufferAttribute(pos, i0).applyMatrix4(m); b.fromBufferAttribute(pos, i1).applyMatrix4(m); c.fromBufferAttribute(pos, i2).applyMatrix4(m);
-            gridAdd(g, layer, a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+            if (local && layer === "top") { markSolid(g, a, b, c); }
+            else { gridAdd(g, layer, a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z); }
           }
         }, 0);
       }
@@ -1573,9 +1707,36 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       gridAdd(g, "top", x - r, y, z - r, x + r, y, z + r, x - r, y, z + r);
       gridAdd(g, "top", x + r, y, z - r, x + r, y, z + r, x - r, y, z - r);
     }
+    if (local) {
+      // Kerbs are painted into the paving, with no height. Sample the paving
+      // rings from outside in so the sharpest one owns each cell.
+      g.edge = new Uint8Array(g.floor.length);
+      for (const o of floors) { await arrivals.work(() => markEdges(g, o), 1); }
+    }
     guardStats.cells = g.top.reduce((k, v) => k + (v > -Infinity ? 1 : 0), 0);
     return g;
   }
+  const point = new THREE.Vector3();
+  function streetFog(camera, fog, scale, overhead) {
+    if (!pack) { return; }
+    group.worldToLocal(point.copy(camera));
+    const reach = (p) => S.radius - Math.max(Math.abs(p.x), Math.abs(p.z));
+    const start = S.radius - Math.max(Math.abs(pack.anchor.e), Math.abs(pack.anchor.n));
+    const ratio = Math.max(0.5, reach(point)) / start;
+    // From above, include the vertical distance to the square.
+    fog.near = (S.haze.near * 0.62 * ratio + overhead * Math.abs(point.y)) * scale;
+    fog.far = (S.haze.far * ratio + overhead * Math.abs(point.y)) * scale;
+  }
+  function clear(x, z, radius) {
+    if (!grid) { return false; }
+    // The walkers use the world's axes in metres, before the site's yaw.
+    // Use the same world-to-pack transform as the ground lightmap.
+    point.set(x, 0, z).applyMatrix4(site.parent.matrixWorld).applyMatrix4(FRAME.value);
+    return clearGround(grid, point.x, point.z, radius);
+  }
+  const walkable = local ? Promise.all([ready, trees]).then(async () => {
+    if (!failed) { grid = await buildGrid(); }
+  }).catch(incomplete) : null;
   let viewer = null; // the camera, once the place has one to guard
   function guard(stage) {
     const { camera, controls } = stage;
@@ -1589,7 +1750,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       tv.copy(controls.target); group.worldToLocal(tv);
       cv.copy(camera.position); group.worldToLocal(cv);
       const outward = controls.enabled && cv.distanceTo(tv) > distance + 1e-4;
-      const r = clampOrbit(grid, tv.toArray(), cv.toArray(), { outward });
+      const r = clampOrbit(grid, tv.toArray(), cv.toArray(), local ? { outward, margin: 0.25, near: 1 } : { outward });
       distance = cv.fromArray(r.cam).distanceTo(tv);
       if (!r.pulled && !r.lifted) { return; }
       if (r.pulled) { guardStats.pulled += 1; }
@@ -1597,14 +1758,15 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       camera.position.copy(group.localToWorld(cv));
       camera.lookAt(controls.target);
     };
-    Promise.all([ready, trees]).then(async () => { if (!off.done && !failed) { const g = await buildGrid(); if (!off.done) { grid = g; check(); } } });
+    if (local) { walkable.then(check); }
+    else { Promise.all([ready, trees]).then(async () => { if (!off.done && !failed) { const g = await buildGrid(); if (!off.done) { grid = g; check(); } } }); }
     controls.addEventListener("change", check);
     stopGuard = () => { off.done = true; controls.removeEventListener("change", check); };
     return stopGuard;
   }
 
   /* the credits panel: the data's producers and licence, the place's time and the sun */
-  let panel = null; let timeLine = null; let stopCredit = null;
+  let panel = null; let credit = null; let timeLine = null; let stopCredit = null;
   function clock() {
     if (!timeLine) { return; }
     let time = "";
@@ -1616,6 +1778,16 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     if (panel || !container || typeof document === "undefined") { return null; }
     panel = document.createElement("details");
     panel.className = "qm-twin-credits";
+    if (local) {
+      credit = document.createElement("a");
+      credit.className = "place-credit";
+      credit.setAttribute("data-label-avoid", "");
+      credit.href = "https://www.openstreetmap.org/copyright";
+      credit.target = "_blank";
+      credit.rel = "noopener noreferrer";
+      credit.referrerPolicy = "no-referrer";
+      container.append(credit);
+    }
     panel.setAttribute("data-label-avoid", "");
     const summary = document.createElement("summary");
     Object.assign(summary.style, { cursor: "pointer", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" });
@@ -1629,6 +1801,12 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       body.replaceChildren();
       const a = attribution;
       const zh = getLang() === "zh";
+      if (credit) {
+        credit.textContent = S.source[getLang()];
+        summary.textContent = say("place.sun");
+        clock();
+        return;
+      }
       summary.textContent = say("twin.credits") + (zh ? "：" + S.source.zh : ": " + S.source.en);
       // The summary always carries the site's built-in credit, even if the longer text is unavailable.
       for (const text of a ? [a.fr, a.en] : loading ? [say("twin.loading")] : []) {
@@ -1669,7 +1847,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   }
 
   return {
-    group, get yaw() { return frame.yaw; }, sunSite, light, near, ready, trees, shadowCasters, setTime,
+    group, streetFog, walkable, clear, get yaw() { return frame.yaw; }, sunSite, light, near, ready, trees, shadowCasters, setTime,
     step, baked, aloft, grow, planted, look, live, hides, under, credits, clock, guard, removeSun, equirectIrradiance, createDaySky, DAY_SKY, // the sky's measure and the day's own, for real-env.js
     metered() { return meter ? meter.read() : Promise.resolve(null); }, // for a check: the level and the stops now
     bakedLight(on) { LM_ON.value = on ? 1 : 0; }, // for comparing: the ground with and without its baked light
@@ -1691,6 +1869,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       site.remove(group); if (still) { still.dispose(); } if (packer) { packer.stop(); } if (meter) { meter.dispose(); }
       if (stopGuard) { stopGuard(); }
       if (stopCredit) { stopCredit(); }
+      credit?.remove();
       if (panel) { panel.remove(); panel = null; }
       if (statsBox) { cancelAnimationFrame(statsRaf); statsBox.remove(); statsBox = null; }
     },

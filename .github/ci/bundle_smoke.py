@@ -16,7 +16,7 @@ there), so no real profile, app configuration or sign-in entry is read or change
 1. bundle.json names the version that the bundled Python and the Node command line print.
 2. server_smoke.py passes with the bundled Python (`quotemem check`, `serve` and its HTTP API).
 3. `quotemem start` before any setup exits 3 and starts nothing.
-4. With a service.env for a local stub provider (.github/ci/server_smoke.py's), `quotemem start`
+4. After `setup --yes` checks and saves the local stub provider, `quotemem start`
    exits 0, /agent/ready answers 200 and the service lock records the bundle's runtime.
 5. The MCP server a desktop app starts (`node quotemem.mjs mcp` with QUOTEMEM_AUTO=0) lists its
    8 tools, quotemem_add among them, and quotemem_search answers.
@@ -53,6 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server_smoke  # noqa: E402
 
 WINDOWS = os.name == "nt"
+OUTPUT_TAIL = server_smoke.OUTPUT_TAIL
 # `quotemem start` exits 3 when QuoteMem is not set up yet (integrations/cli/open.mjs).
 NOT_SET_UP = 3
 TOOLS = 8
@@ -142,14 +143,22 @@ def clean_env(home: Path, port: int) -> dict[str, str]:
     return env
 
 
-def write_service_env(home: Path, stub_url: str, data: Path) -> None:
-    """What the setup page writes, for the stub provider; no tray on a machine without a desktop."""
-    folder = home / ".quotemem"
-    folder.mkdir(parents=True, exist_ok=True)
-    lines = [f"QUOTEMEM_CHAT_BASE_URL={stub_url}", "QUOTEMEM_CHAT_MODEL=stub-chat",
-             "QUOTEMEM_CHAT_API_KEY=stub-key", "QUOTEMEM_CHAT_STRUCTURED_OUTPUT=json_object",
-             "QUOTEMEM_EMBED_MODEL=stub-embed", "QUOTEMEM_TRAY=off", f"QUOTEMEM_DATA_DIR={data}"]
-    (folder / "service.env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+def setup(bundle: Bundle, env: dict[str, str], home: Path, stub_url: str, data: Path) -> None:
+    """Run the first key check once. A saved file alone does not mean the check finished."""
+    settings = home / ".quotemem" / "service.env"
+    check(not settings.exists(), "first setup starts with no saved settings")
+    command = [bundle.node, bundle.cli, "setup", "--yes", "--preset", "custom",
+               "--chat-url", stub_url, "--chat-model", "stub-chat",
+               "--chat-structured-output", "json_object", "--embed-url", stub_url,
+               "--embed-model", "stub-embed"]
+    code, said = run(command, {**env, "QUOTEMEM_CHAT_API_KEY": "stub-key",
+                              "QUOTEMEM_EMBED_API_KEY": "stub-key"})
+    check(code == 0 and "Key works." in said and settings.is_file(),
+          f"first setup checks and saves settings (exit {code}, saved={settings.is_file()})"
+          + ("" if code == 0 and "Key works." in said else f" {said[-OUTPUT_TAIL:]!r}"))
+    # Keep the actual saved provider settings. Only add the headless test options.
+    with settings.open("a", encoding="utf-8") as stream:
+        stream.write(f"\nQUOTEMEM_TRAY=off\nQUOTEMEM_DATA_DIR={data}\n")
 
 
 def run(command: Sequence[str | Path], env: dict[str, str],
@@ -256,7 +265,7 @@ class Mcp:
             line = stdout.readline()
             if not line:
                 raise SystemExit("BUNDLE SMOKE FAIL: the MCP server closed its output: "
-                                 + "".join(self.errors)[-600:])
+                                 + "".join(self.errors)[-OUTPUT_TAIL:])
             try:
                 document = json.loads(line)
             except ValueError:
@@ -305,7 +314,7 @@ def mcp_check(bundle: Bundle, env: dict[str, str]) -> None:
 def start_and_stop(bundle: Bundle, env: dict[str, str], home: Path, port: int,
                    start: Sequence[str | Path], stop: Sequence[str | Path], how: str) -> None:
     code, output = run(start, env)
-    check(code == 0, f"{how} start exits 0 once the service serves ({output[-300:]!r})")
+    check(code == 0, f"{how} start exits 0 once the service serves ({output[-OUTPUT_TAIL:]!r})")
     check(ready(port) == 200, "/agent/ready answers 200")
     lock = lock_of(home)
     check(lock.get("runtime") == "bundle",
@@ -314,7 +323,7 @@ def start_and_stop(bundle: Bundle, env: dict[str, str], home: Path, port: int,
     if how == "quotemem":
         mcp_check(bundle, env)
     code, output = run(stop, env)
-    check(code == 0, f"{how} stop exits 0 ({output[-200:]!r})")
+    check(code == 0, f"{how} stop exits 0 ({output[-OUTPUT_TAIL:]!r})")
     left = settled(bundle.tree)
     check(not left, "nothing of the bundle is left running" + (f": {left}" if left else ""))
 
@@ -323,6 +332,12 @@ def smoke(tree: Path, work: Path, port: int) -> None:
     bundle = Bundle(tree)
     check(bundle.python.is_file() and bundle.node.is_file() and bundle.cli.is_file(),
           f"the tree has its Python, Node and command line ({tree})")
+    licenses = tree / "LICENSES/python-packages"
+    anyascii = licenses / "anyascii-0.3.3/licenses/LICENSE"
+    check("ISC License" in anyascii.read_text("utf-8"), "AnyAscii licence is in the bundle")
+    notice = (licenses / f"quotemem-{bundle.version}/licenses/NOTICE").read_text("utf-8")
+    check("places/paving.webp" in notice and "places/town.webp" in notice,
+          "the bundle credits both Place textures")
     check(not running_in(tree), "nothing of the bundle runs before the test")
     home = work / "用户 home"
     env = clean_env(home, port)
@@ -340,10 +355,10 @@ def smoke(tree: Path, work: Path, port: int) -> None:
                       Path(__file__).with_name("server_smoke.py"), "--python", bundle.python],
                      env, timeout=900)
     check(code == 0 and "SMOKE OK" in said, "server_smoke.py passes with the bundled Python"
-          + ("" if code == 0 else f": {said[-800:]}"))
+          + ("" if code == 0 else f": {said[-OUTPUT_TAIL:]}"))
 
     code, said = run([bundle.node, bundle.cli, "start"], env)
-    check(code == NOT_SET_UP, f"start before setup exits {NOT_SET_UP} ({said[-200:]!r})")
+    check(code == NOT_SET_UP, f"start before setup exits {NOT_SET_UP} ({said[-OUTPUT_TAIL:]!r})")
     check(not settled(tree, 3), "start before setup starts nothing")
 
     stub = ThreadingHTTPServer(("127.0.0.1", 0), server_smoke.StubProvider)
@@ -351,7 +366,7 @@ def smoke(tree: Path, work: Path, port: int) -> None:
     urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
     try:
         stub_url = f"http://127.0.0.1:{stub.server_address[1]}/v1"
-        write_service_env(home, stub_url, work / "数据 data")
+        setup(bundle, env, home, stub_url, work / "数据 data")
         start_and_stop(bundle, env, home, port, [bundle.node, bundle.cli, "start"],
                        [bundle.node, bundle.cli, "stop"], "quotemem")
         exe = tree / LAUNCHERS[0]

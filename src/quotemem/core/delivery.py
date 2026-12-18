@@ -24,9 +24,11 @@ from quotemem.core.query import ReturnedEvidenceV1, ReturnedItemV1, ReturnedMemo
 from quotemem.core.readability import (
     EvidencePart,
     Readability,
+    SpanRef,
     VersionContent,
     WorldIndex,
     WorldMemory,
+    quote_pieces,
 )
 from quotemem.core.recall_corpora import MemoryDocument, memory_corpus
 from quotemem.core.recall_snapshot import RecallSnapshot, SourceRowV2
@@ -194,6 +196,8 @@ class RenderedQuote:
     continues: bool = False
     quote: str = field(default="", compare=False)
     """The quoted text alone, for renderings other than delivery's; not part of equality."""
+    source_date: str | None = field(default=None, compare=False)
+    """The source date already in the rendered line, when the source has one."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +207,8 @@ class RenderedQuotes:
     lines: tuple[RenderedQuote, ...]
     omitted: int
     join_parts: bool = False
+    cut: bool = False
+    """A forget withheld words of a quote: what is left of it is shown."""
 
 
 _MONTHS = (
@@ -356,14 +362,19 @@ def rendered_quotes(
         keys = tuple(sorted(order(member) for member in version.support_groups[position]))
         return -max(key[0] for key in keys), keys
 
-    newest = version.support_groups[min(readable.groups, key=group_order)]
-    first = set(newest)
+    # A quote a forget cut shows what is left of it; with nothing left the statement stands alone.
+    pieces = {position: _pieces(version.quote_spans[position], sources)
+              for position in (*readable.spans, *readable.cut)}
+    first: set[int] = set(version.support_groups[min(readable.groups, key=group_order)]
+                          if readable.groups else ())
     ordered = [
         *sorted(first, key=order),
-        *sorted((position for position in readable.spans if position not in first), key=order),
+        *sorted((position for position in pieces if position not in first), key=order),
     ]
     unique: dict[QuoteKey, int] = {}
     for position in ordered:
+        if not pieces[position]:
+            continue
         span = version.quote_spans[position]
         unique.setdefault((span.evidence_id, span.byte_start, span.byte_end), position)
 
@@ -399,33 +410,44 @@ def rendered_quotes(
         if continuations:
             selected = group
     lines: list[RenderedQuote] = []
-    for number, position in enumerate(selected, 1):
+    shown = [(position, piece) for position in selected for piece in pieces[position]]
+    for number, (position, (start, end, quote)) in enumerate(
+            shown if continuations else shown[:4], 1):
         span = version.quote_spans[position]
         source = sources[span.evidence_id]
-        data = source.text.encode("utf-8")
-        if (
-            source.object_id != span.evidence_id
-            or (len(data) != source.byte_end - source.byte_start)
-            or not source.byte_start <= span.byte_start < span.byte_end <= source.byte_end
-        ):
-            raise QuoteMemError("service_unhealthy",
-                                "A quote has inconsistent Evidence coordinates")
-        try:
-            quote = data[
-                span.byte_start - source.byte_start : span.byte_end - source.byte_start
-            ].decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise QuoteMemError("service_unhealthy", "A quote splits a UTF-8 character") from error
         key = (span.evidence_id, span.byte_start, span.byte_end)
+        source_date = format_date(said_time(source), source.time_granularity)
         text = (
             f"Quote {number} ({source.role or 'not provided'}; "
             f"speaker: {canonical_json(speakers.get(key))}; "
-            f"source date: {format_date(said_time(source), source.time_granularity)}): "
+            f"source date: {source_date}): "
             f"{canonical_json(quote)}"
         )
-        lines.append(RenderedQuote(text, *key, role=source.role, speaker=speakers.get(key),
-                                   continues=position in continuations, quote=quote))
-    return RenderedQuotes(tuple(lines), max(0, len(positions) - len(lines)), join_parts)
+        lines.append(RenderedQuote(text, span.evidence_id, start, end, role=source.role,
+                                   speaker=speakers.get(key),
+                                   continues=position in continuations, quote=quote,
+                                   source_date=None if source.source_observed_at is None
+                                   else source_date))
+    total = sum(len(pieces[position]) for position in positions)
+    return RenderedQuotes(tuple(lines), max(0, total - len(lines)), join_parts,
+                          cut=bool(readable.cut))
+
+
+def _pieces(
+    span: SpanRef, sources: Mapping[str, QuoteSource],
+) -> tuple[tuple[int, int, str], ...]:
+    """`quote_pieces` of a span, its Evidence coordinates checked first."""
+    source = sources[span.evidence_id]
+    if (
+        source.object_id != span.evidence_id
+        or len(source.text.encode("utf-8")) != source.byte_end - source.byte_start
+        or not source.byte_start <= span.byte_start < span.byte_end <= source.byte_end
+    ):
+        raise QuoteMemError("service_unhealthy", "A quote has inconsistent Evidence coordinates")
+    try:
+        return quote_pieces(span, source)
+    except UnicodeDecodeError as error:
+        raise QuoteMemError("service_unhealthy", "A quote splits a UTF-8 character") from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -454,6 +476,12 @@ class MemoryPresentation:
     said: date | None
     valid_through: bool = False
     kind: MemoryKind = "state"
+
+    @property
+    def source_removed(self) -> bool:
+        """Whether a forget withheld words the memory quotes; it keeps its statement, and
+        what is left of the quotes is shown."""
+        return self.quotes.cut
 
 
 @dataclass(frozen=True, slots=True)
@@ -666,9 +694,9 @@ def delivery_projections(
                 last = format_last_unit(shown_end, end.granularity)
         if last is not None:
             valid_to = last
-        usable = read.p_quote(version)
         group_positions = {
-            position for group in usable.groups for position in version.support_groups[group]
+            position for group in read.p_quote(version).groups or read.sources(version)
+            for position in version.support_groups[group]
         }
         support = [
             sources[version.quote_spans[position].evidence_id] for position in group_positions

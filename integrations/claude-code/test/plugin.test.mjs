@@ -645,3 +645,46 @@ test('lastAssistantText reads only the tail and tolerates junk', () => {
   assert.equal(lastAssistantText(path.join(root, 'missing.jsonl')), null);
   assert.equal(lastAssistantText(undefined), null);
 });
+
+test('forget: Stop hands off a read forget before SessionEnd', async () => {
+  const statement = 'Please forget that my sister is called Ana.';
+  let acknowledge;
+  const delayed = new Promise((resolve) => { acknowledge = resolve; });
+  const server = await serve({
+    '/memory/add': async (body) => {
+      if (body.messages.some((message) => message.content === statement)) await delayed;
+      return ADDED();
+    },
+    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
+    '/memory/forget/confirm': () => verified(),
+  });
+  const cc = install(server, { env: IN_TURN_FORGET });
+  const session = 'sess-forget-close';
+  await cc.turn(session, 1, 'My sister is called Ana.', 'Noted.');
+  const forget = await cc.prompt(session, 'prompt-2', statement);
+  assert.ok(context(forget)?.startsWith(FORGET_HEADER));
+  await waitFor(() => server.of('/memory/forget/confirm').length === 1, 8000, 'keyed forget confirm');
+  assert.ok(server.of('/memory/forget/prepare')[0].body.request_key);
+  const sessions = path.join(cc.stateDir, 'sessions');
+  const name = fs.readdirSync(sessions).find((entry) => entry.endsWith('.json'));
+  assert.ok(name);
+  const state = () => JSON.parse(fs.readFileSync(path.join(sessions, name), 'utf8'));
+  const readKey = state().open.users[0].forgetTurnKey;
+  assert.ok(readKey);
+  try {
+    const stopped = await cc.stop(session, 'prompt-2', 'Done.');
+    assert.equal(stopped.code, 0);
+    assert.deepEqual(state().capture.pending, []);
+    // No SessionEnd hook. A delayed delivery must still contain the original
+    // bound turn for the service's own Add to settle and mask.
+    await waitFor(() => server.of('/memory/add').length === 2, 8000, 'forget turn delivery');
+    const [first, forgetTurn] = server.of('/memory/add').map((request) => request.body);
+    assert.deepEqual(first.messages.map((message) => message.content), ['My sister is called Ana.', 'Noted.']);
+    assert.deepEqual(forgetTurn.messages.map((message) => message.content), [statement, 'Done.']);
+    assert.equal(forgetTurn.messages[0].forget_turn_key, readKey);
+  } finally {
+    acknowledge();
+  }
+  await cc.stop(session, 'prompt-2', 'Done.');
+  assert.equal(server.of('/memory/add').length, 2);
+});

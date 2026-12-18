@@ -82,6 +82,8 @@ def read_knowledge_view(
             identifier: str | None = head.current_revision_id
             newer_version, newer_time = head.version + 1, query_time
             chosen: RevisionRowV2 | None = None
+            later: RevisionRowV2 | None = None
+            told = True
             seen: set[str] = set()
             while identifier is not None:
                 check_active()
@@ -103,7 +105,13 @@ def read_knowledge_view(
                     or canonical_json(revision.snapshot) != head.snapshot_json
                 ):
                     raise QuoteMemError("delivery_stale", "Knowledge head differs from its pin")
-                if chosen is None and revision.recorded_at <= recorded_as_of:
+                # A version before a forget's rewording, or before the history the forget left,
+                # may tell what it took.
+                told = told and read.p_old(revision.version, head.history_from) and not (
+                    later is not None and later.op == "requote"
+                    and later.snapshot.statement_digest != revision.snapshot.statement_digest)
+                later = revision
+                if chosen is None and told and revision.recorded_at <= recorded_as_of:
                     chosen = revision
                 newer_version, newer_time = revision.version, revision.recorded_at
                 identifier = revision.previous_revision_id

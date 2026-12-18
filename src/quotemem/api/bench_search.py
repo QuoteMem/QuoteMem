@@ -47,7 +47,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import AbstractContextManager, ExitStack, nullcontext
-from dataclasses import asdict, astuple, dataclass, field, replace
+from dataclasses import asdict, astuple, dataclass, field
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol, cast
 
@@ -74,10 +74,8 @@ from quotemem.core.add_read_view import EvidenceRecord, MessageKey, MessageRecor
 from quotemem.core.controls import (
     HANDLED_PURPOSE,
     ForgetAddV1,
-    ForgetKeptV1,
     ForgetMarksV1,
     ForgetShadowV1,
-    ForgetWithdrawnV1,
 )
 from quotemem.core.delivery import DeliveryProjection, MemoryMode, QuoteKey, delivery_projections
 from quotemem.core.entities import USER, QuoteSpanV1
@@ -94,12 +92,10 @@ from quotemem.core.query import (
 )
 from quotemem.core.readability import Readability, VersionContent
 from quotemem.core.recall import (
-    AgentWithheld,
     EarlyHit,
     Hidden,
     ListedMemory,
     agent_listing,
-    agent_withheld,
     carried_parts,
     context_identity,
     recall_interactive,
@@ -115,14 +111,9 @@ from quotemem.core.recall_agent import (
 )
 from quotemem.core.recall_corpora import EvidenceDocument, MemoryDocument, SnapshotRecallCache
 from quotemem.core.recall_snapshot import RecallSnapshot, evidence_record
-from quotemem.core.run_inputs import InputMessageV1
 from quotemem.core.semantic import UNTRUSTED
-from quotemem.core.snapshot_memo import decoded_snapshot
-from quotemem.forget.hidden import ForgetRequestHiddenV2
-from quotemem.forget.recall_hide import HiddenIndex, hidden_in
 from quotemem.ingestion.early_parts import EarlyParts, EarlyView, forget_stamp, known_early
-from quotemem.ingestion.forget_requests import asked_part, forget_requests, request_reach
-from quotemem.ingestion.relearn import asserts
+from quotemem.ingestion.extraction_stage import withdrawn_memories
 from quotemem.providers.auth import AuthProvider, AuthRequest, PrincipalGrant
 from quotemem.providers.contracts import EmbeddingProvider
 from quotemem.service.delivery import (
@@ -252,8 +243,7 @@ def _ranking_digest(
     (query, options, clock, vector, policy, routes, exclusions and carried parts).
     The cache only memoizes the root, and a knowledge read is never reused, so its
     rows are no input here. Floats encode in their shortest round-trip form, so equal
-    digests mean equal inputs. An interactive ranking (``agent``) adds the scope's marks
-    and recorded forget shadow, as keys only.
+    digests mean equal inputs. An interactive ranking keys the terms and re-taught reply IDs.
     """
     value: dict[str, object] = {
         "generation": root.generation,
@@ -268,22 +258,9 @@ def _ranking_digest(
         "rerank": reranked,
     }
     if agent is not None:
-        recorded = agent.recorded
-        shadow: dict[str, object] = {
-            "marks": [list(mark) for mark in agent.marks],
-            "names": sorted(recorded.names),
-            "topics": sorted(sorted(topic) for topic in recorded.topics),
-        }
-        if agent.unmatched:
-            # Adds whose requests' words hide nothing more (`AgentContext.unmatched`).
-            shadow["unmatched"] = sorted(agent.unmatched)
-        if recorded.name_times or recorded.topic_times:
-            # A complete forget's stamps, only where it wrote them.
-            shadow["times"] = [
-                sorted(recorded.name_times.items()),
-                sorted((sorted(topic), when) for topic, when in recorded.topic_times.items()),
-            ]
-        value["agent"] = shadow
+        value["names"] = sorted(agent.replies.names)
+        value["topics"] = sorted(sorted(topic) for topic in agent.replies.topics)
+        value["retaught"] = sorted(agent.retaught)
     return hashlib.sha256(json.dumps(
         value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
@@ -374,6 +351,22 @@ def scope_marks(writer: ControlReader, scope: ScopeV1) -> tuple[QuoteSpanV1, ...
     return () if stored is None else tuple(ForgetMarksV1.model_validate(stored["value"]).spans)
 
 
+def _reply_shadow(
+    writer: ControlReader, scope: ScopeV1, digest: Callable[[str], str],
+) -> ForgetShadow:
+    """Key only raw assistant and tool parts against the committed forget record, each term with
+    the time of its forget: what was stored before, that forget read itself."""
+    stored = writer.get_control(f"forget_shadow:{scope.scope_id}")
+    if stored is None:
+        return ForgetShadow()
+    value = ForgetShadowV1.model_validate(stored["value"])
+    topics = tuple(map(frozenset, value.topics))
+    return ForgetShadow(
+        frozenset(value.names), topics, digest=digest,
+        name_times=dict(zip(value.names, value.name_times or (), strict=False)),
+        topic_seen=dict(zip(topics, value.topic_times or (), strict=False)))
+
+
 def note_listed(publisher: StoreReadModel, scope_id: str) -> None:
     """Record that a scope's memory list or graph is read (``api.memory_list``,
     ``api.memory_graph``): an Add of the scope in the next `WARM_AFTER_LISTING_SECONDS`
@@ -425,49 +418,6 @@ class ShadowKey:
             return key
 
 
-def scope_withdrawn(writer: ControlReader, scope: ScopeV1) -> frozenset[str]:
-    """The summary-only memories an in-chat forget withdrew (``forget_withdrawn:{s}``)."""
-    stored = writer.get_control(f"forget_withdrawn:{scope.scope_id}")
-    return frozenset() if stored is None else frozenset(
-        ForgetWithdrawnV1.model_validate(stored["value"]).memory_ids)
-
-
-def agent_context(
-    writer: ControlReader, scope: ScopeV1, digest: Callable[[str], str],
-    bind: Callable[[str, Any], str],
-) -> AgentContext:
-    """An agent read's forget inputs: marks, the recorded shadow, the request finder, what
-    the complete forgets kept and the Adds whose in-chat forget matched nothing.
-
-    Each is read from its own Control (another scope's is never read); the shadow holds
-    keyed digests only, and ``digest`` keys candidate terms the same way
-    (``Writer.bind_content`` under `SHADOW_PURPOSE`); ``bind`` is ``Writer.bind_content``,
-    which keys an Add as ``forget_add:{s}`` does (`HANDLED_PURPOSE`).
-    """
-    stored = writer.get_control(f"forget_shadow:{scope.scope_id}")
-    recorded = ForgetShadow(digest=digest)
-    if stored is not None:
-        value = ForgetShadowV1.model_validate(stored["value"])
-        names: list[str] = list(value.names)
-        topics: tuple[frozenset[str], ...] = tuple(frozenset(topic) for topic in value.topics)
-        # A complete forget (the ``agent`` Add mode) stamps its terms.
-        name_times: dict[str, int] = dict(zip(names, value.name_times, strict=True)) if (
-            value.name_times) else {}
-        topic_times: dict[frozenset[str], int] = dict(zip(
-            topics, value.topic_times, strict=True)) if value.topic_times else {}
-        # A stamped topic keyword's forget read the scope when it stamped it: a hit stored
-        # before is what it left. A name is not: only what its forget judged and kept
-        # is (``forget_kept:{s}``).
-        recorded = ForgetShadow(
-            frozenset(names), topics, digest=digest,
-            name_times=name_times, topic_times=topic_times, topic_seen=topic_times)
-    return AgentContext(
-        tuple((span.evidence_id, span.byte_start, span.byte_end)
-              for span in scope_marks(writer, scope)),
-        recorded, _asked, asserts, scope_kept(writer, scope), scope_unmatched(writer, scope),
-        _AddKey(bind, scope.scope_id), _reach, scope_parsed(writer, scope))
-
-
 def scope_parsed(
     writer: ControlReader, scope: ScopeV1,
 ) -> Mapping[str, Mapping[int, tuple[ParsedRange, ...]]]:
@@ -503,38 +453,6 @@ class _AddKey:
 
     def __call__(self, request_id: str) -> str:
         return self.bind(HANDLED_PURPOSE, {"scope": self.scope_id, "add": request_id})
-
-
-def scope_unmatched(writer: ControlReader, scope: ScopeV1) -> frozenset[str]:
-    """The keyed digests of the scope's Adds whose in-chat forget ran and matched nothing for
-    any of their requests (``forget_add:{s}``); a pending or forgotten request leaves its Add
-    out."""
-    stored = writer.get_control(f"forget_add:{scope.scope_id}")
-    if stored is None:
-        return frozenset()
-    return frozenset(entry.add for entry in ForgetAddV1.model_validate(stored["value"]).entries
-                     if entry.requests
-                     and all(row.status == "nothing_matched" for row in entry.requests))
-
-
-def scope_kept(
-    writer: ControlReader, scope: ScopeV1,
-) -> dict[tuple[str, str], tuple[tuple[int, int], ...]]:
-    """What the scope's complete forgets judged and kept (``forget_kept:{s}``): each kept
-    memory and Evidence part with the clock windows of the forgets that kept it. Only the
-    record's ``entries`` are read: its pending plans, each with the user's words and their
-    vector, are never parsed by a Search."""
-    stored = writer.get_control(f"forget_kept:{scope.scope_id}")
-    if stored is None:
-        return {}
-    found: dict[tuple[str, str], tuple[tuple[int, int], ...]] = {}
-    entries = cast(Mapping[str, Any], stored["value"]).get("entries", [])
-    for entry in ForgetKeptV1.model_validate({"entries": entries}).entries:
-        window = ((entry.start, entry.end),)
-        for key in (*(("memory", memory_id) for memory_id in entry.memories),
-                    *(("evidence", part_id) for part_id in entry.parts)):
-            found[key] = found.get(key, ()) + window
-    return found
 
 
 def _unheld(
@@ -616,11 +534,11 @@ def _prefix_version(writer: Writer, scope: ScopeV1) -> int:
 
 
 def _joined(
-    hidden: Hidden | None, parts: frozenset[str], memories: frozenset[str],
+    hidden: Hidden | None, parts: frozenset[str],
     *, exclude_untrusted: bool = False,
 ) -> Hidden | None:
-    """Include the unreviewed Evidence and the memories covered by unsettled requests."""
-    if not parts and not memories and not exclude_untrusted:
+    """Exclude Evidence that still awaits review."""
+    if not parts and not exclude_untrusted:
         return hidden
 
     def joined(document: MemoryDocument | EvidenceDocument) -> bool:
@@ -628,8 +546,7 @@ def _joined(
             item = document.snapshot if isinstance(document, MemoryDocument) else document.row
             if item.trust_tier == UNTRUSTED:
                 return True
-        identity = document.row.object_id
-        if identity in (parts if isinstance(document, EvidenceDocument) else memories):
+        if isinstance(document, EvidenceDocument) and document.row.object_id in parts:
             return True
         return hidden is not None and hidden(document)
 
@@ -649,11 +566,11 @@ def _without(
 
 
 def _filtered(
-    returned: tuple[ReturnedItemV1, ...], scope_id: str, held_memories: frozenset[str],
+    returned: tuple[ReturnedItemV1, ...], scope_id: str,
 ) -> tuple[ReturnedItemV1, ...]:
     """``returned`` without the memories the ``recall_filters`` hooks hide, ranked again
     from 1."""
-    gone = held_memories | recall_hidden(scope_id, tuple(
+    gone = recall_hidden(scope_id, tuple(
         target.object_id for target in returned if target.kind == "memory"))
     if not gone:
         return returned
@@ -682,24 +599,20 @@ class Hiding:
     """Everything Search hides for one user at one moment (`scope_hiding`).
 
     Attributes:
-        withdrawn: The summary-only memories an in-chat forget withdrew (`scope_withdrawn`).
-        agent: An agent read's forget inputs (`agent_context`); None for the bench ranking.
+        agent: Interactive read context, absent on the bench profile.
         held: What an accepted forget withholds until its erasure ends (`withheld_in`).
-        unsettled: The memories an unsettled forget request covers (`hidden_in`), but one that
-            names the user.
         unreviewed: The stored parts that wait for their review (`_unreviewed`).
-        hidden: What a ranking leaves out for ``held``, ``unsettled`` and ``unreviewed``; None
+        hidden: What a ranking leaves out for ``held`` and ``unreviewed``; None
             when that is nothing.
+        withdrawn: The session overviews a forget withdrew (``forget_withdrawn:{s}``): no
+            read gives one out again, nor does the last look before "forgotten" name it.
     """
 
-    withdrawn: frozenset[str]
     agent: AgentContext | None
     held: Withheld
-    unsettled: frozenset[str]
     unreviewed: _Unreviewed
     hidden: Hidden | None
-    projected: RecallSnapshot | None = None
-    """A read-only view of replies whose matching tombstones were taught again."""
+    withdrawn: frozenset[str] = frozenset()
 
     @property
     def identity(self) -> tuple[object, ...] | None:
@@ -711,10 +624,10 @@ class Hiding:
         may withhold it, and then no copy of it stays), while a ``recall_filters`` hook is
         set, and for a context that cannot be compared."""
         forgets = None if self.agent is None else context_identity(self.agent)
-        if self.projected is not None or forgets is None or self.held or (
+        if forgets is None or self.held or (
                 self.unreviewed.vouched or HOOKS.recall_filters):
             return None
-        return forgets, self.withdrawn, self.unsettled, self.unreviewed
+        return forgets, self.withdrawn, self.unreviewed
 
     def listing(
         self, root: RecallSnapshot, scope: ScopeV1, *, now: int, cache: SnapshotRecallCache,
@@ -738,24 +651,30 @@ class Hiding:
         History and Add results need no Search ranking to read these exclusions.
         """
         if not HOOKS.recall_filters:
-            return self.unsettled
-        return self.unsettled | recall_hidden(scope.scope_id, tuple(
+            return frozenset()
+        return recall_hidden(scope.scope_id, tuple(
             memory.memory_id for memory in cache.memory(scope.scope_id).documents))
 
-    def withheld(
-        self, root: RecallSnapshot, scope: ScopeV1, *, now: int, cache: SnapshotRecallCache,
-    ) -> AgentWithheld:
-        """The memories and parts of the scope an agent Search of ``root`` hides whatever it
-        asks: read from the reading it ranks (`agent_withheld`), with the parts waiting for
-        their review that no Search reads yet and what the ``recall_filters`` hooks hide."""
-        if self.agent is None:
-            raise QuoteMemError("service_unhealthy", "A view needs an agent read's forget inputs")
-        found = agent_withheld(root, scope_kind=scope.scope_kind, scope_id=scope.scope_id,
-                               now=now, context=self.agent, cache=cache, hidden=self.hidden,
-                               withdrawn=self.withdrawn)
-        return AgentWithheld(
-            found.memories | self.excluded(scope, cache),
-            found.parts | self.unreviewed.parts)
+    def projected(
+        self, root: RecallSnapshot, scope: ScopeV1, now: int,
+    ) -> tuple[RecallSnapshot, frozenset[str]]:
+        """Release a reviewed reply only after a later readable user teaching."""
+        if (self.agent is None or self.held or self.unreviewed.parts
+                or self.unreviewed.vouched):
+            return root, frozenset()
+        return after_reteach(root, scope.scope_id, now)
+
+    def withheld_parts(
+        self, root: RecallSnapshot, scope: ScopeV1, cache: SnapshotRecallCache,
+    ) -> frozenset[str]:
+        """Apply the live gates to Original text independently of Search indexing."""
+        held = root.held_evidence(scope.scope_id) | self.unreviewed.parts
+        if self.hidden is None:
+            return held
+        corpus = cache.evidence(scope.scope_id)
+        return held | frozenset(document.row.object_id
+                                for group in (corpus.documents, corpus.remainders)
+                                for document in group if self.hidden(document))
 
 
 def scope_hiding(
@@ -765,10 +684,8 @@ def scope_hiding(
 ) -> Hiding:
     """What Search hides for the scope's user now: the one place its hiding rules are gathered.
 
-    `SearchUseCase` ranks with it, and the view of the original text (``api/memory_source.py``)
-    shows no more than it lets through (`Hiding.withheld`). A rule that hides something of a
-    user from Search belongs here, or in the reading of the scope both use
-    (``core.recall._agent_scope``), never in one of the two alone.
+    Search and Original text share the erasure and review gates. Only Search
+    needs ranking vectors or a shadow for raw assistant and tool replies.
 
     Args:
         writer: The sole Writer, read only.
@@ -782,35 +699,14 @@ def scope_hiding(
         reviewed_only: Hide a part that waits for its review also where no early check runs
             (``QUOTEMEM_EARLY_SEARCH=0``), where a Search may show it.
     """
-    if isinstance(writer, ExistingStore):
-        if bind is None:
-            raise QuoteMemError("binding_mismatch", "A stopped store needs its digest")
-        covered = HiddenIndex((ForgetRequestHiddenV2.model_validate(row["value"])
-                               for row in writer.controls(f"forget_hidden:{scope.scope_id}:")),
-                              now=now).hidden(scope.scope_id)
-    else:
-        bind = writer.bind_content
-        covered = hidden_in(writer, scope.scope_id, now=now)
-    withdrawn = scope_withdrawn(writer, scope)
-    agent = None if digest is None else agent_context(writer, scope, digest, bind)
     held = withheld_in(writer, scope.scope_id)
-    unsettled = frozenset(
-        memory for memory in covered
-        if (row := (root if shown is None else shown).get_memory(memory)) is not None
-        and not any(name.entity_id == USER
-                    for name in decoded_snapshot(row.snapshot_json).naming or ()))
+    agent = None if digest is None else AgentContext()
     early = None if agent is None else known_early(writer)
     unreviewed = _Unreviewed() if agent is None or (early is None and not reviewed_only) else (
         _unreviewed(writer, root, scope, early, now))
-    projected = None
-    if (agent is not None and not held and not unsettled and not unreviewed.parts
-            and not unreviewed.vouched and (shown is None or shown is root)):
-        view, retaught = after_reteach(root, scope.scope_id, now)
-        if retaught:
-            projected = view
-            agent = replace(agent, retaught=retaught)
-    return Hiding(withdrawn, agent, held, unsettled, unreviewed,
-                  _joined(_hidden(held), unreviewed.parts, unsettled), projected)
+    return Hiding(agent, held, unreviewed,
+                  _joined(_hidden(held), unreviewed.parts),
+                  withdrawn_memories(writer, scope.scope_id))
 
 
 def review_version(writer: Writer, scope: ScopeV1) -> int:
@@ -1040,7 +936,7 @@ class SearchUseCase:
                 agent = None
                 if self._interactive is not None and _hidden(
                         withheld_in(self._writer, scope.scope_id)) is None:
-                    agent = self._agent_context(scope)
+                    agent = AgentContext()
                 warm_recall(
                     root, query, query.policy_snapshot, allowed_scopes=context.allowed_scopes,
                     mode=mode, cache=self._publisher.recall_corpora(root), context=agent,
@@ -1092,14 +988,6 @@ class SearchUseCase:
                     ):
                         raise QuoteMemError("delivery_busy", "Search delivery wait ended")
 
-    def _marks(self, scope: ScopeV1) -> tuple[QuoteSpanV1, ...]:
-        """The scope's marked sentences (``forget_marks:{s}``).
-
-        Marks only grow (``StatementForget.chat_forget``), so the latest set is the one to
-        show; another scope's marks are never read.
-        """
-        return scope_marks(self._writer, scope)
-
     def _warm_listing(self, scope: ScopeV1) -> None:
         """Build the scope's listing at the published view, as its memory list reads it
         (`warm`); a failure builds nothing, and the next page builds it."""
@@ -1120,14 +1008,6 @@ class SearchUseCase:
                 guard.consume_search(context, operation)
         except Exception:  # noqa: BLE001 - the next page builds what is missing
             pass
-
-    def _agent_context(self, scope: ScopeV1) -> AgentContext:
-        """The interactive ranking's forget inputs: marks, the recorded shadow, requests.
-
-        Each is read from its own Control (another scope's is never read); the shadow
-        holds keyed digests only, and candidate terms are keyed the same way.
-        """
-        return agent_context(self._writer, scope, self._shadow_key, self._writer.bind_content)
 
     def _resolve(self, scope: ScopeV1) -> PrincipalGrant:
         return self._auth.resolve(AuthRequest(requested_scope=scope, now_ms=self._clock()))
@@ -1274,18 +1154,25 @@ class SearchUseCase:
             )
         allowed = context.allowed_scopes
         # What this user's forgets hide from it (`scope_hiding`, the original text's rules too).
-        # What an accepted forget withholds, an unsettled request covers or waits for its
+        # What an accepted forget withholds or what waits for its
         # review is ranked out, so the top k are filled without it; such a ranking is never
         # reused. The interactive profile ranks every read for an agent plugin, as-of reads too.
         hiding = scope_hiding(
             writer, root, scope, now=context.query_time, shown=shown, digest=self._shadow_key if (
                 self._interactive is not None and not _BENCH_RANKING.get()) else None)
-        withdrawn, agent = hiding.withdrawn, hiding.agent
-        if hiding.projected is not None:
-            root = shown = hiding.projected
+        agent = hiding.agent
+        if agent is not None:
+            retaught = frozenset[str]()
+            if shown is root:
+                root, retaught = hiding.projected(root, scope, context.query_time)
+                shown = root
+            agent = AgentContext(_reply_shadow(writer, scope, self._shadow_key), retaught)
+        # The old benchmark rule judges an overview with the request and withdraws it: it recounts
+        # a whole session, so it is not forgotten with one fact. No other memory is named here.
+        withdrawn = hiding.withdrawn
         # A request may leave untrusted tool text out of its own answer: that hides nothing
         # from the user, so it is no rule of `scope_hiding`.
-        hidden = _joined(hiding.hidden, frozenset(), frozenset(),
+        hidden = _joined(hiding.hidden, frozenset(),
                          exclude_untrusted=request.exclude_untrusted)
         # What the user's saved Adds say before they are stored (``ingestion/early_parts``),
         # for an agent's plain or current read; a ranking with any is never reused.
@@ -1303,6 +1190,7 @@ class SearchUseCase:
         )
         statuses: Mapping[str, Status] = {}
         possible: frozenset[str] = frozenset()
+        riding: dict[str, str] = {}
         early_hits: tuple[EarlyHit, ...] = ()
         selected = None if knowledge is None else {
             row.object_id: row for row in knowledge.root.memory_rows(scope.scope_id)
@@ -1320,7 +1208,10 @@ class SearchUseCase:
             )
             returned, statuses, early_hits = ranking.returned, ranking.statuses, ranking.early
             possible = ranking.possible
-            if possible:
+            # A part shown with its memory is checked and recorded as every delivered part.
+            riding = {item.object_id: memory for item, memory in ranking.riding}
+            returned = (*returned, *(item for item, _ in ranking.riding))
+            if possible or riding:
                 key = None
         else:
             returned = recall_pure(
@@ -1335,8 +1226,8 @@ class SearchUseCase:
         state.ranked = None if key is None else (key, returned, statuses)
         returned = _without(_unheld(shown, returned, withheld_in(writer, scope.scope_id)),
                             hiding.unreviewed.parts)
-        if hiding.unsettled or HOOKS.recall_filters:
-            returned = _filtered(returned, scope.scope_id, hiding.unsettled)
+        if HOOKS.recall_filters:
+            returned = _filtered(returned, scope.scope_id)
         _check_guarded(delivery, guard)
         versions = _delivered_versions(shown, returned)
         speakers = quote_speakers(writer, shown, scope, versions, now=context.query_time)
@@ -1347,11 +1238,12 @@ class SearchUseCase:
             join_parts=self._interactive is not None,
         )
         result = render_projections(
-            projections, scope=scope, query=request.query, marks=self._marks(scope),
+            projections, scope=scope, query=request.query, marks=scope_marks(writer, scope),
         ) if self._interactive is None else render_compact(
-            projections, scope=scope, query=request.query, marks=self._marks(scope),
+            projections, scope=scope, query=request.query, marks=scope_marks(writer, scope),
             lexical_only=state.lexical_only,
             statuses=None if agent is None else statuses, early=early_hits, possible=possible,
+            riding=riding,
         )
         reader = None
         if self._reader is not None and mode in {"plain", "current"}:
@@ -1707,25 +1599,6 @@ def kept_bundle(writer: Writer, scope_id: str, bundle: QueryBundleV1, *,
             withheld_in(writer, scope_id)):
         return bundle
     return bundle.without_words()
-
-
-@privacy_epoch.memo(maxsize=16_384)
-def _asked(text: str) -> tuple[str, ...]:
-    """What a text, read as one user message, asks to forget (the in-chat forget's finder,
-    with the forms the ``agent`` mode's plugins' users write: an interactive Search serves
-    those plugins, whose in-chat forget reads them too).
-
-    Memoized: every interactive Search of a scope reads the same parts again.
-    """
-    return tuple(asked_part(request.statement) for request in forget_requests(
-        [InputMessageV1(role="user", content=text)], complete=True))
-
-
-@privacy_epoch.memo(maxsize=16_384)
-def _reach(sentence: str) -> int | None:
-    """Where the request of a request sentence ends (``forget_requests.request_reach``, with
-    the ``agent`` mode's forms, as `_asked` reads them). Memoized as `_asked` is."""
-    return request_reach(sentence, complete=True)
 
 
 def bench_ranked(

@@ -1,12 +1,12 @@
 # The desktop app
 
-**0.6.0 starts with an empty folder. Import your conversations.**
+**0.6.1 starts with an empty folder. Import your conversations.**
 
-Before opening 0.6.0, quit connected tools and stop the old service. Move
+Before opening 0.6.1, quit connected tools and stop the old service. Move
 the old [data folder](#where-things-are) aside and keep it separate.
-Replacing the app leaves that folder in place. 0.6.0 cannot open data from
-earlier releases. After setup, use [the import command](service.md#import-past-conversations)
-to read saved Claude Code, Codex or Cursor chats.
+Replacing the app leaves that folder in place. This applies to every earlier
+release, 0.6.0 included. After setup, use
+[the import command](service.md#import-past-conversations) to read saved Claude Code, Codex or Cursor chats.
 
 The desktop app is for people who use an AI app such as WorkBuddy, Claude
 Desktop, Cherry Studio or Cursor, and have no Python, Node or terminal. It
@@ -26,12 +26,15 @@ npm package and uv ([Quick start](../README.md#quick-start)).
 
 The files are built by GitHub Actions from the release tag. They hold the
 release's own Python package and npm package, unchanged, with a Python
-(python-build-standalone) and the official Node. Nothing else is downloaded
-later. The memories stay on your computer; only the model calls go to your
+(python-build-standalone) and the official Node. QuoteMem downloads more only
+when you choose it: the [local embedding model](configuration.md#run-qwen3-embeddings-on-this-computer),
+a [place for Parallel City](cli.md#manage-parallel-city-places) or, on Windows, the
+[tools for 3D models](cli.md#build-3d-models-of-places-from-your-photos).
+The memories stay on your computer; the model calls go to your
 model provider. `SHA256SUMS` on the same page lists each file's SHA-256.
 
-The files are not signed yet. Windows and macOS warn about that the first
-time; the steps below show what to click.
+The Windows app is unsigned. The Mac apps have ad hoc signatures and lack
+Apple notarization. See the first-opening instructions below.
 
 ## 中文说明
 
@@ -40,8 +43,9 @@ time; the steps below show what to click.
    Apple 芯片）选 `QuoteMem-<版本>-macos-arm64.dmg`。不需要安装 Python 或 Node。
 2. Windows：在 zip 上点右键 →“全部解压缩”，然后双击文件夹里的
    `QuoteMem.exe`。如果提示“Windows 已保护你的电脑”，点“更多信息”→“仍要运行”。
-   Mac：把 QuoteMem 拖到“应用程序”，双击打开；如果提示无法验证开发者，点“完成”，
-   再到“系统设置”→“隐私与安全性”，点“仍要打开”。
+   Mac：把 QuoteMem 和 QuoteMem Settings 拖到“应用程序”。两个应用都使用临时签名，
+   未经 Apple 公证。双击后若系统阻止打开，点“完成”或“取消”。仅在确认下载来源可信后，
+   到“系统设置”→“隐私与安全性”点“仍要打开”，再点“打开”。两个应用需分别确认。
 3. 第一次打开会出现设置页：填入阿里云百炼（中国内地地域）的 API Key，点“检查 Key”，
    勾选要连接的应用，选择是否开机启动，点“保存并启动”。
 4. WorkBuddy：第一次连接时 WorkBuddy 会提示这个 MCP 服务器需要信任，在 quotemem
@@ -125,18 +129,12 @@ in `SHA256SUMS`.
    image: from there it asks you to move it.
 3. Open QuoteMem from Applications.
 
-   The first time, macOS says it cannot verify the developer, or that Apple
-   could not check QuoteMem for malicious software. Dismiss the dialog with
-   **Done** (完成) or **Cancel** (取消) to keep the app in Applications.
-   The dialog may also offer **Move to Trash**.
-   Then open **System Settings** > **Privacy & Security**, scroll down to
-   "QuoteMem was blocked", click **Open Anyway**, enter your login password,
-   and click **Open**. macOS does not ask again for this copy.
-
-   If macOS says QuoteMem "is damaged and can't be opened", the download was
-   changed on the way or a quarantine flag was kept. Download it again; if it
-   still says so, run `xattr -dr com.apple.quarantine /Applications/QuoteMem.app`
-   in Terminal once and open it again.
+   Gatekeeper can block the first opening because the app is signed ad hoc
+   and Apple has not notarized it. If macOS cannot verify the developer,
+   click **Done** or **Cancel**. Only if you trust the download, open
+   **System Settings → Privacy & Security**, scroll down to QuoteMem, click
+   **Open Anyway**, authenticate if asked and click **Open**. If macOS
+   reports damage or malware, stop. See [Apple’s guidance](https://support.apple.com/en-us/102445).
 4. The setup page opens in a browser window (see [Setup page](#setup-page)).
 5. The memory service runs in the background, with a QuoteMem icon in the
    menu bar. QuoteMem has no Dock icon. Opening QuoteMem again opens the
@@ -199,13 +197,15 @@ That is macOS's own record; it goes away by itself.
 ## Setup page
 
 The page runs on your own computer (`127.0.0.1`) and closes after you save,
-or after 15 idle minutes. It is in Chinese or English; the button at the top
-switches.
+or after 15 idle minutes. Downloading the local model is not idle time. It is
+in Chinese or English; the button at the top switches.
 
 - **Models.** **Fast** (recommended): `deepseek-v4.1-flash` without thinking
   and the `qwen3.7-text-embedding` embeddings, both through Alibaba Cloud
   Model Studio (DashScope); memories are saved in seconds. **Careful**: the
-  same models with thinking on; slower, and thinking is billed. **Custom**:
+  same models with thinking on; slower, and thinking is billed. **Local**:
+  the chat model of Fast, with Qwen3 embeddings on this computer (about
+  665 MB, downloaded once). **Custom**:
   any OpenAI-compatible chat and embedding endpoints. The presets are the
   `fast` and `default` presets of `quotemem setup`
   ([Use with your agents](agents.md)).
@@ -317,7 +317,7 @@ app that was closed no longer blocks the model calls.
 | Memories | `~/.local/share/quotemem` (on Windows `C:\Users\<you>\.local\share\quotemem`) |
 
 Uninstalling or replacing the app leaves these files in place. Keep the old
-data folder separate when starting 0.6.0. To delete the memories too, see
+data folder separate when starting 0.6.1. To delete the memories too, see
 [Run the memory service](service.md). The npm plugins of the terminal agents
 on the same computer use the same service: when the desktop app is set up,
 they start it with the desktop app's Python, so `uv` is not needed for them

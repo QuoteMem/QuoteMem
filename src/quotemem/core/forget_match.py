@@ -341,11 +341,13 @@ def probe(words: str) -> str:
     return text
 
 
-def clauses(text: str) -> tuple[str, ...]:
-    """A statement's clauses that carry their own content (``MIN_CLAUSE_TERMS`` terms each),
-    split at clause marks and conjunctions; one clause or none when it bundles nothing."""
+def clauses(text: str, *, min_terms: int = MIN_CLAUSE_TERMS) -> tuple[str, ...]:
+    """Split at clause marks and conjunctions, keeping at least min_terms per clause.
+
+    Extraction needs every part for alignment, including empty or short fragments.
+    """
     return tuple(piece for piece in (part.strip() for part in _CLAUSE.split(text))
-                 if len(content_terms(piece)) >= MIN_CLAUSE_TERMS)
+                 if not min_terms or len(content_terms(piece)) >= min_terms)
 
 
 _ORDER: Final = {"younger": "younger", "little": "younger", "baby": "younger",
@@ -379,10 +381,11 @@ request: "forget my brother's name", "forget my friend Alice's name", "the name 
 is on the lease" and "my cat's nickname" are not one."""
 _EN_NICKNAME_REQUESTS: Final = _en_requests(r"(?:nick ?name|pet name)")
 """The same of a nickname: "forget my cat's nickname", "the nickname of my daughter"."""
+_ZH_END: Final = r"(?:吧|了|啊|呀|哦)?[\s。.!！?？]*"
 _ASKS_NAME: Final = (
     re.compile(rf"['’]s\s+(?:(?:first|last|full)\s+)?name{_END}"),
     re.compile(rf"\b[Tt]he\s+(?:(?:first|last|full)\s+)?name\s+of\s+\S.*?{_END}"),
-    re.compile("(?:名字|全名|叫什么|叫啥)(?:吧|了|啊|呀|哦)?[\\s。.!！?？]*$"),
+    re.compile(rf"(?:名字|全名|叫什么|叫啥){_ZH_END}$"),
 )
 """Any request ending with a name asked for, whoever bears it (`asks_name`)."""
 _HAN_TIE = "|".join(_HAN_TIES)
@@ -397,9 +400,9 @@ def without_ties(text: str) -> str:
 def _zh_request(nouns: str) -> re.Pattern[str]:
     """A Chinese request ending with one of ``nouns`` of someone of the user's."""
     return re.compile(
-        f"我的?(?P<chain>(?:{_HAN_TIE})(?:的?(?:{_HAN_TIE})){{0,2}})"
+        f"(?:(?P<my>我的?)|^)(?P<chain>(?:{_HAN_TIE})(?:的?(?:{_HAN_TIE})){{0,2}})"
         f"(?P<given>[^\\s的，。、和与跟及它他她]{{0,4}}?)的?"
-        f"(?:{nouns})(?:吧|了|啊|呀|哦)?[\\s。.!！?？]*$")
+        f"(?:{nouns}){_ZH_END}$")
 
 
 _ZH_NAME_REQUEST = _zh_request("名字|全名|叫什么|叫啥")
@@ -532,12 +535,16 @@ another person's ("my son's teacher", "我女儿的老师") is no tie of the use
 ending in one names nobody the user is tied to (`chain_ties`, `_zh_chain`)."""
 
 
+def _possessive_links(description: str) -> list[str]:
+    return re.split(r"['’]s\s+", description.strip())
+
+
 def chain_ties(description: str) -> frozenset[str]:
     """The ties an English description means, one link of a possessive chain after another
     ("sister's husband": {older-sister>husband, younger-sister>husband}); none when a link's
     head word names no tie, or a later link a role ("son's teacher", ``_ROLES``)."""
     links: list[frozenset[str]] = []
-    for index, link in enumerate(re.split(r"['’]s\s+", description.strip())):
+    for index, link in enumerate(_possessive_links(description)):
         words = link.split()
         if not words or (index and words[-1].lower() in _ROLES):
             return frozenset()
@@ -585,6 +592,9 @@ def name_request(words: str, *, nickname: bool = False) -> tuple[NameRequest, ..
     zh = _ZH_NICKNAME_REQUEST if nickname else _ZH_NAME_REQUEST
     for match in zh.finditer(words.strip()):
         given = match["given"] or None
+        # A selection may start at the role, without its possessive.
+        if not match["my"] and (nickname or given):
+            continue
         if given is not None and any(word in given for word in (*_HAN_TIES, *_ZH_ROLES)):
             continue  # Another person's or thing's name ("我女儿钢琴老师的名字").
         ties_ = _zh_chain(match["chain"])
@@ -597,13 +607,12 @@ _ASKING: Final = re.compile(
     r"^\s*(?:(?:please|pls|kindly|can you|could you|would you|i want you to)\s+)*"
     r"(?:forget|erase|remove|delete|drop|stop remembering)\s+(?:about\s+)?", re.IGNORECASE)
 _ZH_ASKING: Final = re.compile(
-    r"^\s*(?:请|麻烦|帮我|你|把)*(?:忘掉|忘记|忘了|删掉|删除|去掉|别记得?)")
+    r"^\s*(?:请|麻烦|帮我|你|把)*(?:忘[掉记了]|删[掉除了]|[去清]掉|别记得?)")
 _GIVEN_ASKED: Final = (
     re.compile(rf"{_GIVEN}['\u2019]s\s+(?:(?:first|last|full)\s+)?name{_END}"),
     re.compile(rf"[Tt]he\s+(?:(?:first|last|full)\s+)?name\s+of\s+{_GIVEN}{_END}"),
     re.compile(r"(?P<given>[A-Za-z][A-Za-z'\u2019-]*(?: [A-Za-z][A-Za-z'\u2019-]*)?"
-               r"|(?:(?![的我你他她它们])[\u4e00-\u9fff]){2,4})\s*的?(?:名字|全名)"
-               r"(?:吧|了|啊|呀|哦)?[\s。.!！?？]*"),
+               rf"|(?:(?![的我你他她它们])[\u4e00-\u9fff]){{2,4}})\s*的?(?:名字|全名){_ZH_END}"),
 )
 """A request naming the one whose name it asks by that name alone (`given_request`)."""
 _BARE_GIVEN = r"[A-Z][\w'\u2019-]*(?: [A-Z][\w'\u2019-]*)?"
@@ -612,8 +621,7 @@ _NAME_ONLY: Final = (
                rf"(?:(?:first|last|full)\s+)?name{_END}"),
     re.compile(rf"[Tt]he\s+(?:(?:first|last|full)\s+)?name\s+of\s+(?:my\s+)?{_CHAIN}"
                rf"(?!['\u2019]s)(?:\s+{_GIVEN})?{_END}"),
-    re.compile(r"我?的?[^\s，。、和与跟及还并]{1,12}?的?(?:名字|全名|叫什么|叫啥)(?:吧|了|啊|呀|哦)?"
-               r"[\s。.!！?？]*"),
+    re.compile(rf"我?的?[^\s，。、和与跟及还并]{{1,12}}?的?(?:名字|全名|叫什么|叫啥){_ZH_END}"),
 )
 """A request that is a name phrase and nothing else, once its asking words are cut."""
 
@@ -628,15 +636,33 @@ def nickname_request(words: str) -> bool:
     return _NICKNAME.search(words) is not None
 
 
+def object_first(words: str) -> str:
+    """An isolated trailing imperative leaves the complete object before the comma."""
+    before, comma, after = words.rpartition(",")
+    return before.strip() if comma and _ZH_ASKING.fullmatch(after.strip()) else words
+
+
+def command_body(words: str) -> str:
+    """The literal object after a direct command, empty for reported or embedded speech."""
+    match = _ASKING.match(words) or _ZH_ASKING.match(words)
+    return words[match.end():].strip() if match else ""
+
+
+def prohibits_forget(text: str) -> bool:
+    """Distinguish a negated deletion from a negative fact offered as a target."""
+    return not command_body(text) and any(
+        command_body(text[match.end():]) for pattern in (_NEGATION_EN, _NEGATION_ZH)
+        for match in pattern.finditer(text))
+
+
 def given_request(words: str) -> NameRequest | None:
     """A request to forget the name of someone it names by that name alone, with no tie:
     "forget Ben's name", "忘掉Emma的名字", "Emma的名字", "忘掉志强的名字"; None
     for any other, a request naming a tie included (`name_request`)."""
     text = _ZH_ASKING.sub("", _ASKING.sub("", words.strip(), count=1), count=1).strip()
-    for pattern in _GIVEN_ASKED:
-        match = pattern.fullmatch(text)
-        if match is not None and match["given"].split()[0].casefold() not in _NOT_NAMES:
-            return NameRequest(frozenset(), match["given"])
+    given = next((m["given"] for p in _GIVEN_ASKED if (m := p.fullmatch(text))), None)
+    if given and given not in _HAN_TIES and given.split()[0].casefold() not in _NOT_NAMES:
+        return NameRequest(frozenset(), given)
     return None
 
 
@@ -648,18 +674,20 @@ def name_only(words: str) -> bool:
     return any(pattern.fullmatch(text) is not None for pattern in _NAME_ONLY)
 
 
-def asks_name(words: str) -> bool:
+def asks_name(words: str, *, whole: bool = False) -> bool:
     """Whether ``words`` end by asking for a name, whoever bears it: "forget my manager's
     name", "forget Tom's name", "the name of my son's teacher", "忘掉Emma的名字", "我的猫叫什
     么"; not "my cat's nickname" or "我的猫的小名"."""
     text = words.strip()
+    if whole:
+        return any(pattern.fullmatch(text) for pattern in _ASKS_NAME)
     return any(pattern.search(text) for pattern in _ASKS_NAME)
 
 
 _OWN_NAME: Final = (
     re.compile(rf"\b[Mm]y\s+(?:(?:first|last|full|real|middle)\s+)?(?:nick ?|pet )?name{_END}"),
-    re.compile("我(?:自己)?的?(?:名字|全名|真名|小名|昵称|外号)(?:吧|了|啊|呀|哦)?[\\s。.!！?？]*$"),
-    re.compile("我叫什么(?:名字)?(?:吧|了|啊|呀|哦)?[\\s。.!！?？]*$"),
+    re.compile(rf"我(?:自己)?的?(?:名字|全名|真名|小名|昵称|外号){_ZH_END}$"),
+    re.compile(rf"我叫什么(?:名字)?{_ZH_END}$"),
 )
 """A request ending with the user's own name asked for (`own_name_request`)."""
 
@@ -678,15 +706,15 @@ _ASKED: Final = (
     re.compile(rf"\b[Tt]he\s+(?:(?:first|last|full)\s+)?name\s+of\s+my\s+{_CHAIN}"
                rf"(?!['\u2019]s)(?:\s+{_GIVEN})?{_END}"),
     re.compile(rf"(?<![\w'\u2019]){_GIVEN}['\u2019]s\s+(?:(?:first|last|full)\s+)?name{_END}"),
-    re.compile(r"(?P<given>[A-Za-z][\w'-]*(?: [A-Za-z][\w'-]*)?)\s*的?"
-               r"(?:名字|全名)(?:吧|了|啊|呀|哦)?[\s。.!！?？]*$"),
+    re.compile(rf"(?P<given>[A-Za-z][\w'-]*(?: [A-Za-z][\w'-]*)?)\s*的?(?:名字|全名){_ZH_END}$"),
 )
 """A request asking a name by its bearer's description or by the name itself (`asked_by`)."""
 
 
-def asked_by(words: str, description: str, name: str) -> bool:
+def asked_by(words: str, description: str, name: str, *, whole: bool = False) -> bool:
     """Whether ``words`` ask the name a statement ties to someone by ``description`` (`tied_name`):
-    the request's description ends with the same word or one covering the same tie ("my
+    With whole set, a description must match the entire final possessive link.
+    Otherwise the request's description ends with the same word or one covering the same tie ("my
     manager's name" and "manager", "my sister's husband's name" and "sister's husband"), or
     the request gives that name itself ("forget Priya's name", "忘掉Priya的名字")."""
     text = words.strip()
@@ -694,9 +722,14 @@ def asked_by(words: str, description: str, name: str) -> bool:
     for pattern in _ASKED:
         for match in pattern.finditer(text):
             given = match.groupdict().get("given")
-            if given is not None and given.casefold() == name.casefold():
+            if not whole and given is not None and given.casefold() == name.casefold():
                 return True
             chain = match.groupdict().get("chain")
+            if whole:
+                if (chain and not given
+                        and _possessive_links(chain)[-1].casefold() == description.casefold()):
+                    return True
+                continue
             head = chain.split()[-1].casefold() if chain else ""
             if head and (head == last or TIES.get(head, frozenset()) & TIES.get(
                     last, frozenset())):
@@ -782,6 +815,23 @@ _QUOTED_HAN_TIE: Final = re.compile(
 """The same in a Chinese quote: "同事" of "我的同事Max", "猫" of "我的猫叫Max"."""
 
 
+def _unqualified_role(prefix: str) -> re.Match[str] | None:
+    """A single head. More words could put the name in object position."""
+    match = _QUOTED_TIE.fullmatch(prefix.lstrip())
+    return match if match is not None and match["tie"] == match["head"] else None
+
+
+def subject_description(statement: str, name: str) -> str | None:
+    """Read a single possessive role followed directly by the name and a predicate."""
+    prefix, found, predicate = statement.partition(f" {name} ")
+    if not found or not predicate.strip():
+        return None
+    match = _unqualified_role(prefix + " ")
+    if match is None or match.end("tie") != len(prefix):
+        return None
+    return match["tie"]
+
+
 def direct_user_tie(prefix: str) -> frozenset[str] | None:
     """A single, unqualified user tie immediately before a name in a source quote.
 
@@ -790,8 +840,8 @@ def direct_user_tie(prefix: str) -> frozenset[str] | None:
     """
     if not prefix.strip():
         return frozenset()
-    match = _QUOTED_TIE.fullmatch(prefix.lstrip())
-    if match is not None and match["singular_owner"] and match["tie"] == match["head"]:
+    match = _unqualified_role(prefix)
+    if match is not None and match["singular_owner"]:
         return chain_ties(match["head"]) or None
     han = _QUOTED_HAN_TIE.fullmatch(prefix.strip())
     if han is not None:

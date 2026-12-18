@@ -85,6 +85,9 @@ function serve() {
   const dataDir = process.env.QUOTEMEM_DATA_DIR;
   fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(path.join(dataDir, 'token'), 'stub-service-token-77\\n', { mode: 0o600 });
+  const opensAt = Date.now() + Number(process.env.STUB_OPENING_MS || 0);
+  // STUB_FAIL_MS: the store cannot open; the service ends that long after the port is bound.
+  if (process.env.STUB_FAIL_MS) setTimeout(() => process.exit(1), Number(process.env.STUB_FAIL_MS));
   http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; });
@@ -100,7 +103,13 @@ function serve() {
         return;
       }
       if (req.url === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"status":"ok"}'); return; }
-      if (req.url === '/agent/ready') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ready":true}'); return; }
+      if (req.url === '/agent/ready') {
+        // STUB_OPENING_MS: the store opens that long after the port is bound (503, as the agent service answers then).
+        const opening = Date.now() < opensAt;
+        res.writeHead(opening ? 503 : 200, { 'content-type': 'application/json' });
+        res.end(opening ? '{"ready":false,"phase":"opening"}' : '{"ready":true}');
+        return;
+      }
       if (!ok) { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"code":"authentication_failed"}'); return; }
       if (req.url === '/memory/search') {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -1163,7 +1172,7 @@ test('setup presets: default is the competition configuration with one key, fast
   assert.equal(customValues.QUOTEMEM_EMBED_API_KEY, 'sk-dash-two-JJJJ', 'the saved embedding key, same endpoint');
 
   // Refusals name the option, never a value.
-  for (const [args, pattern] of [[['--preset', 'turbo'], /--preset is default, fast or custom/], [['--chat-reasoning', 'max'], /--chat-reasoning is high, off or default/]]) {
+  for (const [args, pattern] of [[['--preset', 'turbo'], /--preset is default, fast, local or custom/], [['--chat-reasoning', 'max'], /--chat-reasoning is high, off or default/]]) {
     const refused = setup(box, ['--yes', '--no-check', ...args]);
     assert.equal(refused.status, 2);
     assert.match(refused.stderr, pattern);
@@ -1264,15 +1273,17 @@ test('setup asks the review: standard by default, fixed per store; --review and 
   const moved = setup(store, ['--yes', '--no-check', '--review', 'full']);
   assert.equal(moved.status, 0, moved.stderr);
   assert.match(moved.stdout, /keeps the review it was created with \(standard, as saved before\)/);
+  assert.match(moved.stdout, /Within the same release/);
   assert.ok(moved.stdout.includes(`quotemem rebuild --from ${dataDir} --to <new data dir> --review full`), moved.stdout);
   assert.match(moved.stdout, /quotemem setup --review standard/);
 
   // status and doctor show the saved review; an invalid one is a doctor FAIL.
   const env = { HOME: store.home, USERPROFILE: store.home, PATH: process.env.PATH, QUOTEMEM_URL: 'http://127.0.0.1:9' };
   const status = spawnSync(process.execPath, [CLI, 'status'], { env, encoding: 'utf8' });
-  assert.match(status.stdout, /^review: full; fixed when a store is created, `quotemem rebuild --review` moves a store to another$/m);
+  assert.match(status.stdout, /^review: full; fixed when a store is created$/m);
   const doctor = spawnSync(process.execPath, [CLI, 'doctor'], { env, encoding: 'utf8' });
-  assert.match(doctor.stdout, /^ ok {3}review: full; fixed when a store is created/m);
+  assert.match(doctor.stdout, /^ ok {3}review: full; fixed when a store is created$/m);
+  assert.doesNotMatch(doctor.stdout, /quotemem (?:rebuild|export)/);
   fs.appendFileSync(file(store), 'QUOTEMEM_REVIEW=thorough\n');
   const bad = spawnSync(process.execPath, [CLI, 'doctor'], { env, encoding: 'utf8' });
   assert.match(bad.stdout, /^FAIL {2}review: QUOTEMEM_REVIEW=thorough in service.env is not fast, standard or full/m);
@@ -1320,7 +1331,12 @@ test('setup: each numbered question takes the option name, in any case, as well 
   const other = sandbox({ setup: false });
   const retried = setup(other, 'turbo\n0\n2\nthorough\n9\nstandard\nsk-retried-RRRR\n');
   assert.equal(retried.status, 0, retried.stdout + retried.stderr);
-  assert.equal((retried.stdout.match(/ {2}type a number from 1 to 3 or its name\n/g) ?? []).length, 4, retried.stdout);
+  assert.equal((retried.stdout.match(/ {2}type a number from 1 to 4 or its name\n/g) ?? []).length, 2, retried.stdout);
+  assert.equal((retried.stdout.match(/ {2}type a number from 1 to 3 or its name\n/g) ?? []).length, 2, retried.stdout);
+  const localBox = sandbox({ setup: false });
+  const local = setup(localBox, 'LOCAL\nstandard\nstub-chat-value\n');
+  assert.equal(local.status, 0, local.stdout + local.stderr);
+  assert.deepEqual(saved(localBox), { ...PRESETS.local.values, QUOTEMEM_CHAT_API_KEY: 'stub-chat-value', QUOTEMEM_REVIEW: 'standard' });
   assert.deepEqual(saved(other), { ...PRESETS.fast.values, ...keys('sk-retried-RRRR'), QUOTEMEM_REVIEW: 'standard' });
 });
 
@@ -1624,4 +1640,53 @@ test('quotemem start in the desktop app: not set up yet exits 3; then it records
   const stopped = await runNode([bundle.cli, 'stop'], env);
   assert.equal(stopped.code, 0, stopped.err);
   assert.match(stopped.out, /^stopped the memory service \(pid \d+\)/);
+});
+
+// A slow first start on Windows (Defender scans the fresh files): the port is not bound for
+// seconds, then the store opens for seconds more (503 "opening"). quotemem start waits for the
+// service's own ready or failed state within its wait, and says why when it gives up.
+for (const [name, serviceEnv, expected] of [
+  ['a slow start: nothing listens for 3 s, then it opens for 3 s', { STUB_DELAY_MS: '3000', STUB_OPENING_MS: '3000' }, 0],
+  ['an open that fails: it ends after 2 s of opening', { STUB_OPENING_MS: '60000', STUB_FAIL_MS: '2000' }, 1],
+]) {
+  test(`quotemem start waits for the service's own state: ${name}`, async () => {
+    const bundle = fakeBundle(STUB, { app: true });
+    const port = await freePort();
+    const box = sandbox({ serviceEnv });
+    const env = envOf(box, port);
+    const started = Date.now();
+    const run = await runNode([bundle.cli, 'start'], env);
+    assert.equal(run.code, expected, `${run.out}${run.err}`);
+    assert.match(run.out, /^Starting the memory service\.\.\.\n/);
+    if (expected === 0) {
+      assert.ok(Date.now() - started >= 6000, 'it waited for the store to open');
+      assert.match(run.out, /The QuoteMem memory service is running at /);
+    } else {
+      assert.match(run.err, /^quotemem start: the memory service stopped while it was starting; see .*service\.log\n$/);
+    }
+    assert.equal(starts(box).length, 1, 'started once');
+    if (expected === 0) await runNode([bundle.cli, 'stop'], env);
+  });
+}
+
+test('a console event during quotemem start ends only the wait, with its reason; the service keeps starting', { skip: windows }, async () => {
+  const bundle = fakeBundle(STUB, { app: true });
+  const port = await freePort();
+  const box = sandbox({ serviceEnv: { STUB_OPENING_MS: '600000' } });
+  const env = envOf(box, port);
+  const child = held(spawn(process.execPath, [bundle.cli, 'start'], { env, stdio: ['ignore', 'pipe', 'pipe'] }));
+  let out = '';
+  let err = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { err += d; });
+  const closed = new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal })));
+  await waitFor(() => out.includes('Starting the memory service...') && starts(box).length === 1, 30_000, 'the start began');
+  child.kill('SIGINT');
+  const result = await closed;
+  assert.deepEqual(result, { code: 130, signal: null }, err);
+  assert.match(err, /^quotemem start: stopped waiting \(SIGINT\); the memory service keeps starting in the background; `quotemem status` shows whether it serves \(see .*service\.log\)\n$/);
+  const [{ pid }] = starts(box);
+  assert.doesNotThrow(() => process.kill(pid, 0), 'the service still runs');
+  const stopped = await runNode([bundle.cli, 'stop'], env);
+  assert.equal(stopped.code, 0, stopped.err);
 });

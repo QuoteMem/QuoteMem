@@ -436,6 +436,11 @@ test('service commands: handed to `uvx --from quotemem==<this version> quotemem`
     ['repair', 'alice', '--inspect'],
     ['bench', 'serve', '--workspace', './ws', '--help'],
     ['cloud', 'status', '--json'],
+    ['place', 'model', 'status', '--json'],
+    ['place', 'build', '--help'],
+    ['phone', 'status'],
+    ['forget', '--help'],
+    ['compact', '--help'],
   ];
   for (const [index, args] of cases.entries()) {
     const run = await quotemem(args, { env: { ...env, QM_FAKE_UVX_EXIT: String(index + 3) }, cwd, input: `stdin ${index}\n` });

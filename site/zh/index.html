@@ -38,7 +38,7 @@
     "url": "https://quotemem.github.io/QuoteMem/zh/",
     "inLanguage": "zh-Hans",
     "image": "https://quotemem.github.io/QuoteMem/assets/og-image.png",
-    "softwareVersion": "0.6.0",
+    "softwareVersion": "0.6.1",
     "screenshot": "https://quotemem.github.io/QuoteMem/assets/console-overview-zh.webp",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Windows, macOS, Linux",
@@ -80,7 +80,8 @@
         <h1 id="tagline">记得住，<em>也说得出出处。</em></h1>
         <p class="lede">让常用的 AI 工具共享一份本地长期记忆，每条记忆都能追溯到你的原话。</p>
         <div class="command">
-          <code>npm install -g quotemem &amp;&amp;<wbr> quotemem setup</code>
+          <code>npm install -g quotemem
+quotemem setup</code>
           <button type="button" data-copy data-done="已复制" data-fallback="已选中命令，请使用设备的复制功能。" hidden>复制</button>
           <span class="sr-only" role="status"></span>
         </div>
@@ -120,10 +121,10 @@
         </figure>
         <figure class="clip">
           <div class="demo">
-            <video src="../assets/memory-web-real-zh.mp4" poster="../assets/memory-web-real-still-zh.webp" width="900" height="562" muted loop playsinline controls preload="none" loading="lazy" aria-label="里昂白莱果广场上，九位朋友围在你身边。你选中林晨和周然，他们走到一起，助手说出你们上次一起做了什么。"></video>
+            <video src="../assets/memory-web-real-zh.mp4" poster="../assets/memory-web-real-still-zh.webp" width="1120" height="776" muted loop playsinline controls preload="none" loading="lazy" aria-label="在里昂白莱果广场选中 Emma 和 Noah，两人走到一起。助手回忆起上次来访时玩的桌游和吃的苹果派。"></video>
             <img src="../assets/memory-web-real-still-zh.webp" alt="里昂白莱果广场上，九位朋友围在你身边，你们共有的记忆把大家连在一起。" width="900" height="563" loading="lazy" decoding="async">
           </div>
-          <figcaption><strong>记忆网</strong> · 镜城里的里昂。地图数据：大里昂都会区</figcaption>
+          <figcaption><strong>记忆网</strong> · 镜城里的里昂。地图数据：大里昂都会区和 IGN</figcaption>
         </figure>
         <figure class="clip">
           <picture>
@@ -164,6 +165,32 @@
       </div>
     </section>
 
+    <section class="section shell places" aria-labelledby="places-title">
+      <div class="section-intro split">
+        <h2 id="places-title">在镜城里建一座自己的广场</h2>
+        <p>在「地点」中粘贴一个地方的坐标，QuoteMem 就会用开放地图数据<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#build-your-own-place">在本机生成街景</a>。建筑外墙和地图上的部分地标只画出大致样貌。</p>
+      </div>
+      <div class="look-grid">
+        <figure>
+          <a href="../assets/place-macao.webp"><img src="../assets/place-macao.webp" alt="晨光照亮了彩色楼房，朋友们站在拱廊前的阴影里。" width="720" height="400" loading="lazy" decoding="async"></a>
+          <figcaption><strong>澳门</strong>议事亭前地</figcaption>
+        </figure>
+        <figure>
+          <a href="../assets/place-siena.webp"><img src="../assets/place-siena.webp" alt="晨光中，朋友们在三座浅色拱门前碰面。" width="720" height="400" loading="lazy" decoding="async"></a>
+          <figcaption><strong>锡耶纳</strong>独立广场</figcaption>
+        </figure>
+        <figure>
+          <a href="../assets/place-shanghai.webp"><img src="../assets/place-shanghai.webp" alt="朋友们聚在街上，两旁的店铺有红色窗格和翘起的屋檐。" width="720" height="400" loading="lazy" decoding="async"></a>
+          <figcaption><strong>上海</strong>老城厢</figcaption>
+        </figure>
+        <figure>
+          <a href="../assets/place-trinidad.webp"><img src="../assets/place-trinidad.webp" alt="朋友们站在黄色教堂前的草坪和小路上。" width="720" height="400" loading="lazy" decoding="async"></a>
+          <figcaption><strong>特立尼达</strong>马约尔广场</figcaption>
+        </figure>
+      </div>
+      <p><a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a></p>
+    </section>
+
     <section class="section shell assistant" aria-labelledby="assistant-title">
       <div class="section-intro split">
         <h2 id="assistant-title">问问你的记忆</h2>
@@ -188,8 +215,8 @@
             <p>事实变了，旧记忆会标为过去，并关联到新记忆。说错了再更正，也能在历史里看到之前的版本。</p>
           </article>
           <article class="feature">
-            <h3>只忘掉你指定的人</h3>
-            <p>直接在对话里说出想忘掉谁，用大名、小名或别的称呼都行。同一条记忆里提到的其他人会保留下来。</p>
+            <h3>忘掉什么，由你决定</h3>
+            <p>直接在对话里说出想忘掉哪件事或哪个人。说得不够清楚时，QuoteMem 会列出带编号的选项，你没选的不会动。</p>
           </article>
           <article class="feature">
             <h3>不同工具，同一份记忆</h3>
@@ -233,7 +260,7 @@
           <p class="story-kind">遗忘</p>
           <h3>忘掉看牙预约</h3>
           <blockquote>「请忘掉我预约了看牙这件事。」</blockquote>
-          <p>搜索时不再出现这条预约。遇到无法彻底删除的内容，QuoteMem 会将它隐藏，并在回复中告诉你。</p>
+          <p>搜索时不再出现这条预约。同一句话里的其他事会留下。如果还有别的记忆提到它，回复会列出来。</p>
           <a href="../assets/quotemem-forgetting.svg">看图了解如何遗忘（英文）</a>
         </article>
       </div>
@@ -287,7 +314,7 @@
       <div class="shell quick-grid">
         <div class="quick-intro">
           <h2 id="start-title">快速开始</h2>
-          <p><strong>从旧版升级？</strong>0.6.0 不兼容旧版数据。请从新的空数据目录开始，用 <code>quotemem import</code> 重新导入 Claude Code、Codex 和 Cursor 的历史会话。</p>
+          <p><strong>从旧版升级？</strong>无论哪个旧版本，都请从新的空数据目录开始，用 <code>quotemem import</code> 重新导入 Claude Code、Codex 和 Cursor 的历史会话。</p>
           <p>下面的 npm 安装方式需要 PATH 中有 Node.js 20.3 或以上版本和 <a href="https://docs.astral.sh/uv/">uv</a>。默认预设需要一个<a href="https://bailian.console.aliyun.com/">阿里云百炼（中国内地）API 密钥</a>。</p>
           <p>桌面版不需要 Node.js 和 uv。<a href="https://github.com/QuoteMem/QuoteMem/releases/latest">下载桌面版</a>：Windows 10 或 11（x64，zip），或 macOS 13.5 及以上、Apple 芯片的 Mac（dmg）。步骤见<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md#中文说明">桌面版说明</a>。Windows 版支持彻底卸载。</p>
           <a href="https://github.com/QuoteMem/QuoteMem#quick-start">查看完整步骤</a>
@@ -297,7 +324,8 @@
             <h3>安装并配置</h3>
             <p>按提示选择预设、审核模式，再输入模型服务的 API 密钥。</p>
             <div class="command">
-              <code>npm install -g quotemem &amp;&amp;<wbr> quotemem setup</code>
+              <code>npm install -g quotemem
+quotemem setup</code>
               <button type="button" data-copy data-done="已复制" data-fallback="已选中命令，请使用设备的复制功能。" hidden>复制</button>
               <span class="sr-only" role="status"></span>
             </div>
@@ -330,8 +358,8 @@
           <p>桌面版默认在登录时启动，你可以关闭这个选项。用 npm 安装时，服务会在首次使用时启动。运行 <code>quotemem stop</code> 即可停止服务。</p>
         </details>
         <details>
-          <summary>意外退出后，重新打开大型记忆库要多久？</summary>
-          <p>在一台 Windows 电脑上，存有 18,000 条记忆的库在崩溃后约 20 秒就能重新打开；如果崩溃时正在写入，约需 50 秒。以前需要两分半钟以上。</p>
+          <summary>可以在手机上用吗？</summary>
+          <p>可以，手机和电脑需要连在同一个你信任的局域网里。在控制台打开“设置 → 手机”，用手机扫描二维码。电脑不能休眠。<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#use-quotemem-on-your-phone">查看连接步骤</a>。</p>
         </details>
         <details>
           <summary>怎么忘掉一件事？</summary>

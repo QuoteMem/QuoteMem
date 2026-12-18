@@ -21,9 +21,12 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
+from functools import partial
 from typing import Final, cast
 
 from quotemem.core import privacy_epoch
+from quotemem.core.calibration import Curve, calibration
+from quotemem.core.category_terms import category_terms
 from quotemem.core.delivery import (
     MemoryMode,
     QuoteKey,
@@ -32,10 +35,11 @@ from quotemem.core.delivery import (
     rendered_quotes,
     said_time,
 )
-from quotemem.core.entities import GIVEN_KINDS, MemorySnapshotV2, Origin
+from quotemem.core.entities import GIVEN_KINDS, USER, MemorySnapshotV2, Origin
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_match import named_ties, without_ties
 from quotemem.core.forget_remainder import readable_text
+from quotemem.core.own_name import own_quote, own_statement
 from quotemem.core.pool_rerank import (
     RERANK_CANDIDATES,
     RERANK_MIN_PARTS,
@@ -50,6 +54,7 @@ from quotemem.core.query import (
     ReturnedMemoryV1,
 )
 from quotemem.core.query_routes import CONTENT_ROUTES, EVIDENCE_ROUTES, MEMORY_ROUTES
+from quotemem.core.readability import Readability
 from quotemem.core.recall_agent import (
     CORRECTION_COSINE,
     PAST_FACTOR,
@@ -59,15 +64,14 @@ from quotemem.core.recall_agent import (
     AgentContext,
     AgentHit,
     ForgetShadow,
-    ForgetShadowTerms,
     Standing,
     StandingReader,
     Status,
+    adds_value,
     asked_terms,
     asks_back,
     asks_name,
     asks_own,
-    change_cue,
     collapse,
     coverage,
     delivery_floor,
@@ -75,21 +79,15 @@ from quotemem.core.recall_agent import (
     ended,
     fact_free,
     forget_shadowed,
-    forgotten_name_shown,
     freshness,
     kind_factor,
-    may_request,
     name_question_rest,
     non_increasing,
-    overlaps,
-    parsed_ranges,
     quoted_share,
     recency_order,
     relevance,
-    replacement_ranges,
-    request_ranges,
-    shadow_terms,
-    surviving_names,
+    states_change,
+    unstated_parts,
     word_forms,
 )
 from quotemem.core.recall_corpora import (
@@ -98,15 +96,15 @@ from quotemem.core.recall_corpora import (
     SnapshotRecallCache,
     SparseDocument,
     SparseStatistics,
+    keyword_forms,
     sparse_terms,
+    warming_scope,
 )
 from quotemem.core.recall_policy import NormalizedRecallPolicyV4, RecallPolicySnapshotV4, Route
 from quotemem.core.recall_preparation import (
-    PlainPopulation,
     PreparedRecall,
     RankingQuery,
     listed_memories,
-    plain_population,
     prepare_recall,
 )
 from quotemem.core.recall_snapshot import MemoryRowV2, RecallSnapshot, SourceRowV2
@@ -117,7 +115,7 @@ from quotemem.core.recall_spread import (
     said_by_user_first,
     spread_sessions,
 )
-from quotemem.core.relearn import Told, after, group_told, part_told, says, states
+from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL, MESSAGE_ROLE_USER
 from quotemem.core.semantic import TrustTier
 from quotemem.core.session_rollup import (
     MAX_ROLLUPS_FIRST,
@@ -125,7 +123,7 @@ from quotemem.core.session_rollup import (
     by_session_start,
     newest_per_session,
 )
-from quotemem.core.statement import token_seq
+from quotemem.core.statement import label_speaker_key, name_norm, token_contained, token_seq
 from quotemem.core.time_order import RECALL_POLICY_VERSION, TimeOrderV1, read_time_order
 from quotemem.core.time_zone import window_instant, window_label
 from quotemem.core.vector_score import UnitRows, UnitVector, cosine, unit_array, unit_vector
@@ -267,6 +265,13 @@ class _Document:
             "memory" if isinstance(self.value, MemoryDocument) else "evidence",
             self.value.row.object_id,
         ))
+
+    @property
+    def space(self) -> str:
+        """The source snapshot or evidence row's embedding space."""
+        value = self.value
+        return (value.snapshot.embedding_space if isinstance(value, MemoryDocument)
+                else value.row.embedding_space)
 
     @property
     def importance(self) -> Decimal:
@@ -473,6 +478,10 @@ def _channel(
             admitted = list(values)
         else:
             floor = _number(getattr(policy, f"{route}_floor"))
+            if route in {"dense", "evidence_dense"}:
+                curve = calibration(query.embedding_space).query
+                if curve.reference:
+                    floor = _number(curve(float(floor)))
             admitted = [
                 key
                 for key, score in values.items()
@@ -858,6 +867,9 @@ def folded_evidence(
     spans, and a fifth or later quote never establish coverage. Offsets are
     original-message coordinates, with UTF-8 edge-whitespace trimming only.
     """
+    # A visible statement can have no renderable group after a partial erasure.
+    if not version.quote_spans:
+        return frozenset()
     quotes = rendered_quotes(
         version,
         sources=sources,
@@ -1462,12 +1474,15 @@ class InteractiveRanking:
 
     ``returned`` holds the stored hits in delivery order, ranked from 1 among themselves;
     ``early`` the delivered parts not stored yet, each with its place among all hits.
+    ``riding`` holds the parts shown whole with a delivered memory quoting them, each
+    with that memory's id, ranked on from the last of ``returned``: they take no place.
     """
 
     returned: tuple[ReturnedItemV1, ...]
     statuses: Mapping[str, Status]
     early: tuple[EarlyHit, ...] = ()
     possible: frozenset[str] = frozenset()
+    riding: tuple[tuple[ReturnedEvidenceV1, str], ...] = ()
 
 
 def _quoted(span: tuple[str, int, int], sources: Mapping[str, SourceRowV2]) -> str:
@@ -1516,247 +1531,68 @@ class _AgentScope:
     store: dict[str, AgentHit]
 
 
+def _supported(
+    document: _Document, sources: Mapping[str, SourceRowV2], now: int,
+) -> _Document | None:
+    """Project complete quote groups independently of statement visibility."""
+    value = document.value
+    if not isinstance(value, MemoryDocument) or not value.snapshot.quote_spans:
+        return document
+    head = value.snapshot
+    read = Readability(value.row.scope_kind, value.row.scope_id, now, sources.get)
+    if not read.p_ver(head):
+        return None
+    groups = [head.support_groups[index] for index in read.p_quote(head).groups]
+    if len(groups) == len(head.support_groups):
+        return document
+    indices = sorted({index for group in groups for index in group})
+    positions = {index: at for at, index in enumerate(indices)}
+    supported = head.model_copy(update={
+        "quote_spans": [head.quote_spans[index] for index in indices],
+        "support_groups": [[positions[index] for index in group] for group in groups],
+    })
+    return _Document(replace(value, snapshot=supported))
+
+
+def _read_by_its_forget(shadow: ForgetShadow, stored: int, name: str) -> bool:
+    """Whether the forget that left ``name`` had a reply stored at ``stored`` before it: it
+    withheld what the reply tells of the fact, so the name hides only a later echo."""
+    at = shadow.name_times.get(name)
+    return at is not None and stored < at
+
+
 def _agent_scope(
     memories: Sequence[_Document], evidence: Sequence[_Document],
     sources: Mapping[str, SourceRowV2], context: AgentContext, asks_assistant: bool,
-    kept: dict[object, object], now: int, not_holders: Collection[str] = (), *,
+    kept: dict[object, object], now: int, *,
     held: bool = False, early: frozenset[str] = frozenset(),
     received: Mapping[str, SourceRowV2] | None = None,
 ) -> _AgentScope:
     """The candidates an agent read may show and the scope it reads statuses from.
 
-    Dropped: a memory quoting, or a part holding, a marked sentence or a forget request;
-    an assistant part unless ``asks_assistant``; anything the forget shadow matches (the
-    recorded one, the marked sentences' and the requests' terms, less names two surviving
-    memories still hold; a request whose in-chat forget matched nothing adds no terms,
-    ``AgentContext.unmatched``). `recall_interactive` and `agent_listing` both read this, so a
-    listing hides what Search hides and labels each memory from the same scope; the memories
-    only a listing reads (``not_holders``, `listed_memories`) hold no name for it.
-
-    ``now`` is the time statuses are read at; ``held`` says every memory given held at
-    that time (a ``world`` read's, `_at`).
-
-    ``early`` names parts not stored yet (``ingestion/early_parts.py``), given as Evidence
-    beside the stored memories: the scope then reads only them. The whole shadow hides
-    such a part, by its vector as a memory too, and nothing lifts or keeps it.
-
-    ``received`` are the parts as stored (``sources`` by default), which the forget
-    requests are read from: ``sources`` may show a part by its forget remainder, whose
-    request words are blanked, and the listing and Search then read the same requests.
+    Only readable groups supply quotes. A committed forget can suppress a raw
+    assistant or tool echo. Neither a request nor its state suppresses a memory.
     """
-    withheld: list[tuple[str, int, int]] = list(context.marks)
-    forgotten = ForgetShadowTerms()
-    recorded = context.recorded
-    # A scope whose complete forgets stamped their shadow terms lifts them for
-    # what the user stated again after them; a request's own terms are stamped with the
-    # time the server received it.
-    relearn = context.asserts if recorded.name_times or recorded.topic_times else None
-    asked_shadow = ForgetShadow(digest=recorded.digest)
-    told_with: list[tuple[str, int, int]] = []
-    for row in (sources if received is None else received).values():
-        if row.role in {"assistant", "tool"}:
-            continue
-        parsed = context.parsed.get(context.add_key(row.request_id), {}).get(row.ordinal) \
-            if context.parsed else None
-        if parsed is not None:
-            # A message the request parse settled: its requests, as its Add recorded them,
-            # are all that is withheld; the request rules never read it.
-            ranges, said_with, asked = parsed_ranges(
-                row.text, row.byte_start, parsed,
-                [(span.byte_start, span.byte_end) for span in row.withheld_spans])
-            withheld.extend((row.object_id, start, end) for start, end in ranges)
-            told_with.extend((row.object_id, start, end) for start, end in said_with)
-            if not ranges and not asked:
+    original = sources if received is None else received
+    open_documents = [shown for document in memories if (
+        shown := _supported(document, original, now)) is not None]
+    for document in evidence:
+        if isinstance(document.value, EvidenceDocument):
+            part = document.value.row
+            if part.role == MESSAGE_ROLE_ASSISTANT and not asks_assistant:
                 continue
-        elif may_request(row.text):
-            ranges, asked = request_ranges(row.text, context.requests, context.reach)
-            withheld.extend((row.object_id, row.byte_start + start, row.byte_start + end)
-                            for start, end in ranges)
-            told_with.extend((row.object_id, row.byte_start + start, row.byte_start + end)
-                             for start, end in replacement_ranges(
-                                 row.text, context.requests, context.reach))
-        else:
-            continue
-        if context.unmatched and context.add_key(row.request_id) in context.unmatched:
-            # Its in-chat forget ran and found nothing to forget: its words hide nothing.
-            continue
-        for statement in asked:
-            if relearn is None:
-                forgotten = forgotten | shadow_terms(statement)
-            else:
-                # A request's topic keywords hide what is stored with or after it, the
-                # restatements of what it asked to forget; a hit already stored when it
-                # came is what its forget judged and left: "The user's older brother
-                # is named Chen Feng." shares its tie words with a request for the name
-                # of that brother's dog.
-                told = ForgetShadow.of(shadow_terms(statement), recorded.digest,
-                                       at=row.ingested_at)
-                asked_shadow = asked_shadow.joined(replace(
-                    told, topic_seen=dict.fromkeys(told.topics, row.ingested_at)))
-    for evidence_id, start, end in context.marks:
-        if evidence_id in sources:
-            forgotten = forgotten | shadow_terms(_quoted((evidence_id, start, end), sources))
-    shadow = recorded.joined(ForgetShadow.of(forgotten, recorded.digest)).joined(asked_shadow)
+            if (part.role in (MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL)
+                    and part.object_id not in context.retaught and context.replies
+                    and forget_shadowed(
+                        frozenset(document.value.sparse.counts), None, False, context.replies,
+                        stored=part.ingested_at,
+                        kept=partial(_read_by_its_forget, context.replies, part.ingested_at))):
+                continue
+            open_documents.append(document)
     quotes = {document.key: [_quoted(span, sources) for span in _spans(document.value)]
-              for document in memories if isinstance(document.value, MemoryDocument)}
-
-    def blocked(document: _Document) -> bool:
-        value = document.value
-        if isinstance(value, MemoryDocument):
-            return any(overlaps(span, withheld) for span in _spans(value))
-        row = value.row
-        return overlaps((row.object_id, row.byte_start, row.byte_end), withheld) or (
-            row.role == "assistant" and not asks_assistant)
-
-    open_documents = [document for document in (*memories, *evidence) if not blocked(document)]
-    # A memory made only of what the user told with a request, after it in its sentence (a
-    # clear replacement: "..., I live at 27 Birch Lane now."), is no restatement of what the
-    # request asked to forget: neither the request's own terms nor the forgotten fact's
-    # topics and vector (the new address beside the old one) hide it; a forgotten name
-    # it shows still does.
-    bare = recorded.joined(ForgetShadow.of(forgotten, recorded.digest)).names_only()
-    if shadow.names:
-        survivors = surviving_names(shadow, (
-            frozenset(map(shadow.digest, _terms(document, quotes)))
-            for document in open_documents
-            if document.key[0] == "memory" and document.key[1] not in not_holders))
-        bare = bare.without_names(survivors) if bare.names else bare
-    else:
-        survivors = frozenset[str]()
-
-    def told_new(document: _Document) -> bool:
-        value = document.value
-        spans: tuple[tuple[str, int, int], ...] = (
-            _spans(value) if isinstance(value, MemoryDocument) else ())
-        return bool(spans) and all(any(
-            evidence_id == span[0] and low <= span[1] and span[2] <= high
-            for evidence_id, low, high in told_with) for span in spans)
-
-    def told_again(document: _Document, asserted: Callable[[str], bool],
-                   ) -> list[tuple[frozenset[str], Told, bool]]:
-        """What the user stated in the hit's own words: each statement's shadow keys, the
-        statement, and whether it lifts every term of the hit. A group whose words state the
-        memory itself (in another language too, by vector), or of a version review found the
-        user told again after a forget (``told_again``), does; any other group lifts only the
-        terms its words hold."""
-        value = document.value
-        found: list[Told | None]
-        if isinstance(value, MemoryDocument):
-            snapshot = value.snapshot
-            spans = snapshot.quote_spans
-            found = [group_told(
-                ((sources.get(spans[index].evidence_id), spans[index].byte_start,
-                  spans[index].byte_end) for index in group), asserted)
-                for group in snapshot.support_groups]
-        else:
-            snapshot, found = None, [part_told(value.row, asserted)]
-        return [(frozenset(map(shadow.digest, sparse_terms(statement.text))), statement,
-                 snapshot is not None and (
-                     bool(snapshot.told_again)
-                     or says(statement, snapshot.statement, snapshot.embedding,
-                             snapshot.embedding_space) or states(statement, snapshot.statement)))
-                for statement in found if statement is not None]
-
-    def lifted(document: _Document) -> Callable[[frozenset[str], int], bool] | None:
-        """Which shadow terms the user told again in the hit's own words: a
-        term (its keys) stamped at a time is lifted when a support group of the hit (the
-        hit's part) is the user's statement after it whose words hold the term, or state
-        the memory itself (`relearn.says`, or in full and of themself: `relearn.states`, as
-        review's relearn check reads it). A later sentence about something else lifts
-        none of the forgotten fact's terms. Those statements are read (`told_again`) only
-        when a shadow term meets the hit, which few hits of a scope do."""
-        if relearn is None:
-            return None
-        if isinstance(document.value, EvidenceDocument) and document.key[1] in context.retaught:
-            received_at = document.value.row.ingested_at
-            return lambda _keys, at: at <= received_at
-        asserted = relearn
-        said: list[tuple[frozenset[str], Told, bool]] | None = None
-
-        def lifts(keys: frozenset[str], at: int) -> bool:
-            nonlocal said
-            if said is None:
-                said = told_again(document, asserted)
-            return any((whole or keys <= own) and after(statement, at)
-                       for own, statement, whole in said)
-
-        return lifts
-
-    def stored(document: _Document) -> int | None:
-        """When the store received the hit: a memory's creation, a part's receipt;
-        read only against a complete forget's topic keywords."""
-        if relearn is None:
-            return None
-        value = document.value
-        return (value.row.created_at if isinstance(value, MemoryDocument)
-                else value.row.ingested_at)
-
-    # Only a recorded name a complete forget stamped can be one it judged a hit against:
-    # a request's own names and a marked sentence's hide every hit.
-    fixed = asked_shadow.names | {recorded.digest(name) for name in forgotten.names}
-
-    def judged_kept(document: _Document) -> Callable[[str], bool] | None:
-        """Whether the complete forget that stamped a name judged and kept the hit, or the
-        name is one enough surviving memories hold (``survivors``) and the hit is what its
-        forget could read: received by the time the name was stamped, or by any time for a
-        name without a stamp. A later hit holding it that the user did not tell again (an
-        assistant's echo, a question) is no kept fact: the name still hides it."""
-        windows = context.kept.get(document.key) if relearn is not None else None
-        if not windows and not survivors:
-            return None
-        value = document.value
-
-        def judged(name: str) -> bool:
-            at = shadow.name_times.get(name)
-            if name in survivors and (at is None or (
-                    value.row.created_at if isinstance(value, MemoryDocument)
-                    else value.row.ingested_at) <= at):
-                return True
-            at = recorded.name_times.get(name)
-            return bool(windows) and name not in fixed and at is not None and any(
-                low <= at <= high for low, high in windows)
-        return judged
-
-    def shadowed(document: _Document) -> bool:
-        if document.key[1] in early:
-            unkept = shadow.without_names(survivors)
-            return bool(unkept) and forget_shadowed(
-                _terms(document, quotes), document.value.vector, True, unkept)
-        if told_with and told_new(document):
-            # Read by the user's own words, and by the names its statement shows whole: the
-            # statement renders those words, so a word it shares with a forgotten name
-            # ("Road" of "6 Yinxing Road" beside "18 Wutong Road") is no forgotten name.
-            value = document.value
-            assert isinstance(value, MemoryDocument)
-            return bool(bare) and (forget_shadowed(
-                _said_terms(document, received or sources), None, False, bare)
-                or forgotten_name_shown(value.snapshot.statement, bare))
-        value = document.value
-        written = _written_after(value, shadow) if relearn is not None and isinstance(
-            value, MemoryDocument) else frozenset[str]()
-        if written:
-            # A memory written after the forget that stamped a name came from sentences with
-            # that name withheld (the Add withholds a forgotten name in fresh sentences). One
-            # that shows the name again, in its readable quotes or as a whole name in its
-            # statement or keywords ("Ruijin Hospital"), is read as every memory is (a
-            # reteach lifts it); any other is not hidden by a word of the name its statement
-            # uses on its own ("The user no longer works at a hospital.").
-            assert isinstance(value, MemoryDocument)
-            named = replace(shadow, names=written)
-            if not frozenset(map(shadow.digest, _said_terms(document, received or sources))) \
-                    & written and not any(forgotten_name_shown(text, named) for text in (
-                        value.snapshot.statement, *value.snapshot.keywords)):
-                rest = shadow.without_names(written)
-                return bool(rest) and forget_shadowed(
-                    _terms(document, quotes), value.vector, True, rest, lifted(document),
-                    stored(document), judged_kept(document))
-        return bool(shadow) and forget_shadowed(
-            _terms(document, quotes), document.value.vector, document.key[0] == "memory",
-            shadow, lifted(document), stored(document), judged_kept(document))
-
-    if early:
-        open_documents = [document for document in open_documents if document.key[1] in early]
-    allowed = [document for document in open_documents if not shadowed(document)]
+              for document in open_documents if isinstance(document.value, MemoryDocument)}
+    allowed = ([document for document in open_documents if document.key[1] in early]
+               if early else open_documents)
     stated = [document for document in allowed if _ordinary(_Scored(document, _ZERO))]
     facts = [document for document in stated
              if not isinstance(value := document.value, EvidenceDocument)
@@ -1773,40 +1609,262 @@ def _agent_scope(
     return _AgentScope(allowed, quotes, stated, facts, said, readings, store)
 
 
-def _written_after(value: MemoryDocument, shadow: ForgetShadow) -> frozenset[str]:
-    """The shadow's name keys stamped before the memory was written: the forgets that took
-    them had run when its Add read its sentences."""
-    created = value.row.created_at
-    return frozenset(name for name in shadow.names
-                     if (at := shadow.name_times.get(name)) is not None and at < created)
-
-
-def _said_terms(document: _Document, sources: Mapping[str, SourceRowV2]) -> frozenset[str]:
-    """A memory's quotes' sparse terms, read from the readable bytes of their parts only."""
-    value = document.value
-    if not isinstance(value, MemoryDocument):
-        return frozenset(value.sparse.counts)
-    found: set[str] = set()
-    for evidence_id, low, high in _spans(value):
-        row = sources.get(evidence_id)
-        if row is None:
-            continue
-        text = readable_text(row.text, row.byte_start, ((span.byte_start, span.byte_end)
-                                                        for span in row.withheld_spans))
-        raw = text.encode("utf-8")
-        start = max(low, row.byte_start) - row.byte_start
-        end = min(high, row.byte_end) - row.byte_start
-        if start < end:
-            found.update(_quote_document(raw[start:end].decode("utf-8", "replace")).counts)
-    return frozenset(found)
-
-
 def _terms(document: _Document, quotes: Mapping[_Key, list[str]]) -> frozenset[str]:
     """A candidate's sparse terms: its own, and a memory's quotes' (`_quote_document`)."""
     found = set(document.value.sparse.counts)
     for text in quotes.get(document.key, ()):
         found.update(_quote_document(text).counts)
     return frozenset(found)
+
+
+def _own_name_proved(value: MemoryDocument, name: str,
+                     sources: Mapping[str, SourceRowV2]) -> bool:
+    """Whether a memory is the user's own statement of their name ``name``, read now: its
+    statement gives the user that name and nothing else, and every support group holds a
+    quote of a message the user wrote whose readable bytes write it (``core/own_name``). A
+    withheld quote, another speaker's words or a name of a group or a pet of the user's
+    prove nothing."""
+    snapshot = value.snapshot
+    if snapshot.anchors != (USER,) or not own_statement(snapshot.statement, name):
+        return False
+
+    def proves(index: int) -> bool:
+        span = snapshot.quote_spans[index]
+        row = sources.get(span.evidence_id)
+        if row is None or row.role != MESSAGE_ROLE_USER or row.speaker_entity is not None:
+            return False
+        text = readable_text(row.text, row.byte_start, ((held.byte_start, held.byte_end)
+                                                        for held in row.withheld_spans))
+        raw = text.encode("utf-8")
+        low, high = span.byte_start - row.byte_start, span.byte_end - row.byte_start
+        if not 0 <= low < high <= len(raw):
+            return False
+        try:
+            start = len(raw[:low].decode("utf-8"))
+            end = start + len(raw[low:high].decode("utf-8"))
+        except UnicodeDecodeError:
+            return False
+        return own_quote(text, start, end, name)
+
+    groups = snapshot.support_groups
+    return bool(groups) and all(any(proves(index) for index in group) for group in groups)
+
+
+def _possible_terms(
+    root: RecallSnapshot, scope_id: str, candidates: Sequence[_Document],
+    sources: Mapping[str, SourceRowV2], query: str, standings: _Standings,
+) -> tuple[dict[_Key, set[str]], set[_Key], frozenset[str]]:
+    """Lend only a visible, explicitly asked spelling to its direct neighbours.
+
+    Return the terms by memory and the keys eligible for an exact, name-only
+    lookup, and the terms of the user's own name when the query writes it. A
+    direct lookup depends on the name itself, independently of links.
+    Nothing inferred enters the query, embeddings or cached document terms.
+
+    The user's own name is the one a current memory of this read proves the user
+    stated for themself (`_own_name_proved`), that no one else of the scope bears:
+    no participant, and no name any candidate gives another entity. It is read on
+    every call from readable bytes, so a forget of that memory ends it.
+    """
+    memories = {d.key: d.value for d in candidates if isinstance(d.value, MemoryDocument)
+                and d.value.row.retired_at is None}
+    links = root.possible_matches(scope_id, {
+        anchor for value in memories.values() for anchor in value.snapshot.anchors})
+    asked: dict[str, set[str]] = {}
+    bare: set[str] = set()
+    tokens = token_seq(query)
+
+    def offer(entity: str, text: str) -> None:
+        if text and token_contained(text, query):
+            if token_seq(text) == tokens:
+                bare.add(entity)
+            if entity in links:
+                asked.setdefault(entity, set()).update(sparse_terms(text))
+
+    owners: dict[str, str] = {}
+    for value in memories.values():
+        for entry in value.snapshot.naming:
+            offer(entry.entity_id, entry.name)
+            if (entry.entity_id == USER and entry.name_kind in GIVEN_KINDS
+                    and token_contained(entry.name, query)
+                    and (hit := standings.store.get(value.row.object_id)) is not None
+                    and _current_detail(hit, standings.read([hit]))
+                    and _own_name_proved(value, entry.name, sources)):
+                owners[name_norm(entry.name)] = entry.name
+        # A spelling without a naming annotation must still lie inside a
+        # visible quote of that bearer. An old locator alone says nothing.
+        for entity in links.keys() & set(value.snapshot.anchors):
+            row = root.get_entity(entity)
+            if row:
+                for span in row.written_spans:
+                    if any(span[0] == part and low <= span[1] and span[2] <= high
+                           for part, low, high in _spans(value)):
+                        offer(entity, _quoted(span, sources))
+    others: dict[str, set[str]] = {}
+    for entity, terms in asked.items():
+        for other in links[entity]:
+            if other not in asked:
+                others.setdefault(other, set()).update(terms)
+    result: dict[_Key, set[str]] = {}
+    lookup: set[_Key] = set()
+    for key, value in memories.items():
+        anchors = set(value.snapshot.anchors)
+        if anchors.isdisjoint(asked):
+            for other in anchors & others.keys():
+                result.setdefault(key, set()).update(others[other])
+        if bare and (key in result or not anchors.isdisjoint(bare)):
+            lookup.add(key)
+    own: set[str] = set()
+    for name in owners.values():
+        if (root.participant_entity(scope_id, label_speaker_key(scope_id, name)) is None
+                and not any(row.entity_id != USER and (
+                    token_contained(name, row.name) or token_contained(row.name, name))
+                    for value in memories.values() for row in value.snapshot.naming)):
+            own.update(sparse_terms(name))
+    return result, lookup, frozenset(own)
+
+
+def _current_detail(hit: AgentHit, found: Standing) -> bool:
+    """A memory must still hold and have no replacement or competing account."""
+    return hit.key in found.status and hit.current and hit.key not in found.replacers
+
+
+def _missing_details(
+    page: Sequence[AgentHit], members: Mapping[str, _Scored], found: Standing,
+    terms: Mapping[_Key, frozenset[str]], weights: Mapping[str, Decimal],
+) -> tuple[int, frozenset[str]]:
+    """Find the repeated tail of a full page and the query words the page missed.
+
+    Only consecutive memories matching the same words about the same
+    anchor can give way. Keep the first, and never split a correction.
+    """
+    protected = {key for keys in found.replacers.values() for key in keys}
+    previous: tuple[str, frozenset[str]] | None = None
+    missing = set(weights)
+    slots = 0
+    for hit in page:
+        words = terms[members[hit.key].document.key]
+        match = frozenset(stem for stem in weights if not words.isdisjoint(word_forms(stem)))
+        missing.difference_update(match)
+        pair = (hit.anchor, match) if (
+            match and _current_detail(hit, found) and hit.key not in protected
+        ) else None
+        slots = slots + 1 if pair is not None and pair == previous else 0
+        previous = pair
+    return slots, frozenset(form for stem in missing for form in word_forms(stem))
+
+
+def _detail_links(
+    documents: Mapping[str, _Document], missing: frozenset[str],
+    possible: Mapping[_Key, set[str]], before: Collection[str], anchor: str,
+) -> dict[str, set[str]]:
+    """Follow a missing term to the same subject's keywords or named category members.
+
+    A topic keyword alone cannot bring another person's facts into a page
+    about this subject. A category can also be indexed on the member itself.
+    """
+    linked: dict[str, set[str]] = {}
+    for key, document in documents.items():
+        value = document.value
+        if (not isinstance(value, MemoryDocument) or missing.isdisjoint(value.keyword_forms)
+                or key in before or document.key in possible):
+            continue
+        names: set[str] = set()
+        for word in value.snapshot.keywords:
+            forms = keyword_forms(word)
+            direct = value.snapshot.entity_id == anchor and not missing.isdisjoint(forms)
+            if direct or not missing.isdisjoint(category_terms((word,))):
+                names.add(min(forms, key=len))
+        if names:
+            linked[key] = names
+    return linked
+
+
+def _complete_page(
+    page: list[AgentHit], slots: int, choices: list[_Scored],
+    linked: Mapping[str, set[str]], members: dict[str, _Scored], hit_of: Callable[[str], AgentHit],
+) -> list[AgentHit]:
+    """Keep the first of each match and the best witness to each missing keyword."""
+    represented = {word for hit in page for word in linked.get(hit.key, ())}
+    details: list[AgentHit] = []
+    for choice in sorted(choices, key=lambda member: (-member.final, *member.document.tie)):
+        if len(details) == slots:
+            break
+        key = choice.document.key[1]
+        if linked[key] <= represented:
+            continue
+        details.append(replace(hit_of(key), final=choice.final))
+        represented.update(linked[key])
+        members[key] = choice
+    if not details:
+        return page
+    result = collapse([*page[:-len(details)], *details], len(page))
+    return result if len(result) == len(page) else page
+
+
+def _joint_matches(
+    ranked: Sequence[AgentHit], depth: int, members: Mapping[str, _Scored], found: Standing,
+    terms: Mapping[_Key, frozenset[str]], weights: Mapping[str, Decimal],
+    possible: Mapping[_Key, set[str]],
+) -> list[AgentHit]:
+    """Keep hits tying together query words the page only shows separately.
+
+    A memory must connect matches about its own subject. A source without
+    a subject may connect matches about one subject but may displace only
+    a hit with no match. The first witness to every match, both sides of a
+    correction and possible name matches keep their places in the ranking.
+    """
+    page = list(ranked[:depth])
+    if len(ranked) <= depth or len(weights) < 2:
+        return page
+    forms = {stem: word_forms(stem) for stem in weights}
+    protected = {key for keys in found.replacers.values() for key in keys}
+
+    def matched(hit: AgentHit) -> frozenset[str]:
+        held = terms[members[hit.key].document.key]
+        return frozenset(stem for stem, words in forms.items() if not held.isdisjoint(words))
+
+    seen: dict[str, list[frozenset[str]]] = {}
+    spare: dict[str, frozenset[str]] = {}
+    for hit in page:
+        if (hit.key in protected or members[hit.key].document.key in possible
+                or not _current_detail(hit, found)):
+            continue
+        words = matched(hit)
+        earlier = seen.setdefault(hit.anchor, [])
+        if any(words <= match for match in earlier):
+            spare[hit.key] = words
+        else:
+            earlier.append(words)
+
+    # Prefer giving up no match, then the shortest repeated match, lowest rank first.
+    slots = sorted((hit for hit in reversed(page) if hit.key in spare),
+                   key=lambda hit: len(spare[hit.key]))
+    for hit in ranked[depth:]:
+        if not slots:
+            break
+        memory = isinstance(members[hit.key].document.value, MemoryDocument)
+        if (hit.key in protected or members[hit.key].document.key in possible
+                or (memory and not _current_detail(hit, found))):
+            continue
+        words = matched(hit)
+        if len(words) < 2:
+            continue
+        for donor in slots:
+            if memory and hit.anchor != donor.anchor:
+                continue
+            if (not memory and spare[donor.key]) or not spare[donor.key] < words:
+                continue
+            earlier = seen[donor.anchor]
+            joint = words & frozenset[str]().union(*earlier)
+            if any(joint <= match for match in earlier):
+                continue
+            earlier.append(joint)
+            slots.remove(donor)
+            page.remove(donor)
+            page.append(hit)
+            break
+    return page
 
 
 def recall_interactive(
@@ -1830,10 +1888,8 @@ def recall_interactive(
     The eligible population is `recall_pure`'s; the rules are those of
     `quotemem.core.recall_agent`:
 
-    - Every candidate about a forgotten fact is dropped: a memory quoting, or a part
-      holding, a marked sentence or a forget request; anything the forget shadow matches
-      (the recorded one, the marked sentences' and the requests' terms, less names two
-      surviving memories still hold). Assistant parts are dropped unless the query asks
+    - Candidates require a readable support group outside any active hold.
+      Assistant parts are dropped unless the query asks
       what the assistant said (`recalls_assistant`, `asks_back`); such a read is ordered
       by score, not statements first. A user part that only asks or instructs
       (`fact_free`) is dropped unless the query asks what the user asked (`asks_own`).
@@ -1862,9 +1918,21 @@ def recall_interactive(
     ``top_k`` are the first hits of a larger one, and a memory's status is the store's.
     Summary rollups never open an interactive read.
 
+    On a full page missing an asked term, a repeated match can give its slot to
+    a current memory holding a matching keyword or category member. This
+    lookup has its own relative floor and shares Search's absolute floor.
+    When words occur separately, a redundant match can instead give way
+    to a hit that connects them in the same ranking (`_joint_matches`).
+
+    A part the query chose in its own right can hold what no memory states, in the
+    words around a quote. It never takes a memory's place: when the scope's memories do
+    not carry it (`unstated_parts`) and a delivered memory quotes it, it is returned as
+    ``riding`` with that memory, which then shows the part instead of its quote. It
+    passed every filter a delivered part passes.
+
     ``early`` parts (what the user's saved Adds say before they are stored,
     ``ingestion/early_parts.py``; the user's own parts only) are filtered as stored parts
-    are, with the whole forget shadow and nothing lifted (`_agent_scope`), and scored by the
+    are (`_agent_scope`), and scored by the
     same `relevance`, `kind_factor` and floors, as the newest support. The best of them
     counts toward `delivery_floor`. They take no part in MMR, standing or `collapse`: they
     join the stored hits by score (a stored hit first on a tie) before the ``top_k`` cut,
@@ -1882,7 +1950,7 @@ def recall_interactive(
         policy: The released v4 policy.
         allowed_scopes: Frozen exact singleton authorization.
         mode: ``plain``, ``current``, or an ``as_of`` read's ``world`` or ``knowledge``.
-        context: The scope's marks, recorded shadow and request finder.
+        context: The scope's active source holds.
         depth: Hits the ranking is computed to: the server's largest ``top_k``. A larger
             ``top_k`` deepens it.
         cache: Optional same-root corpus cache.
@@ -1927,44 +1995,14 @@ def recall_interactive(
                   if document.key not in excluded and document.key not in echo
                   and (document.key in reading.ordinary or document.key[1] not in withdrawn)
                   and (asks_user or document.key[0] == "memory" or document.key in factual)]
-    # Only admitted candidates can lend their names to a read. Neither the query
-    # nor its embedding, persisted hits or model input gains an inferred alias.
-    direct: set[str] = set()
-    possible: set[str] = set()
+    possible: dict[_Key, set[str]] = {}
+    lookup: set[_Key] = set()
+    own_name: frozenset[str] = frozenset()
+    # A present-day link has no authority over a historical read. Early
+    # evidence also has no stored name binding and keeps its own terms.
     if query.as_of is None:
-        from quotemem.core.statement import token_contained
-
-        visible = {entity for document in candidates
-                   if isinstance(document.value, MemoryDocument)
-                   and document.value.row.retired_at is None
-                   for entity in document.value.snapshot.anchors}
-        links = root.possible_matches(prepared.scope_id, visible)
-        if links:
-            asked = {entry.entity_id for document in candidates
-                     if isinstance(document.value, MemoryDocument)
-                     for entry in document.value.snapshot.naming if entry.entity_id in links
-                     and token_contained(entry.name, query.query)}
-            # A held fact can have the extractor's spelling in its statement and
-            # no naming annotation. Its spelling must still be part of a visible
-            # quote of that bearer. An old locator alone says nothing.
-            for document in candidates:
-                if not isinstance(document.value, MemoryDocument):
-                    continue
-                for entity in links.keys() & set(document.value.snapshot.anchors):
-                    row = root.get_entity(entity)
-                    if row and any(token_contained(_quoted(span, sources), query.query)
-                                   for span in row.written_spans
-                                   for part, low, high in _spans(document.value)
-                                   if span[0] == part and low <= span[1] and span[2] <= high):
-                        asked.add(entity)
-            others = {other for entity in asked for other in links[entity]} - asked
-            for document in candidates:
-                if isinstance(document.value, MemoryDocument):
-                    anchors = set(document.value.snapshot.anchors)
-                    if anchors & asked:
-                        direct.add(document.key[1])
-                    elif anchors & others:
-                        possible.add(document.key[1])
+        possible, lookup, own_name = _possible_terms(
+            root, prepared.scope_id, candidates, sources, query.query, standings)
     pending: list[_Document] = []
     if early:
         shown = tuple(_Document(EvidenceDocument(
@@ -1985,7 +2023,8 @@ def recall_interactive(
     with localcontext() as decimal_context:
         decimal_context.prec = 40
         scored = {document.key: document for document in (*candidates, *said)}
-        cosines = _query_cosines(prepared, list(scored.values()))
+        query_curve = calibration(root.embedding_space).query
+        cosines = _query_cosines(prepared, list(scored.values()), query_curve)
         part_cosines = {document.key[1]: cosines[document.key] for document in said
                         if document.key in cosines}
         weights, unseen = _term_weights(prepared, asked_terms(query.query))
@@ -2028,31 +2067,40 @@ def recall_interactive(
             """The query's `coverage`; full for a memory giving a name that holds every
             other word of a question asking for one (`asks_name`)."""
             value = document.value
-            if named and isinstance(value, MemoryDocument) and any(
-                    entry.name_kind in GIVEN_KINDS for entry in value.snapshot.naming):
-                # A Chinese question's needed ties need not be asked terms, so a text
-                # outside `holders` may still hold every one of them.
-                terms = reading.terms.get(document.key)
-                if terms is None:
-                    terms = _terms(document, quotes)
-                if all(any(form in terms for form in word_forms(term)) for term in needed):
-                    return _ONE
-            if document.key not in holders:
+            borrowed = possible.get(document.key)
+            # The question calls the user by the name the user gave themself: the user's
+            # own memories answer to it, as if they wrote it.
+            own = bool(own_name) and isinstance(value, MemoryDocument) and (
+                value.snapshot.entity_id == USER)
+            if not borrowed and document.key not in holders and not named and not own:
                 return uncovered
-            return coverage(weights, reading.terms[document.key], least)
+            terms = reading.terms[document.key]
+            if borrowed:
+                terms = terms.union(borrowed)
+            if own:
+                terms = terms.union(own_name)
+            if (named and isinstance(value, MemoryDocument)
+                    and any(entry.name_kind in GIVEN_KINDS for entry in value.snapshot.naming)
+                    and all(any(form in terms for form in word_forms(term)) for term in needed)):
+                return _ONE
+            # A spelling alone is a lexical lookup. Count that specific name
+            # at its actual weight even when many of the user's facts name it.
+            return coverage(weights, terms, _ZERO if document.key in lookup else least)
 
         def relevance_of(document: _Document) -> Decimal:
-            pair = (meaning_of(document), covered(document))
+            share = covered(document)
+            # Only a complete lexical match can answer a name lookup on its
+            # own. A fact omitting the name keeps its usual semantic score.
+            exact = document.key in lookup and share == _ONE
+            pair = (None if exact else meaning_of(document), share)
             found = computed.get(pair)
             if found is None:
                 found = computed[pair] = relevance(*pair)
             return found
 
         relevances = {document.key: relevance_of(document) for document in candidates}
-        for key in direct | possible:
-            relevances[("memory", key)] = _ONE
         meanings = [None] * len(pending) if prepared.vector is None or not pending else [
-            _number(value) for value in UnitRows(
+            _number(query_curve.inverse(value)) for value in UnitRows(
                 [document.vector for document in pending]).cosines(prepared.vector)]
         pending_relevances = {
             document.key: relevance(meaning, coverage(
@@ -2149,8 +2197,33 @@ def recall_interactive(
         # No hit is delivered below the floor: not one the query chose whose factors took it
         # there (a past memory, a part), nor one that joined such a hit at its score.
         order = [hit for hit in order if hit.final >= RELEVANCE_FLOOR]
+        ranked = collapse(order, len(order) if not (asks_assistant or summary) else depth)
+        page = ranked[:depth]
+        if len(page) == depth and not (asks_assistant or summary):
+            # A full page can repeat a name without matching the requested
+            # detail even once. Read those missing keywords independently,
+            # within the same authorized and forget-filtered candidate set.
+            slots, missing = _missing_details(page, members, found, reading.terms, weights)
+            if slots and missing:
+                linked = _detail_links(open_memories, missing, possible, before, page[-1].anchor)
+                if linked:
+                    found = statuses(linked, found)
+                    current = [open_memories[key] for key in linked
+                               if _current_detail(hit_of(key), found)]
+                    minimum = delivery_floor(max((relevances[doc.key] for doc in current),
+                                                 default=_ZERO))
+                    choices: list[_Scored] = []
+                    for doc in current:
+                        score = relevances[doc.key]
+                        final = None if score < minimum else scored_as(doc, score)
+                        if final is not None and final >= RELEVANCE_FLOOR:
+                            choices.append(_Scored(doc, final))
+                    page = _complete_page(page, slots, choices, linked, members, hit_of)
+            if page == ranked[:depth]:
+                page = _joint_matches(ranked, depth, members, found, reading.terms, weights,
+                                      possible)
         listed = non_increasing(
-            collapse(order, depth), lambda hit: hit.final,
+            page, lambda hit: hit.final,
             lambda hit, value: replace(hit, final=value))
         early_hits: list[tuple[Decimal, EvidenceDocument]] = []
         stored_keys = {hit.key for hit in listed}
@@ -2188,15 +2261,35 @@ def recall_interactive(
             returned.append(ReturnedEvidenceV1(
                 kind="evidence", object_id=value.row.object_id,
                 content_hash=value.row.content_hash, rank=position, score=float(hit.final)))
+    riding: list[tuple[ReturnedEvidenceV1, str]] = []
+    if delivered and not (asks_assistant or summary):
+        # Read from the whole ranking, never from the cut: a part with a place of its own
+        # at the largest ``top_k`` rides with no memory at a smaller one.
+        placed = {hit.key for hit in page}
+        waiting = {hit.key: hit for hit in ranked if hit.key not in placed}
+        open_parts = unstated_parts(waiting.values(), lambda part: (
+            quote for key in reading.quoting.get(part, ()) if key in store
+            for quote in store[key].quotes))
+        for hit in delivered:
+            for evidence_id in dict.fromkeys(quote[0] for quote in hit.quotes):
+                value = members[evidence_id].document.value if evidence_id in open_parts else None
+                if isinstance(value, EvidenceDocument) and all(
+                        evidence_id != item.object_id for item, _ in riding):
+                    riding.append((ReturnedEvidenceV1(
+                        kind="evidence", object_id=evidence_id,
+                        content_hash=value.row.content_hash,
+                        rank=len(returned) + len(riding) + 1,
+                        score=min(float(waiting[evidence_id].final), returned[-1].score),
+                    ), hit.key))
     return InteractiveRanking(tuple(returned), {
         hit.key: found.status[hit.key] for hit in delivered if hit.key in found.status},
-        tuple(shown_early), frozenset(possible))
+        tuple(shown_early), frozenset(key[1] for key in possible), tuple(riding))
 
 
 def _query_cosines(
-    prepared: PreparedRecall, documents: Sequence[_Document],
+    prepared: PreparedRecall, documents: Sequence[_Document], curve: Curve,
 ) -> dict[_Key, Decimal]:
-    """Each document's raw cosine with the query vector; empty without a query vector."""
+    """Query cosines in reference units, before weighting quotes."""
     if prepared.vector is None or not documents:
         return {}
     found: dict[_Key, Decimal] = {}
@@ -2210,7 +2303,7 @@ def _query_cosines(
             [document.value for document in scored], prepared.vector)
         if values is None:
             values = UnitRows([document.vector for document in scored]).cosines(prepared.vector)
-        found.update((document.key, _number(value))
+        found.update((document.key, _number(curve.inverse(value)))
                      for document, value in zip(scored, values, strict=True))
     return found
 
@@ -2279,6 +2372,7 @@ class _HitEntry:
         value: The document read (identity-checked, so a reused id never aliases).
         hit: Its `AgentHit` at score 0, ``current`` from its lifecycle alone.
         valid_to: A state memory's validity end, applied at each query time.
+        terms: Its words and those in its quotes.
         covered: The parts a memory quotes `QUOTE_COVER` of or more (`relevance`).
     """
 
@@ -2286,6 +2380,7 @@ class _HitEntry:
     hit: AgentHit
     valid_to: int | None
     covered: tuple[str, ...]
+    terms: frozenset[str]
 
 
 def _scope_hits(
@@ -2302,6 +2397,9 @@ def _member(
 ) -> _HitEntry:
     """A scope member's reading, built once per root (`_HitEntry`)."""
     value = document.value
+    shared = kept.get(type(value))
+    if isinstance(shared, dict):
+        kept = cast(dict[object, object], shared)
     entry = kept.get(id(value))
     if isinstance(entry, _HitEntry) and entry.value is value:
         return entry
@@ -2315,7 +2413,7 @@ def _member(
         covered = tuple(evidence_id for evidence_id in dict.fromkeys(span[0] for span in spans)
                         if (row := sources.get(evidence_id)) is not None and quoted_share(
                             (evidence_id, row.byte_start, row.byte_end), spans) >= QUOTE_COVER)
-    made = _HitEntry(value, hit, valid_to, covered)
+    made = _HitEntry(value, hit, valid_to, covered, _terms(document, quotes))
     kept[id(value)] = made
     return made
 
@@ -2351,11 +2449,11 @@ class _Standings:
     A memory's status depends on the scope alone (`standing`), so each one read is kept for
     the later Searches of the root. The reader compares a state memory only with the rows
     within its reach (`_ScopeReading.reach`): a ``past`` one (`ended`) with every newer
-    state memory, a live one with every newer memory or user part carrying a change cue,
+    state memory, a live one with every newer user part stating a change (`AgentHit.cue`),
     whose cosine with it reaches `CORRECTION_COSINE`, with that cosine. `standing` compares
-    a past memory only with newer state memories and a live one only with newer cued hits,
-    and every other such row is below the threshold, so each status and replacer is the
-    one a reader comparing every row reads.
+    a past memory only with newer state memories and a live one only with newer such parts
+    no memory quotes, and every other such row is below the threshold, so each status and
+    replacer is the one a reader comparing every row reads.
 
     Attributes:
         store: Each stated memory's `AgentHit` at these validities.
@@ -2369,7 +2467,7 @@ class _Standings:
         self.before = ended(store.values())
         self._reading = reading
         self._reader = StandingReader(list(store.values()), reading.parts, self._similar,
-                                      self._reach)
+                                      self._reach, correction_cosine=reading.correction_cosine)
         self._known: dict[str, tuple[Status, tuple[str, ...] | None]] = {}
 
     def _past(self, hit: AgentHit) -> bool:
@@ -2439,7 +2537,7 @@ class _ScopeReading:
     __slots__ = (
         "_ends", "_held", "_lines", "_reached", "_rows", "_standings", "_terms", "_vectors",
         "evidence", "factual", "held", "joinable", "lock", "memories", "ordinary", "parts",
-        "quoting", "rank", "scale", "scope", "sources", "supports",
+        "correction_cosine", "quoting", "rank", "scale", "scope", "sources", "supports",
     )
 
     def __init__(
@@ -2450,6 +2548,8 @@ class _ScopeReading:
         """Index an agent scope read once (`_search_reading`, `_read_listing`)."""
         self.memories = memories
         self.evidence = evidence
+        self.correction_cosine = calibration(
+            memories[0].space if memories else "").topic(CORRECTION_COSINE)
         self.sources = sources
         self.scope = scope
         self.lock = threading.Lock()
@@ -2460,8 +2560,10 @@ class _ScopeReading:
                      if document.key[0] == "memory"}
         self.joinable = {**{document.key[1]: document for document in scope.said},
                          **self.held}
-        self.supports = {document.key: _support(document, sources)
-                         for document in scope.allowed}
+        self.supports = {
+            doc.key: entry.hit.support if (entry := scope.readings.get(doc.key)) is not None
+            else _support(doc, sources) for doc in scope.allowed
+        }
         commits = sorted(set(self.supports.values()))
         self.rank = {commit: index for index, commit in enumerate(commits)}
         self.scale = Decimal(max(1, len(commits) - 1))
@@ -2472,7 +2574,7 @@ class _ScopeReading:
         store = scope.store
         # What `standing` compares a memory with, by ascending support (`StandingReader`
         # compares a memory only with newer ones): a past one the state memories, a live
-        # one the memories and user parts carrying a change cue.
+        # one the user parts stating a change (only a part has a cue).
         members = sorted((hit for hit in (*store.values(), *self.parts)
                           if hit.key in self._vectors), key=lambda hit: hit.support)
         self._lines = {past: ([hit.key for hit in line], [hit.support for hit in line])
@@ -2496,8 +2598,11 @@ class _ScopeReading:
         found = self._terms
         if found is None:
             quotes = self.scope.quotes
-            found = self._terms = {document.key: _terms(document, quotes)
-                                   for document in self.scope.allowed}
+            readings = self.scope.readings
+            found = self._terms = {
+                doc.key: entry.terms if (entry := readings.get(doc.key)) is not None
+                else _terms(doc, quotes) for doc in self.scope.allowed
+            }
         return found
 
     def holding(self, weights: Mapping[str, Decimal]) -> frozenset[_Key]:
@@ -2564,7 +2669,7 @@ class _ScopeReading:
                 reached.update((hit.key, {}) for hit in batch)
                 continue
             found = rows.tail(start).reaching(
-                [self._vectors[hit.key] for hit in batch], CORRECTION_COSINE)
+                [self._vectors[hit.key] for hit in batch], self.correction_cosine)
             for hit, scores in zip(batch, found, strict=True):
                 reached[hit.key] = {keys[start + place]: score
                                     for place, score in scores.items()}
@@ -2583,7 +2688,7 @@ class _ScopeReading:
 
 
 def _search_reading(
-    root: RecallSnapshot, prepared: PreparedRecall | PlainPopulation, context: AgentContext,
+    root: RecallSnapshot, prepared: PreparedRecall, context: AgentContext,
     members: dict[object, object], hidden: Hidden | None, *, asks_assistant: bool,
     now: int, held: bool,
 ) -> _ScopeReading:
@@ -2601,35 +2706,13 @@ def _search_reading(
     return _ScopeReading(scope, memories, evidence, sources, now=now, held=held)
 
 
-def context_identity(context: AgentContext) -> tuple[object, ...] | None:
-    """Every field of a forget context, compared by value, with the process privacy epoch
-    (`quotemem.core.privacy_epoch`) it is read under; None when one cannot be compared (a
-    forgotten statement's vector).
-
-    What a root's recall cache keeps of a scope's forget rules (`_reading_identity`,
-    `_listing_identity`) is found again by it: a field it left out would let a kept reading show
-    what that field now hides."""
-    recorded = context.recorded
-    if recorded.vectors:
-        return None
-    identity = (
-        privacy_epoch.current(), context.marks, context.retaught, recorded.names,
-        recorded.topics, recorded.digest,
-        frozenset(recorded.name_times.items()), frozenset(recorded.topic_times.items()),
-        frozenset(recorded.topic_seen.items()), context.requests, context.asserts,
-        frozenset(context.kept.items()), context.unmatched, context.add_key, context.reach,
-        frozenset((add, ordinal, ranges) for add, messages in context.parsed.items()
-                  for ordinal, ranges in messages.items()),
-    )
-    try:
-        hash(identity)
-    except TypeError:
-        return None
-    return identity
+def context_identity(context: AgentContext) -> tuple[object, ...]:
+    """Cache only within one privacy epoch and one projection of raw replies."""
+    return privacy_epoch.current(), context.replies, context.retaught
 
 
 def _reading_identity(
-    prepared: PreparedRecall | PlainPopulation, context: AgentContext, asks_assistant: bool,
+    prepared: PreparedRecall, context: AgentContext, asks_assistant: bool,
     hidden: Hidden | None = None,
 ) -> tuple[object, ...] | None:
     """The inputs a `_ScopeReading` is a function of, compared by value (the forget context's:
@@ -2637,7 +2720,7 @@ def _reading_identity(
     leaves out of these documents now, so one that comes to hide or show any of them is never
     answered by a reading made before."""
     forgets = context_identity(context)
-    return None if forgets is None else (
+    return (
         asks_assistant, forgets, tuple(map(id, prepared.memories)),
         tuple(map(id, prepared.evidence)), tuple(map(id, prepared.remainders)),
         frozenset[str]() if hidden is None else frozenset(
@@ -2647,7 +2730,7 @@ def _reading_identity(
 
 
 def _scope_reading(
-    root: RecallSnapshot, prepared: PreparedRecall | PlainPopulation, context: AgentContext,
+    root: RecallSnapshot, prepared: PreparedRecall, context: AgentContext,
     cache: SnapshotRecallCache | None, *, hidden: Hidden | None, asks_assistant: bool,
     now: int, held: bool, own: bool, kept: bool,
 ) -> _ScopeReading:
@@ -2728,14 +2811,15 @@ def warm_recall(
         allowed_scopes: Frozen exact singleton authorization.
         mode: The read's mode.
         cache: The root's corpus cache, which keeps what is built.
-        context: The scope's marks, recorded shadow and request finder, for an
+        context: The scope's active source holds, for an
             interactive read with nothing withheld; None builds the corpora alone.
 
     Raises:
         QuoteMemError: As `prepare_recall`.
     """
-    prepared = prepare_recall(root, query, policy, allowed_scopes=allowed_scopes, mode=mode,
-                              cache=cache, lexical_only=True)
+    with warming_scope(allowed_scopes.requested_scope.scope_id):
+        prepared = prepare_recall(root, query, policy, allowed_scopes=allowed_scopes, mode=mode,
+                                  cache=cache, lexical_only=True)
     if context is None or query.as_of is not None:
         return
     now = query.query_time
@@ -2755,20 +2839,21 @@ def _agent_hit(
         return AgentHit(row.object_id, "evidence", final, row.text, role=row.role,
                         support=row.ingested_commit_seq,
                         span=(row.object_id, row.byte_start, row.byte_end),
-                        cue=change_cue(row.text))
+                        cue=states_change(row.text))
     snapshot = value.snapshot
     state = snapshot.kind == "state"
     ended = (state and query_time is not None and snapshot.valid_to is not None
              and snapshot.valid_to <= query_time)
-    texts = quotes.get(document.key, [])
+    said = [text for text, span in zip(quotes.get(document.key, []), snapshot.quote_spans,
+                                       strict=True)
+            if (row := sources.get(span.evidence_id)) is not None and row.role != "assistant"]
     return AgentHit(
         value.row.object_id, "memory", final, snapshot.statement,
         anchor=snapshot.entity_id, state=state,
         current=value.row.lifecycle_state == "active" and not ended,
         support=_support(document, sources),
         quotes=_spans(value),
-        cue=any(change_cue(text) for text, span in zip(texts, snapshot.quote_spans, strict=True)
-                if (row := sources.get(span.evidence_id)) is not None and row.role != "assistant"),
+        adds=bool(said) and all(adds_value(text) for text in said),
         supersedes=frozenset(link.target_key for link in value.row.links
                              if link.link_type == "supersedes"),
         contradicts=frozenset(link.target_key for link in value.row.links
@@ -2801,21 +2886,17 @@ def _listing_scope(
 ) -> _Listed:
     """The agent scope of a listing (`agent_listing`, `agent_hidden`) and its memories.
 
-    The memories are a plain read's (`listed_memories`); a part a complete forget withheld
-    bytes of is read by its remainder and its requests from the part as stored, as Search
-    reads them (`_search_reading`). The scope is built from every memory, withdrawn ones
-    included, exactly as Search builds it: a withdrawn overview still counts as a holder of
-    a shadow name (`surviving_names`).
+    The same row predicates and source remainders apply here and in Search.
     """
-    found, readable, replaced = listed_memories(root, cache, scope_kind=scope_kind,
-                                                scope_id=scope_id, now=now)
+    found, readable, _ = listed_memories(root, cache, scope_kind=scope_kind,
+                                         scope_id=scope_id, now=now)
     memories = _shown(found, hidden)
     remainders = cache.evidence(scope_id).remainders
     evidence = _shown((*readable, *remainders), hidden)
     received = {row.object_id: row for row in root.source_corpus(scope_id)}
     sources = {**received, **{document.row.object_id: document.row for document in remainders}}
     scope = _agent_scope(memories, evidence, sources, context, False,
-                         _scope_hits(cache, scope_id), now, replaced, received=received)
+                         _scope_hits(cache, scope_id), now, received=received)
     return _Listed(scope, found, memories, evidence, sources)
 
 
@@ -2825,7 +2906,7 @@ def agent_hidden(
 ) -> frozenset[str]:
     """The memories of one scope an agent read never shows: those of a plain read's
     (`listed_memories`) that the forget rules of `agent_listing` and Search drop
-    (`_agent_scope`: marked sentences, forget requests and the forget shadow). History and
+    (`_agent_scope`: readable support groups). History and
     Why read each of them as one a forget takes, so no read shows what Search and the
     listing withhold.
 
@@ -2834,7 +2915,7 @@ def agent_hidden(
         scope_kind: The exact scope's kind.
         scope_id: The exact scope's id.
         now: The read's trusted clock.
-        context: The scope's marks, recorded shadow and request finder.
+        context: The scope's active source holds.
         cache: Optional same-root corpus cache.
 
     Returns:
@@ -2846,73 +2927,6 @@ def agent_hidden(
              if isinstance(document.value, MemoryDocument)}
     return frozenset(document.memory_id for document in listed.found
                      if document.memory_id not in shown)
-
-
-@dataclass(frozen=True, slots=True)
-class AgentWithheld:
-    """What no agent Search of one scope shows (`agent_withheld`).
-
-    Attributes:
-        memories: The ids of the memories it hides.
-        parts: The ids of the stored Evidence parts no rule of it read and let through.
-    """
-
-    memories: frozenset[str]
-    parts: frozenset[str]
-
-
-def agent_withheld(
-    root: RecallSnapshot, *, scope_kind: str, scope_id: str, now: int, context: AgentContext,
-    cache: SnapshotRecallCache, hidden: Hidden | None = None, withdrawn: Collection[str] = (),
-) -> AgentWithheld:
-    """What `recall_interactive` hides of one scope whatever is asked, for a view of it that
-    ranks nothing (the original text, ``api/memory_source.py``).
-
-    It is read from the `_ScopeReading` a plain Search of the scope asking what the assistant
-    said ranks (`_scope_reading`: the same population, forget rules, ``hidden`` and kept
-    readings), so a rule Search applies there applies here too. That query leaves out no
-    assistant part for being one. What a Search leaves out for its query alone (its relevance,
-    a part that only asks or echoes the query, its ``exclude`` ids) is not hidden.
-
-    A part is hidden unless that reading let it through, whatever the reason, since no rule
-    vouches for any other: one ``hidden`` names; one holding a marked sentence or a forget
-    request, or that the forget shadow matches; one a pending candidate holds, an expired one;
-    and one a forget withheld bytes of whose rest has no current remainder
-    (``core.forget_remainder``), which may be the words of another forget request.
-
-    Args:
-        root: The read pin's snapshot; the caller authorized the scope.
-        scope_kind: The exact scope's kind.
-        scope_id: The exact scope's id.
-        now: The read's trusted clock.
-        context: The scope's marks, recorded shadow and request finder.
-        cache: The root's recall cache. It keeps the reading, as it keeps Search's, under its
-            inputs (`_reading_identity`), what ``hidden`` leaves out among them.
-        hidden: What the ranking leaves out besides (`recall_interactive`).
-        withdrawn: The scope's withdrawn summary-only memories.
-
-    Returns:
-        The hidden memories and parts. A part not indexed yet has no text to show and is named
-        only when a pending candidate holds it.
-    """
-    population = plain_population(root, cache, scope_kind=scope_kind, scope_id=scope_id, now=now)
-    reading = _scope_reading(root, population, context, cache, hidden=hidden,
-                             asks_assistant=True, now=now, held=False, own=True,
-                             kept=True)
-    shown = [document for document in reading.scope.allowed
-             if document.key in reading.ordinary or document.key[1] not in withdrawn]
-    memories = {document.key[1] for document in shown
-                if isinstance(document.value, MemoryDocument)}
-    parts = {document.key[1] for document in shown
-             if isinstance(document.value, EvidenceDocument)}
-    ranked = {document.memory_id for document in population.memories}
-    return AgentWithheld(
-        # A memory no Search ranks (one an undated update replaced) is hidden by ``hidden`` alone.
-        frozenset(memory.memory_id for memory in cache.memory(scope_id).documents
-                  if (hidden is not None and hidden(memory))
-                  or (memory.memory_id in ranked and memory.memory_id not in memories)),
-        frozenset(row.object_id for row in root.source_corpus(scope_id)
-                  if row.object_id not in parts) | root.held_evidence(scope_id))
 
 
 @dataclass(frozen=True, slots=True)
@@ -2938,16 +2952,14 @@ def agent_listing(
 ) -> tuple[ListedMemory, ...]:
     """Every memory of one scope an agent may see, each with its status (no ranking).
 
-    The memories are a plain read's (`listed_memories`), less the summary-only ones an
-    in-chat forget withdrew; what an agent read never shows is dropped exactly as
-    `recall_interactive` drops it (`_agent_scope`: marked sentences, forget requests and
-    the forget shadow). Each memory's status is read from the same scope as Search reads
+    Plain reads use the same support and timed hold rules as `recall_interactive`
+    (`_agent_scope`). Each memory's status is read from the same scope as Search reads
     it (`StandingReader` over the stated memories and the user parts that state a fact),
     so it is the ``Status:`` line a Search delivering the memory shows.
 
     `standing` compares a memory's vector only with newer state memories (when it is
-    ``past``) or with newer hits that carry a change cue (when it is live), and decides by
-    `CORRECTION_COSINE` alone. So the statuses are read as Search reads them
+    ``past``) or with newer user parts that state a change (when it is live), and decides
+    by `CORRECTION_COSINE` alone. So the statuses are read as Search reads them
     (`_ScopeReading`): each batch of memories takes, in one matrix product, only its
     cosines with the newer such rows that reach the threshold (`UnitRows.reaching`, equal
     to `cosine` value for value), and the reader compares each memory only with those.
@@ -2957,7 +2969,7 @@ def agent_listing(
         scope_kind: The exact scope's kind.
         scope_id: The exact scope's id.
         now: The read's trusted clock.
-        context: The scope's marks, recorded shadow and request finder.
+        context: The scope's active source holds.
         cache: Optional same-root corpus cache.
         withdrawn: The scope's withdrawn summary-only memories.
         replacers: When given, filled with what replaces or may replace each listed
@@ -3039,7 +3051,7 @@ def _listing_identity(scope_kind: str, context: AgentContext, withdrawn: Collect
     """The inputs of a listing besides its root and time, compared by value (the forget
     context's: `context_identity`); None when one of them cannot be."""
     forgets = context_identity(context)
-    return None if forgets is None else (scope_kind, forgets, frozenset(withdrawn))
+    return scope_kind, forgets, frozenset(withdrawn)
 
 
 def _read_listing(

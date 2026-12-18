@@ -66,6 +66,7 @@ from quotemem.core.judge_confirmation import (
     consequential,
     issued_heads,
     issued_siblings,
+    replacement_ballot,
     standing,
     unclear_endings,
 )
@@ -616,10 +617,12 @@ class JudgeStage:
                     judged[key] = JudgedMemberV1(key, replace(first, verdict=unclear_endings(
                         cast(JudgeV8, first.verdict), issued[key])), None)
                     continue
+                reviews = [cast(JudgeV8, each.verdict) for each in ballots[key]]
+                decision = replacement_ballot(reviews, found[key], decision)
                 ballot = ballots[key][decision]
                 stood = agreed_folds(
-                    [cast(JudgeV8, each.verdict) for each in ballots[key]], found[key],
-                    decision, issued_siblings(member.input.member.targets, member.input.catalog))
+                    reviews, found[key], decision,
+                    issued_siblings(member.input.member.targets, member.input.catalog))
                 if stood is not ballot.verdict:
                     ballot = replace(ballot, verdict=stood)
                 if decision or ballot is not ballots[key][decision]:

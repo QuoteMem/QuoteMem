@@ -85,6 +85,15 @@ class TurnLabel:
         """Whether this ``speaker`` label designates the authenticated user."""
         return self.state == "speaker" and name_norm(self.name) in GENERIC_USER_FORMS
 
+    @property
+    def implicit(self) -> bool:
+        """Whether no written label stands behind it: an empty range at the message start.
+
+        A dialogue's turns settle such a label for a whole message
+        (``speaker_labels.dialogue_labels``). It cuts no source and covers no byte.
+        """
+        return self.byte_end == self.byte_start
+
 
 class LabelView(Protocol):
     """The frozen turn labels of the rendered messages (``labels``)."""

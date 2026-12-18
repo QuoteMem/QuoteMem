@@ -35,7 +35,8 @@ in [Run the memory service](service.md) and the settings in
   this mode a `user` message is the user's own words, and the user's own
   statement of a forgotten fact in a message dated after the forget, when it
   shows no name a forget took, is not refused by its tombstone: review judges
-  it as a new fact. The `lean-local` and `full` modes are for benchmarks.
+  it as a new fact. The `lean-local` and `full` modes are only there to repeat
+  older benchmarks.
   [The last section](#what-the-add-mode-and-the-review-change) compares them.
 
 One store serves every `user_id`. Each row belongs to one user's part of the
@@ -714,113 +715,72 @@ forgotten memory id.
 
 ## Forgetting
 
-A forget has two steps. Each plan keeps its own record. Any number of plans can wait
-to be confirmed. See [Forgetting](forgetting.md) for the user-facing results.
+A request can arrive through [the service](service.md#forget-replies),
+a plugin or a message saved by Add. All three use the same record of
+what the user asked for. See [Forgetting](forgetting.md) for examples.
 
-The `agent` Add mode stores identity records on the entity and name rows it writes.
-An entity row can record whom the entity was kept apart from, why, where a quote
-shows the separate spelling, and which memory versions the write replaced. A name
-row can record where the quote contains the exact name. A forget can follow the
-entity links to find facts written under a separate spelling.
+### From a request to a list of changes
 
-**Prepare** (`POST /memory/forget/prepare`) finds what to forget. It changes
-no memory and no message. For a forget by statement, it searches the user's
-memories, takes the nearest ones by meaning too, and asks the model which of
-them state the fact. It also finds the user's sentences that state it. Then
-it reads each memory and sentence it would leave that names a forgotten value
-as not, or no longer, the case. For each target not marked `bundled` (a
-target that also states an unrelated fact, which goes whole), one that names
-a name, number, code or e-mail address the target states as its own in a
-contrast beside another (", not ...", "rather than ...", and "and not ..."
-about the target's own subject) goes by rule. So does one in which a clause
-of the user's own names such a value after words saying it ended ("I no
-longer ...", "The user no longer ...", "moved from", "used to") or before
-"anymore" or "any longer": its subject is the user, beside any target, or
-the one of the user's the target is about, named by the same words and
-saying what the target says of it ("My brother no longer works ..." or "The
-book club ..." for a target about the user's brother's job or book club,
-"Mom ..." for one about the user's mother). Other shapes go by rule more
-narrowly: the value the user's previous or former one is named as ("My
-former employer was ..."), the words before ones saying a value is no longer
-the user's ("... is no longer my dentist"), a clause opening with
-"Previously," whose subject is the user only beside a target about the
-user's own doing and saying what it says, a change of the user's own thing
-("I changed my PIN from ..."), and a move right after "moved out of" or
-"relocated from" that names the value itself. A place, day or month the
-target holds at counts only in a clause that says what the target says of
-its subject (moving away from the place itself says where its subject
-lived); a year counts as any other number does. In a clause whose subject
-is someone or something else, the first such words take by rule a forgotten
-number, code or e-mail address that follows them or comes before "anymore".
-Words saying a value no longer holds take by rule a forgotten number, code
-or e-mail address before them as the user's thing the target names, when
-every word before it and between it and them that names a thing names one
-the target names ("so 1745 is no
-longer valid", "My old PIN, 5521, no longer works", never "Bus 305 was
-cancelled", "My old library card 4402 has expired" beside a target about a
-door code, or "My sister's locker 305 was replaced"); in Chinese, the two
-characters before the number are in the target, or an old mark alone comes
-before it. They take a name only when they say it is no longer the user's.
-The model is asked about other contrasts, about leavings of a named place in the user's own
-clauses (none for a time of day or an errand), about other names such words
-show, and about the memories and sentences that name a value of a forgotten
-memory or sentence as ended, but for a number, code or e-mail address of
-another thing alone. When nothing is read as stating a request that names a
-name, code or e-mail address alone, and a memory names it as ended or not
-the case, the model reads the memories that show it, past ones too.
-One that the rule or the model takes goes too: a memory is
-reworded without the words naming the old value (", not 14 Oak Street", "no
-longer attends Qiming Kindergarten and"), or forgotten with it, and a quote
-or sentence that names the old value is withheld, the part naming it or the
-whole. It returns the memories that go, the other memories the forget
-changes (`affected`: reworded, unreadable or forgotten), and the notice
-`forget_keeps_unreadable_tombstone_v1`.
+The service records the request as soon as it reads it. A plugin can
+ask before it saves the conversation. Saving that turn later, or
+retrying it with the same key, finds the existing request.
 
-**Confirm** (`POST /memory/forget/confirm`) takes the prepare's
-`confirmation` unchanged, within 10 minutes. It then:
+The store keeps the original words sealed. Each proposed change gets
+a number, a memory and version where applicable, the text before and
+after the change, and the parts of the source it would remove.
+For example, a request can cover one detail in a memory, the entire
+memory or an earlier version. A shared name helps find candidates.
+It gives no permission to change them.
 
-- writes the tombstones;
-- withholds the words that state the fact in the saved messages. The
-  messages stay, and every read shows those bytes as `[withheld]`. Once its
-  checks pass, the forget overwrites those bytes in the stored text and
-  keeps them only encrypted (see [Forgetting](forgetting.md));
-- deletes each memory that states the fact, with its versions, links, names
-  and candidate records, and the search receipts that returned it;
-- or rewords such a memory without the forgotten detail, when the rest still
-  holds on its own: a forgotten name gives way to the tie, so "The user's cat
-  is named Bob." can become "The user has a cat." The new wording is checked
-  again before it is written, and the memory is deleted when a check fails.
-  A reworded memory keeps its id, and no read shows the detail: history
-  shows its earlier versions redacted;
-- checks that the forgotten memories and sentences are no longer readable,
-  and writes a receipt;
-- checks memories and messages saved between prepare and the start of confirmation
-  against the forgotten fact and withholds matching text.
-- for a forget by statement, checks what it left, and answers `incomplete`,
-  with a last `left_readable` outcome that names no memory, when one of these
-  checks finds something: a sentence the prepare listed is still wholly
-  readable; a memory it removed or hid, or a past memory it left, leaves its
-  own sentence wholly readable with a value it shares with a memory it took,
-  or with an older memory it removed or hid that shares one: a name, place,
-  number or code one of them states as its own value, or, for a past memory,
-  the place both give as where someone lives; a memory
-  the prepare listed as going is still read with such a value; a current
-  memory, a readable part of its quotes, or a readable saved sentence other
-  than a forget request still names a name, value or number of a target it
-  forgot that is not marked `bundled`, or of an older memory it removed or
-  hid that shares a value with what it took, as not, or no longer, the case,
-  as the prepare's rule above reads it;
-  the value a rewording left out
-  is still shown by a current memory, or by a readable part of a message the
-  plan withholds from or the reworded memory quotes; or a version of a memory
-  that History shows, or a sentence of any saved message that Search
-  delivers, still shows a value the request's words name of what the forget
-  took, or a code or e-mail address of what it took, as written or in one
-  of the other forms [Forgetting](forgetting.md) lists for it; or, for a
-  request that states a fact of the user's own, a memory
-  the confirm hid still shows a name the request gives, or a text states
-  the fact of the user again with the request's verb and that name
-  ([Forgetting](forgetting.md) lists the values).
+The service records the decisions for each proposal. It can proceed
+with agreed changes and ask about the others. The question, its
+numbered options, expiry and the user's answer belong to that request.
+An answer picks from the saved options. It cannot silently expand the
+list. Once the request ends, the store discards the sealed request
+words, proposal text and votes. It keeps the request ID, outcome,
+counts and receipt.
+
+### What the Writer checks
+
+Prepare shows what would change without applying the changes. Confirm
+takes the plan's `confirmation` unchanged within ten minutes. Before
+committing, the Writer compares what a reader could see before and
+after the proposed write. It uses the same visibility rules as reads.
+
+- Each change to a statement, an earlier version or a name must match
+  the approved list, including the text of any replacement.
+- The write may withhold only the approved ranges of source text.
+- No hidden version may reappear. The only new statement allowed is
+  the agreed wording of a memory that keeps its ID.
+
+If the write exceeds that list, the Writer refuses it. Review any new
+choices before confirming. A question left open, declined or expired
+grants no permission to change the memories it describes.
+
+### When a source is removed
+
+Two memories can quote the same sentence. A forget can remove the
+words without hiding the other memory. QuoteMem uses a shorter quote
+or another source when possible. If no quote can be shown, the
+statement stays visible with a “The original words were removed at your request” notice. The same
+rule applies to earlier versions. Deleting a source, withdrawing
+consent and letting a source expire still have their own effects.
+
+If a newer value ended an older one, forgetting the newer value
+preserves the earlier end date. The earlier value stays in the past.
+If a correction fixed a mistake, removing the correction also
+keeps the mistaken version out of view.
+
+The benchmark Add modes `lean-local` and `full` use the same steps for a
+request in a message.
+
+### Checking the result
+
+A completed write and a verified request are different results.
+QuoteMem checks the chosen changes, the readable versions and the
+withheld passages. Another memory that still states the fact stays
+readable and can appear in the reply. An unfinished check or a
+remaining match gives an `incomplete` result.
 
 After the confirm, a background cleanup deletes the model records of finished
 Adds that showed the forgotten words (`artifact` rows: replies, proposals,
@@ -848,14 +808,11 @@ no memory. Add reads it in the check before review, among the neighbours of a
 review, and in a last check when the writer commits. When a new statement is
 close to a tombstone, the review model is shown the forgotten statement, so
 that it can tell a restatement. `quotemem export` writes the forgotten
-statements sealed, and no read route returns them. As a second check, Search
-uses what a forget recorded (the forgotten names, its topic words and the
-forgotten statement's vector) to drop hits it reads as about the forgotten
-fact. It does not count a name that two or more remaining memories still
-state, a name in a hit the forget that took it read and kept, or, in the
-`agent` mode, what the user's own later statement gives again. Search keeps
-its list of those names and words only as keyed digests, in the `control`
-table.
+statements sealed, and no read route returns them.
+
+A shared name, topic or quote cannot by itself hide another memory
+from Search. Checks for repeated words in assistant and tool messages
+apply to those messages separately.
 
 **Names.** In the `agent` Add mode, after a forget that took a name, an Add
 reads each new fact for that name before review. A fact that shows it, about
@@ -880,15 +837,6 @@ or refused unless the user's own words give the name (**Names** above).
 [Forgetting](forgetting.md) gives the exact rule. The old messages stay
 withheld.
 
-**Inside a chat.** A plugin can send a forget request through the two HTTP steps.
-The service also reads possible requests in saved conversations in the `agent` Add mode.
-The Add's `agent.forgets` reports the request's status and counts.
-
-Before it returns `verified`, a confirmation also scans readable text for copies of
-what it removed. The checks for the request and the scan must both pass. A bundled
-memory can go whole even when the answer is `incomplete`. The answer's `remains`
-entries report what the checks found by reference and count.
-
 ## Export, rebuild and deleting a user
 
 **Export.** `quotemem export` writes a journal: one JSON object per line. It
@@ -912,7 +860,12 @@ its place in time. Every memory, vector, verdict and index is made again by
 the current code, so rebuild calls the configured chat and embedding models.
 
 Rebuild leaves the original store unchanged. Use it within the same release
-to change the Add mode, review, vector dimension or embedding model. Start
+to change the Add mode, review, vector dimension or embedding model. Export
+and rebuild work within the same release only: a journal records the release
+that wrote it (`aml_version`) and a store its store contract, and a journal or
+store of another release is refused before anything is written. A new release
+starts with a new, empty folder; `quotemem import <host>` brings agent
+histories back. Start
 the service with `quotemem serve --data-dir <new data dir>`, or put
 `QUOTEMEM_DATA_DIR=<new data dir>` in `~/.quotemem/service.env`, the settings
 file of the service the plugins start ([Configuration](configuration.md)).

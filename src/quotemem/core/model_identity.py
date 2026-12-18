@@ -46,7 +46,7 @@ type ChatRole = Literal["chat", "judge"]
 
 ROLES: Final[tuple[Role, ...]] = ("chat", "judge", "embed")
 PIPELINE_CHAT_MODEL: Final = "deepseek-v4.1-flash"
-"""The logical chat model of the v48 extraction pipelines, frozen in every stored binding.
+"""The logical chat model of the v50 extraction pipelines, frozen in every stored binding.
 
 Its value is the name of the model the pipelines were released with; it identifies the
 binding only. A call names its role's resolved model, by default the same name."""
@@ -294,7 +294,7 @@ class ResolvedRole:
     """
 
     role: Role
-    provider: ProviderName
+    provider: ProviderName | Literal["local"]
     model: str
     base_url: str
     api_key: str | None = field(repr=False)

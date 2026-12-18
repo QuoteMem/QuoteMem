@@ -29,7 +29,7 @@ from quotemem.forget_kernel.api import (
     ValueType,
     Verdict,
 )
-from quotemem.forget_kernel.matcher import Matcher
+from quotemem.forget_kernel.matcher import Matcher, PossibleValue
 from quotemem.forget_kernel.needles import MIN_S_SPAN
 from quotemem.forget_kernel.surfaces import ENFORCED, Row, StoreSurfaces
 from quotemem.forget_kernel.views import View
@@ -49,7 +49,7 @@ def enforced(hit: Hit, needle: Needle | None, g_policy: GPolicy,
              cleared: Collection[tuple[str, str]]) -> bool:
     """Whether ``hit`` keeps the forget from being complete."""
     del needle
-    if hit.needle_class is NeedleClass.S:
+    if hit.needle_class is NeedleClass.S or isinstance(hit, PossibleValue):
         return True
     return g_policy is GPolicy.ENFORCE and (hit.needle_id, hit.row_ref) not in cleared
 
@@ -129,9 +129,15 @@ def check_plan(ctx: ConfirmContext, needles: Sequence[Needle], surfaces: StoreSu
                ) -> tuple[Verdict, list[Hit]]:
     """Scan every enforced surface of the plan's scope for its needles; the verdict and the
     hits it read."""
+    from quotemem.store.occurrences import kernel_reader
+
     matcher = Matcher(needles, map_g=g_policy is GPolicy.ENFORCE)
+    # A row whose occurrence record rules every needle out is not scanned again (the setting
+    # of ``store.occurrences``); the reader is taken before the first row is read.
+    reader = kernel_reader(surfaces.store, matcher)
+    scan = matcher.scan if reader is None else reader.scan
     hits = [hit for row in surfaces.rows(scope_kind, ctx.scope, search_probes(needles))
-            for hit in matcher.scan(row) if not kept_read(row, hit, matcher.needles)]
+            for hit in scan(row) if not kept_read(row, hit, matcher.needles)]
     verdict = decide(hits, matcher.needles, enforced_surfaces=ENFORCED, forced=forced,
                      unchecked=surfaces.unchecked, g_policy=g_policy,
                      plan_ref=ctx.plan_ref)

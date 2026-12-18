@@ -405,7 +405,8 @@
       groups[row.fate].push(row);
     }
     /* Portraits use subject ids. Resolve their names before enabling confirmation. */
-    const known = await subjects(ctx);
+    // A phone has no system table access. Identify each affected photo by id, time and size.
+    const known = QM.phone ? new Map() : await subjects(ctx);
     if (!ctx.current()) { throw new Error(t("media.changed")); }
     function line(item) {
       const subject = known.get(item.item_id);

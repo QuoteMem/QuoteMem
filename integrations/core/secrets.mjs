@@ -200,7 +200,7 @@ function maskLeaves(value, saltHex, digests, windows) {
   return value;
 }
 
-function rewrite(file, saltHex, digests, windows) {
+function rewrite(file, saltHex, digests, windows, sessionOwner) {
   let text;
   try {
     text = fs.readFileSync(file, 'utf8');
@@ -213,8 +213,12 @@ function rewrite(file, saltHex, digests, windows) {
   } catch {
     return false;
   }
+  const original = JSON.stringify(data);
+  // Never carry a previous prompt through a successful secret removal.
+  // Its encrypted text cannot be examined by the ordinary leaf matcher.
+  if (sessionOwner && data?.user === sessionOwner) delete data.lastUser;
   const masked = JSON.stringify(maskLeaves(data, saltHex, digests, windows));
-  if (masked === JSON.stringify(data)) return false;
+  if (masked === original) return false;
   writePrivate(file, `${masked}\n`);
   return true;
 }
@@ -243,7 +247,7 @@ export function maskForgotten(settings, forgottenDigests, forgottenWindows) {
       for (const name of names) {
         if (!name.endsWith('.json')) continue;
         if (folder === 'queue' && !name.includes(`-${owner}-`)) continue;
-        if (rewrite(path.join(settings.stateDir, folder, name), saltHex, digests, windows)) changed += 1;
+        if (rewrite(path.join(settings.stateDir, folder, name), saltHex, digests, windows, folder === 'sessions' ? owner : null)) changed += 1;
       }
     }
   } catch {

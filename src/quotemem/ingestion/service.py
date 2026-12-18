@@ -75,6 +75,7 @@ from quotemem.ingestion.source_security import classify_source_security
 from quotemem.ingestion.tombstone_index import TombstoneIndex
 from quotemem.providers.auth import AuthProvider, AuthRequest, PrincipalGrant
 from quotemem.providers.contracts import EmbeddingProvider, EmbeddingRequest, EmbeddingResult
+from quotemem.store.add_review import offer_review
 from quotemem.store.domain import EvidenceRowV1, SessionTargetRunRowV1
 from quotemem.store.forget_admission import masked_forgotten
 from quotemem.store.indexed import IndexedReader
@@ -921,7 +922,7 @@ class AddService:
             run_id)
         # The optional check and its session context both read this in-memory
         # copy. Ordering reopens the durable input and seals its original bytes.
-        hidden = forgotten_ranges(self.writer, run["scope_id"], request, received)
+        hidden = forgotten_ranges(self.writer, run["scope_id"], request, received).ranges
         if hidden:
             if any(message.entity_bindings for message in request.messages):
                 return None
@@ -993,7 +994,8 @@ class AddService:
         prepared: tuple[EvidenceRowV1, ...] | None = None,
     ) -> list[EvidenceRowV1] | None:
         """Use one source projection for early preparation, ordering and every retry."""
-        hidden = forgotten_ranges(self.writer, scope, request, received)
+        projection = forgotten_ranges(self.writer, scope, request, received)
+        hidden = projection.ranges
         if prepared is not None and not hidden:
             return list(prepared)
         # A new forget may have overtaken this preparation.
@@ -1038,6 +1040,11 @@ class AddService:
             written = withheld_row(row.model_dump(), spans, reason="forgotten_value",
                                    run_id=run_id, seal=self.writer.withheld_seal)
             assert written is not None
+            # Never offer only one fragment of a sentence split across parts.
+            for held in written["withheld_spans"]:
+                key = row.ordinal, held["byte_start"], held["byte_end"]
+                if digest := projection.reviews.get(key):
+                    offer_review(self.writer, written, held, digest)
             if texts[i] != WITHHELD_MARKER:
                 written["withheld_spans"][-1]["remainder"] = ForgetRemainderV1(
                     ranges=[list(pair) for pair in spans], embedding=row.embedding,

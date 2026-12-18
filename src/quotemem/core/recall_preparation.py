@@ -451,46 +451,6 @@ def _readable_parts(
               if document.row.object_id not in held and read.p_src(document.row)))
 
 
-@dataclass(frozen=True, slots=True)
-class PlainPopulation:
-    """What a plain Search of one scope may rank before any forget rule (`plain_population`):
-    `PreparedRecall`'s fields of the same names."""
-
-    scope_id: str
-    memories: tuple[MemoryDocument, ...]
-    evidence: tuple[EvidenceDocument, ...]
-    remainders: tuple[EvidenceDocument, ...]
-
-
-def plain_population(
-    root: RecallSnapshot, cache: SnapshotRecallCache, *, scope_kind: str, scope_id: str,
-    now: int,
-) -> PlainPopulation:
-    """The documents `prepare_recall` gives a ``plain`` Search of the scope, without a query.
-
-    The caller authorizes the scope.
-
-    Args:
-        root: The read pin's snapshot.
-        cache: A recall cache of exactly ``root``.
-        scope_kind: The exact scope's kind.
-        scope_id: The exact scope's id.
-        now: The read's trusted clock.
-
-    Returns:
-        The eligible memories, the readable parts and the forget remainders.
-
-    Raises:
-        QuoteMemError: ``binding_mismatch`` for a cache of another root.
-    """
-    if cache.root is not root:
-        raise QuoteMemError("binding_mismatch", "Recall cache belongs to another snapshot")
-    read = Readability(scope_kind, scope_id, now, root.get_source)
-    return PlainPopulation(
-        scope_id, _eligible(cache.memory(scope_id), read, "plain", None, None),
-        *_readable_parts(root, cache, read, scope_id))
-
-
 def listed_memories(
     root: RecallSnapshot, cache: SnapshotRecallCache, *, scope_kind: str, scope_id: str,
     now: int,

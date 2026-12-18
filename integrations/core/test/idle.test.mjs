@@ -418,7 +418,7 @@ test('idle: a service that is down: the turns stay queued and are retried as bef
   assert.deepEqual(users(back.of('/memory/add')[0]), ['My bike is blue.']);
 });
 
-test('idle: a forget kept while a chat\'s turn was in flight runs again after that turn is saved at the idle time', async () => {
+test('idle saves a pending turn without replaying an earlier forget', async () => {
   const server = await serve({
     '/memory/add': stored,
     '/memory/search': () => ({ body: { data: [] } }),
@@ -433,11 +433,8 @@ test('idle: a forget kept while a chat\'s turn was in flight runs again after th
   await hooks.call('reply', { session: 'B', turn: 'p1', text: 'Noted.' });
   await hooks.call('reply', { session: 'A', turn: 'p1', text: 'Done.' });
   await waitFor(() => server.of('/memory/add').some((r) => JSON.stringify(r.body).includes('HERON')), 8000 * SLOW, 'chat B saved at the idle time');
-  const add = server.of('/memory/add').find((r) => JSON.stringify(r.body).includes('HERON'));
-  await waitFor(() => server.of('/memory/forget/prepare').some((r) => r.at >= add.at), 8000 * SLOW, 'the kept forget again');
-  const again = server.of('/memory/forget/prepare').filter((r) => r.at >= add.at);
-  assert.ok(again.every((r) => r.body.statement === 'my locker code'));
   await exited(hooks, null);
+  assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
 });
 
 test('idle: a flusher killed while it waited leaves a stale lock; the next hook starts a new one that saves every turn', async () => {

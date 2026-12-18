@@ -69,6 +69,7 @@ from quotemem.providers.auth import AuthProvider, AuthRequest
 from quotemem.store.erasure_gate import hold_generation
 from quotemem.store.metadata import StrictModel
 from quotemem.store.read_model import SnapshotReadGuard, StoreReadModel
+from quotemem.store.session_labels import stored_labels
 
 if TYPE_CHECKING:  # Annotations only: this module never reads through the Writer.
     from quotemem.store.writer import Writer
@@ -380,7 +381,7 @@ class PresentedMemory:
 
     memory: ListedMemory
     statement: str
-    quotes: tuple[tuple[str, int, str | None, str | None, int | None, int, int, str], ...]
+    quotes: tuple[tuple[str | None, int, str | None, str | None, int | None, int, int, str], ...]
     """(session, ordinal, role, speaker, said time, span start, span end, text) of each
     delivered quote."""
 
@@ -478,7 +479,7 @@ MASKED_FIELDS: Final[Mapping[str, tuple[str, ...]]] = {
 """The row fields that carry stored text or a caller's own words (a session id), which a
 read's mask covers."""
 WORD_FIELDS: Final[Mapping[str, tuple[str, ...]]] = {
-    "quotes": ("speaker",), "subjects": ("name",), "names": ("name",)}
+    "quotes": ("speaker", "session_id"), "subjects": ("name",), "names": ("name",)}
 """The masked fields that hold one word a store derives (a speaker's label, a subject's
 name): the read's word mask writes the marker over a whole word that shows a hidden value in
 any case (``agent.privacy_projection.PrivacySnapshot.word_mask``)."""
@@ -502,6 +503,8 @@ def masked(store: str, rows: Sequence[dict[str, Scalar]], mask: Callable[[str], 
         shown = {name: (word if name in whole else mask)(value)
                  if name in fields_ and isinstance(value, str) else value
                  for name, value in row.items()}
+        if shown.get("session_id") != row.get("session_id"):
+            shown["session_id"] = None
         if store == "quotes" and isinstance(shown.get("text"), str):
             shown["text_length"] = len(str(shown["text"]))
             if shown["text"] != row["text"]:
@@ -932,10 +935,11 @@ class SystemData:
 
     def _derive(self, root: RecallSnapshot, scope: ScopeV1, now: int, hiding: Hiding) -> Derived:
         listed = hiding.listing(root, scope, now=now, cache=self._publisher.recall_corpora(root))
-        return derive(root, self._present(root, listed, scope, now), scope, now)
+        labels = stored_labels(self._writer, scope, pending=bool(hiding.held))
+        return derive(root, self._present(root, listed, scope, now, labels), scope, now)
 
     def _present(self, root: RecallSnapshot, listed: tuple[ListedMemory, ...], scope: ScopeV1,
-                 now: int) -> list[PresentedMemory]:
+                 now: int, labels: Callable[[str], str | None]) -> list[PresentedMemory]:
         """Each listed memory's statement and quotes as Search's delivery projection
         presents them, `PROJECTION_CHUNK` memories at a time."""
         found: list[PresentedMemory] = []
@@ -957,15 +961,15 @@ class SystemData:
                 if presented is None:
                     raise QuoteMemError("service_unhealthy",
                                         "A listed memory has no presentation")
-                quotes: list[tuple[str, int, str | None, str | None, int | None, int, int,
+                quotes: list[tuple[str | None, int, str | None, str | None, int | None, int, int,
                                    str]] = []
                 for line in presented.quotes.lines:
                     source = root.get_source(line.evidence_id)
                     if source is None or not line.quote:
                         continue
-                    quotes.append((source.session_id, source.ordinal, line.role, line.speaker,
-                                   source.source_observed_at, line.byte_start, line.byte_end,
-                                   line.quote))
+                    quotes.append((labels(source.session_id), source.ordinal, line.role,
+                                   line.speaker, source.source_observed_at, line.byte_start,
+                                   line.byte_end, line.quote))
                 found.append(PresentedMemory(memory, presented.statement, tuple(quotes)))
         return found
 

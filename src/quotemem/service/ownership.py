@@ -38,7 +38,9 @@ from quotemem.core.platform_files import (
     lock_exclusive,
     open_directory,
     open_file_at,
+    sqlite_uri,
     stat_at,
+    storage_path,
     sync_descriptor,
     unlink_at,
     unlink_probe_at,
@@ -933,7 +935,7 @@ def _capability_probe(
         validate()
         # SQLite's default VFS accepts canonical names, not portable dir_fd.
         # Our create/stat/unlink operations stay anchored; validate around VFS use.
-        uri = (root / database.name).as_uri() + "?mode=rw"
+        uri = sqlite_uri(storage_path(root / database.name), "mode=rw")
         connection = sqlite3.connect(uri, uri=True, timeout=1)
         _check(fd, database)
         validate()

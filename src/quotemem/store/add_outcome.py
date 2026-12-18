@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import batched
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +27,7 @@ from quotemem.core.controls import ControlRowV1
 from quotemem.core.entities import MemorySnapshotV2, PositionKey, QuoteSpanV1, ReasonCode
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_records import ErasedProposalV1
-from quotemem.core.identity import ArtifactId, ContentBindingDigest
+from quotemem.core.identity import ArtifactId, ContentBindingDigest, control_id
 from quotemem.core.outcome_table import outcome_rule
 from quotemem.core.proposal import ProposalV2
 from quotemem.core.query import ScopeV1
@@ -35,6 +36,7 @@ from quotemem.core.run_inputs import SessionDurableRunInputV1
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.store.extraction_erasure import erased_extraction_records
 from quotemem.store.metadata import StrictModel
+from quotemem.store.row_cache import MEMBERSHIP_ANY, MISSING
 
 if TYPE_CHECKING:
     from quotemem.ingestion.finalize_receipts import FinalizeReceipt
@@ -62,10 +64,23 @@ def completed_result(writer: Writer, scope: ScopeV1, key: str) -> CompletedAddOu
     raw = writer.get_control(f"add_outcome:{scope.scope_id}:{key}")
     if raw is None:
         return None
+    value = _bound_result(raw, key)
+    owner = writer.get_row("run", value.completed_by_run_id)
+    return value if _result_is_visible(scope, value, owner) else None
+
+
+def _bound_result(raw: dict[str, Any], key: str) -> CompletedAddOutcomeV1:
+    """Validate the result under the exact requested key."""
     value = ControlRowV1.model_validate(raw).value
     if not isinstance(value, CompletedAddOutcomeV1) or value.request_key != key:
         raise QuoteMemError("binding_mismatch", "Add result changed its request binding")
-    owner = writer.get_row("run", value.completed_by_run_id)
+    return value
+
+
+def _result_is_visible(
+    scope: ScopeV1, value: CompletedAddOutcomeV1, owner: dict[str, Any] | None,
+) -> bool:
+    """Prove the exact completing owner before accepting its recorded result."""
     if owner is None or (owner["scope_kind"], owner["scope_id"], owner["run_kind"]) != (
         scope.scope_kind, scope.scope_id, "finalize",
     ):
@@ -75,10 +90,8 @@ def completed_result(writer: Writer, scope: ScopeV1, key: str) -> CompletedAddOu
         # ``input_abandoned`` in the same transaction (``store.quarantine_skip``).
         if (owner["status"], owner["failure_code"]) != ("failed", "input_abandoned"):
             raise QuoteMemError("binding_mismatch", "A skipped Add result lost its skipped owner")
-        return value
-    if (owner["status"], owner["stage"]) != ("succeeded", "release"):
-        return None
-    return value
+        return True
+    return (owner["status"], owner["stage"]) == ("succeeded", "release")
 
 
 def read_add_outcome(
@@ -207,22 +220,55 @@ def completion_requests(
     keys: dict[RequestCoordinate, ContentBindingDigest] = {}
     order: dict[ContentBindingDigest, tuple[int, RequestCoordinate]] = {}
     sources: dict[str, ContentBindingDigest] = {}
-    pending: set[ContentBindingDigest] = set()
-    finished: set[ContentBindingDigest] = set()
     for receipt in receipts:
         check()
         coordinate = receipt.session_id, receipt.request_id
-        bindings = receipt.inventory.receipts
-        if coordinate in keys or len(bindings) != 1:
+        # The receipt's own decoded values (``FinalizeReceipt.visibility``, ``parts``):
+        # every Add reads every earlier receipt here, twice.
+        visibility = receipt.visibility
+        if coordinate in keys or len(visibility) != 1:
             raise QuoteMemError("parity_mismatch",
                                 "Owner prefix repeats or lost an accepted request")
         key = request_key(writer, scope, *coordinate)
         keys[coordinate] = key
-        order[key] = bindings[0].visibility_commit_seq, coordinate
-        for header in receipt.headers:
-            if sources.setdefault(header.object_id, key) != key:
+        order[key] = visibility[0], coordinate
+        for part in receipt.parts:
+            if sources.setdefault(part.object_id, key) != key:
                 raise QuoteMemError("parity_mismatch", "Owner prefix repeats a source row")
-        (pending if completed_result(writer, scope, key) is None else finished).add(key)
+    finished: set[ContentBindingDigest] = set()
+    # Whether a request's result is visible is a function of its result row and that
+    # row's owner Run. It is kept per request while the journal proves both unchanged,
+    # so an Add reads the rows of the requests whose state may have changed, not the
+    # result of every earlier request of its scope.
+    memo = writer.binding_memo()
+    unread: list[ContentBindingDigest] = []
+    for key in order:
+        kept = memo.lookup(("add-result-visible", scope.scope_kind, scope.scope_id, key))
+        if kept is MISSING:
+            unread.append(key)
+        elif kept:
+            finished.add(key)
+    for batch in batched(unread, 128):
+        check()
+        token = writer.storage_epoch
+        identities = [control_id(f"add_outcome:{scope.scope_id}:{key}") for key in batch]
+        controls = writer.get_rows("control", identities)
+        results = {key: _bound_result(row, key)
+                   for key, row in zip(batch, controls, strict=True) if row is not None}
+        owner_ids = list(dict.fromkeys(result.completed_by_run_id for result in results.values()))
+        owners = dict(zip(owner_ids, writer.get_rows("run", owner_ids), strict=True))
+        for key, identity in zip(batch, identities, strict=True):
+            result = results.get(key)
+            visible = result is not None and _result_is_visible(
+                scope, result, owners[result.completed_by_run_id])
+            proof = [MEMBERSHIP_ANY, ("control", identity)]
+            if result is not None:
+                proof.append(("run", result.completed_by_run_id))
+            memo.store(("add-result-visible", scope.scope_kind, scope.scope_id, key),
+                       token, proof, visible, value_bytes=64)
+            if visible:
+                finished.add(key)
+    pending = order.keys() - finished
     return OwnerRequests(
         keys=MappingProxyType(keys), order=MappingProxyType(order),
         sources=MappingProxyType(sources), pending=frozenset(pending),

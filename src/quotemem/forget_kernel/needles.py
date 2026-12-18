@@ -23,13 +23,16 @@ import hmac
 import secrets
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
+from itertools import groupby, pairwise
 from typing import Any, Final, cast
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from quotemem.forget.targets import TargetSource, resolve_targets
+from quotemem.core.forget_reword import year_at
+from quotemem.core.sensitivity_rules import CREDENTIALS
+from quotemem.forget.targets import TargetSource, resolve_targets, short_value_spans
 from quotemem.forget.written_amount import written_amount, written_amount_spans
 from quotemem.forget_kernel.api import (
     Needle,
@@ -110,8 +113,8 @@ def _valued(folded: str) -> bool:
     from quotemem.core.forget_reword import is_code
 
     digits = _digits(folded)
-    if digits == MIN_S_DIGITS and any(map(is_cased_letter, folded)):
-        return len(folded) >= MIN_S_VALUE or is_code(folded)
+    if digits == MIN_S_DIGITS and any(map(str.isalpha, folded)):
+        return folded.isalnum() or len(folded) >= MIN_S_VALUE or is_code(folded)
     return digits >= MIN_S_RUN or len(folded) >= MIN_S_VALUE and (
         _AT in folded or digits >= MIN_S_DIGITS)
 
@@ -431,12 +434,12 @@ SpanRef = tuple[str, int, int]
 """An Evidence part id and a byte range in message coordinates."""
 
 
-def _taken_part(builder: NeedleBuilder, store: KernelStore, span: SpanRef) -> None:
+def _taken_part(builder: NeedleBuilder, store: KernelStore, span: SpanRef) -> set[str]:
     """Collect a span's values with currency bounds established in the full Evidence part."""
     source_ref, start, end = span
     (row,) = store.get_rows(RowKind.EVIDENCE, [source_ref]) or [None]
     if row is None or not row.get("text"):
-        return
+        return set()
     part_start = int(row["byte_start"])
     text = _readable_part(row)
     part = slice(start - part_start, end - part_start)
@@ -456,6 +459,7 @@ def _taken_part(builder: NeedleBuilder, store: KernelStore, span: SpanRef) -> No
         masked[byte_start:byte_end] = b"\x00" * (byte_end - byte_start)
 
     numeric_text = masked[part]
+    cited: set[str] = set()
     offset = 0
     for piece in raw[part].split(b"\x00"):
         next_offset = offset + len(piece)
@@ -463,8 +467,9 @@ def _taken_part(builder: NeedleBuilder, store: KernelStore, span: SpanRef) -> No
         outside_amounts = numeric_text[offset:next_offset].decode(_UTF8, errors="ignore")
         if not clipped and (text == outside_amounts or any(map(is_letter_number, outside_amounts))):
             builder.add(text, NeedleKind.SPAN, source_ref)
-        _add_values(builder, text, source_ref, numeric_text=outside_amounts)
+        cited.update(_add_values(builder, text, source_ref, numeric_text=outside_amounts))
         offset = next_offset + 1
+    return cited
 
 
 def _readable_part(row: Mapping[str, Any]) -> str:
@@ -473,36 +478,79 @@ def _readable_part(row: Mapping[str, Any]) -> str:
     return withheld_text(str(row["text"]), int(row["byte_start"]), ranges)
 
 
-def short_values(snapshot: Mapping[str, Any]) -> list[str]:
-    """The numbers of exactly `MIN_S_DIGITS` digits a taken memory's statement gives that are
-    not its time: a code such as ``4471`` is strict wherever it is read, though its bytes alone
-    cannot tell it from a year or a time of day (the numeric view reads ``4471``, ``2016`` and
-    ``1745`` alike). The extraction tells them apart: a number outside the fact's own time
-    expression (``time_expr``: "in 2018", "at 17:45") is strict. A number a letter touches is
-    part of a token of letters and digits (``4812t`` of a password), which stays the secrets
-    path's (`engine.judged`)."""
+def short_values(snapshot: Mapping[str, Any], *, by_statement: bool = False,
+                 cited: Iterable[str] = ()) -> list[str]:
+    """Exclude mixed components using recorded or independently checked boundaries."""
     statement = _without_amounts(str(snapshot.get("statement", "")))
-    runs: list[tuple[int, int]] = []
-    at = 0
-    for run in _number_runs(statement):
-        start = statement.index(run, at)
-        at = start + len(run)
-        if len(_digit_text(run)) == MIN_S_DIGITS and not (
-                _letter(statement, start - 1) or _letter(statement, at)):
-            runs.append((start, at))
-    if not runs:
-        return []
     time_expr: object = snapshot.get("time_expr")
     told = str(cast("Mapping[str, Any]", time_expr).get("text") or "") if isinstance(
         time_expr, Mapping) else ""
     times = {_digit_text(run) for run in _number_runs(told)}
-    return [statement[start:end] for start, end in runs
-            if _digit_text(statement[start:end]) not in times]
+    identifiers = _mixed_spans(snapshot, statement, set(cited))
+    explicit = set(cast("Sequence[str]", snapshot.get("keywords") or ()))
+    # Cut at the recorded boundaries before joining any digit groups.
+    # The same digits beside a cited value can be a separate occurrence.
+    edges = {0, len(statement)}
+    for low, high in identifiers:
+        edges.update((low, high))
+    runs: list[str] = []
+    for start, end in pairwise(sorted(edges)):
+        inside = any(low <= start and end <= high for low, high in identifiers)
+        at = start
+        for run in _number_runs(statement[start:end]):
+            offset = statement.index(run, at)
+            at = offset + len(run)
+            digits = _digit_text(run)
+            if (len(digits) == MIN_S_DIGITS and (not inside or run in explicit)
+                    and digits not in times
+                    and not (by_statement and year_at(statement, offset, at))):
+                runs.append(run)
+    return runs
 
 
-def _letter(text: str, index: int) -> bool:
-    return 0 <= index < len(text) and is_letter_number(text[index]) and (
-        digit_value(text[index]) is None)
+def _recorded_codes(snapshot: Mapping[str, Any], statement: str) -> Iterator[tuple[int, int]]:
+    """Locate stored mixed values independently of the surrounding writing system."""
+    keys = set(cast("Sequence[str]", snapshot.get("keywords") or ()))
+    for key in sorted(keys):
+        if not (key.isalnum() and any(map(str.isalpha, key)) and _digits(key) == MIN_S_DIGITS):
+            continue
+        start = statement.find(key)
+        while start >= 0:
+            end = start + len(key)
+            yield start, end
+            start = statement.find(key, end)
+
+
+def _mixed_spans(snapshot: Mapping[str, Any], statement: str,
+                 cited: set[str]) -> list[tuple[int, int]]:
+    """A mixed identifier is recorded directly or checked in both statement and quote."""
+    spans = list(_recorded_codes(snapshot, statement))
+    if "keywords" in snapshot and not cited:
+        return spans
+    if not any(map(str.isdecimal, statement)):
+        return spans
+    # A sealed statement has no field index. Only a distinct token that
+    # the same sweep checks in full can vouch for the digits it contains.
+    from quotemem.agent.secrets import normalize_value
+
+    words = statement.split()
+    checked = {value for _, value in text_values(statement) if any(map(str.isalpha, value))}
+    if "keywords" in snapshot:
+        checked.intersection_update(cited)
+    at = 0
+    for word in words:
+        start = statement.index(word, at)
+        at = start + len(word)
+        value = normalize_value(word)
+        if (value in checked and value in word
+                and any(map(str.isalnum, statement[:start] + statement[at:]))):
+            low = start + word.index(value)
+            for joined, chars in groupby(value, str.isalnum):
+                part = "".join(chars)
+                if joined and _digits(part) == MIN_S_DIGITS and any(map(str.isalpha, part)):
+                    spans.append((low, low + len(part)))
+                low += len(part)
+    return spans
 
 
 def _without_amounts(text: str) -> str:
@@ -515,9 +563,12 @@ def _without_amounts(text: str) -> str:
 
 
 def _add_values(builder: NeedleBuilder, text: str, source_ref: str, *,
-                numeric_text: str | None = None) -> None:
+                numeric_text: str | None = None) -> set[str]:
+    values: set[str] = set()
     for kind, value in text_values(text, numeric_text=numeric_text):
         builder.add(value, kind, source_ref)
+        values.add(value)
+    return values
 
 
 def _add_short_codes(builder: NeedleBuilder, store: KernelStore, requests: Sequence[str],
@@ -570,13 +621,24 @@ def collect(builder: NeedleBuilder, store: KernelStore, *, memory_ids: Iterable[
         if statement:
             builder.add(statement, NeedleKind.STATEMENT, str(head["object_id"]))
             _add_values(builder, statement, str(head["object_id"]))
-            for value in short_values(snapshot):
-                builder.add(value, NeedleKind.VALUE, str(head["object_id"]), strict=True)
+            for low, high in _recorded_codes(snapshot, statement):
+                builder.add(statement[low:high], NeedleKind.VALUE, str(head["object_id"]),
+                            strict=True)
+            # A by-id forget can bind a credential without the digits
+            # appearing in the request. Check the same whole occurrences
+            # that an explicit short-value request would check.
+            if CREDENTIALS in (snapshot.get("sensitivity_classes") or ()):
+                for digits, _, _ in short_value_spans(_without_amounts(statement)):
+                    builder.add_short_code(digits, str(head["object_id"]))
+        cited: set[str] = set()
         for quote in cast("list[Mapping[str, Any]]", snapshot.get("quote_spans") or []):
             ref = (str(quote["evidence_id"]), int(quote["byte_start"]), int(quote["byte_end"]))
             if value_requests:
                 value_spans.append(ref)
-            _taken_part(builder, store, ref)
+            cited.update(_taken_part(builder, store, ref))
+        if statement:
+            for value in short_values(snapshot, by_statement=bool(requests), cited=cited):
+                builder.add(value, NeedleKind.VALUE, str(head["object_id"]), strict=True)
     for ref in spans:
         if value_requests:
             value_spans.append(ref)

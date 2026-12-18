@@ -14,6 +14,7 @@ from typing import Final
 from quotemem.core.extraction_output import FactV12, NamingV12
 from quotemem.core.readability import MaskedText
 from quotemem.core.statement import is_name, name_norm, token_contained, token_seq
+from quotemem.core.written_names import fold
 
 _MARKER: Final = (
     r"(?:(?:now|also|still|currently)\s+)?(?:go(?:es)?\s+by|prefer(?:s)?\s+to\s+be\s+called"
@@ -55,6 +56,18 @@ _RELATIONS: Final = frozenset({
 })
 
 
+def has_qualification(text: str) -> bool:
+    """Whether a denial, condition or report can change what the speaker asserts.
+
+    Args:
+        text: A statement or the words that support it.
+
+    Returns:
+        True if the caller needs the whole context to judge the assertion.
+    """
+    return _NON_ASSERTION.search(text) is not None
+
+
 def _sentences(source: str, names: Sequence[str]) -> list[tuple[int, int, str]]:
     """Keep sentence offsets and punctuation inside admitted names intact."""
     protected = source
@@ -72,6 +85,40 @@ def _sentences(source: str, names: Sequence[str]) -> list[tuple[int, int, str]]:
             sentences.append((offset, offset + len(sentence), sentence))
         start = boundary.end()
     return sentences
+
+
+def _alias_clause(sentence: str) -> re.Match[str] | None:
+    """Read one affirmative alias clause outside quoted speech."""
+    if sentence.lstrip().startswith(('"', "'", "“", "‘")) or has_qualification(sentence):
+        return None
+    return _CLAUSE.fullmatch(sentence)
+
+
+def addressed_aliases(texts: Sequence[str], written: Mapping[str, str]) -> set[frozenset[str]]:
+    """Find direct, affirmative aliases for two names used in the same dialogue.
+
+    Args:
+        texts: The readable turns of one exchange.
+        written: Each addressed name's normalized key and original form.
+
+    Returns:
+        Pairs of keys. The whole subject and alias must be the two addresses,
+        so a related person's name, question or quoted report cannot bind them.
+    """
+    if len(written) < 2:
+        return set()
+    names = {fold(name): key for key, name in written.items()}
+    pairs: set[frozenset[str]] = set()
+    for text in texts:
+        for _, _, sentence in _sentences(text, ()):
+            clause = _alias_clause(sentence)
+            if clause is None or _RENAME.search(sentence):
+                continue
+            subject = names.get(fold(clause["subject"]))
+            alias = names.get(fold(clause["alias"]))
+            if subject and alias and subject != alias:
+                pairs.add(frozenset((subject, alias)))
+    return pairs
 
 
 def _naming_only(statement: str, names: Sequence[str]) -> bool:
@@ -125,10 +172,8 @@ def normalize_alias_fact(
             overlap_start, overlap_end = max(start, quote_start), min(end, quote_end)
             if overlap_start >= overlap_end or source.spans(start, end) is None:
                 continue
-            if sentence.lstrip().startswith(('"', "'", "“", "‘")):
-                continue
-            clause = _CLAUSE.fullmatch(sentence)
-            if clause is None or _NON_ASSERTION.search(sentence):
+            clause = _alias_clause(sentence)
+            if clause is None:
                 continue
             alias = clause["alias"].strip(' \t"“”‘’')
             matching = [item.name for item in fact.naming
@@ -214,7 +259,7 @@ def normalize_alias_fact(
                 statement += "."
             if (fact.kind == "state"
                     and not _RENAME.search(fact.statement)
-                    and not _NON_ASSERTION.search(fact.statement) and fact.naming) and all(
+                    and not has_qualification(fact.statement) and fact.naming) and all(
                 item.name_kind == "alias" and name_norm(item.name) == name_norm(alias)
                 for item in fact.naming
             ) and alias in fact.statement and token_contained(

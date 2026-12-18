@@ -1,27 +1,32 @@
-"""The source journal: a release-independent JSON Lines record of an agent store.
+"""The source journal: a JSON Lines record of an agent store.
 
-An agent store is upgraded across releases by rebuilding it from its own verbatim
-evidence, never by migrating internal tables (``quotemem export`` and ``quotemem
-rebuild``). The journal is the hand-off between the two: it holds what the user
+Within a release, ``quotemem export`` and ``quotemem rebuild`` use the journal
+to rebuild a store from its own verbatim evidence. A rebuild replays a journal of
+its own release only (`require_release`). It holds what the user
 said, in the order the store received it, and what the user asked to forget, and
-nothing derived (no memory, vector, judge record or internal identity) but the
-coordinates of words some memories quote (``retired``, ``held``) and digests.
+the coordinates of quoted words (``retired``, ``held``) and their digests. A memory
+whose only sources were withheld cannot be extracted again. Its original memory
+id in ``source_removed`` identifies it in the plan without carrying its text.
 
 Format ``quotemem-source-journal``, version 2, or version 3 when it holds a
 ``forgotten_value`` range (`journal_version`); a reader reads versions 1, 2 and 3 (version 1
 has no ``retired`` ranges, and neither 1 nor 2 has a ``forgotten_value`` range). UTF-8, one
 JSON object per line, keys sorted. Lines in order:
 
-1. ``header``: ``format``, ``version``, ``exported_at_ms``, ``aml_version``,
-   ``store`` (``embedding_model``, ``embedding_dimensions``, ``add_mode`` of the
-   exported store; informational, a rebuild may choose others) and ``encryption``
-   (``scheme`` ``aes-256-gcm``, the sealing key's ``key_id`` fingerprint and, for
-   a passphrase key, its ``kdf``: scrypt salt and cost; ``quotemem.agent.journal_key``).
+1. ``header``: ``format``, ``version``, ``exported_at_ms``, ``aml_version`` (the
+   QuoteMem release that wrote it, `running_release`), ``store`` (``embedding_model``,
+   ``embedding_dimensions``, ``add_mode`` of the exported store; informational, a
+   rebuild may choose others) and ``encryption`` (``scheme`` ``aes-256-gcm``, the sealing
+   key's ``key_id`` fingerprint and, for a passphrase key, its ``kdf``: scrypt salt and
+   cost; ``quotemem.agent.journal_key``).
 2. ``add`` records, in the order the store committed them. Each is one Add
    request as stored: ``user_id``, ``session_id``, ``request_id``,
    ``ingested_at_ms`` and ``messages`` (``role``, ``content``, and when present
    ``timestamp`` in Unix milliseconds, ``utc_offset_minutes`` (the sender's UTC
    offset), ``speaker`` and ``source_participant``).
+   When a title contains a hidden value, the public IDs and retirement links
+   use the withheld marker. The journal key seals their originals in ``sealed_ids``
+   for replay, bound to the public record.
    Bytes a forget withheld are not in ``content``: each withheld range, and each
    part a privacy erasure emptied, is replaced by the read path's withheld marker
    (``quotemem.core.readability.WITHHELD_MARKER``). ``withheld``
@@ -92,16 +97,20 @@ import os
 import struct
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, cast
 
-from pydantic import ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, Field, PrivateAttr, ValidationError
 
 from quotemem.agent.journal_key import JournalEncryptionV1, JournalKey, JournalSealedV1
-from quotemem.core.entities import SourceRole
+from quotemem.core.entities import EndedV1, SourceRole
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget_forms import FormIndexV1
+from quotemem.core.identity import ULID
 from quotemem.core.platform_files import open_private_file
 from quotemem.core.readability import WITHHELD_MARKER as WITHHELD_MARKER
+from quotemem.store.add_review import HeldReview
 from quotemem.store.metadata import StrictModel
 
 JOURNAL_FORMAT: Final = "quotemem-source-journal"
@@ -113,6 +122,37 @@ READABLE_VERSIONS: Final = frozenset({1, 2, 3})
 """The versions a reader opens; version 1 has no ``retired`` ranges, and neither 1 nor 2
 has a ``forgotten_value`` range."""
 FORGOTTEN_VALUE: Final = "forgotten_value"
+
+
+def running_release() -> str:
+    """The QuoteMem release this process runs: what a journal header's ``aml_version`` records."""
+    try:
+        return version("quotemem")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def require_release(header: JournalHeaderV1) -> None:
+    """Refuse a journal another QuoteMem release wrote, before anything is written.
+
+    Every journal version (1, 2 and 3) records the release that wrote it in ``aml_version``,
+    so the release decides alone, by exact equality with `running_release`. A rebuild replays
+    a journal through the running code, so one of another release would carry that release's
+    records (such as its session ids) into this one's store; this release starts with a new,
+    empty folder instead.
+
+    Raises:
+        QuoteMemError: ``schema_invalid`` naming the release that wrote the journal.
+    """
+    running = running_release()
+    if header.aml_version != running:
+        raise QuoteMemError("schema_invalid", (
+            f"This journal was written by QuoteMem {header.aml_version}, and this is QuoteMem "
+            f"{running}. A rebuild replays a journal of the same release only. Leave the "
+            f"journal as it is. QuoteMem {running} starts with a new, empty folder: pass "
+            "`--data-dir <new data dir>`. Then bring your agent histories back with "
+            "`quotemem import <host>`. What you asked QuoteMem to forget is not carried "
+            "over: ask again after the import."))
 
 
 class _Record(StrictModel):
@@ -147,10 +187,21 @@ class JournalMessageV1(_Record):
 
     role: SourceRole
     content: Annotated[str, Field(min_length=1)]
+    markers: list[Annotated[int, Field(ge=0)]] = Field(
+        default_factory=list[int], exclude_if=lambda value: not value)
+    """Zero-based occurrences inserted by export, excluding the person's own literal text."""
     timestamp: int | None = None
     utc_offset_minutes: int | None = None
     speaker: str | None = None
     source_participant: dict[str, Any] | None = None
+    sealed_reviews: list[JournalSealedV1] = Field(default_factory=list[JournalSealedV1],
+                                                  exclude_if=lambda value: not value)
+    _reviews: list[HeldReview] = PrivateAttr(default_factory=list[HeldReview])
+
+    @property
+    def reviews(self) -> list[HeldReview]:
+        """Reviews opened in memory only. Never include them in a journal dump."""
+        return self._reviews
 
 
 class JournalWithheldV1(_Record):
@@ -178,6 +229,9 @@ class JournalRetiredV1(_Record):
     byte_end: Annotated[int, Field(ge=1)]
     ended: Literal["update", "correct", "retract"]
     after: JournalAddRefV1
+    end_at: EndedV1 | None = None
+    """When an update ended it, as the store's row recorded it; None when it recorded none."""
+    history_from: Annotated[int, Field(ge=2)] | None = None
 
 
 class JournalHeldV1(_Record):
@@ -187,11 +241,28 @@ class JournalHeldV1(_Record):
     byte_start: Annotated[int, Field(ge=0)]
     byte_end: Annotated[int, Field(ge=1)]
     statement: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    history_from: Annotated[int, Field(ge=2)] | None = None
+    """First visible version in the original history. Replay assigns fresh version numbers."""
+
+
+class JournalRemovedV1(_Record):
+    """A surviving head with no quote to replay. Only its id is shown in the plan."""
+
+    memory_id: ULID
+    end_at: EndedV1 | None = None
+    history_from: Annotated[int, Field(ge=2)] | None = None
 
 
 def held_digest(statement: str) -> str:
     """The ``statement`` of a ``held`` range: the SHA-256 of a memory's statement."""
     return hashlib.sha256(statement.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+class _Identities(_Record):
+    """The identifiers needed to resume an Add and link its retired quotes."""
+
+    current: JournalAddRefV1
+    after: list[JournalAddRefV1]
 
 
 class JournalAddV1(_Record):
@@ -201,6 +272,9 @@ class JournalAddV1(_Record):
     user_id: Annotated[str, Field(min_length=1)]
     session_id: Annotated[str, Field(min_length=1)]
     request_id: Annotated[str, Field(min_length=1)]
+    sealed_ids: JournalSealedV1 | None = None
+    """Both IDs and retirement links when a title is hidden. Open before replay."""
+    _protect_ids: bool = PrivateAttr(default=False)
     ingested_at_ms: int
     messages: Annotated[list[JournalMessageV1], Field(min_length=1)]
     withheld: list[JournalWithheldV1] = Field(default_factory=list[JournalWithheldV1])
@@ -208,6 +282,64 @@ class JournalAddV1(_Record):
     retired: list[JournalRetiredV1] = Field(default_factory=list[JournalRetiredV1])
     held: list[JournalHeldV1] = Field(default_factory=list[JournalHeldV1],
                                       exclude_if=lambda value: not value)
+    source_removed: list[JournalRemovedV1] = Field(default_factory=list[JournalRemovedV1],
+                                                   exclude_if=lambda value: not value)
+
+    def protect_ids(self) -> None:
+        """Keep the actual request identity for replay only."""
+        self._protect_ids = True
+
+    def identities(self, key: JournalKey | None, *, seal: bool) -> JournalAddV1:
+        """Bind the hidden IDs to the whole public Add, including its sealed reviews."""
+        if seal and not self._protect_ids or not seal and self.sealed_ids is None:
+            return self
+        if key is None:
+            raise QuoteMemError("input_required", "A hidden title needs the journal key")
+        if seal:
+            ids = _Identities(
+                current=JournalAddRefV1(session_id=self.session_id, request_id=self.request_id),
+                after=[span.after for span in self.retired])
+            blank = JournalAddRefV1(session_id=WITHHELD_MARKER, request_id=WITHHELD_MARKER)
+            public = self.model_copy(update={
+                **blank.model_dump(),
+                "retired": [span.model_copy(update={"after": blank}) for span in self.retired]})
+            sealed = key.seal(ids.model_dump_json().encode(), b"titles:" + _line(public))
+            return public.model_copy(update={"sealed_ids": sealed})
+        assert self.sealed_ids is not None
+        public = self.model_copy(update={"sealed_ids": None})
+        ids = _Identities.model_validate_json(
+            key.open(self.sealed_ids, b"titles:" + _line(public)))
+        return public.model_copy(update={
+            **ids.current.model_dump(),
+            "retired": [span.model_copy(update={"after": after})
+                        for span, after in zip(self.retired, ids.after, strict=True)]})
+
+
+def _reviews(add: JournalAddV1, key: JournalKey | None, *, seal: bool) -> JournalAddV1:
+    """Bind each review to this request, message and position in the encrypted journal."""
+    if not seal:
+        add = add.identities(key, seal=False)
+    messages: list[JournalMessageV1] = []
+    for i, message in enumerate(add.messages):
+        if not (message.sealed_reviews or message.reviews):
+            messages.append(message)
+            continue
+        if key is None:
+            raise QuoteMemError("input_required", "A held message needs the journal key")
+        prefix = json.dumps([add.user_id, add.session_id, add.request_id, i]).encode()
+        copy = message.model_copy(deep=True)
+        if seal:
+            copy = copy.model_copy(update={"sealed_reviews": [
+                key.seal(value.model_dump_json().encode(), prefix + str(j).encode())
+                for j, value in enumerate(message.reviews)]})
+            copy.reviews.clear()
+        else:
+            copy.reviews.extend(HeldReview.model_validate_json(
+                key.open(value, prefix + str(j).encode()))
+                for j, value in enumerate(message.sealed_reviews))
+        messages.append(copy)
+    result = add.model_copy(update={"messages": messages})
+    return result.identities(key, seal=True) if seal else result
 
 
 class JournalForgetV1(_Record):
@@ -230,6 +362,7 @@ class JournalStatementV1(_Record):
     space: Annotated[str, Field(min_length=1)] | None = None
     values: list[str] = Field(default_factory=list[str], exclude_if=lambda value: not value)
     values_space: Annotated[str, Field(min_length=1)] | None = None
+    forms: FormIndexV1 | None = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +377,7 @@ class ForgottenVectors:
     space: str
     values: tuple[tuple[float, ...], ...] = ()
     values_space: str = ""
+    forms: FormIndexV1 | None = None
 
 
 @dataclass(frozen=True)
@@ -345,7 +479,7 @@ def _sealed_statement(statement: str, vectors: ForgottenVectors | None) -> dict[
     return JournalStatementV1(
         statement=statement, vector=_packed(vectors.vector), space=vectors.space,
         values=[_packed(value) for value in vectors.values] if kept else [],
-        values_space=vectors.values_space if kept else None,
+        values_space=vectors.values_space if kept else None, forms=vectors.forms,
     ).model_dump(mode="json", exclude_none=True)
 
 
@@ -367,7 +501,7 @@ def _opened_statement(value: object) -> tuple[str, ForgottenVectors | None]:
         return item.statement, None
     return item.statement, ForgottenVectors(
         _unpacked(item.vector), item.space, tuple(_unpacked(value) for value in item.values),
-        item.values_space or "")
+        item.values_space or "", item.forms)
 
 
 def seal_forget(key: JournalKey, forget: Forget,
@@ -474,6 +608,7 @@ def write_journal(
         with os.fdopen(descriptor, "wb") as stream:
             for item in (header, *entries):
                 record = (seal_forget(key, item, header.version) if isinstance(item, Forget)
+                          else _reviews(item, key, seal=True) if isinstance(item, JournalAddV1)
                           else item)
                 line = _line(record)
                 digest.update(line)
@@ -507,7 +642,8 @@ class Journal:
     @property
     def sealed(self) -> bool:
         """Whether any record needs the key to be read."""
-        return any(isinstance(entry, JournalForgetV1) for entry in self.entries)
+        return any(isinstance(entry, JournalForgetV1) or entry.sealed_ids or any(
+            message.sealed_reviews for message in entry.messages) for entry in self.entries)
 
     def open(self, key: JournalKey | None) -> tuple[ReplayEntry, ...]:
         """Every record, with the forgotten statements opened under ``key``.
@@ -527,7 +663,7 @@ class Journal:
         return tuple(
             open_forget(cast(JournalKey, key), entry, self.header.version)
             if isinstance(entry, JournalForgetV1)
-            else entry
+            else _reviews(entry, key, seal=False)
             for entry in self.entries
         )
 

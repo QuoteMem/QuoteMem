@@ -45,6 +45,7 @@ from quotemem.core.add_read_view import (
     MessageRecord,
     VersionRecord,
 )
+from quotemem.core.calibration import calibration
 from quotemem.core.entities import DESCRIPTIVE, USER
 from quotemem.core.envelope import envelope_end
 from quotemem.core.errors import QuoteMemError
@@ -69,7 +70,7 @@ from quotemem.core.query import ScopeV1
 from quotemem.core.readability import WITHHELD_MARKER, Readability
 from quotemem.core.recall_corpora import SparseStatistics, sparse_terms, statement_document
 from quotemem.core.request_order import VersionOrder, version_order
-from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
+from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL
 from quotemem.core.semantic import UNTRUSTED
 from quotemem.core.session_rollup import PriorRollup, newest_per_session, prior_rollup
 from quotemem.core.snapshot_memo import snapshot_rows
@@ -113,6 +114,7 @@ from quotemem.ingestion.sources import (
     tail_runs,
     word_count,
 )
+from quotemem.ingestion.speaker_labels import reciprocal_dialogue
 from quotemem.ingestion.units import Unit
 from quotemem.service.forget_hooks import SentenceParse
 from quotemem.store.indexed import IndexedReader
@@ -309,7 +311,7 @@ def _dense(heads: Sequence[VersionRecord], queries: Sequence[UnitVector]) -> dic
     per_query = [rows.cosines(query) for query in queries]
     for index, head in enumerate(heads):
         best = max(values[index] for values in per_query)
-        if best >= DENSE_FLOOR:
+        if best >= calibration(head.snapshot.embedding_space).query(DENSE_FLOOR):
             scores[head.memory_id] = best
     return scores
 
@@ -572,22 +574,26 @@ def _bindings(sources: Sequence[RenderedSource], catalog: Catalog) -> list[Rende
     return found
 
 
-def wire_role(source: RenderedSource) -> SourceRole:
+def wire_role(source: RenderedSource, *, dialogue: bool = False) -> SourceRole:
     """The role a source shows the extractor.
 
     A labelled participant's turn behind an AMLB envelope header shows
     ``participant``: the envelope's wire role is transport framing, and a
-    ``user`` role there would read as the authenticated user's own line. Every
-    other source shows its message role.
+    ``user`` role there would read as the authenticated user's own line. The same applies to an
+    assistant slot carrying a participant in a two-person transcript.
 
     Args:
         source (RenderedSource): The source.
+        dialogue: Whether the fresh turns show reciprocal address.
 
     Returns:
         SourceRole: ``participant`` or the message role.
     """
+    if source.role == MESSAGE_ROLE_ASSISTANT and source.fresh and dialogue:
+        return "participant"
     label = source.run.label
-    if label is not None and label.framed and source.attribution.participant_kind == "label":
+    if (label is not None and (label.framed or label.implicit)
+            and source.attribution.participant_kind == "label"):
         return "participant"
     return source.role
 
@@ -610,11 +616,12 @@ def _request(
                                 snapshot.anchored_from.utc_offset_minutes)
 
     current = [memory for memory in memories if memory.origin != "earlier"]
+    dialogue = reciprocal_dialogue(sources, catalog)
     return ExtractRequestV12.model_validate({
         "sources": [
             {
                 "source_id": source.source_id, "fresh": source.fresh, "batch": source.batch,
-                "role": wire_role(source), "speaker": source.attribution.speaker,
+                "role": wire_role(source, dialogue=dialogue), "speaker": source.attribution.speaker,
                 "speaker_handle": speaker_handle(source),
                 "observed_at": render_wire_date(source.observed_at, source.granularity,
                                                 source.utc_offset_minutes),
@@ -706,7 +713,9 @@ def _record(
                     (span.byte_start, span.byte_end) for span in part.withheld_spans
                 })
         key = source.run.message
-        turns = labels.turns(key)
+        # A dialogue's implicit speaker has no bytes to record: it is settled again from
+        # the same frozen messages (`reconstruct_context`).
+        turns = [label for label in labels.turns(key) if not label.implicit]
         if turns and (key.session_id, key.request_id, key.ordinal) not in messages:
             messages[(key.session_id, key.request_id, key.ordinal)] = MessageLabelsV1(
                 session_id=key.session_id, request_id=key.request_id, ordinal=key.ordinal,
@@ -912,6 +921,18 @@ def _recorded_labels(
     return MessageLabels(messages)
 
 
+@dataclass(frozen=True, slots=True)
+class _ImplicitLabels:
+    """Recorded labels, with the owner's implicit speaker of a message that has none."""
+
+    recorded: LabelView
+    owner: LabelView
+
+    def turns(self, message: MessageKey) -> Sequence[TurnLabel]:
+        found = self.recorded.turns(message)
+        return found or tuple(label for label in self.owner.turns(message) if label.implicit)
+
+
 def _recorded_tail(
     view: AddReadView, record: ExtractContextV2, labels: LabelView,
 ) -> list[SourceRun]:
@@ -1044,6 +1065,7 @@ def reconstruct_context(
     tail_words: int = TAIL_WORDS,
     previous_words: int = PREVIOUS_BATCH_WORDS,
     withdrawn: frozenset[str] = frozenset(),
+    dialogue: LabelView | None = None,
 ) -> ExtractionContext:
     """Re-render a persisted context without selecting context or classifying labels.
 
@@ -1074,6 +1096,9 @@ def reconstruct_context(
         withdrawn (frozenset[str]): The scope's withdrawn summary-only memories
             (``forget_withdrawn:{s}``), which drop the recorded prior rollup
             (`_recorded_rollup`).
+        dialogue (LabelView | None): The owner's frozen labels, read only for the implicit
+            speakers a dialogue settled (``speaker_labels.dialogue_labels``): a record
+            holds written labels alone.
 
     Returns:
         ExtractionContext: A context whose record and request bindings equal the
@@ -1098,7 +1123,9 @@ def reconstruct_context(
     ) or render_digest != record.render_config_digest:
         raise _context_mismatch()
     read = Readability(view.scope_kind, view.scope_id, view.now, view.evidence)
-    labels = _recorded_labels(view, record, read)
+    labels: LabelView = _recorded_labels(view, record, read)
+    if dialogue is not None:
+        labels = _ImplicitLabels(labels, dialogue)
     parts: list[EvidenceRecord] = []
     for member in record.unit.member_bindings:
         part = view.evidence(member.evidence_id)

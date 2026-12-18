@@ -167,6 +167,8 @@ class ProposalV2(StrictModel):
 
     schema_version: Literal[2]
     position_key: PositionKey
+    clause_start: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    """The first position cut from this fact's original proposal, within the same unit."""
     extraction_ref: Annotated[
         ArtifactId, RefSpec("artifact", scope_rule="same_scope", artifact_kinds=("llm_output",)),
     ]

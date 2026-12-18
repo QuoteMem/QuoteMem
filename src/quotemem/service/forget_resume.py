@@ -127,8 +127,9 @@ def _read_kept(
 
 
 def _discard(controls: WriterControls, key: str, version: int, kept: ForgetKeptPlanV1) -> None:
-    if kept.resume is not None:
-        controls.write([(key, kept.model_copy(update={"resume": None}), version + 1)])
+    if kept.resume is not None or kept.sealed_parts is not None:
+        updated = kept.model_copy(update={"resume": None, "sealed_parts": None})
+        controls.write([(key, updated, version + 1)])
 
 
 def _coordinate(

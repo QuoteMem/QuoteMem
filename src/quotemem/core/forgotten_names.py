@@ -61,6 +61,8 @@ NAME_LINK: Final = re.compile(
 叫bob"), never by mentioning it ("我昨天带bob去看兽医了")."""
 NEUTRAL: Final = "someone"
 """What a statement says in place of the name when nothing ties it to the forgotten one."""
+USER_TIE_PREFIX: Final = "the user's "
+"""The prefix that `tie_of` gives a relationship to the user."""
 _ANIMALS: Final = tie_words("pet")
 """Every animal tie (`forget_match.TIES`): "pet" and "宠物" cover them all."""
 _ANIMAL_WORDS: Final = frozenset({"animal", "animals", "creature", "kitty", "动物"})
@@ -216,11 +218,18 @@ _DENIED: Final = re.compile(
 """Words inside a naming that deny it ("Bob is not my cat's name")."""
 
 
-def gives_name(text: str, name: str) -> bool:
+def denial_start(text: str) -> int | None:
+    """Where the denial immediately before a predicate begins, if present."""
+    found = _NEGATED.search(text)
+    return found.start() if found else None
+
+
+def gives_name(text: str, name: str, *, initial: bool = False) -> bool:
     """Whether the user's words give a name to someone (`NAME_LINK`) and that name is
     ``name``: "My cat is called Bob.", "我的猫叫bob", "Her name is Anna.", "Anna is my sister's
     name."; "Anna called me yesterday." and "I called Anna." mention it and give none, and
-    "my cat is called Max, not Bob", "is not named Bob" and "我的猫叫团团，不叫豆豆" deny it."""
+    "my cat is called Max, not Bob", "is not named Bob" and "我的猫叫团团，不叫豆豆" deny it.
+    With ``initial`` the naming verb must start the supplied phrase."""
     names = _forms(name)
     if not names:
         return False
@@ -228,8 +237,9 @@ def gives_name(text: str, name: str) -> bool:
     after = (rf"(?<![0-9A-Za-z])(?:{names})\s*[\"'”’」』]?\s+(?:is|was)\s+(?:\w+['’]s\s+|my\s+"
              rf"|his\s+|her\s+|its\s+|their\s+|the\s+)?(?:[\w'’]+\s+){{0,3}}name\b"
              rf"|(?<![0-9A-Za-z])(?:{names})\s*(?:是|就是)[^。！？!?.]{{0,12}}名字")
-    return any(_NEGATED.search(text[:found.start()]) is None
-               for found in re.finditer(before, text, re.IGNORECASE)) or any(
+    return any(not text[:found.start()].strip() if initial else
+               _NEGATED.search(text[:found.start()]) is None
+               for found in re.finditer(before, text, re.IGNORECASE)) or not initial and any(
         _DENIED.search(found.group(0)) is None
         for found in re.finditer(after, text, re.IGNORECASE))
 
@@ -298,7 +308,7 @@ def tie_of(statement: str) -> tuple[str, str] | None:
         return None
     tied = tied_name(text)
     if tied is not None:
-        return tied[1], bare(f"the user's {tied[0]}", tied[1]) or NEUTRAL
+        return tied[1], bare(USER_TIE_PREFIX + tied[0], tied[1]) or NEUTRAL
     name = naming_value(text)
     if name is None:
         return None
@@ -308,6 +318,13 @@ def tie_of(statement: str) -> tuple[str, str] | None:
             subject = match["subject"]
             return name, bare(subject[:1].lower() + subject[1:], name) or NEUTRAL
     return None
+
+
+def user_tie(called: tuple[str, str] | None) -> str | None:
+    """Return the relationship to the user in a `tie_of` result, if it names one."""
+    if called is None or not called[1].startswith(USER_TIE_PREFIX):
+        return None
+    return called[1].removeprefix(USER_TIE_PREFIX)
 
 
 def names_of(statement: str, naming: Iterable[str] = ()) -> frozenset[str]:

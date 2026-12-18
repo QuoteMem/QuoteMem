@@ -57,7 +57,7 @@ import {
 } from "./common.js";
 import { COMIC, PIXEL } from "./skin.js";
 import { cue } from "./sound.js";
-import { onAssistant, panelOffset, panelSpace } from "./assist.js";
+import { clearAssistant, onAssistant, panelOffset, panelSpace } from "./assist.js";
 import { ISLES } from "./skin.js";
 /* The two looks that draw this view as the road walked together, Pixel and Cloud Isles, share one
    layout: the rows of lanes, where each figure stands, the joining and the parting, the names and the
@@ -2418,6 +2418,8 @@ export function create(container, state) {
   const camRightV = new THREE.Vector3();
   const camUpW = new THREE.Vector3();
   const colScr = {};
+  const colWNow = [0, 0]; // the names' columns' widths as placed (placeLabels)
+  let colMeasured = -1; // the label layer's measurements the columns were placed with
   const lxScr = {};
   const pos2 = new THREE.Vector3();
   const alt2 = new THREE.Vector3();
@@ -2460,11 +2462,22 @@ export function create(container, state) {
     stage.project(tmp.set(colX, 0, 0), colScr);
     const { width } = stage.size();
     const stag = lay.stagger;
-    const colsW = stag ? lay.colW[0] + COL_GAP + lay.colW[1] : Math.max(lay.colW[0], lay.colW[1]);
-    const colPx = Math.min(width * (0.5 + nowAt() / 1.1) + 26 + (phone ? 0 : FILE2), width - cardShift.cover - colsW - 14);
+    // The columns' widths: the layout's, or a name as it measured when wider (the layout may have had only
+    // an estimate, and a font's emoji or a script can be wider than it); the widest stays clear of the
+    // edge or the card by 2 px more than the label layer asks, for the column's rounding.
+    colWNow[0] = lay.colW[0]; colWNow[1] = lay.colW[1];
+    if (flat) {
+      for (const p of E.partnerOrder) {
+        if (!p.visible) { continue; }
+        const j = stag && p.slotJ % 2 ? 1 : 0;
+        colWNow[j] = Math.max(colWNow[j], labels.widthOf("p:" + p.id));
+      }
+    }
+    const colsW = stag ? colWNow[0] + COL_GAP + colWNow[1] : Math.max(colWNow[0], colWNow[1]);
+    const colPx = Math.min(width * (0.5 + nowAt() / 1.1) + 26 + (phone ? 0 : FILE2), width - cardShift.cover - colsW - 16);
     const ahead0 = colScr.depth > 0; // "now" may be off screen (a pan, a zoom): the column is still solved for
     const col1 = ahead0 ? laneXAtScreen(axisLane, colPx, colX) : colX;
-    const col2 = ahead0 ? laneXAtScreen(axisLane, colPx + lay.colW[0] + COL_GAP, colX) : colX; // past the first column's widest name
+    const col2 = ahead0 ? laneXAtScreen(axisLane, colPx + colWNow[0] + COL_GAP, colX) : colX; // past the first column's widest name
     // The subject's name. 2D: ahead of its planet at the axis's height (phones: at the head of the
     // column). 3D: ahead of it seen from the side (phones: left, or above in Comic so the trace
     // stays clear), below it looking down the axis.
@@ -2494,7 +2507,17 @@ export function create(container, state) {
       const top = ISLES ? focal.top : focal.radius;
       if (flat || side) { focusLabelAlong.x += (dir * (FOCUS_ALONG + top * ppu)) / (ppu * Math.max(0.4, Math.cos(cam.yaw))); }
       else { focusLabelAlong.addScaledVector(camRightV, (0.5 * (sz && sz.w ? sz.w : 230) + 1.4 * top * ppu + 60) / ppu); } // down the road: out beside its figure
+    } else if (flat && !phone && cardShift.cover) {
+      // The open card takes the room right of "now" (the pick held the view): the subject's name stands
+      // left of its planet, over its own trace, and leaves the lanes' names their column (else it falls
+      // below the planet, onto the names of the lanes nearest the axis).
+      const sz = labels.sizeOf("now");
+      stage.project(focusLabelPos, lxScr);
+      if (lxScr.x + 14 + (sz && sz.w ? sz.w : 230) > width - cardShift.cover) {
+        nowLabel.anchor = "left"; focusLabelPos.copy(planetPos); focusLabelPos.x -= rr;
+      }
     }
+    if (labels.has("now")) { labels.set("now", nowLabel); } // its side follows at once (a card opened without a rebuild)
     for (const p of E.partnerOrder) {
       if (!p.visible) { continue; }
       const out = Math.sin(p.theta - cam.roll) >= 0 ? 1 : -1;
@@ -3113,9 +3136,11 @@ export function create(container, state) {
     if (tipIdx.length) { tips.commit(); }
     if (selInfo) { selPoint.copy(selInfo.pos); }
     placeNames();
+    if (labels.measured !== colMeasured) { colMeasured = labels.measured; if (mb < 0.5) { placeDirty = true; } } // a name measured: its column follows
     hover.update(stage, panels.space);
     chosen.update(stage, panels.space);
     updateHud();
+    if (!glide && drag.id < 0) { clearAssistant(stage, pickPlanets, atBest); }
     if (ROAD) { keepHover(); } // the hover under a resting pointer
   });
 
@@ -3287,7 +3312,7 @@ export function create(container, state) {
     // #debug=1 only: where an entity, a memory (statement text) or a time on the trace is on
     // screen, for the screenshot tool to point at; and the camera's turn and tilt (the orbit clip).
     const scr0 = {};
-    window.__qmu_probe = (kind, text) => {
+    stage.probe = (kind, text) => {
       const out = {};
       let p = null;
       if (kind === "entity") {
@@ -3321,7 +3346,10 @@ export function create(container, state) {
       for (let i = 0; i < strands.count; i++) {
         const o = strandOwner[i];
         const row = { i, a: at(strands.pointOn(i, 0, tmp)), m: at(strands.pointOn(i, 0.5, tmp)), b: at(strands.pointOn(i, 1, tmp)), fade: [misc.getZ(i), misc.getW(i)] };
-        if (o && o.lane) { Object.assign(row, { lane: o.lane.id, lit: o.lane.lit, firstTie: at(lanePoint(o.lane, o.lane.tickX[0], tmp)) }); }
+        if (o && o.lane) {
+          // iMisc holds the shader's trail mark at float32 precision.
+          Object.assign(row, { lane: o.lane.id, trail: row.fade[1] === Math.fround(TRAIL_MARK), lit: o.lane.lit, firstTie: at(lanePoint(o.lane, o.lane.tickX[0], tmp)) });
+        }
         else if (o && o.m) { Object.assign(row, { memory: o.m.id, status: o.st ? o.st.status : null }); }
         list.push(row);
       }
@@ -3640,9 +3668,22 @@ export function create(container, state) {
     });
   }
 
+  /* Where a memory of this subject is drawn now (its rib or its stub, as the selection marks it), in
+     page px; null when it is not drawn at the shown time or is off the picture (together.js). */
+  const pointOut = {};
+  function memoryPoint(id) {
+    const info = E.info.get(id);
+    if (!info || !strengthOf(id) || info.pos.lengthSq() === 0) { return null; }
+    stage.project(info.pos, pointOut);
+    if (!pointOut.visible) { return null; }
+    const r = stage.canvas.getBoundingClientRect();
+    return { x: pointOut.x + r.left, y: pointOut.y + r.top };
+  }
+
   return {
     stage,
     show(opts = {}) { if (opts.arrive) { arrive(); } stage.start(); },
+    memoryPoint,
     hide() { stage.stop(); setHover(null); },
     resize() { stage.resize(); cardShift.dirty = true; },
     dispose() {

@@ -7,18 +7,21 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence, Set
+from dataclasses import replace
 from typing import Any, Final
 
 from quotemem.core.entities import (
+    DESCRIPTIVE,
     USER,
     MemorySnapshotV2,
     QuoteSpanV1,
 )
-from quotemem.core.forget_pick import MAX_FORGET_CANDIDATES
+from quotemem.core.forget_match import opposite
+from quotemem.core.forget_pick import MAX_FORGET_CANDIDATES, ForgetPickV1, named_by_one
 from quotemem.core.forgotten_names import NEUTRAL, occurrences
 from quotemem.core.query import ScopeV1
 from quotemem.core.recall_agent import content_terms
-from quotemem.core.statement import canonical_statement, token_seq
+from quotemem.core.statement import canonical_statement, token_contained, token_seq
 from quotemem.core.written_names import (
     COMMON_WORDS,
     fold,
@@ -83,6 +86,36 @@ class StatementIdentity(StatementForgetBase):
                 if found:
                     result[memory_id] = found
         return result
+
+    def _with_whose_name(
+        self, scope: ScopeV1, words: str, pick: ForgetPickV1, rows: Sequence[_Candidate],
+    ) -> tuple[ForgetPickV1, frozenset[str]]:
+        """A pick for a request for a name, with the rows that tell of whom or what it points
+        at where no reading named any, and their memories.
+
+        "Forget the name of my colleague" says neither the name nor what is told of them, so
+        the readers of a page call "I share a studio with my colleague Elio" unrelated. Such a
+        row shares a word of the request outside the name itself and doesn't deny it ("my
+        friend Bo is not my colleague"). It only comes to the votes, in a chat and a prepare.
+        """
+        if named_by_one(pick):
+            return pick, frozenset()
+        asked = content_terms(words)
+        heads = self._heads(scope, [row.memory_id for row in rows])
+        found: list[int] = []
+        with self._writer.write_scope():
+            txn = TxnRows(self._writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            for index, row in enumerate(rows):
+                head = heads.get(row.memory_id)
+                bearers = set[str]() if head is None else {
+                    head.entity_id, *head.about_entity_ids} - {USER}
+                names = [name["name"] for bearer in sorted(bearers)
+                         for name in txn.names_of(bearer) if name["name_kind"] != DESCRIPTIVE
+                         and token_contained(name["name"], row.statement)]
+                if names and asked & (content_terms(row.statement) - content_terms(
+                        " ".join(names))) and not opposite(words, row.statement):
+                    found.append(index)
+        return replace(pick, also=tuple(found)), frozenset(rows[i].memory_id for i in found)
 
     def _former_names(
         self, scope: ScopeV1, entity_ids: Collection[str],

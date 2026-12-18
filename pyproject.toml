@@ -1,6 +1,6 @@
 [project]
 name = "quotemem"
-version = "0.6.0"
+version = "0.6.1"
 description = "QuoteMem: auditable agent memory with quoted evidence, versioned supersession and forgetting"
 readme = "README.md"
 license = "MIT"
@@ -17,12 +17,14 @@ classifiers = [
 ]
 dependencies = [
   "anyio==4.15.1",
+  "anyascii==0.3.3",
   "cryptography==50.0.1",
   "httpx==0.28.1",
   "numpy==2.5.2",
   "Pillow>=10.0",
   "pydantic>=2.12,<3",
   "pyyaml>=6.0",
+  "segno==1.6.6",
   "sqlalchemy==2.0.52",
   "starlette==1.6.0",
   "uvicorn==0.52.4",

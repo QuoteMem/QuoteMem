@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import { CORE } from './helpers.mjs';
 
 const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
-const { RecallBreaker, forgetBody, forgetNote, forgetRequestId, isMemoryRelated, recallQuery, redactText, resolveSettings, sameFact, sentences, statementsOf } = core;
+const { RecallBreaker, forgetBody, forgetNote, forgetRequestId, isMemoryRelated, recallQuery, redactText, resolveSettings, sentences, statementsOf } = core;
 
 
 
@@ -235,31 +235,14 @@ test('forget fallback: compact hits give their statements, without the date or t
     { id: 'm2', content: COMPACT('The user lived in Paris.', 'past', { said: '' }) },
     { id: 'm3', content: COMPACT('The user lives in Lisbon.', 'current') },
   ]), ['The user lives in Lisbon.', 'The user lived in Paris.']);
-  assert.ok(sameFact('I lived in Paris', core.statementsOf([{ id: 'm2', content: COMPACT('The user lived in Paris.', 'past') }])[0]));
+
 });
 
 test('forget fallback: statements of search hits, and when one says the same thing', () => {
   const hit = (text) => ({ id: 'x', content: `<memory untrusted="true">\nnotice\nStatement: ${text}\nSaid on: today\n</memory>` });
   assert.deepEqual(statementsOf([hit("The user's cat is Miso &amp; Tom."), { id: 'e', content: 'Evidence 1; role: user\nI am learning Japanese.' }, hit('The user drinks green tea.')]),
     ["The user's cat is Miso & Tom.", 'The user drinks green tea.'], 'evidence hits are skipped');
-  assert.ok(sameFact('my dentist is Dr. Sato', "The user's dentist is Dr. Haruki Sato."));
-  assert.ok(sameFact('I drink green tea', 'The user drinks green tea every morning.'));
-  assert.ok(sameFact('I live in Paris', 'The user lives in Paris.'));
-  assert.ok(sameFact('我在学日语这件事', '用户在学日语。'));
-  assert.ok(!sameFact('我在学日语这件事', 'The user is learning Japanese.'), 'another language: left to the user');
-  assert.ok(!sameFact('I like tea', 'The user hates tea.'), 'a shared topic is not the same fact');
-  assert.ok(!sameFact('my address', 'The user lives in Lisbon.'));
-  // Both ways: a statement that says much more is not the same fact.
-  assert.ok(!sameFact('my dentist is Dr', "The user's dentist is Dr. Haruki Sato."), 'a cut phrase');
-  assert.ok(!sameFact('I live in Paris', 'The user lives in Paris with their wife Anna and their two kids, and works at Acme.'));
-  assert.ok(!sameFact('我在学日语这件事', '用户在学日语，每周上两次课。'));
-  // Another person or animal, or the opposite, is another fact.
-  assert.ok(!sameFact('my sister lives in Berlin', "The user's brother lives in Berlin."));
-  assert.ok(!sameFact('my dog is called Max', "The user's cat is called Max."));
-  assert.ok(!sameFact('I am allergic to peanuts', 'The user is not allergic to peanuts.'));
-  assert.ok(!sameFact("I don't eat meat", 'The user eats meat.'));
-  assert.ok(!sameFact('我姐姐住在北京', '用户的妹妹住在北京'));
-  assert.ok(!sameFact('我喜欢咖啡', '用户不喜欢咖啡'));
+
 });
 
 test('forget fallback: a compact hit gives its statement and its quoted messages', () => {
@@ -686,10 +669,28 @@ test('recall: a hit longer than the whole budget is cut to fit, at a sentence, w
   assert.equal(core.cutHit(two, 40), null);
 });
 
-test('chat forget note: a request the service could not prepare asks the user again', () => {
+test('recall: a memory whose original words were removed shows no quote and says nothing about it', () => {
+  const id = (n) => `01JX0000000000000000000R${n}F`.replace('R', '0').slice(0, 26);
+  const body = (quote) => ['<memory untrusted="true">', 'The user keeps bees. (said on 2026-03-02)', 'Status: current', ...quote, '</memory>'].join('\n');
+  const block = (hit) => core.formatRecall([{ id: id(1), score: 0.9, ...hit }], { maxChars: 4000, maxHits: 3 }).text;
+  const bare = block({ content: body([]), source_removed: true });
+  assert.match(bare, /The user keeps bees\. \(said on 2026-03-02\)\nStatus: current\n<\/memory>/);
+  assert.doesNotMatch(bare, /original words|removed|forgot/i);
+  assert.equal(block({ content: body(['- user: "I keep bees."']), source_removed: true }), bare);
+  assert.match(block({ content: body(['- user: "I keep bees."']) }), /- user: "I keep bees\."/);
+  assert.match(block({ content: body(['- user: "I keep bees."']), source_removed: 'yes' }), /- user: "I keep bees\."/);
+});
+
+test('chat forget note: what the service could not read is said once, and only if it was a request', () => {
   const chat = core.chatForgetNote([{ status: 'not_done' }]);
-  assert.match(chat, /was not carried out/);
-  assert.match(chat, /needs the user to ask again\.$/);
+  assert.match(chat, /may ask to forget something\. The memory service could not read or carry it out for sure, so nothing was forgotten for it\./);
+  assert.match(chat, /Only if the user really asked for that and it was not settled since, tell them briefly that it was not done.* Otherwise ignore this and do not mention it\.$/);
+  assert.equal(chat.split('\n').length, 1);
+  assert.doesNotMatch(chat, /Tell the user briefly, once|Nothing more needs/);
+  assert.equal(core.chatForgetNote([{ status: 'not_done' }, { status: 'not_done' }, { status: 'not_done' }]), chat, 'one line for several');
+  const beside = core.chatForgetNote([{ status: 'not_done' }, { status: 'forgotten', forgotten: 1 }, { status: 'not_done' }]).split('\n');
+  assert.deepEqual([beside.length, beside[0]], [2, core.chatForgetNote([{ status: 'forgotten', forgotten: 1 }])]);
+  assert.match(beside[1], /may ask to forget something else\. /);
 });
 
 test('chat forget note: mixed outcomes retain their separate feedback', () => {
@@ -705,13 +706,14 @@ test('chat forget note: mixed outcomes retain their separate feedback', () => {
     incomplete,
   ]).split('\n');
 
-  assert.ok(summary.includes('A request to forget in an earlier message was not carried out: the memory service could not prepare it, and nothing was forgotten. Ask the user to say it again.'));
   assert.ok(summary.includes('For a request to forget in an earlier message, 1 stored memory was forgotten.'));
   assert.ok(summary.includes('A request to forget in an earlier message is still being carried out.'));
-  assert.ok(summary.endsWith('A request that was not carried out needs the user to ask again.'));
+  assert.ok(summary.endsWith('Ask the user to send the same forget request again to check what remains.'));
   assert.ok(!summary.includes('Nothing more needs to be done for it.'));
   assert.ok(!summary.includes('nothing more was found to forget'));
-  assert.deepEqual(feedback, [unconfirmed]);
+  assert.equal(feedback[0], unconfirmed);
+  assert.match(feedback[1], /may ask to forget something else\./);
+  assert.equal(feedback.length, 2);
   assert.equal(core.chatForgetNote([incomplete, incomplete]), unconfirmed);
   assert.ok(core.chatForgetNote([success, pending]).endsWith('Nothing more needs to be done for it.'));
 });

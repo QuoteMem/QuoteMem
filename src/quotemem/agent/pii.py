@@ -137,6 +137,19 @@ def _replaced(text: str, token: Callable[[str, str], str]) -> str:
     return text
 
 
+def pii_spans(text: str) -> list[tuple[int, int]]:
+    """Where each email address and phone number stands in ``text`` (`Scrubbing.scrub`'s
+    patterns)."""
+    marked = _replaced(text, lambda _kind, found: "\x00" * len(found))
+    found: list[tuple[int, int]] = []
+    start = -1 if marked == text else marked.find("\x00")
+    while start >= 0:
+        end = len(marked) - len(marked[start:].lstrip("\x00"))
+        found.append((start, end))
+        start = marked.find("\x00", end)
+    return found
+
+
 def redact_pii(text: str) -> tuple[str, int]:
     """``text`` with each email address and phone number replaced by its redaction
     (`REDACTIONS`, `Scrubbing.scrub`'s patterns), and how many were replaced. A redaction is

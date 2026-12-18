@@ -14,7 +14,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { HIT, IN_TURN_FORGET, TOKEN, WINDOWS_ENV, plan, sleep, stubServer, tempDir, waitFor } from '../../core/test/helpers.mjs';
-import { DiskQueue, FIRST_PROMPT_WAIT_MS, forgottenOf, ownerKey, releaseLock, sha16, tryLock } from '../../core/index.mjs';
+import { DiskQueue, FIRST_PROMPT_WAIT_MS, ownerKey, releaseLock, sha16, tryLock } from '../../core/index.mjs';
 import { hostEnv, nativeInstalled, parseEnvFile } from '../env.mjs';
 import { fallback, hostTime, normalize, render } from '../hosts.mjs';
 
@@ -342,7 +342,7 @@ test('Cursor 3.20.17 and later: per-turn recall and the forget note in additiona
   assert.equal(forget.continue, true);
   assert.ok(forget.additional_context.startsWith(FORGET_HEADER), forget.additional_context);
   assert.match(forget.additional_context, /1 stored memory was forgotten/);
-  assert.ok(forget.additional_context.endsWith("Start a new chat so that this tool's own history doesn't bring it back."));
+  assert.doesNotMatch(forget.additional_context, /Start a new chat|New Chat in Cursor/);
   assert.doesNotMatch(forget.additional_context, /Rex/);
   assert.doesNotMatch(forget.additional_context, /quotemem_|01JX/);
   assert.equal(server.of('/memory/forget/prepare')[0].body.statement, 'my dog is called Rex');
@@ -669,7 +669,7 @@ async function assertCountsOnly(home) {
 const appEnd = (file, chat = 'c-1') => ({ conversation_id: chat, session_id: chat, reason: 'user_close', duration_ms: 1000, is_background_agent: false, final_status: 'completed', transcript_path: file });
 const prepares = (server) => server.of('/memory/forget/prepare').map((r) => r.body.statement);
 
-test('Cursor: a turn saved late from the transcript gets again every forget asked after it was said; a later word is kept', async () => {
+test('Cursor saves late and later turns without another forget', async () => {
   const server = await memoryServer();
   const home = newHome();
   const run = cursorHooks(server, home, { version: '3.24.9' });
@@ -682,23 +682,21 @@ test('Cursor: a turn saved late from the transcript gets again every forget aske
   output(await run('stop', { generation_id: 'g2', status: 'completed', loop_count: 0 }));
   appendRun(file, transcriptTurn('Thursday, Nov 20, 2025, 9:01 AM (UTC)', 'Please forget that my locker code word is HERON.', 'Done.'));
   output(await run('sessionEnd', appEnd(file)));
-  await waitFor(() => server.of('/memory/forget/prepare').length === 2, 8000, 'the forget again, after the late turn');
+  await waitFor(() => server.of('/memory/add').some(r => /:x1-1:/.test(r.body.request_id)), 8000, 'late turn');
   const late = server.of('/memory/add').find((r) => /:x1-1:/.test(r.body.request_id));
   assert.deepEqual(late.body.messages.map((m) => m.content), ['My locker code word is HERON.', 'Noted.']);
-  const again = server.of('/memory/forget/prepare')[1];
-  assert.equal(again.body.statement, 'my locker code word is HERON');
-  assert.ok(again.at >= late.at, 'the forget runs again after the late turn is saved');
+  assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
   // A turn said after the forget is kept: no forget follows it.
   appendRun(file, transcriptTurn(stampAt(Date.now() + 120_000), 'My new locker code word is EGRET.', 'Noted.'));
   output(await run('sessionEnd', appEnd(file)));
   await waitFor(() => server.of('/memory/add').some((r) => /EGRET/.test(JSON.stringify(r.body))), 8000, 'the later turn');
   await sleep(800);
-  assert.equal(server.of('/memory/forget/prepare').length, 2);
+  assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
   await assertCountsOnly(home);
 });
 
-test('Cursor CLI: a forget the model makes through the tools during a run is applied again to the run\'s words saved at its end', async () => {
-  const server = await memoryServer({ '/memory/forget/prepare': (body) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null, request_id: body.request_id } }) });
+test('Cursor CLI does not repeat an MCP no-match when the transcript arrives', async () => {
+  const server = await memoryServer({ '/memory/forget/prepare': (body) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null, request_id: body.request_id, request_key: 'q'.repeat(43) } }) });
   const home = newHome();
   const run = cursorHooks(server, home, { version: CLI_VERSION });
   const file = cliTranscript(home);
@@ -714,17 +712,9 @@ test('Cursor CLI: a forget the model makes through the tools during a run is app
   }
   appendRun(file, transcriptTurn('Thursday, Nov 20, 2025, 11:05 AM (UTC+8)', 'Please scrub the locker code from your memory.', 'It is gone.'));
   output(await run('sessionEnd', cliEnd(file)));
-  await waitFor(() => server.of('/memory/forget/prepare').length >= 2, 8000, 'the forget applied again');
-  const saved = server.of('/memory/add').find((r) => /HERON/.test(JSON.stringify(r.body)));
-  await sleep(500);
-  assert.equal(server.of('/memory/forget/prepare').length, 2, 'once, after the last batch that holds words from before it');
-  const again = server.of('/memory/forget/prepare')[1];
-  assert.equal(again.body.statement, 'the locker code');
-  assert.ok(again.at >= saved.at && again.at >= server.of('/memory/add').at(-1).at, 'after the batches that hold it');
-  const kept = JSON.parse(fs.readFileSync(path.join(home, '.quotemem', 'forgotten', `${ownerKey(server.url, 'quei')}.json`), 'utf8'));
-  assert.deepEqual(kept.items.map((item) => item.statement), ['the locker code'], 'the statement only');
-  // Windows files have no POSIX mode.
-  if (!WINDOWS) assert.equal(fs.statSync(path.join(home, '.quotemem', 'forgotten', `${ownerKey(server.url, 'quei')}.json`)).mode & 0o777, 0o600);
+  await waitFor(() => server.of('/memory/add').length >= 2, 8000, 'turn saved');
+  assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
+  assert.equal(server.of('/memory/forget/confirm').length, 0);
 });
 
 test('Cursor: transcript turns are matched with the hooks\' prompts in order; a chat begun before the record, or a mismatch, saves nothing twice and resynchronizes', async () => {
@@ -845,8 +835,8 @@ test('Cursor CLI: a turn whose reply is not written yet waits; a rewritten trans
   assert.ok(first.messages.every((m) => !('timestamp' in m)), 'no time');
 });
 
-test('Cursor CLI: a forget made through the tools is not applied to words said in a later run of the chat, in the same minute; within its own run it is', async () => {
-  const nothing = (body) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null, request_id: body.request_id } });
+test('Cursor CLI keeps same-minute turns in both the current and a later run', async () => {
+  const nothing = (body) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null, request_id: body.request_id, request_key: 'q'.repeat(43) } });
   // One minute for every turn: Cursor's stamps have minutes only.
   const { server, home, run, file, minute } = await inOneMinute(async (minute) => {
     const server = await memoryServer({ '/memory/forget/prepare': nothing });
@@ -860,16 +850,13 @@ test('Cursor CLI: a forget made through the tools is not applied to words said i
     return { server, home, run, file, minute };
   });
   output(await run('sessionEnd', cliEnd(file)));
-  await waitFor(() => server.of('/memory/forget/prepare').length === 2, 8000, 'the forget applied again to run 1');
+  await waitFor(() => server.of('/memory/add').length >= 1, 8000, 'turn saved');
   // Run 2 (--resume), the same minute: a new code, said after the forget.
   appendRun(file, transcriptTurn(minute, 'My new locker code is OWL.', 'Noted: OWL.'));
   output(await run('sessionEnd', cliEnd(file)));
   await waitFor(() => server.of('/memory/add').some((r) => /OWL/.test(JSON.stringify(r.body))), 8000, 'run 2');
   await sleep(800);
-  assert.equal(server.of('/memory/forget/prepare').length, 2, `the new code is kept\n${forgetTrace(server, [home])}`);
-
-  // The same, within one run: whether the second turn came after the
-  // forget cannot be told within its minute, so the forget covers it too.
+  assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
   const home2 = newHome();
   const run2 = cursorHooks(server, home2, { version: CLI_VERSION });
   const file2 = cliTranscript(home2, 'chat-same-run');
@@ -879,16 +866,14 @@ test('Cursor CLI: a forget made through the tools is not applied to words said i
   appendRun(file2, transcriptTurn(minute, 'My new bike lock code is 0815.', 'Noted.'));
   const before = server.of('/memory/forget/prepare').length;
   output(await run2('sessionEnd', cliEnd(file2, 'chat-same-run')));
-  await waitFor(() => server.of('/memory/forget/prepare').length === before + 1, 8000, 'the forget after the run');
-  const again = server.of('/memory/forget/prepare').at(-1);
-  const last = server.of('/memory/add').find((r) => /0815/.test(JSON.stringify(r.body)));
-  assert.equal(again.body.statement, 'the bike lock code');
-  assert.ok(again.at >= last.at, 'after the run\'s last batch');
-  await assertCountsOnly(home2);
+  await waitFor(() => server.of('/memory/add').length >= 4, 8000, 'turn saved');
+  assert.equal(server.of('/memory/forget/prepare').length, before, 'no client replay');
+  await waitFor(() => !hostQueueBusy(home2), 8000, 'pending turns saved');
+  assert.equal(server.of('/memory/forget/prepare').length, before);
 });
 
 test('Cursor CLI: a turn without a readable time is said after its chat began: a forget kept from before that is not applied to it', async () => {
-  const nothing = (body) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null, request_id: body.request_id } });
+  const nothing = (body) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null, request_id: body.request_id, request_key: 'q'.repeat(43) } });
   const server = await memoryServer({ '/memory/forget/prepare': nothing });
   const home = newHome();
   const run = cursorHooks(server, home, { version: CLI_VERSION });
@@ -925,7 +910,7 @@ test('Cursor CLI: a run that did not complete leaves its last turn waiting until
 });
 
 const assistantBlocks = (...blocks) => `${JSON.stringify({ role: 'assistant', message: { content: blocks } })}\n`;
-const nothingMatched = (body) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null, request_id: body.request_id } });
+const nothingMatched = (body) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null, request_id: body.request_id, request_key: 'q'.repeat(43) } });
 async function toolForget(server, home, statement, extra = {}) {
   const mcp = mcpSession('quotemem-hook', ['mcp'], env(server, home, extra));
   try {
@@ -971,7 +956,7 @@ test('Cursor CLI, the recorded two-run shape: each run is saved at its end; the 
   assert.equal(server.of('/memory/add').filter((r) => /Wave/.test(JSON.stringify(r.body))).length, 1, 'no second copy');
 });
 
-test('Cursor: a chat reopened with words already in its transcript: a forget kept before it is still applied to them', async () => {
+test('Cursor reopens older transcripts without replaying requests', async () => {
   const server = await memoryServer({ '/memory/forget/prepare': nothingMatched });
   // The CLI: sessionStart names no transcript; the file is found.
   const home = newHome();
@@ -985,9 +970,8 @@ test('Cursor: a chat reopened with words already in its transcript: a forget kep
   appendRun(file, transcriptTurn(said, 'My locker code is HERON.', 'Noted.'));
   output(await run('sessionStart', cliFields()));
   output(await run('sessionEnd', cliEnd(file)));
-  await waitFor(() => server.of('/memory/forget/prepare').length === 2, 8000, 'the forget applied to the older words');
-  const saved = server.of('/memory/add').find((r) => /HERON/.test(JSON.stringify(r.body)));
-  assert.ok(server.of('/memory/forget/prepare')[1].at >= saved.at);
+  await waitFor(() => server.of('/memory/add').length >= 1, 8000, 'turn saved');
+  assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
 
   // The app (the reviewer's case): an hour-old turn, sessionStart naming the
   // file, one turn through the hooks, then sessionEnd.
@@ -1003,13 +987,13 @@ test('Cursor: a chat reopened with words already in its transcript: a forget kep
   output(await run2('stop', { generation_id: 'g2', status: 'completed', loop_count: 0 }));
   appendRun(file2, transcriptTurn(stampAt(Date.now()), 'What day is it?', 'Friday.'));
   output(await run2('sessionEnd', appEnd(file2)));
-  await waitFor(() => server.of('/memory/forget/prepare').length === before + 2, 8000, 'the forget applied to the hour-old turn');
+  await waitFor(() => server.of('/memory/add').some((r) => /word is HERON/.test(JSON.stringify(r.body))), 8000, 'old turn saved');
   const old = server.of('/memory/add').find((r) => /word is HERON/.test(JSON.stringify(r.body)));
   assert.match(old.body.request_id, /:x1-1:/);
-  assert.ok(server.of('/memory/forget/prepare').at(-1).at >= old.at);
+  assert.equal(server.of('/memory/forget/prepare').length, before + 1, 'no client replay');
 });
 
-test('Cursor app: a chat whose transcript is missing at its start, or named otherwise at its end, keeps no bound: a forget kept before applies to its turns', async () => {
+test('Cursor does not replay on a missing or renamed transcript', async () => {
   const server = await memoryServer({ '/memory/forget/prepare': nothingMatched });
   // Missing at sessionStart (only Cursor's CLI starts a new chat there).
   const home = newHome();
@@ -1020,7 +1004,8 @@ test('Cursor app: a chat whose transcript is missing at its start, or named othe
   output(await run('sessionStart', { session_id: 'c-1', is_background_agent: false, transcript_path: file }));
   appendRun(file, transcriptTurn('samedi 21 novembre 2026, 11:00 (UTC+1)', 'Mon chat s\'appelle Pixel.', 'Joli nom.'));
   output(await run('sessionEnd', appEnd(file)));
-  await waitFor(() => server.of('/memory/forget/prepare').length === 2, 8000, 'the forget applied to the turn');
+  await waitFor(() => server.of('/memory/add').length >= 1, 8000, 'turn saved');
+  assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
 
   // sessionStart names another file than sessionEnd.
   const home2 = newHome();
@@ -1034,7 +1019,8 @@ test('Cursor app: a chat whose transcript is missing at its start, or named othe
   fs.writeFileSync(elsewhere, '');
   output(await run2('sessionStart', { session_id: 'c-1', is_background_agent: false, transcript_path: elsewhere }));
   output(await run2('sessionEnd', appEnd(file2)));
-  await waitFor(() => server.of('/memory/forget/prepare').length === before + 2, 8000, 'the forget applied to the other file\'s turn');
+  await waitFor(() => server.of('/memory/add').length >= 2, 8000, 'turn saved');
+  assert.equal(server.of('/memory/forget/prepare').length, before + 1, 'no client replay');
 });
 
 test('Cursor app: a chat reopened and rewritten: a turn added after its start keeps the bound, though Cursor moved its turn_ended line', async () => {
@@ -1051,15 +1037,12 @@ test('Cursor app: a chat reopened and rewritten: a turn added after its start ke
   // The next run rewrites the file: the turn_ended line goes, a new turn takes its place.
   appendRun(file, transcriptTurn(minute, 'My new locker code word is OWL.', 'Noted.'));
   output(await run('sessionEnd', appEnd(file)));
-  await waitFor(() => server.of('/memory/add').length === 2 && server.of('/memory/forget/prepare').length === 2, 8000, 'both turns and the forget');
-  await sleep(500);
-  const owl = server.of('/memory/add').find((r) => /OWL/.test(JSON.stringify(r.body)));
-  const again = server.of('/memory/forget/prepare')[1];
-  assert.equal(server.of('/memory/forget/prepare').length, 2, forgetTrace(server, [home]));
-  assert.ok(again.at <= owl.at, `the forget follows the old turn only: the new code, said after it, is kept\n${forgetTrace(server, [home])}`);
+  await waitFor(() => server.of('/memory/add').length >= 2, 8000, 'turn saved');
+  assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
+  assert.ok(server.of('/memory/add').some(r => /OWL/.test(JSON.stringify(r.body))));
 });
 
-test('Cursor CLI: a turn whose time proves it was said before a forget gets the forget again, even when the clock was set back between runs', async () => {
+test('Cursor CLI never replays when the clock moved backwards', async () => {
   const server = await memoryServer({ '/memory/forget/prepare': nothingMatched });
   const home = newHome();
   const run = cursorHooks(server, home, { version: CLI_VERSION });
@@ -1075,7 +1058,8 @@ test('Cursor CLI: a turn whose time proves it was said before a forget gets the 
   appendRun(file, transcriptTurn(stampAt(Date.now() - 300_000), 'My locker code is HERON.', 'Noted.'));
   await toolForget(server, home, 'the locker code');
   output(await run('sessionEnd', cliEnd(file)));
-  await waitFor(() => server.of('/memory/forget/prepare').length === 2, 8000, 'the forget applied again');
+  await waitFor(() => server.of('/memory/add').length >= 2, 8000, 'turn saved');
+  assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
 });
 
 
@@ -1381,6 +1365,7 @@ test('Cursor: a forget that finished in the background is told in the chat that 
   assert.ok(told.additional_context.startsWith(FORGET_HEADER), told.additional_context);
   assert.match(told.additional_context, /finished now\. Done: 1 stored memory was forgotten/);
   assert.match(told.additional_context, /New Chat in Cursor/);
+  assert.doesNotMatch(told.additional_context, /Start a new chat/);
   assert.doesNotMatch(told.additional_context, /Rex|dog/);
   await answer('c-1', 'g2', 'Rain on the roof.');
   assert.deepEqual(output(await prompt('c-1', 'g3', 'Another haiku.')), { continue: true }, 'reported once');
@@ -1544,7 +1529,7 @@ test('Cursor CLI 2026.11.19 and later, interactive: per-turn recall and the forg
   assert.equal(server.of('/memory/search').length, searches);
 });
 
-test('a forget made through the tools also queues the pending turns of this user\'s sessions, with the forget behind them', async () => {
+test('a forget made through the tools also queues the pending turns of this user\'s sessions without repeating the forget', async () => {
   const server = await memoryServer({ '/memory/forget/prepare': nothingMatched });
   const home = newHome();
   const run = cursorHooks(server, home, { version: '3.24.9' });
@@ -1555,8 +1540,9 @@ test('a forget made through the tools also queues the pending turns of this user
   await sleep(300);
   assert.equal(server.of('/memory/add').length, 0, 'pending');
   await toolForget(server, home, 'the locker code');
-  await waitFor(() => server.of('/memory/add').length === 1 && server.of('/memory/forget/prepare').length === 2, 8000, 'the pending turn, then the forget');
-  assert.ok(server.of('/memory/forget/prepare')[1].at >= server.of('/memory/add')[0].at);
+  await waitFor(() => server.of('/memory/add').length === 1 && !hostQueueBusy(home), 8000, 'pending turn saved');
+  assert.equal(server.of('/memory/forget/prepare').length, 1);
+  assert.match(JSON.stringify(server.of('/memory/add')[0].body), /HERON/);
 });
 
 test('a run given its own QUOTEMEM_STATE_DIR and QUOTEMEM_ENV_FILE writes nothing under the home but the kept forget and the folder list: Devin, Cursor and a forget through the tools', async () => {
@@ -1597,7 +1583,7 @@ test('a run given its own QUOTEMEM_STATE_DIR and QUOTEMEM_ENV_FILE writes nothin
     .filter((file) => !(WINDOWS && file.startsWith(path.join('AppData', 'Local', 'Microsoft', 'Windows', 'PowerShell'))));
   assert.deepEqual(written, [
     path.join('.quotemem', 'folders', `${sha16(path.resolve(state))}.json`),
-    path.join('.quotemem', 'forgotten', `${ownerKey(server.url, 'quei')}.json`),
+    path.join('.quotemem', 'forgotten', `${ownerKey(server.url, 'quei')}.time.json`),
   ], 'nothing else under the home was written');
   assert.ok(!server.of('/memory/add').some((r) => JSON.stringify(r.body).includes('HERON')), 'another user\'s pending turn was left as it was');
   for (const host of ['devin', 'cursor']) {
@@ -1619,17 +1605,12 @@ test('QUOTEMEM_STATE_DIR set for the MCP server only: a forget through the tools
   // The MCP server's own config gives it another state folder.
   const state = path.join(newHome(), 'mcp-state');
   await toolForget(server, home, 'the locker code', { QUOTEMEM_STATE_DIR: state });
-  await waitFor(() => server.of('/memory/add').length === 1 && server.of('/memory/forget/prepare').length === 2, 8000, 'the hooks\' pending turn, then the forget');
+  await waitFor(() => server.of('/memory/add').length >= 1, 8000, 'turn saved');
   assert.match(JSON.stringify(server.of('/memory/add')[0].body), /HERON/);
-  assert.ok(server.of('/memory/forget/prepare')[1].at >= server.of('/memory/add')[0].at);
-  // The kept forget is in both places: the hooks, without QUOTEMEM_STATE_DIR, read ~/.quotemem/forgotten.
-  const owner = { url: server.url, userId: 'quei' };
-  for (const file of [path.join(state, 'forgotten', `${ownerKey(server.url, 'quei')}.json`), path.join(home, '.quotemem', 'forgotten', `${ownerKey(server.url, 'quei')}.json`)]) {
-    assert.match(fs.readFileSync(file, 'utf8'), /the locker code/, file);
+  assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
+  for (const file of [path.join(state, 'forgotten', `${ownerKey(server.url, 'quei')}.time.json`), path.join(home, '.quotemem', 'forgotten', `${ownerKey(server.url, 'quei')}.time.json`)]) {
+    assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /the locker code/, file);
   }
-  assert.deepEqual(forgottenOf({ HOME: home, USERPROFILE: home }, owner).map((item) => item.statement), ['the locker code']);
-  // The other way round: hooks with their own folder still read a forget kept in ~/.quotemem.
-  assert.deepEqual(forgottenOf({ HOME: home, USERPROFILE: home, QUOTEMEM_STATE_DIR: path.join(home, 'other') }, owner).map((item) => item.statement), ['the locker code']);
   // doctor names the MCP server it can read whose folder differs from the hooks'.
   fs.writeFileSync(path.join(home, '.cursor', 'mcp.json'), JSON.stringify({ mcpServers: { quotemem: { command: 'node', args: ['x', 'mcp'], env: { QUOTEMEM_STATE_DIR: state } } } }));
   const doctor = spawnSync(process.execPath, [path.join(INTEGRATIONS, 'cli', 'quotemem.mjs'), 'doctor'], { env: env(server, home), encoding: 'utf8' });
@@ -2039,6 +2020,16 @@ test('OpenClaw plugin: the config schema keeps the 0.3.2 constraints, so a confi
   });
 });
 
+test('OpenClaw can load the plugin synchronously in a fresh process', {
+  skip: !process.features.require_module,
+}, () => {
+  const entry = path.join(INTEGRATIONS, 'openclaw', 'index.mjs');
+  execFileSync(process.execPath, ['-e', `
+    const plugin = require(process.argv[1]).default;
+    if (plugin.id !== 'quotemem' || typeof plugin.register !== 'function') process.exit(1);
+  `, entry]);
+});
+
 test('OpenClaw plugin: prependContext recall, capture from agent_end, forget, provenance and per-sender memory', async () => {
   const server = await memoryServer();
   const home = newHome();
@@ -2349,6 +2340,34 @@ test('Gemini text and OpenClaw tool arguments are changed only on the outgoing r
   assert.equal(result.payload.messages[0].content[0].input.value, '🙂██████');
   assert.equal(result.payload.model, 'original');
   assert.equal(input[0].content[0].input.value, '🙂Nimbus');
+});
+
+test('OpenClaw has old messages checked while it builds the prompt, once', async () => {
+  const asked = [];
+  const server = await memoryServer({ '/agent/history': ({ texts }) => {
+    asked.push(texts);
+    return { body: { ranges: texts.map((text) => (text.startsWith('Nimbus') ? [[0, 6]] : [])) } };
+  } });
+  const childEnv = { ...env(server, newHome()), QUOTEMEM_RECALL: 'off', QUOTEMEM_FORGET: 'off' };
+  const mod = await import(pathToFileURL(path.join(INTEGRATIONS, 'openclaw', 'index.mjs')).href);
+  const api = fakeApi({});
+  mod.registerQuoteMem(api, { env: childEnv });
+  const ctx = { trigger: 'user', sessionId: 's', sessionKey: 'agent:main:main', runId: 'r1', inputProvenance: { kind: 'external_user' } };
+  const earlier = [{ role: 'user', content: 'Nimbus is my cat' }, { role: 'assistant', content: [{ type: 'text', text: 'Nimbus, noted.' }] }];
+  await api.handlers.before_prompt_build.handler({ currentUserMessage: 'Continue', messages: earlier }, ctx);
+  for (let i = 0; i < 100 && asked.length < 1; i++) await sleep(10);
+  assert.deepEqual(asked, [['Nimbus is my cat', 'Nimbus, noted.']]);
+  await sleep(20);
+  const payload = { model: 'original', messages: [...earlier, { role: 'user', content: 'Continue' }] };
+  const result = await api.handlers.before_model_request.handler({ payload }, ctx);
+  assert.equal(result.payload.messages[0].content, '██████ is my cat');
+  assert.equal(result.payload.messages[1].content[0].text, '██████, noted.');
+  assert.equal(result.payload.messages[2].content, 'Continue');
+  assert.equal(earlier[0].content, 'Nimbus is my cat');
+  assert.equal(asked.length, 1);
+  // The next step of the run asks the service itself.
+  await api.handlers.before_model_request.handler({ payload }, ctx);
+  assert.equal(asked.length, 2);
 });
 
 await sleep(0);

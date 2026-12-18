@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from itertools import pairwise
 
 from quotemem.core import controls
 from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
@@ -20,10 +21,12 @@ from quotemem.core.forget_detail import (
     quote_ranges,
 )
 from quotemem.core.forget_reword import (
+    Projection,
     code_forms,
     forgotten_values,
     keeps_predicate,
     left_out,
+    linked_projection,
     member_removed,
     reworded_statement,
     shows,
@@ -48,6 +51,32 @@ from quotemem.store.writer import Writer
 def add_report_digest(writer: Writer, scope_id: str, request_id: str) -> ContentBindingDigest:
     """Bind the request ranges the service and the writer use for the same Add."""
     return writer.bind_content(controls.HANDLED_PURPOSE, {"scope": scope_id, "add": request_id})
+
+
+def command_spans(txn: TxnRows, spans: Sequence[QuoteSpanV1]) -> set[QuoteSpanV1]:
+    """Only complete recorded commands, never their replacements or neighbouring facts.
+
+    A command is withheld with the sources of an edit. Its words can
+    describe what the person wants to keep, too. The edit's seed and
+    the original fact still determine what the survivor must omit.
+    """
+    stored = txn.writer.get_control(f"forget_add:{txn.scope_id}")
+    if stored is None:
+        return set()
+    ranges = {(entry.add, part.ordinal): part.requests
+              for entry in controls.ForgetAddV1.model_validate(stored["value"]).entries
+              for part in entry.parts if part.requests}
+    commands: set[QuoteSpanV1] = set()
+    for span in spans:
+        row = original_row(lambda: txn.writer, txn.get("evidence", span.evidence_id))
+        if (row is None or row["kind"] != "user_message" or row["role"] != MESSAGE_ROLE_USER
+                or row["speaker_entity"] not in (None, USER) or row["scope_id"] != txn.scope_id):
+            continue
+        key = add_report_digest(txn.writer, txn.scope_id, row["request_id"])
+        if any(request.start == span.byte_start and request.end == span.byte_end
+               for request in ranges.get((key, row["ordinal"]), ())):
+            commands.add(span)
+    return commands
 
 
 class OwnerWording(ForgetOwnerBase):
@@ -85,10 +114,11 @@ class OwnerWording(ForgetOwnerBase):
         if item is None or head is None or txn.links_to("corrects_history", head["object_id"]):
             return None
         snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
-        # A memory with a sensitivity class is reworded only by leaving one person out of a
-        # list, recomputed here from the head: it adds nothing the class was not given for.
+        # A sensitive head keeps its classification. Permit only a recomputed
+        # member deletion or a linked replacement on its own surviving quote.
         if (snapshot.erased or snapshot.sensitivity_classes and member_removed(
                     snapshot.statement, wording.statement) is None
+                and not linked_support(txn, snapshot, wording, statements)
                 or snapshot.statement_digest != wording.base_digest
                 or snapshot.embedding_space != wording.embedding_space
                 or len(snapshot.embedding) != len(wording.embedding) or not wording.support):
@@ -105,6 +135,8 @@ class OwnerWording(ForgetOwnerBase):
                 piece for quote in quotes for piece in _reach(txn, read, quote)]))
                 for group in wording.support for span in group):
             return None
+        if projected_support(txn, snapshot, wording, forgotten):
+            return ()
         if independent_support(txn, snapshot, wording, forgotten):
             return tuple(word for word in snapshot.keywords if word in wording.keywords
                          and shows(wording.statement, word))
@@ -179,6 +211,120 @@ class OwnerWording(ForgetOwnerBase):
 from quotemem.store.forget_run import _contrast_values, _Forgotten, _probe, _quoted_text, _reach
 
 
+def projected_support(
+    txn: TxnRows, snapshot: MemorySnapshotV2, wording: ForgetRewordV1, forgotten: _Forgotten,
+) -> bool:
+    """Check the cut against its original user bytes and the actual withholding."""
+    if wording.substitution is not None or wording.tie is not None:
+        return False
+    if len(forgotten.statements) != 1 or not snapshot.quote_spans:
+        return False
+    claim, = forgotten.statements
+    request, sep, _ = claim.partition(" — ")
+    if not sep:
+        return False
+    span = snapshot.quote_spans[0]
+    source = original_row(lambda: txn.writer, txn.get("evidence", span.evidence_id))
+    if (source is None or source["role"] != MESSAGE_ROLE_USER
+            or source["speaker_entity"] not in (None, USER) or source["kind"] != "user_message"
+            or source["scope_id"] != txn.scope_id):
+        return False
+    cut = forgotten.projections.get(snapshot.statement_digest)
+    return (cut is not None and cut.removed.evidence_id == span.evidence_id
+            and cut.statement == wording.statement and cut.claim(request) == claim
+            and wording.support == (cut.support,) and any(
+                part["byte_start"] <= cut.removed.byte_start and
+                part["byte_end"] >= cut.removed.byte_end for part in source["withheld_spans"]))
+
+
+def update_targets(txn: TxnRows, revision: str) -> list[str]:
+    """The predecessor IDs explicitly linked to this update revision."""
+    return [link["target_key"] for link in txn.links_of(revision)
+            if link["link_type"] == "supersedes" and link["relation"] == "update"]
+
+
+def update_prior(txn: TxnRows, memory_id: str, digest: str) -> str | None:
+    """Supplementary evidence can leave the same assertion on a newer revision."""
+    item = txn.get("item", memory_id)
+    revision = item["current_revision_id"] if item else None
+    while revision:
+        row = txn.get("revision", revision)
+        if (not row or row["memory_id"] != memory_id or
+                MemorySnapshotV2.model_validate(row["snapshot"]).statement_digest != digest):
+            break
+        if ids := update_targets(txn, revision):
+            return ids[0] if len(ids) == 1 else None
+        revision = row["previous_revision_id"]
+    return None
+
+
+_UPDATE_STATES = ("superseded", "active")
+
+
+def linked_support(
+    txn: TxnRows, snapshot: MemorySnapshotV2, wording: ForgetRewordV1,
+    statements: Sequence[str], planned: Sequence[QuoteSpanV1] = (),
+) -> bool:
+    """Recompute an update's surviving clause from both heads and the actual cut."""
+    if wording.tie or wording.substitution or snapshot.statement_digest != wording.base_digest:
+        return False
+    item = txn.get("item", wording.memory_id)
+    prior = update_prior(txn, wording.memory_id, wording.base_digest)
+    previous = txn.get("item", prior) if prior else None
+    if not item or not previous or (
+            previous["lifecycle_state"], item["lifecycle_state"]) != _UPDATE_STATES:
+        return False
+    head = txn.get("revision", previous["current_revision_id"])
+    if not head:
+        return False
+    old = MemorySnapshotV2.model_validate(head["snapshot"])
+    if (old.entity_id != snapshot.entity_id or old.statement not in statements
+            or len(old.quote_spans) != 1):
+        return False
+    quotes = snapshot.quote_spans
+    cut = linked_projection(old.statement, _quoted_text(txn, old.quote_spans[0]) or "",
+                            snapshot.statement, quotes,
+                            [_quoted_text(txn, q) or "" for q in quotes])
+    return cut is not None and _cut_stands(txn, wording, cut, planned)
+
+
+def contrasted_support(
+    txn: TxnRows, snapshot: MemorySnapshotV2, wording: ForgetRewordV1, forgotten: _Forgotten,
+    planned: Sequence[QuoteSpanV1] = (),
+) -> bool:
+    """Recompute the surviving clause of a memory that names a forgotten fact's value as no
+    longer the case, with no link between the two: the fact's statement and its sentence,
+    withheld or tombstoned, stand for the prior head of `linked_support`."""
+    if wording.tie or wording.substitution or snapshot.statement_digest != wording.base_digest:
+        return False
+    quotes = snapshot.quote_spans
+    texts = [_quoted_text(txn, quote) or "" for quote in quotes]
+    sources = (*forgotten.said, *forgotten.statements)
+    return any(cut is not None and _cut_stands(txn, wording, cut, planned)
+               for statement in forgotten.statements for said in sources
+               for cut in [linked_projection(
+                   statement, said, snapshot.statement, quotes, texts)])
+
+
+def _cut_stands(
+    txn: TxnRows, wording: ForgetRewordV1, cut: Projection, planned: Sequence[QuoteSpanV1],
+) -> bool:
+    """Whether ``wording`` is what ``cut`` leaves of the user's own words, all it removes
+    withheld."""
+    if cut.statement != wording.statement or wording.support != (cut.support,):
+        return False
+    source = original_row(lambda: txn.writer, txn.get("evidence", cut.removed.evidence_id))
+    if (source is None or source["role"] != MESSAGE_ROLE_USER
+            or source["speaker_entity"] not in (None, USER) or source["kind"] != "user_message"
+            or source["scope_id"] != txn.scope_id):
+        return False
+    if planned:
+        return all(any(q.evidence_id == part.evidence_id and q.byte_start <= part.byte_start
+                       and q.byte_end >= part.byte_end for q in planned) for part in cut.cuts)
+    return all(any(q["byte_start"] <= part.byte_start and q["byte_end"] >= part.byte_end
+                   for q in source["withheld_spans"]) for part in cut.cuts)
+
+
 def independent_support(
     txn: TxnRows, snapshot: MemorySnapshotV2, wording: ForgetRewordV1, forgotten: _Forgotten,
     planned: Sequence[QuoteSpanV1] = (),
@@ -189,6 +335,9 @@ def independent_support(
     actual request in this quote's Add, its asked bytes withheld,
     and either the admitted statement, its checked cut or the quote itself.
     """
+    if (linked_support(txn, snapshot, wording, forgotten.statements, planned)
+            or contrasted_support(txn, snapshot, wording, forgotten, planned)):
+        return True
     if len(wording.support) != 1 or len(wording.support[0]) != 1:
         return False
     span = wording.support[0][0]
@@ -265,6 +414,42 @@ def independent_support(
                     given=snapshot.statement, ever=original)
 
 
+def _shared_cut_value(
+    txn: TxnRows, snapshot: MemorySnapshotV2, wording: ForgetRewordV1, forgotten: _Forgotten,
+) -> str | None:
+    """Identify a withheld value from the actual edit on a shared quote.
+
+    The claim may use a different language from the source. A sibling's
+    recomputed cut can supply the value only on this exact partition of
+    the unchanged head's own quote. Its remaining words still need support.
+    """
+    if (len(forgotten.statements) != 1 or len(snapshot.quote_spans) != 1
+            or wording.tie is not None or not forgotten.projections):
+        return None
+    claim, = forgotten.statements
+    request, sep, _ = claim.partition(" — ")
+    span, = snapshot.quote_spans
+    source = original_row(lambda: txn.writer, txn.get("evidence", span.evidence_id))
+    if (not sep or source is None or source["role"] != MESSAGE_ROLE_USER
+            or source["speaker_entity"] not in (None, USER) or source["kind"] != "user_message"
+            or source["scope_id"] != txn.scope_id):
+        return None
+    for cut in forgotten.projections.values():
+        removed = cut.removed
+        if (removed.evidence_id != span.evidence_id or cut.claim(request) != claim
+                or wording.support != (cut.support,) or cut.told_by(snapshot.statement)
+                or shows(snapshot.statement, cut.value)):
+            continue
+        pieces = sorted((*cut.support, removed), key=lambda part: part.byte_start)
+        if (pieces[0].byte_start == span.byte_start and pieces[-1].byte_end == span.byte_end
+                and all(p.evidence_id == span.evidence_id for p in pieces)
+                and all(a.byte_end == b.byte_start for a, b in pairwise(pieces))
+                and any(part["byte_start"] <= removed.byte_start and
+                        part["byte_end"] >= removed.byte_end for part in source["withheld_spans"])):
+            return cut.value
+    return None
+
+
 def _unchanged_support(
     txn: TxnRows, snapshot: MemorySnapshotV2, wording: ForgetRewordV1,
     forgotten: _Forgotten, statements: Sequence[str], quotes: Sequence[QuoteSpanV1],
@@ -279,7 +464,10 @@ def _unchanged_support(
         forms = [form for form in explicit
                  if any(form.fullmatch(piece.strip()) for piece in forgotten.said)]
     if not forms:
-        return None
+        shared = _shared_cut_value(txn, snapshot, wording, forgotten)
+        if shared is None:
+            return None
+        forms = [value_pattern(shared)]
     shown = shown_terms if forgotten.any_script else support_words
     held = forgotten.terms if forgotten.any_script else forgotten.words
     if shown(snapshot.statement) & held:

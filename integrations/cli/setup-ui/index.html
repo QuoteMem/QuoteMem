@@ -20,6 +20,7 @@
     <h2 data-t="models"></h2>
     <label class="choice"><input type="radio" name="preset" value="fast"> <span data-t="presetFast"></span></label>
     <label class="choice"><input type="radio" name="preset" value="default"> <span data-t="presetDefault"></span></label>
+    <label class="choice"><input type="radio" name="preset" value="local"> <span data-t="presetLocal"></span></label>
     <label class="choice"><input type="radio" name="preset" value="custom"> <span data-t="presetCustom"></span></label>
 
     <div id="presetKey">
@@ -46,20 +47,23 @@
         <option value="off" data-t="reasoningOff"></option>
         <option value="high" data-t="reasoningHigh"></option>
       </select>
+      <label class="choice"><input type="checkbox" id="local"> <span data-t="localChoice"></span></label>
+      <div id="remoteEmbed">
       <label for="embedUrl" data-t="embedUrl"></label>
       <input id="embedUrl" type="url" spellcheck="false">
       <label for="embedModel" data-t="embedModel"></label>
       <input id="embedModel" type="text" spellcheck="false">
       <label for="embedKey" data-t="embedKey"></label>
       <input id="embedKey" type="password" autocomplete="off" spellcheck="false">
+      </div>
     </div>
 
-    <label for="review" data-t="review"></label>
-    <select id="review">
-      <option value="standard" data-t="reviewStandard"></option>
-      <option value="fast" data-t="reviewFast"></option>
-      <option value="full" data-t="reviewFull"></option>
-    </select>
+    <fieldset id="review">
+      <legend data-t="review"></legend>
+      <label class="choice"><input type="radio" name="review" value="standard"> <span data-t="reviewStandard"></span></label>
+      <label class="choice"><input type="radio" name="review" value="fast"> <span data-t="reviewFast"></span></label>
+      <label class="choice"><input type="radio" name="review" value="full"> <span data-t="reviewFull"></span></label>
+    </fieldset>
     <p id="reviewFixed" class="hint" data-t="reviewFixed" hidden></p>
 
     <div class="row">

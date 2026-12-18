@@ -15,7 +15,7 @@
   var GROUPS = {
     "all": ["main.js", "early.js", "warm.js", "skin.js", "i18n.js", "data.js", "common.js", "three.js",
       "home.js", "globe.js", "hues.js", "card.js", "figures.js", "figure-words.js", "figure-choice.js",
-      "sound.js", "sound-voices.js", "assist.js", "assist-float.js", "guide.js"],
+      "sound.js", "sound-voices.js", "assist.js", "assist-float.js", "guide.js", "together.js"],
     "web": ["web.js", "web-kit.js", "gather.js", "web.css"],
     "universe": ["universe.js", "universe.css"],
     "transit": ["transit.js", "transit-model.js", "transit.css"],
@@ -25,7 +25,8 @@
     "isles": ["isles-skin.js", "isles-icons.js", "isles-universe.js", "isles-figures.js", "isles-env.js",
       "isles-layout.js", "isles.js", "isles.css"],
     "real": [],
-    "real web": ["real.js", "real-places.js", "real-env.js", "real-veg.js", "real-veg-grow.js", "real-people.js",
+    "real web": ["real.js", "real-places.js", "real-place-models.js", "photo-gps.js", "real-models.js",
+      "place-frame.js", "real-env.js", "real-veg.js", "real-veg-grow.js", "real-people.js",
       "real-memory.js", "real-deck.js", "real-walk.js", "real-meet.js", "real-egg.js", "real-town.js",
       "real-town-tex.js", "real-town-glsl.js", "real-budget.js", "real-cull.js", "real-grow.js",
       "real-light.js", "real-post.js", "real-shadows.js", "three-fbx-loader.js", "three-fflate.js",
@@ -57,14 +58,19 @@
   var asked = {};
   var queue = [];
   var busy = false;
+  var paused = false;
+  // WebKit can cancel a fetch before pagehide and reject every new request from the
+  // departing page. Keep the remaining files for a later hover if the viewer returns.
+  function pauseWarm() { paused = true; }
   function next() {
-    if (busy || !queue.length) { return; }
+    if (busy || paused || !queue.length) { return; }
     busy = true;
     var done = function () { busy = false; next(); };
     window.fetch(base + queue.shift(), { priority: "low" })
       .then(function (answer) { return answer.arrayBuffer(); }).then(done, done);
   }
   function warm(view) {
+    paused = false;
     var look = lookNow(new URLSearchParams(""));
     ["app.css"].concat(files(look, VIEWS.indexOf(view) < 0 ? "web" : view)).forEach(function (name) {
       if (!asked[name]) { asked[name] = true; queue.push(name); }
@@ -133,6 +139,7 @@
   if (here) { wireHold(); }
   /* The list and both graph views share this script and the same notice. */
   function pendingForget(page) { return !!page && page.pending_forget === true; }
-  window.QMUniverse = { pendingForget: pendingForget, groups: GROUPS, files: files, warm: warm, switched: switched, drawn: function () { drawn(); }, drop: drop };
+  window.QMUniverse = { pendingForget: pendingForget, groups: GROUPS, files: files, warm: warm, pauseWarm: pauseWarm,
+    switched: switched, drawn: function () { drawn(); }, drop: drop };
   if (here) { now(); }
 })();

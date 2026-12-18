@@ -17,7 +17,7 @@ const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
 const {
   DiskQueue, FORGOTTEN_KEEP_MS, RECENT_CHARS, RECENT_MAX, RECENT_MAX_AGE_MS, buildJobs,
   formatRecall, leansOnReplies, listStateFolder, mayAskToForget, namesSecret,
-  noteForgetTime, noteForgotten, recentWords, runFlusher, sha16,
+  noteForgetTime, recentWords, runFlusher, sha16,
 } = core;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -121,9 +121,9 @@ test('recent: none unless the search answer says the user has no forget on recor
   chat(w, 'A', { pending: [user('I still work at Ruijin Hospital.', now - 5 * 60_000)] });
   const owner = { url: w.settings.url, userId: w.settings.userId };
   const old = now - 8 * 86_400_000;
-  await noteForgotten(w.env, owner, 'I work at Ruijin Hospital', old);
+  noteForgetTime(w.env, owner, old);
   for (const file of core.forgottenFiles(w.env, owner)) {
-    fs.utimesSync(file, new Date(old), new Date(old));
+    fs.utimesSync(file.replace('.json', '.time.json'), new Date(old), new Date(old));
   }
   const options = { settings: w.settings, env: w.env, asked: 'Where do I work?' };
   for (const forgets of [undefined, null, 'some', 'None', '', ['none']]) {
@@ -184,8 +184,8 @@ test('recent: none for a week after a forget the computer knows of, of any user 
   };
   const kept = async (w, statement, at = before) => {
     const owner = { url: w.settings.url, userId: w.settings.userId };
-    await noteForgotten(w.env, owner, statement, at);
-    for (const file of core.forgottenFiles(w.env, owner)) backdate(file, at);
+    noteForgetTime(w.env, owner, at);
+    for (const file of core.forgottenFiles(w.env, owner)) backdate(file.replace('.json', '.time.json'), at);
   };
   const marks = {
     kept: (w) => kept(w, 'where I work'),
@@ -233,7 +233,7 @@ test('recent: the time of a forget kept with no words, 0600, never moved back', 
   assert.equal(fs.existsSync(file), false, 'no words are kept');
   noteForgetTime(w.env, owner, at - 1000);
   assert.equal(JSON.parse(fs.readFileSync(time, 'utf8')).at, at, 'an earlier time does not win');
-  assert.deepEqual(core.forgottenOf(w.env, owner), [], 'nothing to apply again');
+  assert.equal(fs.existsSync(file), false);
 });
 
 test('recent: a word of forgetting in any chat of the computer holds back every message '
@@ -746,7 +746,7 @@ test('recent: after a forget this computer knows of, no queue or chat is read at
   queued(w, 'A', [user('I work at Ruijin Hospital.', now - 9000)]);
   chat(w, 'B', { pending: [user('My cat is Miso.', now - 5000)] });
   assert.equal(texts(given(w)).length, 2, 'given before any forget');
-  await noteForgotten(w.env, { url: w.settings.url, userId: w.settings.userId }, 'I work at Ruijin Hospital', now - 1000);
+  noteForgetTime(w.env, w.settings);
   const read = [];
   const readdir = fs.readdirSync;
   fs.readdirSync = (dir, ...rest) => {

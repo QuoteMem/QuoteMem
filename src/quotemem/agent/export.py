@@ -3,8 +3,7 @@
 The export reads the store's SQLite file directly, read-only, under the store's
 process lock (a running ``quotemem serve`` holds it, so the export refuses). It
 reads only a few long-standing columns of six tables, by name, and ignores the
-rest, so a later release can still read a store an earlier release wrote, which is
-what a rebuild across releases needs:
+rest. The journal is for backup and rebuild within the same release:
 
 - Evidence: one row per stored message part, with its user scope, session,
   request, message position, text, withheld ranges, timestamps and UTC offsets;
@@ -59,10 +58,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from functools import cache
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Final, Literal, cast
-from urllib.request import pathname2url
 
 from quotemem.agent.exact_values import ExactValues
 from quotemem.agent.journal import (
@@ -75,12 +72,14 @@ from quotemem.agent.journal import (
     JournalHeaderV1,
     JournalHeldV1,
     JournalMessageV1,
+    JournalRemovedV1,
     JournalRetiredV1,
     JournalStoreV1,
     JournalWithheldV1,
     ReplayEntry,
     held_digest,
     journal_version,
+    running_release,
     write_journal,
 )
 from quotemem.agent.journal_key import JournalKey, data_dir_key
@@ -91,15 +90,22 @@ from quotemem.agent.pii import mask_pii
 from quotemem.agent.privacy_projection import Disclosure, PrivacySnapshot
 from quotemem.agent.secret_registry import marked_values, recorded_matchers, store_key
 from quotemem.agent.secrets import KEEP_SECRETS_FILE, resolve_setting
-from quotemem.core.entities import SourceRole, is_sealed_statement
+from quotemem.core.controls import AddReviewV1
+from quotemem.core.entities import EndedV1, SourceRole, is_sealed_statement
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.platform_files import OWNER_LOCK_NAME, exclusive_owner, open_private_file
+from quotemem.core.platform_files import (
+    OWNER_LOCK_NAME,
+    exclusive_owner,
+    open_private_file,
+    sqlite_uri,
+)
 from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
-from quotemem.forget.hidden import ForgetRequestHiddenV2
-from quotemem.forget.recall_hide import HiddenIndex
 from quotemem.providers.keyring import LocalKeyring
-from quotemem.store.forget_values import opened_values, values_key
-from quotemem.store.withheld_bytes import WithheldSeal
+from quotemem.store.add_review import HeldReview, positions, review_key, review_of
+from quotemem.store.forget_values import opened_forms, opened_values, values_key
+from quotemem.store.schemas import schema_fingerprint
+from quotemem.store.session_labels import session_labels
+from quotemem.store.withheld_bytes import WithheldSeal, restore
 
 EVIDENCE_TABLE: Final = "agent_memory_evidence"
 CONTROL_TABLE: Final = "agent_memory_control"
@@ -114,7 +120,8 @@ _EVIDENCE_COLUMNS: Final = (
     "state", "text", "byte_start", "source_observed_at", "ingested_at",
     "ingested_commit_seq", "withheld_spans",
 )
-_EVIDENCE_OPTIONAL: Final = ("role", "speaker_entity", "source_participant", "source_descriptor")
+_EVIDENCE_OPTIONAL: Final = ("object_id", "expires_at", "role",
+                             "speaker_entity", "source_participant", "source_descriptor")
 _TOMBSTONE_COLUMNS: Final = (
     "object_id", "scope_kind", "scope_id", "statement", "forget_run_id", "tombstone_seq",
     "created_at", "embedding", "embedding_space",
@@ -128,13 +135,6 @@ _ROLES: Final[Mapping[str, SourceRole]] = {
     "user_message": "user", "assistant_message": "assistant", "system_message": "system",
     "tool_result": MESSAGE_ROLE_TOOL,
 }
-
-
-def _aml_version() -> str:
-    try:
-        return version("quotemem")
-    except PackageNotFoundError:
-        return "unknown"
 
 
 def _json(value: object) -> object:
@@ -179,6 +179,7 @@ class _Message:
     utc_offset_minutes: int | None
     speaker: str | None
     participant: dict[str, Any] | None
+    reviews: list[HeldReview] = field(default_factory=list[HeldReview])
     pieces: list[tuple[int, int, str | None, list[tuple[int, int]]]] = field(
         default_factory=lambda: [],
     )
@@ -219,7 +220,7 @@ type _Located = Callable[[int, int], tuple[int, int] | None]
 """Maps an original message byte range to the rendered content's, or None."""
 
 
-def _render(message: _Message) -> tuple[str, _Located]:
+def _render(message: _Message) -> tuple[str, _Located, list[int]]:
     """The message text with withheld ranges and erased parts replaced by the marker.
 
     Adjacent markers collapse into one. Also returns where a range of the original
@@ -247,10 +248,12 @@ def _render(message: _Message) -> tuple[str, _Located]:
     placed: list[tuple[int, int, int]] = []
     """(original start, original end, rendered start) of each kept run decoded unchanged."""
     size = 0
+    inserted: set[int] = set()
     marker = False
     for run in runs:
         if run is None:
             if not marker:
+                inserted.add(size)
                 out.append(WITHHELD_MARKER)
                 size += len(WITHHELD_MARKER.encode("utf-8"))
             marker = True
@@ -265,12 +268,15 @@ def _render(message: _Message) -> tuple[str, _Located]:
         size += encoded
         marker = False
     rendered = "".join(out)
-    doubled = WITHHELD_MARKER * 2
-    if doubled in rendered:
-        # The message's own text continues a marker: no range has a reliable place.
-        while doubled in rendered:
-            rendered = rendered.replace(doubled, WITHHELD_MARKER)
-        placed = []
+    # Collapse adjacent cuts above, preserving a literal marker even beside a cut.
+    marker_bytes = WITHHELD_MARKER.encode()
+    markers: list[int] = []
+    at = 0
+    for number, before in enumerate(rendered.encode().split(marker_bytes)[:-1]):
+        at += len(before)
+        if at in inserted:
+            markers.append(number)
+        at += len(marker_bytes)
 
     def located(byte_start: int, byte_end: int) -> tuple[int, int] | None:
         for start, end, at in placed:
@@ -278,7 +284,7 @@ def _render(message: _Message) -> tuple[str, _Located]:
                 return at + byte_start - start, at + byte_end - start
         return None
 
-    return rendered, located
+    return rendered, located, markers
 
 
 def _redacted(content: str, located: _Located, mask: Callable[[str], str]) -> tuple[str, _Located]:
@@ -359,13 +365,18 @@ class _RetiredSpan:
     commit_seq: int
     """The ending commit's sequence, or a later one that touched the memory."""
     retired_at: int
+    end_at: EndedV1 | None
+    """When an update ended it, from its own row; None in a store that recorded none."""
+    history_from: int | None
 
 
 _NO_END: Final = 2 ** 63
 """The ``retired_at`` of a memory that records no end time: no bound."""
 type _Retired = Mapping[_MessageKey, list[_RetiredSpan]]
-type _Held = Mapping[_MessageKey, list[tuple[int, int, str]]]
-"""Per message, (byte start, byte end, statement digest) of each quote of a held memory."""
+type _Held = dict[_MessageKey, list[tuple[int, int, str, int | None]]]
+"""Per quote, byte start, byte end, statement digest and original history boundary."""
+type _Removed = dict[tuple[str, str, str], list[JournalRemovedV1]]
+"""One citing Add per surviving memory whose quotes were all withheld."""
 
 
 def _forgetting(connection: sqlite3.Connection) -> set[str]:
@@ -379,14 +390,15 @@ def _forgetting(connection: sqlite3.Connection) -> set[str]:
 
 def _memory_ranges(
     connection: sqlite3.Connection, users: Mapping[str, str], skips: ExportSkips,
-) -> tuple[_Retired, _Held]:
+) -> tuple[_Retired, _Held, _Removed]:
     """The quoted ranges of every memory that ended without a surviving successor, and
     those of every memory held, of the users who have a forget.
 
     A memory ``superseded``, ``corrected`` or ``retracted`` that no ``supersedes``
     link of a remaining, unerased memory names lost its successor to a forget or an
     erasure. Its head's quotes are returned in original message coordinates, with
-    the relation its lifecycle names and when it ended. A range that overlaps a
+    the relation its lifecycle names and when it ended. An update's end is the one
+    the memory's row keeps (``MemoryRow.ended``). A range that overlaps a
     quote of a memory still active is left out (``skips.ambiguous_retired``): the
     words cannot tell the ended memory from the current one. A store without these
     tables has none.
@@ -398,29 +410,31 @@ def _memory_ranges(
                                                              LINK_TABLE, EVIDENCE_TABLE)}
     needed = {
         MEMORY_TABLE: {"object_id", "scope_kind", "scope_id", "current_revision_id",
-                       "lifecycle_state", "commit_seq", "retired_at"},
+                       "lifecycle_state", "commit_seq", "retired_at", "ended", "history_from"},
         REVISION_TABLE: {"object_id", "memory_id", "snapshot"},
         LINK_TABLE: {"source_revision_id", "link_type", "target_key"},
         EVIDENCE_TABLE: {"object_id", "scope_id", "session_id", "request_id", "ordinal",
-                         "state"},
+                         "state", "withheld_spans"},
     }
     if any(not tables[name] for name in (MEMORY_TABLE, REVISION_TABLE, LINK_TABLE)):
-        return {}, {}
+        return {}, {}, {}
     for name, columns in needed.items():
         if missing := sorted(columns - tables[name]):
             raise QuoteMemError(
                 "schema_mismatch", f"The store's {name} table lacks {', '.join(missing)}",
             )
     located: dict[str, tuple[str, str, str, int, str] | None] = {}
+    cuts: dict[str, list[tuple[int, int]]] = {}
+    removed: _Removed = {}
 
-    def quotes(scope: str, raw: object) -> Iterator[tuple[_MessageKey, int, int]]:
-        """The head's quotes of live Evidence of ``scope``, by message."""
+    def quotes(scope: str, raw: object) -> Iterator[tuple[int, _MessageKey, int, int, bool]]:
+        """The head's live quotes with their original indices into the support groups."""
         snapshot = _json(raw)
         spans = cast(dict[str, Any], snapshot).get("quote_spans") if isinstance(
             snapshot, dict) else None
         if not isinstance(spans, list):
             raise QuoteMemError("schema_mismatch", "A stored memory head has no readable quotes")
-        for span in cast(list[object], spans):
+        for index, span in enumerate(cast(list[object], spans)):
             fields = cast(dict[str, Any], span) if isinstance(span, dict) else {}
             evidence, start, end = (fields.get("evidence_id"), fields.get("byte_start"),
                                     fields.get("byte_end"))
@@ -428,44 +442,68 @@ def _memory_ranges(
                 raise QuoteMemError("schema_mismatch", "A stored quote is malformed")
             if evidence not in located:
                 row = connection.execute(
-                    f'SELECT "scope_id", "session_id", "request_id", "ordinal", "state" '
+                    'SELECT "scope_id", "session_id", "request_id", "ordinal", "state", '
+                    '"withheld_spans" '
                     f'FROM "{EVIDENCE_TABLE}" WHERE "object_id" = ?', (evidence,),
                 ).fetchone()
                 located[evidence] = None if row is None else (
                     str(row[0]), str(row[1]), str(row[2]), int(row[3]), str(row[4]))
+                if row is not None:
+                    cuts[evidence] = [
+                        (part["byte_start"], part["byte_end"]) for part in _withheld(row[5])
+                        if not part.get("review")
+                    ]
             row = located[evidence]
-            if row is None or row[0] != scope or row[4] in {"expired", "invalidated",
-                                                            "erased"}:
+            if row is None or row[0] != scope or row[4] in {"expired", "invalidated", "erased"}:
                 continue
-            yield row[:4], start, end
+            cut = any(low < end and start < high for low, high in cuts[evidence])
+            yield index, row[:4], start, end, cut
 
     current: dict[_MessageKey, list[tuple[int, int]]] = {}
-    held: dict[_MessageKey, list[tuple[int, int, str]]] = {}
+    held: _Held = {}
     forgetting = _forgetting(connection)
-    for scope, raw in cast(Iterator[tuple[str, object]], connection.execute(
-        f'SELECT i."scope_id", r."snapshot" FROM "{MEMORY_TABLE}" AS i '
+    cursor = connection.execute(
+        'SELECT i."scope_id", i."object_id", i."lifecycle_state" = ?, r."snapshot", '
+        'i."ended", i."history_from" '
+        f'FROM "{MEMORY_TABLE}" AS i '
         f'JOIN "{REVISION_TABLE}" AS r ON r."object_id" = i."current_revision_id" '
-        f'WHERE i."scope_kind" = ? AND i."lifecycle_state" = ? ORDER BY i."object_id"',
-        ("user", "active"),
-    )):
+        'WHERE i."scope_kind" = ? AND i."lifecycle_state" IN (?, ?) ORDER BY i."object_id"',
+        ("active", "user", "active", "superseded"),
+    )
+    for scope, memory, active, raw, end, floor in cast(
+            Iterator[tuple[str, str, bool, object, object, int | None]], cursor):
         if scope not in users:
             continue
         snapshot = _json(raw)
-        statement = cast(dict[str, Any], snapshot).get("statement") if isinstance(
-            snapshot, dict) else None
-        digest = held_digest(statement) if scope in forgetting and isinstance(
-            statement, str) and statement else None
-        for key, start, end in quotes(scope, raw):
-            current.setdefault(key, []).append((start, end))
+        head = cast(dict[str, Any], snapshot) if isinstance(snapshot, dict) else {}
+        statement = head.get("statement")
+        remember = scope in forgetting or floor is not None
+        digest = held_digest(statement) if (
+            remember and isinstance(statement, str) and statement) else None
+        spans = list(quotes(scope, raw))
+        # A group can need several quotes. A single cut loses that group's support.
+        live = {index for index, *_ in spans}
+        cut = {index for index, _, _, _, removed_span in spans if removed_span}
+        groups = [group for group in cast(list[list[int]], head.get("support_groups", []))
+                  if group and live.issuperset(group)]
+        if statement and groups and all(cut.intersection(group) for group in groups):
+            source = next(key for index, key, *_ in spans if index in cut)
+            removed.setdefault(source[:3], []).append(JournalRemovedV1(
+                memory_id=memory, history_from=floor,
+                end_at=None if end is None else EndedV1.model_validate(_json(end))))
+        if not active:
+            continue
+        for _, key, start, stop, _ in spans:
+            current.setdefault(key, []).append((start, stop))
             if digest is not None:
-                held.setdefault(key, []).append((start, end, digest))
+                held.setdefault(key, []).append((start, stop, digest, floor))
     states = tuple(_ENDED)
     cursor = connection.execute(
         f'SELECT i."scope_id", i."lifecycle_state", i."commit_seq", i."retired_at", '
-        f'r."snapshot" FROM "{MEMORY_TABLE}" AS i JOIN "{REVISION_TABLE}" AS r '
-        f'ON r."object_id" = i."current_revision_id" '
-        f'WHERE i."scope_kind" = ? AND i."lifecycle_state" IN (?, ?, ?) AND NOT EXISTS ('
-        f'SELECT 1 FROM "{LINK_TABLE}" AS l JOIN "{REVISION_TABLE}" AS s '
+        f'r."snapshot", i."ended", i."history_from" FROM "{MEMORY_TABLE}" AS i '
+        f'JOIN "{REVISION_TABLE}" AS r ON r."object_id" = i."current_revision_id" '
+        f'WHERE i."scope_kind" = ? AND i."lifecycle_state" IN (?, ?, ?) '
+        f'AND NOT EXISTS (SELECT 1 FROM "{LINK_TABLE}" AS l JOIN "{REVISION_TABLE}" AS s '
         f'ON s."object_id" = l."source_revision_id" JOIN "{MEMORY_TABLE}" AS o '
         f'ON o."object_id" = s."memory_id" WHERE l."link_type" = ? '
         f'AND l."target_key" = i."object_id" AND o."lifecycle_state" != ?) '
@@ -473,19 +511,20 @@ def _memory_ranges(
         ("user", *states, "supersedes", "erased"),
     )
     found: dict[_MessageKey, list[_RetiredSpan]] = {}
-    for scope, state, sequence, retired_at, raw in cast(
-            Iterator[tuple[str, str, int, int | None, object]], cursor):
+    for scope, state, sequence, retired_at, raw, stored_end, floor in cast(
+            Iterator[tuple[str, str, int, int | None, object, object, int | None]], cursor):
         if scope not in users:
             continue
-        for key, start, end in quotes(scope, raw):
+        end_at = None if stored_end is None else EndedV1.model_validate(_json(stored_end))
+        for _, key, start, end, _ in quotes(scope, raw):
             if any(start < other_end and other_start < end
                    for other_start, other_end in current.get(key, ())):
                 skips.ambiguous_retired += 1
                 continue
             found.setdefault(key, []).append(_RetiredSpan(
                 start, end, _ENDED[state], int(sequence),
-                _NO_END if retired_at is None else int(retired_at)))
-    return found, held
+                _NO_END if retired_at is None else int(retired_at), end_at, floor))
+    return found, held, removed
 
 
 def _after(entries: list[JournalAddV1], meta: list[tuple[str, int, int]], quoting: int,
@@ -537,10 +576,17 @@ def _hide_marked(request: _Request, exact: ExactValues) -> None:
 
 def _requests(
     connection: sqlite3.Connection, users: Mapping[str, str], skips: ExportSkips,
-    retired: _Retired, held: _Held,
+    retired: _Retired, held: _Held, removed: _Removed,
     marked: Callable[[str], ExactValues | None] = _unmarked,
     private: Callable[[str], Callable[[str], str] | None] = _public,
+    seal: Callable[[], WithheldSeal] | None = None,
+    forgets: Sequence[Forget] = (),
 ) -> list[JournalAddV1]:
+    wordings: dict[str, set[str]] = {}
+    statements: dict[str, list[dict[str, str]]] = {}
+    for forget in forgets:
+        statements.setdefault(forget.user_id, []).extend(
+            {"statement": text} for text in forget.statements)
     requests: dict[tuple[str, str, str], _Request] = {}
     for row in _rows(
         connection, EVIDENCE_TABLE, _EVIDENCE_COLUMNS, _EVIDENCE_OPTIONAL,
@@ -593,10 +639,34 @@ def _requests(
                 cast(dict[str, Any], participant) if isinstance(participant, dict) else None
             )
         relative: list[tuple[int, int]] = []
-        for span in _withheld(row["withheld_spans"]):
+        spans = _withheld(row["withheld_spans"])
+        details = cast(dict[str, Any], _json(row.get("source_descriptor")) or {})
+        if (seal is not None and row.get("object_id") and (details.get("reviews")
+                or any(span.get("review") for span in spans))
+                and (row.get("expires_at") is None
+                     or row["expires_at"] > time.time_ns() // 1_000_000)):
+            stored = connection.execute(
+                f'SELECT "value" FROM "{CONTROL_TABLE}" WHERE "key" = ?',
+                (review_key(row["scope_id"], row["object_id"]),)).fetchone()
+            decided = (AddReviewV1() if stored is None else
+                       AddReviewV1.model_validate(_json(stored[0])))
+            source = {**row, "source_descriptor": details, "role": role,
+                      "withheld_spans": spans}
+            for index in positions(source, decided):
+                message.reviews.append(review_of(seal(), source, index, decided.tool))
+        if seal is not None and spans and users[request.scope_id] in statements:
+            text = (restore(seal(), {**row, "withheld_spans": spans})
+                    if any(span.get("sealed") for span in spans) else str(row["text"]))
+            raw = text.encode()
+            for span in spans:
+                if not span.get("review"):
+                    phrase = raw[span["byte_start"] - start:span["byte_end"] - start].decode()
+                    wordings.setdefault(request.scope_id, set()).add(phrase.strip())
+        for span in spans:
             request.withheld.append(JournalWithheldV1(
                 ordinal=ordinal, byte_start=span["byte_start"], byte_end=span["byte_end"],
-                reason=str(span.get("reason", "forgotten")),
+                reason="forgotten_conversation" if span.get("whole_conversation")
+                else str(span.get("reason", "forgotten")),
             ))
             relative.append((span["byte_start"] - start, span["byte_end"] - start))
         message.pieces.append((int(row["part_no"]), start, cast(str, row["text"]), relative))
@@ -604,18 +674,25 @@ def _requests(
     meta: list[tuple[str, int, int]] = []
     pending: list[tuple[int, int, int, int, _RetiredSpan]] = []
     """(entry, message, rendered start, rendered end, span) of each placed retired quote."""
+    labels = {scope: session_labels(scope, statements.get(user, []), wordings.get(scope, set()))
+              for scope, user in users.items()}
+    protected: set[tuple[str, str, str]] = set()
     for request in requests.values():
         exact = marked(users[request.scope_id])
         if exact is not None:
             _hide_marked(request, exact)
         shown = private(users[request.scope_id])
+        if any(labels[request.scope_id](value) is None or exact and exact.hits(value)
+               or shown and shown(value) != value
+               for value in (request.session_id, request.request_id)):
+            protected.add((users[request.scope_id], request.session_id, request.request_id))
         messages: list[JournalMessageV1] = []
         holding: set[JournalHeldV1] = set()
         for ordinal, message in sorted(request.messages.items()):
             if all(text is None for _, _, text, _ in message.pieces):
                 skips.erased_messages += 1
                 continue
-            content, located = _render(message)
+            content, located, markers = _render(message)
             if shown is not None:
                 content, located = _redacted(content, located, shown)
             if not content.strip():
@@ -629,17 +706,19 @@ def _requests(
                 pending.append((len(entries), len(messages), place[0], place[1], span))
             # A held quote a withheld range or an erased part cuts has no place: the
             # memory quoting it is not named, and the safety pass reaches it as before.
-            for byte_start, byte_end, digest in held.get(
+            for byte_start, byte_end, digest, floor in held.get(
                     (request.scope_id, request.session_id, request.request_id, ordinal), ()):
                 if (place := located(byte_start, byte_end)) is not None and place[1] > place[0]:
                     holding.add(JournalHeldV1(message=len(messages), byte_start=place[0],
-                                              byte_end=place[1], statement=digest))
+                                              byte_end=place[1], statement=digest,
+                                              history_from=floor))
             messages.append(JournalMessageV1(
-                role=message.role, content=content, timestamp=message.timestamp,
+                role=message.role, content=content, markers=markers, timestamp=message.timestamp,
                 utc_offset_minutes=message.utc_offset_minutes,
                 speaker=message.speaker if message.role != "system" else None,
                 source_participant=message.participant if message.role != "system" else None,
             ))
+            messages[-1].reviews.extend(message.reviews)
         if messages:
             entries.append(JournalAddV1(
                 user_id=users[request.scope_id], session_id=request.session_id,
@@ -648,6 +727,8 @@ def _requests(
                 withheld=sorted(request.withheld, key=lambda span: (
                     span.ordinal, span.byte_start, span.byte_end)),
                 erased_parts=request.erased,
+                source_removed=removed.get(
+                    (request.scope_id, request.session_id, request.request_id), []),
                 held=sorted(holding, key=lambda span: (
                     span.message, span.byte_start, span.byte_end, span.statement)),
             ))
@@ -656,13 +737,19 @@ def _requests(
     for index, message_at, byte_start, byte_end, span in pending:
         ended.setdefault(index, set()).add(JournalRetiredV1(
             message=message_at, byte_start=byte_start, byte_end=byte_end, ended=span.ended,
-            after=_after(entries, meta, index, span),
+            after=_after(entries, meta, index, span), end_at=span.end_at,
+            history_from=span.history_from,
         ))
     for index, spans in ended.items():
         entries[index] = entries[index].model_copy(update={"retired": sorted(
             spans, key=lambda span: (span.message, span.byte_start, span.byte_end,
                                      span.ended, span.after.session_id,
                                      span.after.request_id))})
+    for entry in entries:
+        if (entry.user_id, entry.session_id, entry.request_id) in protected or any(
+                (entry.user_id, span.after.session_id, span.after.request_id) in protected
+                for span in entry.retired):
+            entry.protect_ids()
     return entries
 
 
@@ -686,15 +773,17 @@ def _tombstone_vectors(
     stored = connection.execute(
         f'SELECT "value" FROM "{CONTROL_TABLE}" WHERE "key" = ?',
         (values_key(scope, tombstone),)).fetchone()
-    space, values = "", ()
+    space, values, forms = "", (), None
     if stored is not None:
         decoded = _json(stored[0])
         if not isinstance(decoded, dict):
             raise QuoteMemError("schema_mismatch", "A tombstone's stored values are malformed")
-        space, opened = opened_values(seal(), scope, tombstone, cast(dict[str, Any], decoded))
+        data = cast(dict[str, Any], decoded)
+        space, opened = opened_values(seal(), scope, tombstone, data)
+        forms = opened_forms(seal(), scope, tombstone, data)
         values = tuple(tuple(value) for value in opened)
     return ForgottenVectors(_vector(row["embedding"]), cast(str, row["embedding_space"]),
-                            values, space)
+                            values, space, forms)
 
 
 def _forgets(
@@ -810,6 +899,50 @@ class StoreContent:
     """Whether the messages were exported as a read shows them: the privacy-data setting off."""
 
 
+STORE_BINDING: Final = "binding:workspace"
+
+
+def _same_release(connection: sqlite3.Connection) -> None:
+    """Refuse a store another release made: its workspace binding names another store
+    contract (``schema_fingerprint``), as a start of the service refuses it."""
+    try:
+        row = connection.execute(f'SELECT "value" FROM "{CONTROL_TABLE}" WHERE "key" = ?',
+                                 (STORE_BINDING,)).fetchone()
+    except sqlite3.DatabaseError:
+        row = None
+    value = _json(row[0]) if row is not None else None
+    fields = cast(dict[str, Any], value) if isinstance(value, dict) else {}
+    dimension = fields.get("embedding_dimension")
+    if dimension not in (1024, 2048) or fields.get("schema_fingerprint") != schema_fingerprint(
+            cast(int, dimension)):
+        raise QuoteMemError("schema_mismatch", (
+            f"This store was made by another QuoteMem release than {running_release()}, so "
+            "export, rebuild and compact leave it as it is: they take a store of the same "
+            "release only"))
+
+
+def require_store_release(data_dir: Path) -> None:
+    """Refuse a data directory whose store another release made (`read_store`), before a
+    rebuild or a compaction writes anything.
+
+    Raises:
+        QuoteMemError: ``reference_missing`` when it holds no store, ``workspace_locked``
+            while a service owns it, ``schema_mismatch`` for a store of another release.
+    """
+    workspace = data_dir.expanduser() / "workspace"
+    database = workspace / "memory.db"
+    if not database.is_file():
+        raise QuoteMemError("reference_missing", "No QuoteMem store is in this data directory")
+    with exclusive_owner(workspace):
+        logged = any(
+            (workspace / f"memory.db{suffix}").exists() for suffix in ("-wal", "-shm")
+        )
+        uri = sqlite_uri(database, "mode=ro" if logged else "immutable=1")
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            connection.execute("PRAGMA query_only = ON")
+            _same_release(connection)
+
+
 def read_store(data_dir: Path, environment: Mapping[str, str] | None = None) -> StoreContent:
     """Read an agent store's journal entries without changing the store.
 
@@ -822,7 +955,8 @@ def read_store(data_dir: Path, environment: Mapping[str, str] | None = None) -> 
     Raises:
         QuoteMemError: ``reference_missing`` when it holds no store,
             ``workspace_locked`` while a service owns it, ``schema_mismatch`` for
-            tables an export cannot read; the setting file's refusals (``resolve_setting``).
+            a store of another release (`require_store_release`) or tables an export
+            cannot read; the setting file's refusals (``resolve_setting``).
     """
     workspace = data_dir.expanduser() / "workspace"
     database = workspace / "memory.db"
@@ -835,20 +969,12 @@ def read_store(data_dir: Path, environment: Mapping[str, str] | None = None) -> 
         logged = any(
             (workspace / f"memory.db{suffix}").exists() for suffix in ("-wal", "-shm")
         )
-        uri = f"file:{pathname2url(str(database))}?" + ("mode=ro" if logged else "immutable=1")
+        uri = sqlite_uri(database, "mode=ro" if logged else "immutable=1")
         with closing(sqlite3.connect(uri, uri=True)) as connection:
             connection.execute("PRAGMA query_only = ON")
             skips = ExportSkips()
             users = _users(connection)
-            # A replay journal carries whole messages and their coordinates. Wait for
-            # the decision rather than emit a partial journal that cannot rebuild them.
-            rows = connection.execute(
-                f'SELECT "value" FROM "{CONTROL_TABLE}" WHERE "key" >= ? AND "key" < ?',
-                ("forget_hidden:", "forget_hidden;"))
-            pending = HiddenIndex((ForgetRequestHiddenV2.model_validate(_json(row[0]))
-                                   for row in rows), now=time.time_ns() // 1_000_000)
-            if any(pending.hidden(scope) for scope in users):
-                raise QuoteMemError("index_rebuilding", "A forget request is pending")
+            _same_release(connection)
             marks = photo_marks(connection, CONTROL_TABLE, users)
             seq = change_seq(connection, CONTROL_TABLE)
             kept = (data_dir.expanduser() / KEEP_SECRETS_FILE).exists()
@@ -871,11 +997,12 @@ def read_store(data_dir: Path, environment: Mapping[str, str] | None = None) -> 
                     return None if masks is None else masks[0]
 
                 private = private_of
+            seal = cache(lambda: WithheldSeal(LocalKeyring.load(workspace / "tenant.key").digest))
+            forgets = _forgets(connection, users, seal)
             entries: list[ReplayEntry] = [
                 *_requests(connection, users, skips, *_memory_ranges(connection, users, skips),
-                           marked, private),
-                *_forgets(connection, users, cache(lambda: WithheldSeal(
-                    LocalKeyring.load(workspace / "tenant.key").digest))),
+                           marked, private, seal, forgets),
+                *forgets,
             ]
     return StoreContent(_store_binding(data_dir.expanduser()), entries, skips, marks, seq,
                         redacted=not setting.keep)
@@ -914,7 +1041,7 @@ def export_store(
                                   pii=content.redacted) if kept or content.redacted
                    else content.entries)
     header = JournalHeaderV1(
-        exported_at_ms=time.time_ns() // 1_000_000, aml_version=_aml_version(),
+        exported_at_ms=time.time_ns() // 1_000_000, aml_version=running_release(),
         store=content.store, encryption=key.encryption, kept_secrets=True if kept else None,
         version=journal_version(entries),
     )

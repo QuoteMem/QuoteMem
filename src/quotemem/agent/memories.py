@@ -206,7 +206,7 @@ def _offline_page(
     hiding = scope_hiding(store, root, scope, now=now, digest=ShadowKey(bind), bind=bind)
     listed = hiding.listing(root, scope, now=now, cache=SnapshotRecallCache(root))
     return listing_page(root, listed, request, now=now, speakers=lambda _page: {},
-                        pending_forget=bool(hiding.unsettled))
+                        pending_forget=bool(hiding.held))
 
 
 def offline_root(store: Any, scope: ScopeV1, bind: Callable[[str, object], str]) -> Any:

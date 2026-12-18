@@ -25,4 +25,7 @@ if (!server) {
   process.stderr.write('[quotemem-mcp] server.mjs not found next to the launcher\n');
   process.exit(1);
 }
-await import(pathToFileURL(server).href);
+// Cursor print mode can deliver the first evidence of a chat at its end.
+const target = pathToFileURL(server);
+target.searchParams.set('transcript', '1');
+await import(target.href);

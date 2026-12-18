@@ -6,7 +6,7 @@ providers once and prints a JSON report; it exits 1 with ``"ok": false`` on any
 failed probe, including a reply from a model other than the configured one
 (``model_mismatch``). ``quotemem export`` writes a store's
 source journal (a backup and the input of a rebuild) and ``quotemem rebuild``
-makes a new store from one, which is how a store moves to a new release
+makes a new store from one within the same release
 (``quotemem.agent.rebuild``). ``quotemem repair`` and ``quotemem delete-user`` ask the
 running service, authenticated with its token, to repair one user's stopped Add owner or
 to erase one user's memories; deletion asks for the user id again unless ``--yes`` is
@@ -52,6 +52,9 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
 
 PLACE_COMMAND = "place"
+MODEL_ACTION = "model"
+PHONE_COMMAND = "phone"
+FORGET_COMMAND = "forget"
 
 
 def add_agent_commands(
@@ -59,6 +62,7 @@ def add_agent_commands(
 ) -> None:
     """Register the ``quotemem`` subcommands."""
     from quotemem.agent.address import DEFAULT_PORT
+    from quotemem.agent.console.phone import PhoneAction
     from quotemem.agent.serve import DEFAULT_REQUEST_TIMEOUT
 
     url_help = (f"The service (default: $QUOTEMEM_URL, else the address the running service "
@@ -140,10 +144,10 @@ def add_agent_commands(
         help="The store directory (default: $QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
     )
     rebuild = operations.add_parser(
-        "rebuild", help="Make a new store from an old store or a journal, with this release",
+        "rebuild", help="Make a new store from a store or journal of this same release",
     )
     rebuild.add_argument("--from", dest="source", type=Path, required=True,
-                         help="The old data directory, or a journal from quotemem export")
+                         help="A data directory or exported journal from this release")
     rebuild.add_argument("--to", dest="target", type=Path, required=True,
                          help="A new, empty data directory, or this rebuild's unfinished one")
     rebuild.add_argument("--embedding-dimensions", type=int, choices=(1024, 2048),
@@ -176,8 +180,17 @@ def add_agent_commands(
     delete = operations.add_parser(
         "delete-user", help="Erase one user's memories and sources from the running service",
     )
+    forget = operations.add_parser(
+        FORGET_COMMAND, help="Forget selected memories or a conversation")
+    form = forget.add_mutually_exclusive_group(required=True)
+    form.add_argument("--id", dest="memory_ids", action="append", metavar="ID",
+                      help="Memory id (repeat for up to 100 memories)")
+    form.add_argument("--conversation", metavar="HANDLE", help="Conversation from /memory/sessions")
+    form.add_argument("--statement", metavar="TEXT", help="Describe the memory to forget")
+    forget.add_argument("--user", "--user-id", help="Same default as quotemem memories")
     for command in (repair, delete):
         command.add_argument("--user-id", required=True)
+    for command in (repair, delete, forget):
         command.add_argument(
             "--data-dir", type=Path, default=None,
             help="The service's store directory, for its token file (default: "
@@ -216,6 +229,13 @@ def add_agent_commands(
     console.add_argument("--no-window", action="store_true",
                          help="Print the one-time console link instead of opening it")
     console.add_argument("--timeout-seconds", type=float, default=10.0)
+    phone = operations.add_parser(PHONE_COMMAND, help="Connect a phone on a private network")
+    phone.add_argument("action", choices=(PhoneAction.ON, PhoneAction.OFF,
+                                          PhoneAction.STATUS, PhoneAction.PAIR))
+    phone.add_argument("--address", help="Private computer address shown by phone status")
+    phone.add_argument("--data-dir", type=Path)
+    phone.add_argument("--url", help=url_help)
+    phone.set_defaults(agent_command=PHONE_COMMAND)
     repair.add_argument("--skip", action="store_true",
                         help="Skip the quarantined cycle instead of resuming its owner "
                              "(a forget that needs repair is run again, never skipped)")
@@ -227,7 +247,15 @@ def add_agent_commands(
 
     place = operations.add_parser(PLACE_COMMAND, help="Manage local Parallel City data")
     place.set_defaults(agent_command=PLACE_COMMAND)
+    from quotemem.agent.places.local import add_build
+
     actions = place.add_subparsers(required=True)
+    add_build(actions.add_parser("build", help="Build a local square from OpenStreetMap"))
+    from quotemem.agent.place_models.cli import add_model_commands
+
+    model = actions.add_parser("model", help="3D models of places from your own photos")
+    model.set_defaults(place_action=MODEL_ACTION)
+    add_model_commands(model, url_help)
     for action in (None, Action.INSTALL, Action.REMOVE):
         sub = actions.add_parser(action or "list")
         sub.set_defaults(place_action=action)
@@ -241,7 +269,7 @@ def add_agent_commands(
     add_import_command(operations, url_help).set_defaults(agent_command="import")
     for name, command in (("serve", serve), ("check", check), ("export", export),
                           ("compact", compact), ("rebuild", rebuild), ("repair", repair),
-                          ("delete-user", delete),
+                          ("delete-user", delete), (FORGET_COMMAND, forget),
                           ("memories", memories), ("open", console)):
         command.set_defaults(agent_command=name)
     cloud.set_defaults(agent_command="cloud")
@@ -380,6 +408,61 @@ def _open(options: argparse.Namespace) -> int:
     )
 
 
+def _phone(options: argparse.Namespace) -> int:
+    from quotemem.agent.client import (
+        ListenerClient,
+        is_local,
+        service_token,
+        service_url,
+        verify_listener,
+    )
+    from quotemem.agent.console.phone import PhoneAction
+    from quotemem.agent.settings import default_data_dir
+    from quotemem.agent.tray.command import CONSOLE_CODE_ROUTE
+
+    data = (cast(Path | None, options.data_dir) or default_data_dir(os.environ)).expanduser()
+    url = service_url(cast(str | None, options.url), os.environ, data)
+    if not is_local(url):
+        raise QuoteMemError("schema_invalid", "Use the service on this computer")
+    action = PhoneAction(options.action)
+    if action == PhoneAction.PAIR and not sys.stdout.isatty():
+        raise QuoteMemError("schema_invalid", "Use an interactive terminal for the QR code")
+    token = service_token(url, data, os.environ)
+    with ListenerClient(timeout_seconds=20) as client:
+        target = verify_listener(url, token, client=client)
+        response = client.post(target + CONSOLE_CODE_ROUTE, json={},
+                               headers={"Authorization": f"Bearer {token}"})
+        response.raise_for_status()
+        base = target + "/console/api/"
+        session = client.post(base + "session", json={"code": response.json()["code"]})
+        session.raise_for_status()
+        client.headers["x-quotemem-console"] = session.json()["key"]
+        try:
+            response = client.post(base + "phone", json={
+                "action": action, "address": cast(str | None, options.address)})
+            response.raise_for_status()
+            result = response.json()
+        finally:
+            client.post(base + "logout", json={})
+    if result["active"]:
+        print("Phone on", result["host"])
+        print("Certificate SHA-256", result["fingerprint"])
+        for device in result["devices"]:
+            print(device["browser"], "last seen", device["last"])
+        if action in (PhoneAction.ON, PhoneAction.PAIR) and sys.stdout.isatty():
+            import segno
+
+            print("On a trusted network, check the address and scan within two minutes.")
+            segno.make_qr(result["link"]).terminal(compact=True)
+        return 0
+    print("Phone paused" if result["enabled"] else "Phone off")
+    if not result["addresses"]:
+        print("No eligible private network. Check for a public network or hotspot.")
+    elif action != PhoneAction.OFF:
+        print("Use phone on --address with one of", *result["addresses"])
+    return int(action in (PhoneAction.ON, PhoneAction.PAIR))
+
+
 def _export(options: argparse.Namespace) -> int:
     from quotemem.agent.export import export_store
     from quotemem.agent.journal_key import passphrase_from
@@ -408,10 +491,13 @@ def _export(options: argparse.Namespace) -> int:
 
 def _compact(options: argparse.Namespace) -> int:
     from quotemem.agent.compact import compact_store
+    from quotemem.agent.export import require_store_release
     from quotemem.agent.serve import notice
     from quotemem.agent.settings import default_data_dir
 
     data_dir = cast(Path | None, options.data_dir) or default_data_dir(os.environ)
+    # The old release still opens its store: nothing of it changes.
+    require_store_release(data_dir)
     done = compact_store(data_dir.expanduser(), os.environ)
     notice({"status": "compacted", "files": [
         {"file": item.name, "bytes_before": item.before, "bytes_after": item.after}
@@ -439,16 +525,25 @@ def _rebuild(options: argparse.Namespace) -> int:
 
 
 def _place(options: argparse.Namespace) -> int:
-    from quotemem.agent.places import PACKS, WATERFRONT, Action, Place, State, listing
+    from quotemem.agent.places import WATERFRONT, Action, Place, State, listing
+    from quotemem.agent.places.local import build, lookup
     from quotemem.agent.serve import notice
     from quotemem.agent.settings import default_data_dir
 
+    if options.place_action == MODEL_ACTION:
+        from quotemem.agent.place_models.cli import run_model
+
+        return run_model(options)
     root = (cast(Path | None, options.data_dir) or default_data_dir(os.environ)).expanduser()
     if options.place_action is None:
         notice(listing(root))
         return 0
-    pack = PACKS.get(options.place)
-    if pack is None:
+    if options.place_action is build:
+        row = build(root, options)
+        notice(row)
+        return int(row["state"] != State.READY)
+    pack = lookup(root, options.place)
+    if pack is None or not pack.url and options.place_action != Action.REMOVE:
         notice({"error": "built_in" if options.place == WATERFRONT["id"] else "unknown_place"},
                error=True)
         return 1
@@ -466,8 +561,11 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
         return None
     from quotemem.agent.rebuild import describe_upgrade
     from quotemem.agent.serve import AgentServeOptions, notice, run_agent
+    from quotemem.core.platform_files import storage_path
 
     try:
+        if getattr(options, "data_dir", None) is not None:
+            options.data_dir = storage_path(options.data_dir)
         if options.agent_command == PLACE_COMMAND:
             return _place(options)
         if options.agent_command == "export":
@@ -478,8 +576,14 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
             return _compact(options)
         if options.agent_command in {"repair", "delete-user"}:
             return _operator(options)
+        if options.agent_command == FORGET_COMMAND:
+            from quotemem.agent.forget_cli import run_forget
+
+            return run_forget(options, memories_user(cast(str | None, options.user), os.environ))
         if options.agent_command == "memories":
             return _memories(options)
+        if options.agent_command == PHONE_COMMAND:
+            return _phone(options)
         if options.agent_command == "open":
             return _open(options)
         if options.agent_command == "import":

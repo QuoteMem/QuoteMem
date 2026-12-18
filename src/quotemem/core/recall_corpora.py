@@ -43,8 +43,10 @@ import math
 import threading
 import unicodedata
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, wait
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import pairwise
@@ -52,6 +54,7 @@ from types import MappingProxyType
 from typing import Final, Literal, Protocol, cast
 from weakref import ReferenceType, ref
 
+from quotemem.core import privacy_epoch
 from quotemem.core.add_read_view import AddReadView, EntityRecord
 from quotemem.core.category_terms import category_terms
 from quotemem.core.entities import (
@@ -66,7 +69,13 @@ from quotemem.core.entities import (
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_remainder import current_remainder, masked
 from quotemem.core.gc_safe import CheckedLock, HeldIdentityMemo, IdentityMemo
-from quotemem.core.readability import CorrectionRef, IncomingLink, Readability, WorldMemory
+from quotemem.core.readability import (
+    CorrectionRef,
+    IncomingLink,
+    Readability,
+    WorldMemory,
+    finest_granularity,
+)
 from quotemem.core.recall_snapshot import (
     EntityNameRowV1,
     EntityRowV1,
@@ -89,7 +98,6 @@ from quotemem.core.vector_score import (
     UnitRows,
     UnitVector,
     centroid_typicality,
-    unit_array,
     unit_vector,
 )
 
@@ -117,14 +125,12 @@ statistics until the erase commits, as privacy erase allows. Withheld, erased, u
 held and forgotten content fails at every clock and never counts.
 """
 
-_FINEST_FIRST: Final[Mapping[TimeGranularity, int]] = MappingProxyType({
-    "HOUR": 0, "DAY": 1, "MONTH": 2, "YEAR": 3, "unanchored": 4,
-})
 _NAME_KIND_ORDER: Final[Mapping[StoredNameKind, int]] = MappingProxyType(
     {"name": 0, "alias": 1, "former": 2, "descriptive": 3},
 )
 
 
+@privacy_epoch.derived
 def sparse_terms(text: str) -> tuple[str, ...]:
     """Return the terms of one sparse document or query text.
 
@@ -323,6 +329,25 @@ class SparseStatistics:
             length += document.length
             frequencies.update(document.counts.keys())
         return cls(count, length, MappingProxyType(dict(frequencies)))
+
+    def changed(
+        self, removed: Iterable[SparseDocument], added: Iterable[SparseDocument],
+    ) -> SparseStatistics:
+        """Apply a document delta. Never mutate the counts visible to an earlier pin."""
+        frequencies = Counter(self.frequencies)
+        count, length = self.count, self.length
+        for document in removed:
+            count -= 1
+            length -= document.length
+            for term in document.counts:
+                frequencies[term] -= 1
+                if not frequencies[term]:
+                    del frequencies[term]
+        for document in added:
+            count += 1
+            length += document.length
+            frequencies.update(document.counts.keys())
+        return SparseStatistics(count, length, MappingProxyType(dict(frequencies)))
 
     def restricted(self, terms: Iterable[str]) -> SparseStatistics:
         """Keep the frequencies of some terms only, as a nomination snapshot records them.
@@ -890,8 +915,8 @@ class CorpusVectors:
         held = [document for document in documents if document.vector is not None]
         vectors = [cast(UnitVector, document.vector) for document in held]
         return cls(
-            # Stacked from zero-copy views of the packed vectors: the same values.
-            UnitRows(vectors, [unit_array(vector) for vector in vectors]),
+            # UnitRows stacks packed vectors directly, with no per-row array.
+            UnitRows(vectors),
             {id(document): position for position, document in enumerate(held)},
         )
 
@@ -980,7 +1005,7 @@ class MemoryDocument:
             snapshot=snapshot,
             world=WorldMemory(
                 row.object_id, row.lifecycle_state, row.current_revision_id, row.reason_code,
-                snapshot, row.links, row.corrected_targets,
+                snapshot, row.links, row.corrected_targets, row.ended,
             ),
             vector=None if snapshot.erased else snapshot_unit(snapshot),
             sparse=sparse,
@@ -1009,13 +1034,24 @@ def _observed_granularity(
     part still carries that time.
     """
     scope = fence.scope_kind, fence.scope_id
-    found: list[TimeGranularity] = [
+    return finest_granularity(
         part.time_granularity
         for part in (root.get_source(span.evidence_id) for span in head.quote_spans)
         if part is not None and (part.scope_kind, part.scope_id) == scope
         and part.source_observed_at == effective_at
-    ]
-    return min(found, key=_FINEST_FIRST.__getitem__) if found else "DAY"
+    )
+
+
+def _carry_members(
+    previous: Mapping[int, object], documents: Mapping[str, object], retained: set[str],
+) -> dict[int, object]:
+    """Copy only projections of surviving documents. A concurrent fill can be missed."""
+    keys = (id(documents[name]) for name in retained)
+    return {key: member for key in keys if (member := previous.get(key)) is not None}
+
+
+def _boundary(fence: ScopeFence) -> tuple[str, int, int, int]:
+    return fence.scope_kind, fence.erase_epoch, fence.consent_epoch, privacy_epoch.current()
 
 
 class MemoryCorpus:
@@ -1060,6 +1096,10 @@ class MemoryCorpus:
         """The scope's session rollups (origin ``session_rollup``) in any lifecycle, by id.
         They are no part of the documents, statistics, typicality or indexes, so a Search
         ranks as if they were not stored; only a summary or ordering read delivers them."""
+        self._boundary: tuple[str, int, int, int] | None = None
+        self._sources: dict[str, SourceRowV2] = {}
+        self.members: dict[int, object] = {}
+        """Query-independent row projections. Never a permission or a ranked result."""
         self.search_statistics = search_statistics
         """Search's BM25 statistics: readable heads of any lifecycle."""
         self._readable = tuple(readable)
@@ -1100,12 +1140,16 @@ class MemoryCorpus:
         })))
 
     @classmethod
-    def build(cls, root: RecallSnapshot, scope_id: str) -> MemoryCorpus:
+    def build(
+        cls, root: RecallSnapshot, scope_id: str, previous: MemoryCorpus | None = None,
+    ) -> MemoryCorpus:
         """Prepare the memory corpus of one scope at a root.
 
         Args:
             root (RecallSnapshot): The published root.
             scope_id (str): The exact scope.
+            previous: A possible source of unchanged projections. The new root alone
+                supplies membership and ordering, even across several publications.
 
         Returns:
             MemoryCorpus: The scope's corpus.
@@ -1116,10 +1160,32 @@ class MemoryCorpus:
         """
         fence = _open_fence(root, scope_id)
         read = _statistics_read(root, fence)
+        boundary = _boundary(fence)
+        if previous is not None and (
+            previous.scope_id != scope_id or previous._boundary != boundary
+        ):
+            previous = None
+        # An unchanged head can still have a different quote, support time or role.
+        # Only carry rows supported by the same complete parts. Masked, missing and
+        # held parts always take the ordinary path through the new root.
+        held = root.held_evidence(scope_id)
+        sources = {row.object_id: row for row in root.source_corpus(scope_id)
+                   if not row.withheld_spans and row.object_id not in held}
+        stable = set[str]() if previous is None else {
+            key for key, part in sources.items() if previous._sources.get(key) is part
+        }
         documents: list[MemoryDocument] = []
         rollups: list[MemoryDocument] = []
+        retained: set[str] = set()
         for row in root.memory_rows(scope_id):
-            document = MemoryDocument.of(row)
+            prior = previous.document(row.object_id) if previous is not None else None
+            if prior is not None and prior.row is row and all(
+                span.evidence_id in stable for span in prior.snapshot.quote_spans
+            ):
+                document = prior
+                retained.add(row.object_id)
+            else:
+                document = MemoryDocument.of(row)
             (rollups if document.snapshot.origin == "session_rollup" else documents).append(
                 document,
             )
@@ -1149,8 +1215,22 @@ class MemoryCorpus:
                     corrections.setdefault(target, []).append(
                         CorrectionRef(row.object_id, row.created_commit_seq),
                     )
-        readable = [document for document in documents if read.p_ver(document.snapshot)]
-        return cls(
+        if previous is None:
+            readable = [document for document in documents if read.p_ver(document.snapshot)]
+            statistics = SparseStatistics.of(document.sparse for document in readable)
+        else:
+            # Only the statistics clock is fixed. Every query still checks its own
+            # clock, history mode and visibility against its pinned root.
+            visible = retained.intersection(previous._readable)
+            added = [doc for doc in documents
+                     if doc.memory_id not in retained and read.p_ver(doc.snapshot)]
+            visible.update(doc.memory_id for doc in added)
+            readable = [doc for doc in documents if doc.memory_id in visible]
+            statistics = previous.search_statistics.changed(
+                (previous._documents[key].sparse for key in previous._readable
+                 if key not in retained), (doc.sparse for doc in added),
+            )
+        result = cls(
             fence.scope_kind,
             scope_id,
             documents,
@@ -1164,10 +1244,19 @@ class MemoryCorpus:
                 ))
                 for target, found in corrections.items()
             },
-            SparseStatistics.of(document.sparse for document in readable),
+            statistics,
             tuple(document.memory_id for document in readable),
             rollups,
         )
+        result._boundary = boundary
+        result._sources = {
+            key: sources[key] for key in {
+                span.evidence_id for doc in documents for span in doc.snapshot.quote_spans
+            } if key in sources
+        }
+        if previous is not None:
+            result.members = _carry_members(previous.members, result._documents, retained)
+        return result
 
     @cached_property
     def readable_documents(self) -> tuple[MemoryDocument, ...]:
@@ -1465,7 +1554,7 @@ class EvidenceCorpus:
 
     def __init__(
         self, scope_kind: ScopeKind, scope_id: str, documents: Sequence[EvidenceDocument],
-        remainders: Sequence[EvidenceDocument] = (),
+        remainders: Sequence[EvidenceDocument] = (), *, statistics: SparseStatistics | None = None,
     ) -> None:
         """Hold prepared documents; `build` prepares them from a root."""
         self.scope_kind: ScopeKind = scope_kind
@@ -1477,7 +1566,12 @@ class EvidenceCorpus:
         (``core.forget_remainder``), by id: each row shows its readable bytes alone, its vector
         is the remainder's and its terms those of the readable bytes. Only the interactive
         Search of an ``agent`` workspace reads them; they are in no statistic."""
-        self.statistics = SparseStatistics.of(document.sparse for document in self.documents)
+        self._boundary: tuple[str, int, int, int] | None = None
+        self.members: dict[int, object] = {}
+        """Query-independent row projections. Never a permission or a ranked result."""
+        self.statistics = statistics or SparseStatistics.of(
+            document.sparse for document in self.documents
+        )
         """Evidence BM25 statistics over the parts."""
         self._documents: Mapping[str, EvidenceDocument] = {
             document.row.object_id: document for document in self.documents
@@ -1499,12 +1593,15 @@ class EvidenceCorpus:
         })))
 
     @classmethod
-    def build(cls, root: RecallSnapshot, scope_id: str) -> EvidenceCorpus:
+    def build(
+        cls, root: RecallSnapshot, scope_id: str, previous: EvidenceCorpus | None = None,
+    ) -> EvidenceCorpus:
         """Prepare the Evidence corpus of one scope at a root.
 
         Args:
             root (RecallSnapshot): The published root.
             scope_id (str): The exact scope.
+            previous: A possible source of unchanged, still readable documents.
 
         Returns:
             EvidenceCorpus: The scope's corpus.
@@ -1516,17 +1613,36 @@ class EvidenceCorpus:
         fence = _open_fence(root, scope_id)
         read = _statistics_read(root, fence)
         held = root.held_evidence(scope_id)
+        boundary = _boundary(fence)
+        if previous is not None and (
+            previous.scope_id != scope_id or previous._boundary != boundary
+        ):
+            previous = None
         documents: list[EvidenceDocument] = []
         remainders: list[EvidenceDocument] = []
+        retained: set[str] = set()
         for row in root.source_corpus(scope_id):
             if read.p_evr(row, held=row.object_id in held):
-                documents.append(EvidenceDocument(row, *evidence_parts(row)))
+                prior = previous.document(row.object_id) if previous is not None else None
+                if prior is not None and prior.row is row:
+                    documents.append(prior)
+                    retained.add(row.object_id)
+                else:
+                    documents.append(EvidenceDocument(row, *evidence_parts(row)))
             elif row.withheld_spans and row.object_id not in held and read.p_src(row) and (
                     remainder := current_remainder(row)) is not None:
                 shown = masked(row)
                 remainders.append(EvidenceDocument(shown, unit_vector(remainder.embedding),
                                                    SparseDocument.of(sparse_terms(shown.text))))
-        return cls(fence.scope_kind, scope_id, documents, remainders)
+        statistics = None if previous is None else previous.statistics.changed(
+            (doc.sparse for doc in previous.documents if doc.row.object_id not in retained),
+            (doc.sparse for doc in documents if doc.row.object_id not in retained),
+        )
+        result = cls(fence.scope_kind, scope_id, documents, remainders, statistics=statistics)
+        result._boundary = boundary
+        if previous is not None:
+            result.members = _carry_members(previous.members, result._documents, retained)
+        return result
 
     def document(self, evidence_id: str) -> EvidenceDocument | None:
         """Return one part of the corpus, or None when it is not in the corpus."""
@@ -1538,7 +1654,8 @@ def cold_build(root: RecallSnapshot, scope_ids: Iterable[str]) -> int:
 
     A scope whose fence closes it serves no corpus and is skipped. An unknown
     scope, or a projection or corpus that cannot be built, raises, which aborts
-    startup before readiness. The bounded same-root cache can serve the first read.
+    startup before readiness. The bounded cache can serve the first
+    read at this root or its Search view.
 
     Args:
         root (RecallSnapshot): A root built cold from committed rows.
@@ -1570,6 +1687,8 @@ _CORPUS_TYPES: Final[Mapping[CorpusKind, type[_Corpus]]] = MappingProxyType({
     "memory": MemoryCorpus, "entity": EntityCorpus, "evidence": EvidenceCorpus,
 })
 
+_BUILD_MEMORY: Final = MemoryCorpus.build
+_BUILD_EVIDENCE: Final = EvidenceCorpus.build
 MAX_OVERSIZED_CORPORA: Final = 4
 """Corpora above `MAX_CACHE_WEIGHT` a process keeps for the root they were built at."""
 
@@ -1585,6 +1704,29 @@ def _drops(scope_id: str) -> tuple[int, int]:
     return _oversized_drops.get(None, 0), _oversized_drops.get(scope_id, 0)
 
 
+_warming: ContextVar[tuple[EvidenceCorpus, tuple[int, int]] | None] = ContextVar(
+    "_warming", default=None,
+)
+
+
+@contextmanager
+def warming_scope(scope_id: str) -> Iterator[None]:
+    """Borrow the prior evidence rows for the duration of one pinned warm-up.
+
+    Building memory first evicts every dead view, including its evidence. Release
+    the loan on every exit. A scope or process drop invalidates it mid-build.
+    """
+    with _oversized_lock:
+        entry = _oversized.get(("evidence", scope_id))
+        previous = entry[1] if entry is not None else None
+        drops = _drops(scope_id)
+    token = _warming.set((previous, drops) if isinstance(previous, EvidenceCorpus) else None)
+    try:
+        yield
+    finally:
+        _warming.reset(token)
+
+
 def built_corpus[T: (MemoryCorpus, EntityCorpus, EvidenceCorpus)](
     kind: CorpusKind,
     root: RecallSnapshot,
@@ -1598,13 +1740,14 @@ def built_corpus[T: (MemoryCorpus, EntityCorpus, EvidenceCorpus)](
     again for delivery and for the delivery recheck. A long user's Search (59k
     memories in a deployment run) also built it for ranking, and its Evidence
     corpus for ranking and for each model note's completeness check. A corpus is
-    a pure function of its immutable root and scope, so the last
-    `MAX_OVERSIZED_CORPORA` built corpora are kept here by kind and scope, each with
+    a pure function of its immutable root and scope, so up to
+    `MAX_OVERSIZED_CORPORA` corpora are kept here by kind and scope, each with
     a weak reference to its root: one is returned only to a reader of that very
-    root, while it lives, and no root is kept alive. A corpus holds only its own
-    scope's values; one whose root has died leaves at the next build, and
-    `drop_built_corpora` (`SnapshotRecallCache.drop` and ``clear``) drops them
-    and keeps nothing a build in flight returns.
+    root, while it lives, or to its exact Search view. No root is kept alive.
+    A corpus holds only its own scope's values. One whose root has died leaves
+    at the next build. The scope and global drop calls
+    (`SnapshotRecallCache.drop` and ``clear``) remove the matching entries
+    and keep nothing a build in flight returns.
 
     Args:
         kind (CorpusKind): The corpus kind ``build`` prepares.
@@ -1630,7 +1773,19 @@ def built_corpus[T: (MemoryCorpus, EntityCorpus, EvidenceCorpus)](
         if not isinstance(kept, _CORPUS_TYPES[kind]):
             raise QuoteMemError("parity_mismatch", "A corpus of another kind answered the request")
         return cast(T, kept)
-    corpus = build(root, scope_id)
+    # Scope views have short lifetimes. A dead weak reference cannot serve
+    # a corpus hit, but the bounded entry can still supply unchanged rows.
+    prior = None if entry is None else entry[1]
+    loan = _warming.get()
+    if (prior is None and build == _BUILD_EVIDENCE and loan is not None
+            and loan[0].scope_id == scope_id and loan[1] == drops):
+        prior = loan[0]
+    if isinstance(prior, MemoryCorpus) and build == _BUILD_MEMORY:
+        corpus = cast(T, MemoryCorpus.build(root, scope_id, prior))
+    elif isinstance(prior, EvidenceCorpus) and build == _BUILD_EVIDENCE:
+        corpus = cast(T, EvidenceCorpus.build(root, scope_id, prior))
+    else:
+        corpus = build(root, scope_id)
     released: list[tuple[ReferenceType[RecallSnapshot], _Corpus]] = []
     with _oversized_lock:
         if _drops(scope_id) == drops:
@@ -1641,10 +1796,32 @@ def built_corpus[T: (MemoryCorpus, EntityCorpus, EvidenceCorpus)](
                 released.append(replaced)
             _oversized[key] = (ref(root), corpus)
             while len(_oversized) > MAX_OVERSIZED_CORPORA:
-                released.append(_oversized.popitem(last=False)[1])
+                # Small auxiliary corpora fit in the per-view cache. Prefer
+                # retaining memory and oversized corpora across scopes.
+                victim = next((
+                    name for name, (_, value) in _oversized.items()
+                    if not isinstance(value, MemoryCorpus) and value.weight <= MAX_CACHE_WEIGHT
+                ), next(iter(_oversized)))
+                released.append(_oversized.pop(victim))
     # Released outside the lock: a dying corpus's snapshots run memo callbacks.
     released.clear()
     return corpus
+
+
+def prepared_search_view(root: RecallSnapshot, scope_id: str) -> RecallSnapshot:
+    """Restrict a root and transfer only its exact scope's prepared corpora.
+
+    The projection keeps the same fence and rows for this scope. Each corpus
+    holds only those rows. Rebind the weak reference under the same lock as
+    drop and eviction so neither a dropped entry nor another root can answer.
+    """
+    view = root.search_view(scope_id)
+    if view is not root:
+        with _oversized_lock:
+            for key, (source, corpus) in _oversized.items():
+                if key[1] == scope_id and source() is root:
+                    _oversized[key] = ref(view), corpus
+    return view
 
 
 def memory_corpus(root: RecallSnapshot, scope_id: str) -> MemoryCorpus:
@@ -1873,6 +2050,12 @@ class SnapshotRecallCache:
         drop_built_corpora()
 
     def _retain(self, key: _Key, corpus: _Corpus) -> None:
+        # Keep scope-wide readings local to the pin. Only individual projections
+        # travel with the immutable documents they describe.
+        if isinstance(corpus, MemoryCorpus):
+            self._readings.setdefault(key[1], {})[MemoryDocument] = corpus.members
+        elif isinstance(corpus, EvidenceCorpus):
+            self._readings.setdefault(key[1], {})[EvidenceDocument] = corpus.members
         """Retain a corpus within the bounds; the caller holds the lock."""
         if corpus.weight > self._max_weight or self._max_corpora < 1:
             return

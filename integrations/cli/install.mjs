@@ -63,7 +63,7 @@ function readJsonFile(file) {
     // Notepad saves UTF-8 with a byte order mark, which JSON.parse refuses.
     return { value: JSON.parse(text.replace(/^\uFEFF/, '')) };
   } catch {
-    return { problem: `${file} is not valid JSON; fix it first (nothing was changed)` };
+    return { code: 'not-json', problem: `${file} is not valid JSON; fix it first (nothing was changed)` };
   }
 }
 
@@ -206,13 +206,16 @@ export function appFile(tool, options = {}) {
 
 const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-// The parsed file, or a reason it must not be rewritten.
+/** Why an app's settings file is not written, for the setup page's own words (setup-ui/setup.js, `app-<code>`). */
+export const APP_CODES = Object.freeze(['not-json', 'not-object', 'bad-servers', 'not-found']);
+
+// The parsed file, or a reason it must not be rewritten ({code, problem}).
 function readMcpConfig(file) {
   const read = readJsonFile(file);
-  if (read.problem) return { problem: `${file} is not plain JSON (comments or trailing commas?), so it is not rewritten` };
-  if (read.value !== null && !isPlainObject(read.value)) return { problem: `${file} does not hold a JSON object, so it is not rewritten` };
+  if (read.problem) return { code: 'not-json', problem: `${file} is not plain JSON (comments or trailing commas?), so it is not rewritten` };
+  if (read.value !== null && !isPlainObject(read.value)) return { code: 'not-object', problem: `${file} does not hold a JSON object, so it is not rewritten` };
   if (read.value?.mcpServers !== undefined && !isPlainObject(read.value.mcpServers)) {
-    return { problem: `${file} has an "mcpServers" that is not an object, so it is not rewritten` };
+    return { code: 'bad-servers', problem: `${file} has an "mcpServers" that is not an object, so it is not rewritten` };
   }
   return { value: read.value };
 }
@@ -332,13 +335,13 @@ function mcpPlan(tool, { node, args, write }) {
     const lines = [`${name} was not found on this computer (looked for ${looked}).`];
     if (args.remove) return { lines: [...lines, 'Nothing to remove.'], files: [] };
     const text = [...lines, 'Install and start it once, then run this again; or add this entry in its MCP settings:', snippet(entry)];
-    return write ? { problem: `${text.join('\n')}\n(nothing was changed)` } : { lines: text, files: [] };
+    return write ? { code: 'not-found', problem: `${text.join('\n')}\n(nothing was changed)` } : { lines: text, files: [] };
   }
   const config = readMcpConfig(found.file);
   if (config.problem) {
-    if (args.remove) return { problem: `${config.problem}; remove the "quotemem" entry by hand` };
+    if (args.remove) return { code: config.code, problem: `${config.problem}; remove the "quotemem" entry by hand` };
     const text = [config.problem, `Add this entry in ${name}'s MCP settings instead:`, snippet(entry)];
-    return write ? { problem: `${text.join('\n')}\n(nothing was changed)` } : { lines: text, files: [] };
+    return write ? { code: config.code, problem: `${text.join('\n')}\n(nothing was changed)` } : { lines: text, files: [] };
   }
   const existing = config.value?.mcpServers?.quotemem;
   if (args.remove) {
@@ -525,7 +528,7 @@ const TOOLS = {
       const hooks = readJsonFile(hooksFile);
       const mcp = readJsonFile(mcpFile);
       const problem = hooks.problem ?? mcp.problem;
-      if (problem) return { problem };
+      if (problem) return { code: hooks.code ?? mcp.code, problem };
       const timeouts = { sessionStart: 5, beforeSubmitPrompt: 15, afterAgentResponse: 5, stop: 5, sessionEnd: 5 };
       const ours = Object.fromEntries(Object.entries(timeouts).map(([event, timeout]) => [event, { command: hookCommand(node, 'cursor', event), timeout }]));
       if (args.remove) return cursorRemovePlan({ node, hooksFile, mcpFile, hooks: hooks.value, mcp: mcp.value, ours });
@@ -827,7 +830,7 @@ export function install(name, { write = false, node = process.execPath, project 
     return { ...result, lines: [...lines, ...result.lines, '', ...envHint(toolOf(name)), ...earlierDefaultNote()] };
   }
   const plan = tool.plan({ node, project, args, write });
-  if (plan.problem) return { ok: false, lines: [...lines, plan.problem] };
+  if (plan.problem) return { ok: false, ...(plan.code ? { code: plan.code } : {}), lines: [...lines, plan.problem] };
   const problems = [];
   for (const entry of plan.files) {
     const old = readText(entry.file);
@@ -901,7 +904,7 @@ export function detectApps({ node = process.execPath } = {}) {
     item.exists = readText(found.file) !== null;
     const config = readMcpConfig(found.file);
     if (config.problem) {
-      apps.push({ ...item, action: 'snippet', problem: config.problem });
+      apps.push({ ...item, action: 'snippet', code: config.code, problem: config.problem });
       continue;
     }
     const existing = config.value?.mcpServers?.quotemem;

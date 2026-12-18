@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import secrets
 import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import batched, islice
 from typing import Any, Literal, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -55,15 +56,17 @@ from quotemem.ingestion.finalize_heads import (
     support_headers,
 )
 from quotemem.ingestion.finalize_receipts import FinalizeReceiptCensus, inspect_finalize_receipts
-from quotemem.ingestion.request_order import RequestOrder, load_request_order
+from quotemem.ingestion.request_order import RequestOrder
 from quotemem.ingestion.segment import checkpoint_partitions, message_key
 from quotemem.providers.auth import PrincipalGrant
 from quotemem.store.artifact_read import read_logical_artifact
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.indexed import (
+    MAX_PAGE_SIZE,
     ArtifactRows,
     FinalizeEvidenceQuery,
     IndexedReader,
+    ScopedRunRows,
     finalize_source_order,
 )
 from quotemem.store.metadata import StrictModel
@@ -208,8 +211,8 @@ def _governing_policy_ref(writer: Writer, receipts: FinalizeReceiptCensus) -> Ar
     tiers = writer.add_tiers
     if tiers is not None and tiers.tier(
         chunks=len(receipts.past), source_bytes=sum(
-            header.byte_end - header.byte_start
-            for receipt in receipts.past for header in receipt.headers
+            part.byte_end - part.byte_start
+            for receipt in receipts.past for part in receipt.parts
         ),
     ) == "fast":
         key = FAST_EXTRACTION_POLICY_KEY
@@ -808,7 +811,7 @@ def keyed_header(writer: Writer, header: FinalizeSourceHeaderV1) -> FinalizeSour
 
 def _source_inventory_members(
     writer: Writer, reader: IndexedReader, query: FinalizeEvidenceQuery,
-    check: Callable[[], None], form: HeaderForm = "keyed",
+    receipts: FinalizeReceiptCensus, check: Callable[[], None], form: HeaderForm = "keyed",
 ) -> Iterator[_InventoryMember]:
     """Project original rows while the actual freeze still authorizes their content.
 
@@ -827,7 +830,12 @@ def _source_inventory_members(
     sessions: dict[str, tuple[
         dict[str, RequestOrder], int | None, dict[tuple[str, str], int],
     ]] = {}
+    receipt_orders: dict[str, dict[str, RequestOrder]] = {}
     check()
+    for receipt in receipts.past:
+        receipt_orders.setdefault(receipt.session_id, {})[receipt.request_id] = (
+            receipt.request_order()
+        )
     token = writer.storage_epoch
     headers = support_headers(writer, reader, query)
     elements = row_elements(writer, reader, query, headers, check)
@@ -839,10 +847,7 @@ def _source_inventory_members(
             session_id = header.session_id
             known = sessions.get(session_id)
             if known is None:
-                orders = load_request_order(
-                    writer, query.scope, session_id, at_time=query.freeze_time,
-                    input_high_watermark=query.receipt_high_watermark,
-                )[0]
+                orders = receipt_orders.get(session_id, {})
                 session_time = min((value.earliest_source_time
                                     for value in orders.values()
                                     if value.earliest_source_time is not None), default=None)
@@ -889,10 +894,155 @@ def _source_inventory_members(
     check()
 
 
+def _read_inventory_heads_ahead(
+    writer: Writer, reader: IndexedReader, scope: ScopeV1, check: Callable[[], None],
+) -> None:
+    """Read the scope's owner inputs and inventory heads into the row memo, a page per statement.
+
+    A complete inventory is a chain of deltas with one head per earlier owner
+    (``_inventory_snapshot``), and each head is found only by reading the one after it. The
+    scope's owner Runs name every input, and each input names its head, so the chain's
+    heads are read here before the walk asks for them one by one. Only identities are taken
+    from what is read; the walk reads and checks every block itself (``Writer.read_ahead``).
+    """
+    inputs: list[str] = []
+    after: str | None = None
+    query = ScopedRunRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                          run_kind="finalize")
+    while page := reader.page(query, after=after, limit=MAX_PAGE_SIZE):
+        check()
+        inputs.extend(raw["input_ref"] for raw in page
+                      if raw["parent_run_id"] is None and raw["input_ref"] is not None)
+        if len(page) < MAX_PAGE_SIZE:
+            break
+        after = page[-1]["object_id"]
+    writer.read_ahead("artifact", inputs)
+    heads: list[str] = []
+    for batch in batched(inputs, MAX_PAGE_SIZE):
+        check()
+        for row in writer.get_rows("artifact", batch):
+            if row is None or row["artifact_kind"] != "run_input":
+                continue
+            try:
+                head = json.loads(row["body"]).get("source_inventory_ref")
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if isinstance(head, str):
+                heads.append(head)
+    writer.read_ahead("artifact", heads)
+
+
+type _InventoryBase = tuple[str, ArtifactId, dict[str, str], tuple[tuple[str, str], ...]]
+"""A complete inventory as the next freeze's delta base: the owner that wrote it in this
+process ("" for one read from storage), its head, each member's serialization by source
+id, and the rows that prove it."""
+
+
+def _prior_inventory(
+    writer: Writer, reader: IndexedReader, scope: ScopeV1, *, before: int,
+    check: Callable[[], None], dependencies: set[tuple[str, str]],
+) -> _InventoryBase | None:
+    """Read the complete inventory of the scope's latest owner input created before ``before``.
+
+    Every Artifact it reads joins ``dependencies``. None when the scope has no such input,
+    or that input selected no inventory.
+    """
+    prior = reader.latest_finalize_input(scope, before=before)
+    if prior is None:
+        return None
+
+    def observe(identity: str, _raw: dict[str, Any]) -> None:
+        dependencies.add(("artifact", identity))
+
+    def read(kind: str, identity: str) -> dict[str, Any] | None:
+        raw = writer.get_row(kind, identity)
+        if raw is None or (raw["tenant_id"], raw["scope_kind"], raw["scope_id"]) != (
+            writer.tenant_id, scope.scope_kind, scope.scope_id,
+        ):
+            raise QuoteMemError("binding_mismatch", "Prior inventory changed its scope")
+        observe(identity, raw)
+        return raw
+
+    prior_input = read_logical_artifact(read, ArtifactId(prior), "run_input")
+    if not isinstance(prior_input, FinalizeOwnerRunInputV1):
+        raise QuoteMemError("binding_mismatch", "Prior inventory has another input role")
+    if prior_input.source_inventory_ref is None:
+        return None
+    _read_inventory_heads_ahead(writer, reader, scope, check)
+    old_members = tuple(_inventory_snapshot(
+        writer, scope, prior_input.source_inventory_ref,
+        prior_input.source_inventory_count, check=check, observe=observe,
+    ))
+    old_binding = writer.content_array_binding("finalize-source-inventory")
+    for index, member in enumerate(old_members):
+        old_binding.append(member.model_copy(update={"index": index}))
+    if old_binding.digest() != prior_input.source_inventory_digest:
+        raise QuoteMemError("parity_mismatch", "Prior inventory changed its binding")
+    return (
+        "", prior_input.source_inventory_ref,
+        {member.header.object_id: member.model_dump_json(exclude={"index"})
+         for member in old_members},
+        tuple(sorted(dependencies)),
+    )
+
+
+def _inventory_base_key(scope: ScopeV1, form: HeaderForm) -> tuple[str, str, str, HeaderForm]:
+    """The Writer's memo key of a scope's delta base in one header form."""
+    return ("source-inventory-snapshot", scope.scope_kind, scope.scope_id, form)
+
+
+def prepare_inventory_base(
+    writer: Writer, scope: ScopeV1, receipts: FinalizeReceiptCensus, *, freeze_time: int,
+    check: Callable[[], None], form: HeaderForm = "keyed",
+) -> None:
+    """Read what the scope's next freeze reuses of its inventory, ahead of that freeze.
+
+    Projects every eligible source's member (``_source_inventory_members``, memoized per
+    row). When the Writer holds no inventory of the scope, it also reads the latest owner
+    input's complete inventory (``_prior_inventory``) and keeps it as the delta base, under
+    the rows that prove it. A freeze uses a kept base as it uses the one an earlier owner of
+    the same lifetime left, and reads the base itself when none is kept. Nothing is written
+    to storage.
+
+    Args:
+        writer: The sole Writer, read outside its mutex.
+        scope: The exact scope.
+        receipts: The scope's reception census (``inspect_finalize_receipts``).
+        freeze_time: The trusted time the eligible sources are selected at.
+        check: The caller's lifetime check, run between reads.
+        form: The header form of the next freeze.
+    """
+    reader = writer.indexed_reader()
+    query = FinalizeEvidenceQuery(
+        tenant_id=writer.tenant_id, scope=scope, freeze_time=freeze_time,
+        receipt_high_watermark=receipts.receipt_high_watermark,
+    )
+    for _member in _source_inventory_members(writer, reader, query, receipts, check, form):
+        pass
+    memo = writer.binding_memo()
+    memo_key = _inventory_base_key(scope, form)
+    if memo.lookup(memo_key) is not MISSING:
+        return
+    dependencies: set[tuple[str, str]] = {MEMBERSHIP_ANY}
+    token = writer.storage_epoch
+    base = _prior_inventory(
+        writer, reader, scope, before=freeze_time + 1, check=check, dependencies=dependencies,
+    )
+    check()
+    # An owner that froze meanwhile left its own inventory, the newer base.
+    if base is None or memo.lookup(memo_key) is not MISSING:
+        return
+    memo.store(
+        memo_key, token, base[3], base,
+        value_bytes=256 + sum(128 + len(value.encode()) for value in base[2].values())
+        + 128 * len(base[3]),
+    )
+
+
 def _source_inventory(
     writer: Writer, ticket: FinalizeLeaseTicket, guard: SnapshotReadGuard,
     grant: PrincipalGrant, reader: IndexedReader, scope: ScopeV1,
-    freeze_time: int, heads: ContentBindingDigest, receipt_high_watermark: int,
+    freeze_time: int, heads: ContentBindingDigest, receipts: FinalizeReceiptCensus,
     stored: FinalizeOwnerRunInputV1 | None, artifact_generation: int,
     clock: Callable[[], int],
     check: Callable[[], None],
@@ -905,13 +1055,14 @@ def _source_inventory(
     Its headers take ``form``; a prior inventory of the other form shares no member, so the
     freeze writes every member once in full."""
     stream = writer.content_array_binding("finalize-source-inventory")
+    receipt_high_watermark = receipts.receipt_high_watermark
     records = list(_source_inventory_members(
         writer, reader,
         FinalizeEvidenceQuery(
             tenant_id=writer.tenant_id, scope=scope, freeze_time=freeze_time,
             receipt_high_watermark=receipt_high_watermark,
         ),
-        check, form,
+        receipts, check, form,
     ))
     # Trust tiers interleave new sources with historical members. Persist only
     # changed identities; expansion restores the original support order.
@@ -920,12 +1071,10 @@ def _source_inventory(
     # whose whole budget is 16 MB, evicted it, or the census evicted it, on
     # every Add, and every Add then read the prior inventory again.
     memo = writer.binding_memo()
-    memo_key = ("source-inventory-snapshot", scope.scope_kind, scope.scope_id, form)
+    memo_key = _inventory_base_key(scope, form)
     cached = memo.lookup(memo_key)
-    snapshot: tuple[str, ArtifactId, dict[str, str], tuple[tuple[str, str], ...]] | None = (
-        None if cached is MISSING else cast(
-            tuple[str, ArtifactId, dict[str, str], tuple[tuple[str, str], ...]], cached,
-        )
+    snapshot: _InventoryBase | None = (
+        None if cached is MISSING else cast(_InventoryBase, cached)
     )
     base_ref: ArtifactId | None = None
     base_count = 0
@@ -955,38 +1104,10 @@ def _source_inventory(
         if snapshot is None or snapshot[0] == ticket.owner_run_id:
             owner = writer.get_row("run", ticket.owner_run_id)
             assert owner is not None
-            prior = reader.latest_finalize_input(scope, before=owner["created_at"])
-            if prior is not None:
-                def read(kind: str, identity: str) -> dict[str, Any] | None:
-                    raw = writer.get_row(kind, identity)
-                    if raw is None or (raw["tenant_id"], raw["scope_kind"], raw["scope_id"]) != (
-                        writer.tenant_id, scope.scope_kind, scope.scope_id,
-                    ):
-                        raise QuoteMemError("binding_mismatch", "Prior inventory changed its scope")
-                    observe(identity, raw)
-                    return raw
-
-                prior_input = read_logical_artifact(read, ArtifactId(prior), "run_input")
-                if not isinstance(prior_input, FinalizeOwnerRunInputV1):
-                    raise QuoteMemError("binding_mismatch",
-                                        "Prior inventory has another input role")
-                if prior_input.source_inventory_ref is not None:
-                    old_members = tuple(_inventory_snapshot(
-                        writer, scope, prior_input.source_inventory_ref,
-                        prior_input.source_inventory_count, check=check, observe=observe,
-                    ))
-                    old_binding = writer.content_array_binding("finalize-source-inventory")
-                    for index, member in enumerate(old_members):
-                        old_binding.append(member.model_copy(update={"index": index}))
-                    if old_binding.digest() != prior_input.source_inventory_digest:
-                        raise QuoteMemError("parity_mismatch",
-                                            "Prior inventory changed its binding")
-                    snapshot = (
-                        "", prior_input.source_inventory_ref,
-                        {member.header.object_id: member.model_dump_json(exclude={"index"})
-                         for member in old_members},
-                        tuple(sorted(dependencies)),
-                    )
+            snapshot = _prior_inventory(
+                writer, reader, scope, before=owner["created_at"], check=check,
+                dependencies=dependencies,
+            ) or snapshot
         if snapshot is not None and snapshot[0] != ticket.owner_run_id:
             retained = {identity for identity, value in snapshot[2].items()
                         if encoded.get(identity) == value}
@@ -1154,7 +1275,7 @@ def prepare_finalize_input(
     heads = finalize_input_heads_digest(writer, evidence)
     base_keys: set[tuple[str, str]] = set()
     inventory_ref, inventory_count, inventory_digest, artifact_generation = _source_inventory(
-        writer, ticket, guard, grant, reader, scope, freeze_time, heads, receipt_high_watermark,
+        writer, ticket, guard, grant, reader, scope, freeze_time, heads, receipts,
         None if stored is None else stored[1], artifact_generation, clock, check_content,
         base_keys, original, form,
     )

@@ -35,6 +35,7 @@ from quotemem.core.recall_snapshot import (
 from quotemem.core.snapshot_memo import ProjectionSnapshots
 from quotemem.store.domain import DOMAIN_ADAPTERS, RevisionRowV2
 from quotemem.store.indexed import MAX_PAGE_SIZE, RevisionLinks
+from quotemem.store.scope_heads import Postings, remember
 from quotemem.store.withheld_bytes import restored_row
 
 if TYPE_CHECKING:
@@ -186,12 +187,26 @@ class ColdRevisions:
             return links.get(identity, [])
 
         memories: list[MemoryRowV2] = []
+        scopes: dict[tuple[str, str], list[Row]] = {}
         with self.snapshots.projecting():
             for raw in rows("item"):
                 item = strict_row("item", raw)
                 memories.append(
                     MemoryRowV2.from_rows(item, version_chain(item, self.rows.get), carried),
                 )
+                if self.writer is not None:
+                    scopes.setdefault((item["scope_kind"], item["scope_id"]), []).append(item)
+            if self.writer is not None and self.epoch is not None:
+                for scope, items in scopes.items():
+                    table = Postings(tuple(sorted(items, key=lambda item: item["object_id"])))
+                    for place, item in enumerate(table.items):
+                        head = self.rows[item["current_revision_id"]]
+                        snapshot = self.snapshots.proved(head["snapshot"], head["content_hash"])
+                        if snapshot is None:
+                            break
+                        table.add(place, head["evidence_ids"], snapshot.verdict_ref)
+                    else:
+                        remember(self.writer, self.epoch, scope, table)
         return tuple(memories)
 
 

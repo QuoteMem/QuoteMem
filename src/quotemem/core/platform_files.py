@@ -15,14 +15,61 @@ import struct
 from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib import import_module
-from pathlib import Path
+from pathlib import Path, WindowsPath
 from typing import Any
+from urllib.parse import quote
 
 from quotemem.core.errors import QuoteMemError
 
 OWNER_LOCK_NAME = "memory.db.lock"
 NEW_FILES_NOT_OWNED = ("New files would not be owned by this Windows user; run QuoteMem "
                        "from a normal, non-elevated terminal")
+
+_EXTENDED = "\\\\?\\"
+# Reserve a separator and 64 code units for the Windows wide-character API.
+# workspace\.aml-probe-<32 hex digits>.db-journal takes all 64.
+_STORE_PATH_LIMIT = 260 - 65
+
+
+def storage_path(path: Path) -> Path:
+    """Leave room for store files, including the startup probe's rollback journal.
+
+    Win32 verbatim paths must be absolute. Do not resolve the final component
+    since the privacy check must see reparse points.
+    """
+    if not isinstance(path, WindowsPath):
+        return path
+    absolute = Path(os.path.abspath(path.expanduser()))
+    if (len(absolute.drive) != 2
+            or len(str(absolute).encode("utf-16-le")) < 2 * _STORE_PATH_LIMIT):
+        return path
+    return Path(_EXTENDED + str(absolute))
+
+
+def local_path(path: Path) -> Path:
+    """Keep the public path and stored identity independent of the Win32 I/O prefix."""
+    if len(path.drive) == 6 and path.drive.startswith(_EXTENDED):
+        return Path(str(path).removeprefix(_EXTENDED))
+    return path
+
+
+def local_uri(path: Path) -> str:
+    """Return the canonical file URI stored by HeavenBase."""
+    return local_path(path).as_uri()
+
+
+def sqlite_uri(path: Path, query: str = "") -> str:
+    """Encode the native database name, leaving room for SQLite's adjacent journal.
+
+    SQLite decodes the URI before calling Windows. A literal question mark would
+    start the query and Path.as_uri would treat the prefix as a network host.
+    """
+    if path.drive.startswith(_EXTENDED):
+        # The default Windows VFS still limits the UTF-8 file name to 1040
+        # bytes, independently of Windows accepting the extended name.
+        name = "file:" + quote(str(path), safe="")
+        return name + "?vfs=win32-longpath" + ("&" + query if query else "")
+    return path.absolute().as_uri() + ("?" + query if query else "")
 
 
 def _unsafe() -> QuoteMemError:
@@ -256,7 +303,7 @@ def ensure_private_directory(path: Path) -> None:
             _file.CreateDirectory(str(path), _private_attributes(directory=True))
         except _types.error as error:
             if error.winerror != 183:  # ERROR_ALREADY_EXISTS
-                raise OSError(error.winerror, error.strerror, str(path)) from error
+                raise ctypes.WinError(error.winerror) from error
     else:
         path.mkdir(mode=0o700, parents=False, exist_ok=True)
     validate_private_path(path, directory=True)

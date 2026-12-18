@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 from typing import Any, Final, Literal, cast, get_args
 
+from pydantic import field_validator, model_validator
+
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import AdvertisedRequest
 from quotemem.store.metadata import StrictModel
@@ -29,11 +31,27 @@ HELD: Final = "held"
 never quoted by a reply)."""
 
 
+UNSOURCED: Final = ""
+"""The source of a quote a reply wrote as its words alone (`QuoteV1`)."""
+
+
 class QuoteV1(StrictModel):
-    """Words of a reply, copied from one offered text (a sentence id or ``previous``)."""
+    """Words of a reply, copied from one offered text (a sentence id or ``previous``).
+
+    A provider in JSON object mode is not held to the advertised schema, and a vote often
+    writes a quote as its words alone. Such a quote names no source: it is kept under
+    `UNSOURCED`, and the parse accepts it only as exact words of its target sentence, as it
+    accepts every sourced quote. Without this the whole vote was lost for how it wrote one
+    optional quote.
+    """
 
     source: str
     text: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _words_alone(cls, value: object) -> object:
+        return dict(source=UNSOURCED, text=value) if isinstance(value, str) else value
 
 
 class ParseReplyV1(StrictModel):
@@ -46,6 +64,17 @@ class ParseReplyV1(StrictModel):
     scope: list[QuoteV1]
     replacement: QuoteV1 | None
     none_reason: NoneAnswer
+
+    @field_validator("replacement", mode="before")
+    @classmethod
+    def _one_quote(cls, value: object) -> object:
+        """A vote may write its one replacement as a list, like the quotes beside it."""
+        if not isinstance(value, list):
+            return value
+        quotes = cast(list[object], value)
+        if len(quotes) > 1:
+            return quotes
+        return quotes[0] if quotes else None
 
 
 SCREEN_SCHEMA_ID: Final = "forget-screen-reply-v1"

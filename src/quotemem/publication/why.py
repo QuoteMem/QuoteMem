@@ -63,7 +63,7 @@ from quotemem.publication.history import (
     history_change,
     json_tuple,
     reworded_through,
-    span_quote,
+    span_quotes,
     version_quotes,
 )
 from quotemem.store.domain import CandidateRowV2, MemoryRow, RevisionRowV2
@@ -292,12 +292,11 @@ def _explained(rows: MemoryRows, memory_id: str, revision_id: str | None) -> _Ex
         if older is None:
             raise QuoteMemError("scope_denied", "Why target is unavailable")
         chain.append(older)
-    # A version quoting bytes an accepted forget withholds reads as the erasure leaves it:
-    # its readability is judged on the Evidence with those bytes withheld (`p_ver`), as
-    # History judges it, so a version keeping a readable quote is explained with them
-    # masked and one keeping none is redacted.
+    # A version quoting bytes a forget withholds keeps its statement, and only its readable
+    # quotes are shown (`p_ver`, `p_quote`), as in History.
     return _Explained(item, chain[-1], chain[-1].version <= erased_through(chain)
-                      or chain[-1].version < reworded_through(chain))
+                      or chain[-1].version < reworded_through(chain)
+                      or not Readability.p_old(chain[-1].version, item.history_from))
 
 
 def _minted(rows: MemoryRows, revision: RevisionRowV2) -> bool:
@@ -364,7 +363,8 @@ def _readable_version(rows: MemoryRows, read: Readability, revision_id: str) -> 
         if older is None:
             return False
         chain.append(older)
-    return revision.version >= reworded_through(chain)
+    return revision.version >= reworded_through(chain) and read.p_old(
+        revision.version, item.history_from)
 
 
 def _verdict(
@@ -536,6 +536,6 @@ class WhyReader:
         quotes: list[MemoryQuoteV1] = []
         for span in spans:
             if read.p_span(span):
-                quotes.append(span_quote(rows, span, self._speakers, group=None))
+                quotes += span_quotes(rows, span, self._speakers, group=None)
         return tuple(quotes)
 

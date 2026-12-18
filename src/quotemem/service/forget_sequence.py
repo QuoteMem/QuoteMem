@@ -22,11 +22,12 @@ from typing import TYPE_CHECKING, Any, Final
 from quotemem.api.bench import SearchRequest, SearchResult
 from quotemem.api.memory_forget import ForgetStatementOutcomeV1, ForgetStatementTargetV1
 from quotemem.core.controls import ControlRowV1, ScopeRegistrationV1
-from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
+from quotemem.core.entities import GIVEN_KINDS, USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_match import own_name_request
 from quotemem.core.forget_state import ForgetRewordV1
 from quotemem.core.identity import ContentBindingDigest, IntegrityDigest, integrity_digest
+from quotemem.core.own_name import own_statement, states_naming
 from quotemem.core.query import ScopeV1
 from quotemem.core.statement import name_norm
 from quotemem.forget_kernel.protect import kept_name_guard
@@ -57,6 +58,7 @@ from quotemem.service.forget_hooks import (
 from quotemem.store.forget_run import ForgetOwner
 from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows, EvidenceRows, IndexedReader
 from quotemem.store.metadata import StrictModel
+from quotemem.store.row_cache import MEMBERSHIP_ANY, membership_family, membership_key
 from quotemem.store.writer import RowWrite, Writer
 
 if TYPE_CHECKING:
@@ -103,14 +105,70 @@ class WriterStore:
         None for a store no one request is read for."""
         return self._scope
 
+    def now(self) -> int:
+        """The Writer owner's clock for pending request holds."""
+        return self._clock()
+
     @property
     def writer(self) -> Writer:
         """The Writer behind this store (the plan ledger keeps its own Controls there)."""
         return self._writer
 
+    def memory_reading_proof(self, scope_kind: str, scope_id: str,
+                             read: Any) -> Callable[[], bool]:
+        """A proof that a reading of the scope's memories still holds.
+
+        Call it before the reading starts and fill ``read`` (its ``items``, ``revisions``,
+        ``evidence`` and ``chains`` ids) while reading. The returned check is true while the
+        Writer proves that none of those rows was written or deleted since, no item joined
+        the scope and no revision joined a paged chain (``Writer.is_borrow_unchanged``).
+        """
+        writer = self._writer
+        token = writer.storage_epoch
+
+        def unchanged() -> bool:
+            keys: list[tuple[str, str]] = [
+                MEMBERSHIP_ANY, membership_family("item"), membership_family("revision"),
+                membership_key("item", f"{scope_kind}:{scope_id}")]
+            keys.extend(("item", identity) for identity in read.items)
+            keys.extend(("revision", identity) for identity in read.revisions)
+            keys.extend(("evidence", identity) for identity in read.evidence)
+            keys.extend(membership_key("revision", identity) for identity in read.chains)
+            return writer.is_borrow_unchanged(keys, token)
+
+        return unchanged
+
+    def evidence_reading_proof(self) -> Callable[[], bool]:
+        """A proof that a paging of Evidence parts still holds: call it before the paging
+        starts. The returned check is true while the Writer names no Evidence row as
+        written or deleted since, in any scope (``Writer.evidence_changed_since``)."""
+        writer = self._writer
+        token = writer.storage_epoch
+        return lambda: not writer.evidence_changed_since(token)
+
     def bind_content(self, purpose: str, value: object) -> ContentBindingDigest:
         """The Writer's tenant-keyed digest of ``value`` for ``purpose``."""
         return self._writer.bind_content(purpose, value)
+
+    def _answer_slot(self, scope: str, binding: str) -> ContentBindingDigest:
+        """Separate the evidence decision from every slot that can issue a request."""
+        return self.bind_content("forget-answer-source", [scope, binding])
+
+    def mark_answer(self, scope: str, binding: str) -> None:
+        """Keep a position across restarts without words, request keys or authority."""
+        from quotemem.store.forget_ledger import ForgetTurnRequestsV1, ledger_of
+
+        slot = self._answer_slot(scope, binding)
+        ledger_of(self._writer).keep_turn(scope, slot, ForgetTurnRequestsV1(
+            context=slot, requests=[]))
+
+    def is_answer(self, scope: str, binding: str) -> bool:
+        """Is this the same user message that answered a forget question?"""
+        from quotemem.store.forget_ledger import ledger_of
+
+        slot = self._answer_slot(scope, binding)
+        found = ledger_of(self._writer).turn(scope, slot)
+        return found is not None and found.context == slot
 
     def indexed_reader(self) -> IndexedReader:
         """The Writer's bounded index reader."""
@@ -176,11 +234,9 @@ def commit_seq(writer: Writer) -> int:
         return writer.get_counter("commit_seq")
 
 
-def told_before(store: HookStore, scope: ScopeV1, session_id: str,
-                request_id: str) -> str | None:
-    """The user's last message of the session stored before the Add ``request_id``, as that
-    Add's admission showed it to its request parse: "" when there is none, None when it can no
-    longer be read whole."""
+def previous_parts(store: HookStore, scope: ScopeV1, session_id: str,
+                   request_id: str, *, stored: bool = False) -> list[dict[str, Any]]:
+    """The preceding user message in commit order, optionally requiring a stored reply."""
     reader = store.indexed_reader()
     query = EvidenceRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id,
                          session_id=session_id)
@@ -199,9 +255,17 @@ def told_before(store: HookStore, scope: ScopeV1, session_id: str,
             break
         after = str(page[-1]["object_id"])
     earlier = [at for at in messages if own is None or at[0] < own]
-    if not earlier:
-        return ""
-    parts = sorted(messages[max(earlier)], key=lambda row: int(row["part_no"]))
+    if not earlier or stored and own is None:
+        return []
+    return sorted(messages[max(earlier)], key=lambda row: int(row["part_no"]))
+
+
+def told_before(store: HookStore, scope: ScopeV1, session_id: str,
+                request_id: str) -> str | None:
+    """The user's last message of the session stored before the Add ``request_id``, as that
+    Add's admission showed it to its request parse: "" when there is none, None when it can no
+    longer be read whole."""
+    parts = previous_parts(store, scope, session_id, request_id)
     if any(row["state"] != _ACTIVE or row["withheld_spans"] or row["speaker_entity"] is not None
            or row["source_participant"] is not None for row in parts):
         return None
@@ -223,12 +287,14 @@ def prepare_facts(
     takes: list[Take] = []
     referents: dict[str, None] = {}
     statements: list[str] = []
+    heads: list[MemorySnapshotV2 | None] = []
     with writer.write_scope():
         for memory_id, revision_id in take:
             item = writer.get_row("item", memory_id)
             head = None if item is None else writer.get_row("revision",
                                                             item["current_revision_id"])
             snapshot = None if head is None else MemorySnapshotV2.model_validate(head["snapshot"])
+            heads.append(snapshot)
             if snapshot is not None:
                 statements.append(snapshot.statement)
             anchor = None if snapshot is None else snapshot.entity_id or None
@@ -261,14 +327,46 @@ def prepare_facts(
         user_names=tuple(UserName(str(row["object_id"]), integrity_digest(
             {"name_norm": row["name_norm"]}), str(row["naming_memory_id"]))
             for row in user_rows),
-        forgets_own_name=reading is None and any(
-            own_name(request, store=store) for request in requests),
+        forgets_own_name=reading is None and (any(
+            own_name(request, store=store) for request in requests)
+            or _states_own_name(heads, requests)),
         requested_user_name_rows=None if reading is None else tuple(
             str(row["object_id"]) for row in user_rows if row["name_norm"] in asked_names),
         requests=tuple(requests),
         asked_names=tuple(dict.fromkeys(name for request in requests
                                         for name in request_names(request, statements))),
         store=store, value_requests=tuple(value_requests))
+
+
+def _states_own_name(heads: Sequence[MemorySnapshotV2 | None],
+                     requests: Sequence[str]) -> bool:
+    """Whether a request forgets the user's own name by stating the naming itself ("forget
+    that my name is Noor"), which is a request for the user's own name as "forget my name"
+    is.
+
+    Every memory the plan takes must be a record of the user's own name and nothing else
+    (``own_name.own_statement``: the naming frame, about the user alone, one given name),
+    and for each of them a statement the request asks to forget (``forget_requests.requested``)
+    must be that naming in the first person (``own_name.states_naming``). A plan that takes
+    anything else, or a request that only mentions the name ("what Noor told me", "that Noor
+    likes swimming", "that my cat is called Noor"), forgets no name of the user's: the
+    protection of the user's names holds as before."""
+    from quotemem.ingestion.forget_requests import requested
+
+    asked = [statement for request in requests for statement in requested(request,
+                                                                          complete=True)]
+    if not heads or not asked:
+        return False
+    for snapshot in heads:
+        if snapshot is None or snapshot.anchors != (USER,):
+            return False
+        given = [row for row in snapshot.naming if row.name_kind in GIVEN_KINDS]
+        if len(given) != 1 or given[0].entity_id != USER or not own_statement(
+                snapshot.statement, given[0].name):
+            return False
+        if not any(states_naming(statement, given[0].name) for statement in asked):
+            return False
+    return True
 
 
 def request_names(request: str, statements: Sequence[str]) -> list[str]:

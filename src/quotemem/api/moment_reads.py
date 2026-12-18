@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from quotemem.core.entities import QuoteSpanV1
 
@@ -74,7 +74,8 @@ class _Target(BaseModel):
 class _Selection(BaseModel):
     memory_id: str | None = None
     expected_revision_id: str | None = None
-    targets: list[_Target] = []
+    targets: list[_Target] = Field(
+        default_factory=list[_Target], validation_alias=AliasChoices("targets", "memory_ids"))
     spans: list[QuoteSpanV1] = []
 
 
@@ -84,6 +85,7 @@ class PlanEffect(StrEnum):
     FORGOTTEN = auto()
     UNREADABLE = auto()
     REWORDED = auto()
+    REQUOTED = auto()
 
 
 class _Effect(BaseModel):
@@ -97,3 +99,6 @@ class MomentPlan(BaseModel):
 
     confirmation: _Selection
     affected: list[_Effect] = []
+    cuts: list[QuoteSpanV1] = []
+    """The source bytes the forget withholds, as its stored preview plans them: a kept memory
+    loses these words of its quotes. Never read from the prepared answer."""

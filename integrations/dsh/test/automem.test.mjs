@@ -20,6 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { IN_TURN_FORGET_MS, forgetTargetRefusal, listenerCheck, serviceRead } from '../../core/test/helpers.mjs';
 import { SERVICE_RELEASE } from '../../core/autostart.mjs';
+import { sha16 } from '../../core/capture.mjs';
 import { lifecycleDir, shutdownLifecycle } from '../../core/lifecycle.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -946,8 +947,13 @@ test('queue: retry with backoff, Retry-After, conflict resend, drop after the ca
   await waitFor(() => queueFiles(stateDir).length === 0, 3000, 'queue emptied');
   // The sender removes a dropped batch's file before it logs the drop, so an
   // empty queue does not yet mean a written line: wait for both lines.
-  const dropped = [/batch dsh:S-invalid:\S+ dropped: 422 invalid_request\n/, /batch dsh:S-500:\S+ dropped: internal after 3 attempts\n/];
-  await waitFor(() => dropped.every((line) => line.test(senderLog(stateDir))), 3000, () => `both drops logged in:\n${senderLog(stateDir)}`);
+  const dropped = failing.adds().map(({ body }) => {
+    const reason = body.session_id === 'dsh:S-invalid' ? '422 invalid_request' : 'internal after 3 attempts';
+    return `batch ${sha16(body.request_id)} dropped: ${reason}\n`;
+  });
+  assert.equal(new Set(dropped).size, 2);
+  await waitFor(() => dropped.every((line) => senderLog(stateDir).includes(line)), 3000, () => `both drops logged in:\n${senderLog(stateDir)}`);
+  assert.doesNotMatch(senderLog(stateDir), /S-invalid|S-500/);
   ctx3.dispose();
   await failing.close();
 });

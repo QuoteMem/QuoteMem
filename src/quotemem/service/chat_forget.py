@@ -1,19 +1,13 @@
-"""Carry out a completed Add's in-chat forget requests: retire the fact, mark what states it.
+"""Carry out a completed Add's in-chat forget requests, in every Add mode the same way.
 
 A user who writes "Please forget that I ..." in a chat asks the memory to forget a
 fact. When the workspace's frozen extraction policy names a ``chat_forget`` rule,
-`ChatForget` runs once the Add's owner has released, before the Add answers
-(`quotemem.service.forget_statement.StatementForget.chat_forget`): every request's statement
-is Searched; the product's judge decides, for all of them at once, which current
-memories and which readable Evidence sentences state it or a part of it. Every such
-memory, a paraphrase as much as the matched statement, goes through the forget
-(tombstone, no relearning); the memory that only records the request ("The user asked
-to forget that ...") stays, as does the request sentence. Every such sentence stays
-readable and is marked, so Search shows that sentence as something the user later asked
-not to use. A summary-only memory (an overview or the assistant's work) that states it, or
-states a memory forgotten for it, is withdrawn, so not even a summary read delivers it
-again. A request names the fact in the user's own words, so a stored "father has diabetes"
-goes with a request to forget "a family history of type 2 diabetes".
+`ChatForget` runs once the Add's owner has released, before the Add answers: each request is
+read into the forget core's record (``service/forget_core.py``), what the planner
+(`quotemem.service.forget_statement.StatementForget.chat_forget`) finds is its proposal, and
+the core's votes and rules decide what goes, what is asked about and what stays. A request
+names the fact in the user's own words, so a stored "father has diabetes" goes with a request
+to forget "a family history of type 2 diabetes".
 
 A forget that meets another erasure of the scope waits for its turn inside the request
 (`quotemem.store.erasure_gate`, at most ``FORGET_WAIT_SECONDS`` and never past the Add's budget).
@@ -28,36 +22,41 @@ carried out fail the Add with the retryable ``delivery_busy``: the Add's memorie
 committed, and its exact replay answers the first result again and then carries out
 the requests once more. An Add is never acknowledged while a request is left undone.
 
-A workspace whose rule is ``explicit-request-v2`` (the ``agent`` Add mode) forgets
-completely (``service/forget_statement.py``): the record of the request and
-the request sentence go with the fact, the sentences restating it are withheld rather than
-marked, and every Add, with requests or not, is checked for memories and sentences restating
-a forgotten fact, so an assistant reply recounting it in a later session is judged against it too;
+A forget is complete (``service/forget_statement.py``): the record of the request and
+the request sentence go with the fact, the sentences restating it are withheld, and every
+Add, with requests or not, is checked for memories and sentences restating a forgotten fact,
+so an assistant reply recounting it in a later session is judged against it too;
 what the user states again in their own words after the forget, showing no forgotten name,
 is not refused by its tombstone and goes to review as a new fact.
 A request the plugin's forget by statement already handled is read only for what changed since.
-Its requests also take the Chinese forms the ``agent`` plugins' users write
+Its requests also take the Chinese forms the plugins' users write
 (``forget_requests``'s ``complete``).
 """
 
 from __future__ import annotations
 
+import logging
 import time
-from collections.abc import Callable, Sequence, Set
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from functools import partial
-from typing import Final, Protocol, runtime_checkable
+from typing import Final, Protocol, TypedDict, runtime_checkable
 
-from quotemem.api.memory_forget import SPELLING_HELP
+from quotemem.api.memory_forget import (
+    SPELLING_HELP,
+    SPELLING_READ,
+    WORDS_WITHHELD,
+    choice_question,
+)
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.extraction_policy import CHAT_FORGET_COMPLETE, ChatForgetRule
-from quotemem.core.identity import forget_turn_binding, scope_id
+from quotemem.core.extraction_policy import ChatForgetRule
+from quotemem.core.identity import ContentBindingDigest, forget_turn_binding, scope_id
 from quotemem.core.query import ScopeV1
 from quotemem.core.request_budget import RequestBudget
-from quotemem.forget.hidden import HIDDEN_TTL_MS
-from quotemem.forget_kernel.api import Surface
+from quotemem.forget_kernel.api import PublicRemainKind, Surface
 from quotemem.ingestion.boundary import AddRequestV1
 from quotemem.ingestion.forget_requests import forget_requests
+from quotemem.service.forget_choice import ForgetChoices
 from quotemem.service.forget_hooks import (
     AddReadSource,
     AskedWords,
@@ -68,7 +67,12 @@ from quotemem.service.forget_sequence import WriterStore, told_before
 from quotemem.service.forget_statement import ChatForgetOutcome, ChatForgetRequest
 from quotemem.service.request_key import ForgetRemainV1
 from quotemem.store.erasure_gate import gate_for, noting_holds, waiting_until
-from quotemem.store.forget_ledger import ForgetTurnRequestsV1, ledger_behind
+from quotemem.store.forget_ledger import (
+    NOTHING_MATCHED,
+    ForgetLedger,
+    ForgetTurnRequestsV1,
+    ledger_behind,
+)
 
 ATTEMPTS: Final = 3
 """Runs of one Add's requests before the Add answers ``delivery_busy``."""
@@ -77,15 +81,31 @@ RETRY_SECONDS: Final = 2.0
 _ASKER: Final = "user"
 """The role of the messages whose requests an in-chat forget reads."""
 CHAT_UNCLEAR: Final = (
-    "Nothing was forgotten. I could not tell what to forget. Facts supported by the quoted "
-    f"words are hidden from recall for up to {HIDDEN_TTL_MS // 60_000} minutes. "
+    "Nothing was forgotten. I could not tell what to forget. "
     "Say plainly what to forget.")
 """The message of a sentence the request parse could not settle (`ChatForget.report`)."""
+CHAT_WAITS: Final = ("Message saved. The forget request is not done yet: the service could not "
+                     "finish it. Ask again and it goes on.")
+"""What a report says of a request that met a passing obstacle twice."""
+CHAT_FAILED: Final = "Message saved. I could not verify the forget request."
+"""What a report says of a request whose forget ended in a fault."""
 _RETRYABLE: Final = frozenset({
     "provider_unavailable", "operation_conflict", "intent_expired", "erasure_in_progress",
     "index_rebuilding", "delivery_busy",
 })
 """Refusals that running the requests again can get past."""
+_PASSING: Final = _RETRYABLE | {
+    "authorization_expired", "authorization_unavailable", "budget_exceeded",
+    "deadline_exceeded", "extraction_busy", "finalize_pending", "lease_lost", "reader_busy",
+    "reception_stale", "service_unhealthy",
+}
+"""Obstacles of the moment: the Add answers "busy" once and finishes when it comes again."""
+_OF_THE_ADD: Final = frozenset({
+    "authentication_failed", "consent_fenced", "erase_fenced", "incomplete_coverage",
+    "repair_required", "run_terminal", "scope_denied", "scope_quarantined",
+})
+"""Refusals of the Add itself or of its whole scope. Any other code is a fault of the forget
+alone, which no resend gets past."""
 
 
 @runtime_checkable
@@ -95,8 +115,17 @@ class ChatForgetOperations(Protocol):
     def forget_in_chat(
         self, *, user_id: str, session_id: str, statements: Sequence[str],
         request_id: str | None = None, whole: Set[str] = ..., names: Set[str] = ...,
-        attributes: Set[str] = ...,
+        attributes: Set[str] = ..., before: int | None = ...,
+        core_records: Mapping[str, str] | None = ..., answer_turn: str | None = ...,
     ) -> ChatForgetOutcome: ...
+
+
+@runtime_checkable
+class ChatChoiceOperations(Protocol):
+    """The same service binds displayed choices and consumes answers."""
+
+    @property
+    def chat_choices(self) -> ForgetChoices: ...
 
 
 @runtime_checkable
@@ -106,6 +135,28 @@ class SharedChatForget(Protocol):
     def forget_add_request(self, request: AddRequestV1) -> ChatForgetOutcome | None: ...
 
     def add_request_forgets(self, request: AddRequestV1) -> list[dict[str, object]] | None: ...
+
+
+class _ChatAsk(TypedDict, total=False):
+    """What an Add says about its requests beside their words."""
+
+    request_id: str
+    whole: Set[str]
+    names: Set[str]
+    attributes: Set[str]
+    before: int
+    core_records: Mapping[str, str]
+    answer_turn: str | None
+
+
+@runtime_checkable
+class RecordedChatForget(Protocol):
+    """Opens the record of each in-chat request before any forget of it runs."""
+
+    def open_chat_requests(self, request: AddRequestV1, asked: Sequence[AskedWords],
+                           ) -> Mapping[str, str]: ...
+
+    def asking_turn(self, request: AddRequestV1) -> str | None: ...
 
 
 @runtime_checkable
@@ -141,6 +192,11 @@ class _AddChat:
     texts: tuple[str, ...]
     sources: tuple[AddReadSource, ...]
 
+    def settlement(self, request: AddRequestV1, rule: str) -> ContentBindingDigest:
+        """Bind the one post-commit result, including a failure, to this exact Add."""
+        return self.store.bind_content("forget-add-settled", [
+            self.scope, rule, request.model_dump(mode="json")])
+
 
 class ChatForget:
     """Carry out the in-chat forget requests of completed Adds in one workspace.
@@ -168,7 +224,7 @@ class ChatForget:
         texts: list[str] = []
         sources: list[AddReadSource] = []
         for ordinal, message in enumerate(request.messages):
-            if message.role != _ASKER:
+            if not message.may_ask:
                 continue
             previous: Callable[[], str | None] = partial(str, texts[-1]) if texts \
                 else partial(told_before, store, scope, request.session_id, request.request_id)
@@ -193,8 +249,24 @@ class ChatForget:
                 admitted.scope, admitted.texts, admitted.store, admitted.sources,
                 ask=ask)
             if read is not None:
+                if ask and any(asked.waits and not asked.refused for asked in read):
+                    # An outage uses no request up: the same Add sent again reads it anew.
+                    raise QuoteMemError("provider_unavailable",
+                                        "A message could not be read for a forget request yet")
                 return [asked for asked in read if not asked.unsettled]
-        messages = tuple(message for message in request.messages if message.forget_turn_key is None)
+        # A failed admission hook must not retry on the original words.
+        # The legacy reader and the local rules see the same bytes as the screen.
+        safe: dict[int, str] = {}
+        if admitted is not None and admitted.texts and ledger_behind(admitted.store) is not None:
+            from quotemem.forget.parse import screen_texts
+
+            pairs = list(zip(admitted.texts, admitted.sources, strict=True))
+            texts = screen_texts(admitted.scope, pairs, admitted.store)
+            safe = {src.ordinal: text for src, text in zip(admitted.sources, texts, strict=True)}
+        messages = tuple(
+            message.model_copy(update={"content": safe[i]}) if i in safe else message
+            for i, message in enumerate(request.messages)
+            if message.may_ask and message.forget_turn_key is None)
         operations = self._operations
         if messages and isinstance(operations, ChatRequestReader):
             read = operations.chat_requests(user_id=request.user_id, texts=[
@@ -202,7 +274,7 @@ class ChatForget:
             if read is not None:
                 return [AskedWords(words) for words in read]
         return [AskedWords(found.statement) for found in forget_requests(
-            messages, complete=self.rule == CHAT_FORGET_COMPLETE)]
+            messages, complete=True)]
 
     def carry_out(self, request: AddRequestV1, budget: RequestBudget) -> ChatForgetOutcome | None:
         """Forget what the requests of a completed Add ask to forget.
@@ -212,8 +284,8 @@ class ChatForget:
             budget: The Add's own request budget.
 
         Returns:
-            ChatForgetOutcome | None: What the requests did; None when the Add holds none
-                and the rule is not the complete one (a complete rule checks every Add).
+            ChatForgetOutcome | None: What the requests did. An Add without one is checked
+                against what was forgotten before.
 
         Raises:
             QuoteMemError: ``delivery_busy`` when the requests are still not carried out after
@@ -232,13 +304,14 @@ class ChatForget:
         # A released owner proves extraction finished, not that chat work returned.
         # Join concurrent resends before looking for that second completion.
         writer = admitted.store.writer
-        slot = writer.bind_content("forget-add-settled", [
-            admitted.scope, self.rule, request.model_dump(mode="json")])
+        slot = admitted.settlement(request, self.rule)
         context = writer.bind_content("forget-add-screen", [
             slot, parse.SCREEN_PROMPT_VERSION, parse.SCREEN_PROMPT_DIGEST])
         with gate_for(writer).operation(admitted.scope, [slot], deadline=budget.deadline):
             saved = ledger.turn(admitted.scope, slot)
-            if saved is not None:
+            # A try before this one met a passing obstacle: the requests still wait.
+            waited = saved is not None and saved.unanswered
+            if saved is not None and not waited:
                 if saved.context != context:
                     # Refresh missing readings under the new screen. The original
                     # Add cannot authorize another erasure of facts taught since.
@@ -247,23 +320,53 @@ class ChatForget:
                         update={"context": context}))
                 # Reports read the original per-request receipts. Only the count
                 # taken from this Add adjusts the owner's frozen result.
-                if self.rule != CHAT_FORGET_COMPLETE and not saved.add_taken:
-                    return None
                 return ChatForgetOutcome(forgotten=0, changed=0, marked=0, withdrawn=0,
                                          calls=0, taken=saved.add_taken)
-            outcome = self._carry_out(request, budget, admitted)
+            try:
+                outcome = self._carry_out(request, budget, admitted)
+                if isinstance(self._operations, RecordedChatForget):
+                    # An unsettled sentence may ask a question, never join a sibling's plan.
+                    pending = [row for row in self._asked(admitted)
+                               if row.unsettled and row.at and not row.waits and not row.refused]
+                    if pending:
+                        self._operations.open_chat_requests(request, pending)
+            except QuoteMemError as error:
+                # An Add that asks nothing waits for its check against what was forgotten before.
+                asks = bool(self._asked(admitted))
+                if error.code in _OF_THE_ADD or error.code in _PASSING and not asks:
+                    raise
+                if error.code not in _PASSING and (asks or waited):
+                    return self._failed(ledger, admitted.scope, slot, context, error.code)
+                # The first time the Add is answered "busy" and sent again. The requests never
+                # hold it up twice: what else it says is stored, its report names them as not
+                # done, and they wait where they stand for the same Add or the person.
+                ledger.keep_turn(admitted.scope, slot, ForgetTurnRequestsV1(
+                    context=context, requests=[], unanswered=True))
+                if not waited:
+                    raise
+                return None
+            except Exception as error:
+                return self._failed(ledger, admitted.scope, slot, context, type(error).__name__)
+            # What the provider refused to read is told as not done, and read again if this
+            # Add comes again. The Add itself is over.
             ledger.keep_turn(admitted.scope, slot, ForgetTurnRequestsV1(
-                context=context, requests=[], add_taken=0 if outcome is None else outcome.taken))
+                context=context, requests=[], add_taken=0 if outcome is None else outcome.taken,
+                unanswered=any(asked.waits for asked in self._asked(admitted))))
             return outcome
+
+    @staticmethod
+    def _failed(ledger: ForgetLedger, scope: str, slot: ContentBindingDigest,
+                context: ContentBindingDigest, why: str) -> None:
+        """End the Add's forget as not done. The Add has already committed: never repeat an
+        uncertain forget against a later revision on resend or restart."""
+        logging.getLogger(__name__).warning("Post-commit forget failed: %s", why)
+        ledger.keep_turn(scope, slot, ForgetTurnRequestsV1(
+            context=context, requests=[], add_failed=True))
 
     def _carry_out(self, request: AddRequestV1, budget: RequestBudget,
                    admitted: _AddChat | None) -> ChatForgetOutcome | None:
-        complete = self.rule == CHAT_FORGET_COMPLETE
-        shared = self._operations if (complete and isinstance(
-            self._operations, SharedChatForget)) else None
+        shared = self._operations if isinstance(self._operations, SharedChatForget) else None
         statements = self._statements(request, admitted) if shared is None else None
-        if not statements and not complete:
-            return None
         waited = False
         for attempt in range(ATTEMPTS):
             if attempt and not waited:
@@ -284,18 +387,25 @@ class ChatForget:
                         whole = frozenset(asked.words for asked in statements if asked.whole)
                         names = frozenset(asked.words for asked in statements if asked.name)
                         attributes = frozenset(row.words for row in statements if row.attribute)
-                        if complete and (whole or names or attributes):
-                            return self._operations.forget_in_chat(
-                                user_id=request.user_id, session_id=request.session_id,
-                                statements=words, request_id=request.request_id, whole=whole,
-                                names=names, attributes=attributes)
-                        if complete:
-                            return self._operations.forget_in_chat(
-                                user_id=request.user_id, session_id=request.session_id,
-                                statements=words, request_id=request.request_id)
+                        # A joint plan can reach only the common past of its requests.
+                        positions = {asked.ordinal for asked in statements}
+                        dates = [m.timestamp for i, m in enumerate(request.messages)
+                                 if m.may_ask and m.timestamp is not None
+                                 and (i in positions or None in positions)]
+                        ask: _ChatAsk = {"request_id": request.request_id}
+                        if dates or whole or names or attributes:
+                            ask.update(whole=whole, names=names, attributes=attributes)
+                        if dates:
+                            ask["before"] = min(dates)
+                        if statements and isinstance(
+                                self._operations, RecordedChatForget):
+                            ask.update(
+                                core_records=self._operations.open_chat_requests(
+                                    request, statements),
+                                answer_turn=self._operations.asking_turn(request))
                         return self._operations.forget_in_chat(
                             user_id=request.user_id, session_id=request.session_id,
-                            statements=words)
+                            statements=words, **ask)
                 except QuoteMemError as error:
                     if error.code not in _RETRYABLE:
                         raise
@@ -315,9 +425,9 @@ class ChatForget:
     def report(self, request: AddRequestV1) -> list[dict[str, object]]:
         """What each in-chat forget request of a completed Add did.
 
-        Only a complete rule (``explicit-request-v2``, the ``agent`` mode) records outcomes
-        (``forget_add:{s}``, ``StatementForget.add_forgets``); the request words come from the
-        Add itself (``forget_requests``), as the record keeps only their keyed digests.
+        The outcomes are recorded (``forget_add:{s}``, ``StatementForget.add_forgets``); the
+        request words come from the Add itself (``forget_requests``), as the record keeps only
+        their keyed digests.
 
         Returns:
             One entry per request, in message order: ``request`` (its words), ``status``
@@ -326,23 +436,67 @@ class ChatForget:
             ``forgotten``, ``withheld_spans`` (the sentences restating the fact withheld
             besides the forgotten memories' own quotes), ``bundled`` and ``earlier`` (the
             plugin's forget by statement of the same request had forgotten it before the Add
-            read it). A sentence that may be a request and could not be read for sure follows
-            as ``not_done`` with a ``message``: nothing was forgotten for it. Empty when the Add
-            holds no request or the rule is not the complete one.
+            read it). ``part_only`` is true on a ``which_one`` that asked for only a part of
+            what a memory says. A sentence that may be a request and could not be read for
+            sure follows as ``not_done`` with a ``message``: nothing was forgotten for it.
+            Empty when the Add holds no request.
         """
-        if self.rule != CHAT_FORGET_COMPLETE:
-            return []
-        return [*self._reports(request), *({
-            "request": words, "status": "not_done", "forgotten": 0, "withheld_spans": 0,
+        admitted = self._admitted(request)
+        if admitted is not None and isinstance(admitted.store, WriterStore):
+            ledger = ledger_behind(admitted.store)
+            if ledger is not None:
+                saved = ledger.turn(admitted.scope, admitted.settlement(request, self.rule))
+                if saved and saved.add_failed:
+                    return self._waiting(request, admitted, CHAT_FAILED) or [{
+                        "request": "", "status": "not_done", "forgotten": 0, "withheld_spans": 0,
+                        "bundled": 0, "earlier": False, "message": CHAT_FAILED}]
+                if saved and saved.unanswered:
+                    return self._waiting(request, admitted)
+        choices = self._operations.chat_choices if isinstance(
+            self._operations, ChatChoiceOperations) else None
+        receipt, whole = choices.report(request) if choices is not None else ([], False)
+        if whole:
+            return receipt
+        rows: list[dict[str, object]] = [*self._reports(request), *({
+            "request": asked.words, "status": "not_done", "forgotten": 0, "withheld_spans": 0,
             "bundled": 0, "earlier": False, "message": CHAT_UNCLEAR}
-            for words in self._unsettled(request))]
+            for asked in self._unsettled(request))]
+        return rows if choices is None else [*receipt, *choices.ask_chat(request, rows)]
 
-    def _unsettled(self, request: AddRequestV1) -> list[str]:
+    def _waiting(self, request: AddRequestV1, admitted: _AddChat,
+                 waits: str = CHAT_WAITS) -> list[dict[str, object]]:
+        """The report of an Add whose requests met a passing obstacle twice, or a fault: what
+        was carried out, and each other request as not done (``waits``)."""
+        told = self._reports(request)
+        if any("request_key" in row for row in told):
+            # A tagged Add's rows name each request by its sentence and key, not by its words.
+            return [*({**row, "status": "not_done", "message": waits}
+                      if row["status"] == "pending" else row for row in told), *(
+                {"request": asked.words, "status": "not_done", "forgotten": 0,
+                 "withheld_spans": 0, "bundled": 0, "earlier": False,
+                 "message": waits if asked.waits and not asked.refused else CHAT_UNCLEAR}
+                for asked in self._asked(admitted) if asked.unsettled and not asked.unheard)]
+        known = {str(row["request"]): row for row in told if row["status"] != "pending"}
+        return [known.get(words) or {
+            "request": words, "status": "not_done", "forgotten": 0, "withheld_spans": 0,
+            "bundled": 0, "earlier": False, "message": message}
+            for words, message in {
+                asked.words: CHAT_UNCLEAR if asked.unsettled and (
+                    asked.refused or not asked.waits) else waits
+                for asked in self._asked(admitted) if not asked.unheard}.items()]
+
+    @staticmethod
+    def _asked(admitted: _AddChat) -> Sequence[AskedWords]:
+        """What the Add asks to forget, or may ask, as it was read. Nothing is sent."""
+        return chat_add_requested(admitted.scope, admitted.texts, admitted.store,
+                                  admitted.sources, ask=False) or ()
+
+    def _unsettled(self, request: AddRequestV1) -> list[AskedWords]:
         """The sentences of an Add its reading could not settle (`AskedWords.unsettled`)."""
         admitted = self._admitted(request)
         read = None if admitted is None else chat_add_requested(
             admitted.scope, admitted.texts, admitted.store, admitted.sources, ask=False)
-        return [asked.words for asked in read or () if asked.unsettled]
+        return [asked for asked in read or () if asked.unsettled and not asked.unheard]
 
     def _reports(self, request: AddRequestV1) -> list[dict[str, object]]:
         """What each request the Add's reading settled did (`report`)."""
@@ -369,10 +523,20 @@ class ChatForget:
                 "request": row.statement, "status": row.status, "forgotten": row.forgotten,
                 "withheld_spans": row.withheld, "bundled": row.bundled, "earlier": row.earlier,
             }
-            remains = [ForgetRemainV1(surface=Surface.MEMORY_HEAD.value, row_ref=mid,
-                                      kind="bundled") for mid in row.lost]
+            if row.status == "which_one" and row.detail:
+                report["part_only"] = True
+            remains = list(row.remains)
+            named = {item.row_ref for item in remains
+                     if item.kind == PublicRemainKind.BUNDLED.value}
+            remains.extend(ForgetRemainV1(surface=Surface.MEMORY_HEAD.value, row_ref=mid,
+                                          kind="bundled") for mid in row.lost if mid not in named)
             if row.possible_matches:
-                report.update(possible_matches=list(row.possible_matches), message=SPELLING_HELP)
+                labels = list(row.possible_matches)
+                report.update(possible_matches=labels, message=choice_question(labels)
+                              if row.status == "which_one" else SPELLING_READ
+                              if row.status == "forgotten" else SPELLING_HELP)
+            elif row.status == NOTHING_MATCHED and row.withheld:
+                report["message"] = WORDS_WITHHELD
             if row.unchecked_evidence:
                 surface = Surface.EVIDENCE.value
                 remains.append(ForgetRemainV1(surface=surface, row_ref=surface, kind="unchecked",

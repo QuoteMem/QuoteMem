@@ -67,28 +67,44 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from quotemem.core.add_read_view import EvidenceRecord, MessageKey
+from quotemem.core.add_read_view import (
+    EntityRecord,
+    EvidenceRecord,
+    MessageKey,
+    MessageRecord,
+)
 from quotemem.core.entities import EvidenceKind
 from quotemem.core.envelope import envelope_end
-from quotemem.core.readability import MaskedText, Readability
+from quotemem.core.readability import WITHHELD_MARKER, MaskedText, Readability
+from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_USER
 from quotemem.core.source_labels import SourceLabelState
 from quotemem.core.statement import (
     COMBINING_MARKS,
     LABEL_MAX_TOKENS,
     bound_length,
     is_name,
+    label_speaker_key,
     name_norm,
+    token_contained,
     token_seq,
 )
+from quotemem.core.written_names import fold
+from quotemem.ingestion.agent_provenance import session_host
+from quotemem.ingestion.alias_naming import addressed_aliases
 from quotemem.ingestion.boundary import placeholder_at, recognized_credential_value_spans
+from quotemem.ingestion.catalog import Catalog
+from quotemem.ingestion.source_assertion_tokens import assertion_tokens
 from quotemem.ingestion.sources import (
     GENERIC_USER_FORMS,
     LabelState,
+    LabelView,
     MessageLabels,
+    RenderedSource,
     TurnLabel,
     message_key,
 )
@@ -267,10 +283,286 @@ def _word_is_name(word: str, *, first: bool) -> bool:
     letters = [char for char in word if char.isalpha()]
     if not letters or any(char.isdigit() for char in word) or word.casefold() in SENTENCE_WORDS:
         return False
-    head = letters[0]
-    if head.isupper() or not head.islower():
-        return True
-    return not first and word.casefold() in NAME_PARTICLES
+    return not letters[0].islower() or (not first and word.casefold() in NAME_PARTICLES)
+
+
+def _addressee(text: str) -> str | None:
+    """Read a possible name in the opening address, never in the body of a reply."""
+    words = assertion_tokens(text[:64])
+    if len(words) < 2 or not token_seq(words[0].text):
+        return None
+    # A standalone English exclamation ("Wow!") is too weak. Accept a
+    # name after an opener, with an optional comma, or an uncased name.
+    index = 2 if fold(words[1].text) == "," else 1
+    if not words[0].text.isascii() and fold(words[1].text) in ",!?":
+        index = 0
+    if index + 1 >= len(words) or fold(words[index + 1].text) not in ",.!?":
+        return None
+    name = words[index].text
+    if any(name_norm(name) in forms for forms in ROLE_FORMS.values()):
+        return None
+    return name if _names_a_speaker(name, None, framed=False) else None
+
+
+def reciprocal_dialogue(sources: Sequence[RenderedSource], catalog: Catalog) -> bool:
+    """Whether two alternating voices repeatedly address one another by distinct names.
+
+    This only changes the role shown to extraction. An address never binds
+    an identity, assigns a name or changes the evidence used for admission.
+    """
+    if catalog.truncated or len(catalog.entries) < 2:
+        return False
+    addressed: dict[str, Counter[str]] = {
+        MESSAGE_ROLE_USER: Counter(), MESSAGE_ROLE_ASSISTANT: Counter(),
+    }
+    previous = None
+    for source in sources:
+        if not source.fresh:
+            continue
+        role = source.role
+        if (role not in addressed or role == previous or source.run.label is not None
+                or source.attribution.speaker is not None or source.attribution.speaker_conflict
+                or source.attribution.participant_key is not None
+                or source.attribution.authenticated_self != (role == MESSAGE_ROLE_USER)
+                or WITHHELD_MARKER in source.text):
+            return False
+        previous = role
+        if name := _addressee(source.text):
+            addressed[role][name_norm(name)] += 1
+    names = [{name for name, n in counts.items() if n >= 2} for counts in addressed.values()]
+    if not all(len(group) == 1 for group in names) or not names[0].isdisjoint(names[1]):
+        return False
+    # An opening address names the listener. Without a prior identity the
+    # extractor can easily assign the reply to its own addressee instead.
+    people = [entry for entry in catalog.entries
+              if any(row.name_norm in names[0] for row in entry.names + entry.labels)]
+    return (len(people) == 1 and people[0].kind != "user"
+            and people[0].entity_type == "person" and people[0].entity_id is not None)
+
+
+def _head(parts: Sequence[EvidenceRecord]) -> EvidenceRecord | None:
+    """The first part of a message that is not erased; it carries the message metadata."""
+    placed = [part for part in parts if part.state != "erased"]
+    return min(placed, key=lambda part: part.part_no) if placed else None
+
+
+@dataclass(frozen=True, slots=True)
+class _Addresses:
+    """Addresses from a single readable two-voice exchange."""
+
+    mine: Counter[str]
+    theirs: Counter[str]
+    written: dict[str, str]
+    aliases: set[frozenset[str]]
+    replies: list[str]
+
+    def same_listener(self, first: str, second: str) -> bool:
+        """Require a direct alias or a short form with no competing reference.
+
+        A shared initial alone is insufficient. If the other voice refers to
+        either name, even a full prefix can be a different person in the room.
+        """
+        if first == second or frozenset((first, second)) in self.aliases:
+            return True
+        short, long = sorted((first, second), key=len)
+        return (len(short) > 1 and long.startswith(short)
+                and not any(token_contained(name, reply)
+                            for reply in self.replies for name in (first, second)))
+
+
+def _addresses(
+    messages: Sequence[MessageRecord], labels: LabelView, read: Readability,
+) -> _Addresses | None:
+    """Whom the two voices of one request address in a plain two-voice exchange.
+
+    The request must be nothing but two alternating voices, the authenticated user and
+    the assistant slot, without labels, metadata speakers or withheld text.
+    Count only opening addresses. Keep replies for checking whether the listener
+    also uses an addressed name elsewhere in the conversation.
+    """
+    addressed: dict[str, Counter[str]] = {
+        MESSAGE_ROLE_USER: Counter(), MESSAGE_ROLE_ASSISTANT: Counter(),
+    }
+    written: dict[str, str] = {}
+    texts: list[str] = []
+    replies: list[str] = []
+    previous: str | None = None
+    for message in messages:
+        head = _head(message.parts)
+        if head is None:
+            return None
+        role = head.role
+        text = read.render_masked(message.parts).text
+        if (role not in addressed or role == previous or labels.turns(message.key)
+                or head.speaker_entity is not None or head.source_participant is not None
+                or WITHHELD_MARKER in text):
+            return None
+        previous = role
+        texts.append(text)
+        if role == MESSAGE_ROLE_ASSISTANT:
+            replies.append(text)
+        if name := _addressee(text):
+            addressed[role][name_norm(name)] += 1
+            if role == MESSAGE_ROLE_USER:
+                written.setdefault(name_norm(name), name)
+    return _Addresses(addressed[MESSAGE_ROLE_USER], addressed[MESSAGE_ROLE_ASSISTANT],
+                      written, addressed_aliases(texts, written), replies)
+
+
+def _counterpart(
+    addresses: _Addresses, met: Callable[[str], bool],
+    meetings: dict[tuple[str, str], set[str]], occupied: Callable[[str], bool],
+) -> str | None:
+    """Choose the listener before consulting earlier greetings.
+
+    A bystander can receive a greeting too. A stored speaker or a speaker
+    from a pending request can take the current listener's place only if
+    the exchange supports both names for that listener. A borrowed decision
+    never teaches another alias.
+    """
+    mine, theirs = addresses.mine, addresses.theirs
+    repeated = [{name for name, count in counts.items() if count >= 2}
+                for counts in (mine, theirs)]
+    known = [name for name in mine if name not in theirs and met(name)]
+    if len(known) > 1:
+        return None
+    # A single known listener needs no second introduction. When several
+    # names are equally prominent, each must point directly to that listener.
+    if known and all(addresses.same_listener(known[0], name)
+                     for name in repeated[0] or mine.keys()):
+        return known[0]
+    if not all(len(group) == 1 for group in repeated) or not repeated[0].isdisjoint(repeated[1]):
+        return None
+    (listener,), (speaker,) = repeated
+    if not mine.keys().isdisjoint(theirs) or any(map(occupied, mine)):
+        return listener
+    earlier = meetings.get((speaker, listener), set()) & mine.keys()
+    matches = [name for name in earlier if addresses.same_listener(name, listener)]
+    if matches:
+        return matches[0] if len(matches) == 1 else None
+    for address in mine:
+        meetings.setdefault((speaker, address), set()).add(listener)
+    return listener
+
+
+def _named(
+    messages: Sequence[MessageRecord], labels: LabelView,
+) -> dict[MessageKey, tuple[EvidenceRecord, str]]:
+    """The assistant-slot messages whose caller names their speaker, each with its head
+    part and that name: a metadata ``speaker`` that restates no wire role, without a
+    participant tuple or a written label."""
+    found: dict[MessageKey, tuple[EvidenceRecord, str]] = {}
+    for message in messages:
+        head = _head(message.parts)
+        if (head is None or head.role != MESSAGE_ROLE_ASSISTANT or not head.speaker_entity
+                or head.source_participant is not None or labels.turns(message.key)
+                or not name_norm(head.speaker_entity)
+                or any(name_norm(head.speaker_entity) in forms for forms in ROLE_FORMS.values())):
+            continue
+        found[message.key] = (head, head.speaker_entity)
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class DialogueLabels:
+    """A `LabelView` with the speaker a dialogue settles for whole messages.
+
+    Attributes:
+        base (LabelView): The written labels: the locator and the durable decisions.
+        speakers (Mapping[MessageKey, TurnLabel]): By message of the assistant slot, the
+            implicit ``speaker`` label of the person who speaks it (`dialogue_labels`).
+    """
+
+    base: LabelView
+    speakers: Mapping[MessageKey, TurnLabel]
+
+    def turns(self, message: MessageKey) -> Sequence[TurnLabel]:
+        """Return the message's implicit speaker label, else its written labels."""
+        found = self.speakers.get(message)
+        return self.base.turns(message) if found is None else (found,)
+
+
+def dialogue_labels(
+    messages: Sequence[MessageRecord], labels: LabelView, read: Readability,
+    scope_id: str, entities: Callable[[], Iterable[EntityRecord]],
+    participant: Callable[[str], EntityRecord | None],
+) -> LabelView:
+    """Give the second voice of a two-person conversation its speaker.
+
+    A conversation between the user and another person arrives as user and assistant
+    messages. Nothing in a message says who speaks the assistant slot, so its turns had
+    no speaker, no participant and no catalog entry, and extraction read them as an
+    assistant's. Where the turns of one request address each other by two names, or the
+    user addresses a person the scope met that way before (`_counterpart`), each
+    assistant-slot message gets an implicit ``speaker`` label with the name the user
+    calls that person. From there the message is a labelled speaker's
+    turn like a written ``Name:`` line: one participant per scope and name
+    (``label_speaker_key``), a catalog entry, a speaker and handle on the extraction
+    request, and the same attribution for the judge.
+
+    A caller may name that person itself: an assistant-slot message whose metadata
+    carries a ``speaker`` and no participant tuple had a name but no participant either,
+    so it gets the same implicit label under the name the caller gave.
+
+    It settles nothing in an AI agent's session (``agent_provenance.session_host``),
+    where the assistant is never a second person, and nothing while a stored entity
+    other than that participant bears the name: then the person is already known under
+    another identity, which a second one must not split.
+
+    Args:
+        messages (Sequence[MessageRecord]): The owner's messages in order; the messages
+            of one request are consecutive.
+        labels (LabelView): Their written labels.
+        read (Readability): The read their text is rendered under.
+        scope_id (str): The scope, which keys a labelled speaker.
+        entities (Callable[[], Iterable[EntityRecord]]): Reads the scope's active
+            entities; called only when a request is such a dialogue.
+        participant (Callable[[str], EntityRecord | None]): The scope's active participant
+            with a key (``AddReadView.participant``).
+
+    Returns:
+        LabelView: ``labels``, or a `DialogueLabels` over it.
+    """
+    speakers: dict[MessageKey, TurnLabel] = {}
+    borne: dict[str, set[str | None]] | None = None
+
+    def bearers(norm: str) -> set[str | None]:
+        """Load names only if a request actually identifies a speaker."""
+        nonlocal borne
+        if borne is None:
+            borne = {}
+            for record in entities():
+                for row in (*record.names, *record.labels):
+                    borne.setdefault(row.name_norm, set()).add(record.participant_key)
+        return borne.get(norm, set())
+
+    meetings: dict[tuple[str, str], set[str]] = {}
+    requests: dict[tuple[str, str], list[MessageRecord]] = {}
+    for message in messages:
+        requests.setdefault((message.key.session_id, message.key.request_id), []).append(message)
+    for (session_id, _request), members in requests.items():
+        if session_host(session_id) is not None:
+            continue
+        named = _named(members, labels)
+        if not named:
+            found = _addresses(members, labels, read)
+            if found is None:
+                continue
+            written = found.written
+
+            def met(norm: str, written: Mapping[str, str] = written) -> bool:
+                return participant(label_speaker_key(scope_id, written[norm])) is not None
+
+            norm = _counterpart(found, met, meetings, lambda name: bool(bearers(name)))
+            if norm is None:
+                continue
+            named = {message.key: (head, written[norm]) for message in members
+                     if (head := _head(message.parts)) is not None
+                     and head.role == MESSAGE_ROLE_ASSISTANT}
+        for key, (head, name) in named.items():
+            if not bearers(name_norm(name)) - {label_speaker_key(scope_id, name)}:
+                speakers[key] = TurnLabel(head.byte_start, head.byte_start, name, "speaker")
+    return DialogueLabels(labels, speakers) if speakers else labels
 
 
 def _names_a_speaker(name: str, speaker: str | None, *, framed: bool) -> bool:
@@ -474,10 +766,9 @@ def locate_message(parts: Sequence[EvidenceRecord], read: Readability) -> Locate
             is unreadable: the message's first byte, or a readable newline with
             readable text up to the name.
     """
-    readable = [part for part in parts if part.state != "erased"]
-    if not readable:
+    head = _head(parts)
+    if head is None:
         return None
-    head = min(readable, key=lambda part: part.part_no)
     speaker = head.speaker_entity
     masked = read.render_masked(parts)
     segments = masked.segments
@@ -552,10 +843,9 @@ def self_spoken(parts: Sequence[EvidenceRecord]) -> bool:
     Returns:
         bool: False when no part is readable.
     """
-    readable = [part for part in parts if part.state != "erased"]
-    if not readable:
+    head = _head(parts)
+    if head is None:
         return False
-    head = min(readable, key=lambda part: part.part_no)
     return (head.role == "user" and head.speaker_entity is None
             and head.source_participant is None)
 

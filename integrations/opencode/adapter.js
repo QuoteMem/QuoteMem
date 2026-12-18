@@ -22,7 +22,7 @@
 // a slow or stopped QuoteMem never breaks or blocks OpenCode. Nothing is
 // written to stdout or stderr (it would corrupt the TUI); warnings go to
 // <state dir>/quotemem.log and never hold the token or message text.
-import { requestHistory } from './core/history.mjs';
+import { checkHistoryAhead, prepareRequestHistory, requestHistory } from './core/history.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -211,6 +211,8 @@ export class OpenCodeMemory {
     // (sessionID) => the final assistant text when the events carried none.
     this.lookup = null;
     this.fetchReply = null;
+    /** `(sessionID) => Promise<object[]>`: the session's messages as the host sends them, or null. */
+    this.fetchMessages = null;
     this.unwatchExit = () => {};
   }
 
@@ -405,6 +407,7 @@ export class OpenCodeMemory {
         s.block = null;
         let result = null;
         try {
+          prepareRequestHistory(this.settings);
           result = await withDeadline(this.memory.prompt({ session: sessionID, turn: s.turn, text: said }), this.promptBudget());
         } catch (error) {
           this.log.warnOnce(`prompt:${errKind(error)}`, `automatic memory skipped this turn (${errKind(error)})`);
@@ -412,6 +415,8 @@ export class OpenCodeMemory {
         if (result?.context && s.open && s.turn === (messageID ?? null)) {
           s.block = { messageID: messageID ?? null, text: result.context, kind: result.kind, via: null };
         }
+        // After recall, so the answer is fresh when the host builds its request.
+        if (this.fetchMessages) checkHistoryAhead(this.settings, () => this.fetchMessages(sessionID));
         return result;
       });
     } catch (error) {
@@ -774,6 +779,10 @@ export async function serverWith(input = {}, options = {}, overrides = {}) {
     adapter.fetchReply = async (id) => {
       const res = await client.session.messages({ path: { id } });
       return lastReplyV1(res?.data ?? res);
+    };
+    adapter.fetchMessages = async (id) => {
+      const res = await client.session.messages({ path: { id } });
+      return res?.data ?? res;
     };
   }
   return {

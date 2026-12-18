@@ -34,9 +34,9 @@ SecurityLevel = Literal["internal", "confidential", "restricted"]
 TrustTier = Literal["verified", "reported", "inferred", "untrusted"]
 UNTRUSTED: Final = "untrusted"
 """External evidence that must never speak for the user."""
-PRODUCT_PIPELINE_V48: Final = "extract-v48-gateway-deepseek-v4-1-flash-260910-medium"
-BENCH_PIPELINE_V48: Final = "extract-v48-bench-gateway-deepseek-v4-1-flash-260910-medium"
-CURRENT_EXTRACTION_PIPELINES: Final = frozenset({PRODUCT_PIPELINE_V48, BENCH_PIPELINE_V48})
+PRODUCT_PIPELINE_V50: Final = "extract-v50-gateway-deepseek-v4-1-flash-260910-medium"
+BENCH_PIPELINE_V50: Final = "extract-v50-bench-gateway-deepseek-v4-1-flash-260910-medium"
+CURRENT_EXTRACTION_PIPELINES: Final = frozenset({PRODUCT_PIPELINE_V50, BENCH_PIPELINE_V50})
 """The extraction pipelines, product and bench: the only pipeline identities.
 
 Each id is frozen in every stored policy and binding; the model it names is the logical chat

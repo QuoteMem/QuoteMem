@@ -34,6 +34,7 @@ from typing import Final, Literal, NamedTuple, Protocol
 
 from quotemem.core.entities import (
     EffectiveBasis,
+    EndedV1,
     MemoryKind,
     MemoryLifecycle,
     QuoteSpanV1,
@@ -55,6 +56,12 @@ _GRANULARITY_ORDER: Final[Mapping[TimeGranularity, int]] = {
     "HOUR": 0, "DAY": 1, "MONTH": 2, "YEAR": 3, "unanchored": 4,
 }
 """Finest first: the tie order among witnesses of one end."""
+
+
+def finest_granularity(found: Iterable[TimeGranularity]) -> TimeGranularity:
+    """The granularity a source time is rendered at: the finest its cited Evidence has, or DAY."""
+    values = tuple(found)
+    return min(values, key=_GRANULARITY_ORDER.__getitem__) if values else "DAY"
 
 
 class ByteRange(Protocol):
@@ -218,10 +225,50 @@ class ReadableQuotes:
             pass ``p_span``, ascending.
         groups (tuple[int, ...]): Indices into ``support_groups`` of the groups
             that pass ``p_group``, ascending.
+        cut (tuple[int, ...]): Indices into ``quote_spans`` of the spans a forget withheld
+            bytes of, ascending: a reader shows what is left of each (`quote_pieces`).
     """
 
     spans: tuple[int, ...]
     groups: tuple[int, ...]
+    cut: tuple[int, ...] = ()
+
+
+def quote_pieces(span: ByteRange, part: EvidencePart) -> tuple[tuple[int, int, str], ...]:
+    """What every reader shows of a quote: its readable runs, each with its message bytes.
+
+    A quote no withheld range meets is one piece, exactly as written. Of any other quote the
+    withheld bytes are left out, and so is a run without a letter or digit.
+
+    Args:
+        span (ByteRange): The quote, inside ``part``.
+        part (EvidencePart): Its Evidence, which passes ``p_src``.
+
+    Returns:
+        tuple[tuple[int, int, str], ...]: ``(byte_start, byte_end, text)`` of each piece, in
+            order; empty when no word of the quote is left.
+
+    Raises:
+        UnicodeDecodeError: If the quote or a withheld range splits a character.
+    """
+    data = part.text.encode("utf-8")
+
+    def text(start: int, end: int) -> str:
+        return data[start - part.byte_start:end - part.byte_start].decode("utf-8")
+
+    if not _intersects(span.byte_start, span.byte_end, part.withheld_spans):
+        return (span.byte_start, span.byte_end, text(span.byte_start, span.byte_end)),
+    found: list[tuple[int, int, str]] = []
+    at = span.byte_start
+    for start, end in [*sorted((held.byte_start, held.byte_end) for held in part.withheld_spans),
+                       (span.byte_end, span.byte_end)]:
+        low, high = at, min(start, span.byte_end)
+        run = text(low, high) if low < high else ""
+        if any(char.isalnum() for char in run):
+            low += len(run[:len(run) - len(run.lstrip())].encode("utf-8"))
+            found.append((low, low + len(run.strip().encode("utf-8")), run.strip()))
+        at = max(at, end)
+    return tuple(found)
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +344,8 @@ class WorldMemory:
         corrected_targets (tuple[str, ...]): For a ``historical`` memory, the target
             revision ids of the ``corrects_history`` rows of every one of its
             revisions, which an erase of the memory keeps; empty for every other memory.
+        ended (EndedV1 | None): When a superseded memory ended, from its own row, once a
+            forget took the memory that replaced it.
 
     Raises:
         ValueError: If a memory that is not ``historical`` names correction targets.
@@ -309,6 +358,7 @@ class WorldMemory:
     head: TimedVersion
     links: tuple[LinkRef, ...] = ()
     corrected_targets: tuple[str, ...] = ()
+    ended: EndedV1 | None = None
 
     def __post_init__(self) -> None:
         """Keep correction targets on ``historical`` memories only."""
@@ -416,7 +466,8 @@ class WorldEnd:
             ``corrected_valid_to``, the witness's for ``witness``.
         basis (EffectiveBasis | None): The witness's ``effective_basis``; None for
             the other sources.
-        link_id (str | None): The witness link; None for the other sources.
+        link_id (str | None): The witness link; None for the other sources and for an end
+            read from the memory's own row.
         utc_offset_minutes (int | None): The offset a window bound ``at`` was read in
             (its memory's anchor); None for a source time, which is an instant.
     """
@@ -530,6 +581,8 @@ class Readability:
     scope_id: str
     now: int
     evidence: Callable[[str], EvidenceHeader | None]
+    masked: tuple[tuple[str, int, int], ...] = ()
+    """Extra source ranges held for this read, including a request's own sentence."""
 
     def p_src(self, evidence: EvidenceHeader | None) -> bool:
         """``p_src``: whether an Evidence row may be read at all, from its header alone.
@@ -565,6 +618,8 @@ class Readability:
         return (
             evidence is not None
             and self.p_src(evidence)
+            and not any(key == span.evidence_id and low < span.byte_end and span.byte_start < high
+                        for key, low, high in self.masked)
             and not _intersects(span.byte_start, span.byte_end, evidence.withheld_spans)
         )
 
@@ -588,22 +643,49 @@ class Readability:
             version (VersionContent): The version snapshot.
 
         Returns:
-            bool: True when the version is not erased and some support group
-                passes ``p_group`` (every group supports the whole statement).
+            bool: True when the version is not erased and the Evidence of some support
+                group passes ``p_src`` (every group supports the whole statement).
+                Withheld bytes hide the quote (``p_quote``), never the statement.
         """
-        if version.statement == "":
-            return False
-        cache: dict[int, bool] = {}
+        return version.statement != "" and bool(self.sources(version))
 
-        def readable(index: int) -> bool:
-            if index not in cache:
-                cache[index] = self.p_span(version.quote_spans[index])
-            return cache[index]
+    def sources(self, version: VersionContent) -> tuple[int, ...]:
+        """The support groups whose Evidence passes ``p_src``, whatever bytes are withheld.
 
-        return any(
-            bool(group) and all(readable(index) for index in group)
-            for group in version.support_groups
+        Args:
+            version (VersionContent): The version snapshot.
+
+        Returns:
+            tuple[int, ...]: Indices into ``support_groups``, ascending.
+        """
+        cache: dict[str, bool] = {}
+
+        def stands(evidence_id: str) -> bool:
+            if evidence_id not in cache:
+                cache[evidence_id] = self.p_src(self.evidence(evidence_id))
+            return cache[evidence_id]
+
+        return tuple(
+            index for index, group in enumerate(version.support_groups)
+            if group and all(stands(version.quote_spans[member].evidence_id) for member in group)
         )
+
+    @staticmethod
+    def p_old(version_no: int, history_from: int | None) -> bool:
+        """``p_old``: whether a memory's history still tells one of its versions.
+
+        A forget that changes what a memory says, or takes one earlier wording of it, writes
+        the first version its history tells from then on (``MemoryRow.history_from``). Every
+        reader of a version that may not be the head asks this besides ``p_ver``.
+
+        Args:
+            version_no (int): The version's number.
+            history_from (int | None): The memory's ``history_from``.
+
+        Returns:
+            bool: True when no forget took the version from the history.
+        """
+        return history_from is None or version_no >= history_from
 
     def p_mem(self, lifecycle_state: str, head: VersionContent) -> bool:
         """``p_mem``: whether a memory may be read through its current head.
@@ -668,7 +750,8 @@ class Readability:
 
         Returns:
             ReadableQuotes: The ``p_span`` span indices and the ``p_group`` group
-                indices; both empty for an erased version, which has no spans.
+                indices, with the spans a forget cut; all empty for an erased version, which
+                has no spans.
         """
         spans = tuple(
             index for index, span in enumerate(version.quote_spans) if self.p_span(span)
@@ -678,7 +761,12 @@ class Readability:
             index for index, group in enumerate(version.support_groups)
             if group and all(member in readable for member in group)
         )
-        return ReadableQuotes(spans, groups)
+        if self.masked:
+            used = {index for at in groups for index in version.support_groups[at]}
+            return ReadableQuotes(tuple(index for index in spans if index in used), groups)
+        return ReadableQuotes(spans, groups, tuple(
+            index for index, span in enumerate(version.quote_spans)
+            if index not in readable and self.p_src(self.evidence(span.evidence_id))))
 
     def world_intervals(
         self, memory: WorldMemory, index: WorldIndex,
@@ -694,7 +782,8 @@ class Readability:
           end, the earliest ``effective_at`` of its witnesses, and never without
           a witness. A witness is a dated ``update`` link whose successor has a
           head that passes ``p_ver`` now, a lifecycle other than ``retracted`` and a
-          head reason other than ``retraction``.
+          head reason other than ``retraction``. With no ``update`` link left, the end a
+          forget wrote on the memory's own row (``ended``) stands for the link it deleted.
         - A ``historical`` memory stands in for each version V it corrects when it
           is V's newest correction (by ``created_commit_seq``, then id): over
           the interval where V would be world-visible, intersected with its own
@@ -795,8 +884,16 @@ class Readability:
             memory.lifecycle_state == "superseded"
             and self.p_ver(memory.head)
             and not index.corrections(memory.head_revision_id)
-            and any(True for _ in self._witnesses(memory, index))
+            and (any(True for _ in self._witnesses(memory, index))
+                 or self._own_end(memory, index) is not None)
         )
+
+    @staticmethod
+    def _own_end(memory: WorldMemory, index: WorldIndex) -> EndedV1 | None:
+        """The end a forget wrote on the memory's row, while no ``update`` link ends it."""
+        return None if any(
+            link.relation == "update" for link in index.incoming(memory.memory_id)
+        ) else memory.ended
 
     def _witnesses(
         self, memory: WorldMemory, index: WorldIndex,
@@ -815,7 +912,13 @@ class Readability:
             yield link, successor
 
     def _world_end(self, memory: WorldMemory, index: WorldIndex) -> WorldEnd | None:
-        """The world end of a memory: the earliest end among its witnesses, or None."""
+        """The world end of a memory: the earliest end among its witnesses, else the one on its
+        own row, or None."""
+        own = self._own_end(memory, index)
+        if own is not None:
+            return None if own.at is None or own.granularity is None else WorldEnd(
+                own.at, "witness", own.granularity, own.basis,
+                utc_offset_minutes=own.utc_offset_minutes)
         ends: list[WorldEnd] = []
         for link, successor in self._witnesses(memory, index):
             if link.effective_at is None:

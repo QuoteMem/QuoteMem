@@ -30,7 +30,8 @@ from quotemem.forget.parse_reply import RequestAnswer
 
 if TYPE_CHECKING:
     from quotemem.core.identity import ContentBindingDigest
-    from quotemem.forget.hidden import HiddenSource
+    from quotemem.core.message_offsets import MessageOffsets
+    from quotemem.forget.request_record import ParsedRequest
     from quotemem.store.forget_ledger import TurnRequestV1
     from quotemem.store.indexed import IndexedReader
     from quotemem.store.metadata import StrictModel
@@ -252,6 +253,7 @@ class RemainRef:
     row_ref: str
     kind: str
     count: int = 1
+    part_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,6 +449,8 @@ class SentenceParse:
     refuses: bool = False
     hidden: bool = False
     decision_id: str | None = None
+    asked: tuple[tuple[int, int], ...] = ()
+    """The characters of other sentences in which the source gives what a request asks about."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,6 +463,7 @@ class AddTurnSource:
     request_id: str
     ordinal: int
     previous: str | None = field(repr=False)
+    offsets: MessageOffsets | None = None
 
 
 def add_read_slot(bind: Callable[[str, object], str], turn_binding: str | None,
@@ -497,6 +502,17 @@ class AddReadSource:
 
 
 @dataclass(frozen=True, slots=True)
+class AskedAt:
+    """One request in its message: what the request's record is opened with."""
+
+    message: str = field(repr=False)
+    """The whole message as its reading saw it: a word withheld by now is blank, every byte
+    in its place."""
+    places: ParsedRequest
+    """The request's own byte ranges in it."""
+
+
+@dataclass(frozen=True, slots=True)
 class AskedWords:
     """What one request asks to forget, in the user's words."""
 
@@ -508,8 +524,18 @@ class AskedWords:
     unsettled: bool = False
     """Whether the words are a sentence that may ask to forget something and could not be read
     for sure: nothing is forgotten for it, and the Add's report says so."""
+    waits: bool = False
+    """Whether an unsettled sentence is read again when its Add comes again."""
+    refused: bool = False
+    """Whether the provider refused to read it: an answer, so its Add does not wait for it."""
+    unheard: bool = False
+    """Whether no reader called it a request before the provider failed: no report names it."""
     attribute: bool = False
     """Whether it asks for a single attribute."""
+    ordinal: int | None = None
+    """Message in the Add that supplied this request."""
+    at: AskedAt | None = field(default=None, repr=False)
+    """Where that message says it; None when no parse read it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -524,8 +550,6 @@ class AddParseInput:
     """The judge transport of one typed call; None when the unit has none."""
     bind: Callable[[str, object], str] | None = None
     """The workspace's keyed digest; None when the unit has none."""
-    stage_hidden: Callable[[HiddenSource], None] | None = None
-    """Collect content-free unsettled source coordinates for the unit's Writer."""
     store: HookStore | None = None
     """The user's store, for the words it holds of a message that asks to forget."""
     turns: Mapping[str, AddTurnSource] = field(default_factory=dict[str, AddTurnSource])
@@ -573,6 +597,14 @@ class ReadQuote:
 
 
 @dataclass(frozen=True, slots=True)
+class ReadVariant:
+    """Only validated alternatives about the same request, in original source bytes."""
+
+    asked: tuple[ReadQuote, ...]
+    scope: tuple[ReadQuote, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ReadRequest:
     """A sentence's bound request decision and its validated source quotes.
 
@@ -598,6 +630,15 @@ class ReadRequest:
     replacement: ReadQuote | None
     decision_id: str | None
     reason: str | None
+    variants: tuple[ReadVariant, ...] = ()
+    part_only: bool = False
+    """Authority is limited to an exact part with a proved retained complement."""
+    corrected_earlier: bool = False
+    """The saved read proved a correction before this sentence in the same message."""
+    split: bool = False
+    """The votes did not agree on ``kind``: the store chose it (``rules.chosen_kind``)."""
+    mostly_whole: bool = False
+    """More votes read it as asking for all of a thing than for one detail of it."""
 
     @property
     def settled(self) -> bool:
@@ -674,12 +715,23 @@ class ReadRequests(Protocol):
 class RequestRange:
     """A request or pending sentence in one user message, as UTF-8 byte offsets in it:
     ``[start, end)`` the request, ``[end, stop)`` what the user told with it in its sentence,
-    ``asked`` its asked quotes (empty for a pending sentence)."""
+    ``asked`` its asked quotes (empty for a pending sentence), ``separate`` a
+    qualifier outside those quotes in the same authenticated message. ``topic``: it asks
+    for all of a thing, or the readers did not agree what it asks for (``rules.asks_topic``);
+    ``kind``: what they agreed on; ``mostly_whole``: more of them read it as asking for all of
+    a thing than for one detail of it."""
 
     start: int
     end: int
     stop: int
     asked: tuple[tuple[int, int], ...] = ()
+    part_only: bool = False
+    scoped: bool = False
+    separate: bool = False
+    pending: bool = False
+    topic: bool = False
+    kind: ReadKind | None = None
+    mostly_whole: bool = False
 
 
 type RequestRanges = Callable[
@@ -931,14 +983,17 @@ def in_apply(effects: ApplyEffects) -> tuple[RemainRef, ...]:
     return tuple(remain for hook in HOOKS.on_apply_txn for remain in hook(effects))
 
 
-_APPLIED: ContextVar[list[RemainRef] | None] = ContextVar("forget_applied", default=None)
+_APPLIED: ContextVar[dict[RemainRef, None] | None] = ContextVar("forget_applied", default=None)
+"""The remains kept for this context's verdicts, each once, as keys in the order they came: a
+sweep of a large scope reports thousands, and finding each new one in a list of all the
+earlier ones made keeping them quadratic."""
 
 
 @contextmanager
 def applying() -> Iterator[None]:
     """Keep the remains the ``on_apply_txn`` hooks return for the forgets of the ``with`` body
     (`applied`): the verdicts given in it see them (`verdict`)."""
-    token = _APPLIED.set([])
+    token = _APPLIED.set({})
     try:
         yield
     finally:
@@ -949,7 +1004,8 @@ def applied(remains: Sequence[RemainRef]) -> None:
     """Keep the remains of an apply transaction that committed, for this context's verdicts."""
     kept = _APPLIED.get()
     if kept is not None:
-        kept.extend(remain for remain in remains if remain not in kept)
+        for remain in remains:
+            kept.setdefault(remain)
 
 
 def applied_remains() -> tuple[RemainRef, ...]:
@@ -984,16 +1040,18 @@ def verdict(request: VerdictInput, old: bool) -> Veto:
     after it. The remains of every hook that did not clear are returned together, with the
     remains this context's apply transactions returned (`applied_remains`): any stops it."""
     left = () if request.site in PER_TARGET_SITES else applied_remains()
+    vote = hook_verdict(request, old)
+    return Veto(False, (*vote.remains, *left), vote.kind) if left else vote
+
+
+def hook_verdict(request: VerdictInput, old: bool) -> Veto:
+    """Return the independent vote when the caller accounts for applied remains itself."""
     if not HOOKS.verdict_veto and not HOOKS.verdict_authority:
-        if left:
-            return Veto(clear=False, remains=left)
         return VETO_CLEAR if old else Veto(clear=False)
     answers = [authority(request, old) for authority in HOOKS.verdict_authority[:1]]
     if not answers:
         answers.append(VETO_CLEAR if old else Veto(clear=False))
     answers += [veto(request) for veto in HOOKS.verdict_veto]
-    if left:
-        answers.append(Veto(clear=False, remains=left))
     stopped = [answer for answer in answers if not answer.clear]
     if not stopped:
         return VETO_CLEAR

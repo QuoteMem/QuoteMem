@@ -63,7 +63,7 @@ from quotemem.agent.transcripts import (
     within,
 )
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.platform_files import ensure_private_directory, open_private_file
+from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
 
 IMPORTS_FILE: Final = Path("console") / "imports.sqlite3"
 """The jobs' file, relative to the data directory."""
@@ -359,12 +359,14 @@ def _matches(project: str | None, filters: Sequence[str]) -> bool:
 def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: set[str],
                  live_since: int | None, now_ms: int, plan: Plan | None = None,
                  only: frozenset[str] | None = None, capture: Capture = DEFAULT_CAPTURE,
-                 seen: set[str] | None = None,
+                 seen: set[str] | None = None, forgotten: bool = False,
+                 keys: list[list[str]] | None = None,
                  ) -> list[tuple[list[Turn], list[dict[str, object]]]]:
     """The batches of one session to send, each with its messages, counting into ``plan``.
 
     ``only``: rebuild exactly these turns (a job sending a planned Add), ignoring the range,
-    the ledger and the live cutoff, which the plan already applied.
+    the ledger and the live cutoff, which the plan already applied. ``keys`` receives, for
+    each batch, the host's turn id of each message (``x-quotemem-turns``).
     """
     sid = f"{session.host}:{session.session_id}"
     cells: dict[int, list[tuple[Turn, Wired]]] = {}
@@ -381,7 +383,9 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
                     request.since_ms is not None and at < request.since_ms)):
                 continue
             reason: str | None = None
-            if at is None:
+            if forgotten:
+                reason = "forgotten_conversation"
+            elif at is None:
                 reason = "untimed"
             elif live_since is not None and at >= live_since:
                 reason = "saved_live"
@@ -413,6 +417,8 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
         for group in groups:
             batches.append(([turn for turn, _ in group],
                             [message for _, wired in group for message in wired.messages]))
+            if keys is not None:
+                keys.append([turn.key for turn, wired in group for _ in wired.messages])
         if plan is not None:
             for _, wired in cell:
                 plan.redacted += wired.redacted
@@ -423,7 +429,8 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
 def build_plan(request: PlanRequest, *, environment: Mapping[str, str], keep: bool,
                done: set[str], live_since: int | None, now_ms: int,
                home: Path | None = None, capture: Capture = DEFAULT_CAPTURE,
-               live_from: Callable[[str], int | None] = lambda _session: None) -> Plan:
+               live_from: Callable[[str], int | Literal["forgotten_conversation"] | None]
+               = lambda _session: None) -> Plan:
     """Read a host's files for a preview; no content is kept beyond the counts.
 
     ``live_since``: when the host's plugin was first seen; ``live_from(session)``: when the
@@ -448,11 +455,12 @@ def build_plan(request: PlanRequest, *, environment: Mapping[str, str], keep: bo
             session.project, request.exclude_projects) or (
             bool(request.projects) and not _matches(session.project, request.projects))
         sid = f"{session.host}:{session.session_id}"
-        cutoffs = [at for at in (live_since, None if excluded else live_from(sid))
-                   if at is not None]
+        start = None if excluded else live_from(sid)
+        cutoffs = [at for at in (live_since, start) if isinstance(at, int)]
         batches = session_adds(session, request, keep=keep, done=done,
                                live_since=min(cutoffs) if cutoffs else None, now_ms=now_ms,
-                               plan=None if excluded else plan, capture=capture, seen=seen)
+                               plan=None if excluded else plan, capture=capture, seen=seen,
+                               forgotten=start == "forgotten_conversation")
         turns = sum(len(turns) for turns, _ in batches)
         if excluded:
             if turns:
@@ -548,7 +556,8 @@ def _moment(value: object, *, end: bool) -> int | None:
         start = _day_start(value)
         if not end:
             return start
-        following = datetime.fromtimestamp(start / 1000).astimezone() + timedelta(days=1)
+        # Resolve the next local midnight with its own UTC offset after a clock change.
+        following = datetime.fromtimestamp(start / 1000) + timedelta(days=1)
         return int(following.replace(hour=0, minute=0, second=0).timestamp() * 1000)
     raise QuoteMemError("invalid_request", "A date is YYYY-MM-DD or epoch milliseconds")
 
@@ -606,7 +615,8 @@ class ImportStore:
             db: sqlite3.Connection | None = None
             try:
                 os.close(open_private_file(self.path, os.O_RDWR | os.O_CREAT))
-                db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+                db = sqlite3.connect(sqlite_uri(self.path), uri=True,
+                                     check_same_thread=False, isolation_level=None)
                 db.execute("PRAGMA secure_delete=ON")
                 tables = {row[0] for row in db.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -651,9 +661,10 @@ class ImportStore:
             return work(self._db)
 
 
-def _totals(adds: int, turns: int) -> dict[str, object]:
+def _totals(adds: int, turns: int, forgotten: int) -> dict[str, object]:
+    skipped = {"forgotten_conversation": forgotten} if forgotten else {}
     return {"adds": adds, "turns": turns, "adds_done": 0, "turns_stored": 0, "memories": 0,
-            "skipped": {}, "failed_adds": 0, "calls": {"chat": 0, "embedding": 0},
+            "held": 0, "skipped": skipped, "failed_adds": 0, "calls": {"chat": 0, "embedding": 0},
             "tokens": {"chat_input": 0, "chat_output": 0, "embedding": 0}}
 
 
@@ -686,7 +697,12 @@ class ServicePort(Protocol):
         """When the service first saw the host's live plugin; None if never."""
         ...
 
-    def live_session_start(self, user_id: str, session_id: str) -> int | None:
+    def session_labels(self, user_id: str) -> Callable[[str], str | None]:
+        """Project tool-supplied titles for the preview only."""
+        ...
+
+    def live_session_start(self, user_id: str, session_id: str,
+                           ) -> int | Literal["forgotten_conversation"] | None:
         """When the store's first Add of a session other than an import's was said; None
         when it holds none (or cannot tell)."""
         ...
@@ -727,6 +743,8 @@ class HistoryImports:
         self.wake = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sessions: dict[str, tuple[int, Session]] = {}
+        self._turns: dict[str, list[str]] = {}
+        """The host turn id of each message of an Add about to be sent (`body_of`)."""
         self._last_live_ms = 0
         self._last_sent_ms = 0
         self.log: Callable[[dict[str, object]], None] = lambda _line: None
@@ -769,6 +787,10 @@ class HistoryImports:
         plan = build_plan(plan_request, environment=self.environment, keep=keep, done=done,
                           live_since=live_since, now_ms=now, home=self.home, capture=capture,
                           live_from=lambda session: self.port.live_session_start(user, session))
+        labels = self.port.session_labels(user)
+        listed = plan.listed[:MAX_SESSIONS_LISTED]
+        for row in listed:
+            row["session_id"] = labels(str(row["session_id"]))
         job_id = f"imp-{secrets.token_hex(8)}"
         document: dict[str, object] = {
             "preview_id": job_id, "host": host, "user_id": user, "found": plan.found,
@@ -781,7 +803,7 @@ class HistoryImports:
             "unreadable_files": dict(sorted(plan.unreadable.items())),
             "projects": [{"project": project or None, "sessions": counts[0], "turns": counts[1]}
                          for project, counts in sorted(plan.projects.items())],
-            "session_list": plan.listed[:MAX_SESSIONS_LISTED],
+            "session_list": listed,
             "sessions_listed": min(len(plan.listed), MAX_SESSIONS_LISTED),
             "estimate": estimate(len(plan.adds), plan.chars, self.port.prices()),
             "expires_at_ms": now + PREVIEW_TTL_MS,
@@ -794,14 +816,15 @@ class HistoryImports:
             for old in stale:
                 db.execute("DELETE FROM import_item WHERE job_id=?", (old,))
                 db.execute("DELETE FROM import_job WHERE job_id=?", (old,))
+            totals = _totals(len(plan.adds), plan.turns,
+                             plan.skipped.get("forgotten_conversation", 0))
             summary = {name: value for name, value in document.items()
                        if name not in ("session_list", "projects")}
             db.execute(
                 "INSERT INTO import_job VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job_id, host, user, "previewed", plan_request.since_ms,
                  plan_request.until_ms, int(keep), now, None, None, now,
-                 json.dumps(summary, sort_keys=True), json.dumps(_totals(
-                     len(plan.adds), plan.turns)), None, None))
+                 json.dumps(summary, sort_keys=True), json.dumps(totals), None, None))
             db.executemany(
                 "INSERT INTO import_item VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 [(job_id, seq, add.session_id, add.path, json.dumps(add.turn_keys), add.at_ms,
@@ -1008,12 +1031,15 @@ class HistoryImports:
         settings = cast(dict[str, object], item.get("capture") or {})
         capture = Capture(bool(settings.get("assistant", True)),
                           int(cast(int, settings.get("max_chars", MAX_MESSAGE_CHARS))))
+        turn_keys: list[list[str]] = []
         batches = session_adds(session, never, keep=keep, done=set(), live_since=None,
-                               now_ms=self.clock_ms(), only=frozenset(keys), capture=capture)
-        for turns, messages in batches:
+                               now_ms=self.clock_ms(), only=frozenset(keys), capture=capture,
+                               keys=turn_keys)
+        for (turns, messages), said in zip(batches, turn_keys, strict=True):
             # A rotated id (`_rotate`) keeps the planned id as its start.
             if [turn.key for turn in turns] == keys and sid == item["session_id"] \
                     and cast(str, item["request_id"]).startswith(request_id(sid, turns)):
+                self._turns[cast(str, item["request_id"])] = said
                 return {"user_id": user, "session_id": sid, "request_id": item["request_id"],
                         "messages": messages}
         return None
@@ -1062,7 +1088,9 @@ class HistoryImports:
         (the job was paused or cancelled; it is read again later under the same id); 504
         ``import_timeout``: still not stored after `POLL_LIMIT_MS`."""
         started = self.clock_ms()
+        turns = self._turns.pop(cast(str, body.get("request_id")), None)
         headers = {"prefer": "respond-async",
+                   **({} if turns is None else {"x-quotemem-turns": json.dumps(turns)}),
                    "x-quotemem-client": f"{CLIENT_PREFIX}{host}" + (
                        f"/{self.release}" if 0 < len(self.release) <= 32 and all(
                            char.isascii() and (char.isalnum() or char in "._+-")
@@ -1105,6 +1133,13 @@ class HistoryImports:
             return True
         if not await self._gate(job_id, sleep, settling=settling):
             return True
+        # The conversation may have been forgotten while this job waited.
+        start = await asyncio.to_thread(self.port.live_session_start, user,
+                                        cast(str, item["session_id"]))
+        if start == "forgotten_conversation":
+            await asyncio.to_thread(self._settle, job_id, host, user, item, "skipped",
+                                    {"reason": start}, None)
+            return True
         body = await asyncio.to_thread(self.body_of, cast(Host, host), user, keep, item)
         seq = cast(int, item["seq"])
         if body is None:
@@ -1121,15 +1156,21 @@ class HistoryImports:
         if status == 0:
             return True
         if status == 200:
-            agent = document.get("agent")
-            if isinstance(agent, dict) and cast(dict[str, object], agent).get("refused_units"):
+            report = document.get("agent")
+            agent = cast(dict[str, object], report) if isinstance(report, dict) else {}
+            reasons = agent.get("reasons")
+            count = (cast(dict[str, object], reasons).get("possible_restatement")
+                     if isinstance(reasons, dict) else None)
+            held = count if type(count) is int else 0
+            if agent.get("refused_units"):
                 await asyncio.to_thread(self._settle, job_id, host, user, item, "failed",
-                                        {"status": status, "code": "extraction_refused"}, used)
+                                        {"status": status, "code": "extraction_refused",
+                                         "held": held}, used)
                 return True
-            added = cast(dict[str, object], agent).get("added") if isinstance(
-                agent, dict) else None
+            added = agent.get("added")
             await asyncio.to_thread(self._settle, job_id, host, user, item, "stored", {
-                "status": 200, "memories": added if isinstance(added, int) else 0}, used)
+                "status": 200, "held": held, "memories": added if isinstance(added, int) else 0},
+                used)
         elif status == 429 and code == "spend_cap_reached":
             self._set_wait(job_id, "daily_limit")
             hint = _retry_after(headers)
@@ -1192,6 +1233,8 @@ class HistoryImports:
             row = db.execute("SELECT totals FROM import_job WHERE job_id=?",
                              (job_id,)).fetchone()
             totals = cast(dict[str, object], json.loads(row[0]))
+            totals["held"] = (cast(int, totals.get("held", 0))
+                              + cast(int, outcome.get("held", 0)))
             totals["adds_done"] = cast(int, totals["adds_done"]) + 1
             if state == "stored":
                 totals["turns_stored"] = cast(int, totals["turns_stored"]) + len(keys)
@@ -1279,10 +1322,14 @@ def _finish(db: sqlite3.Connection, job_id: str, host: str, user: str, now: int)
 def _job_document(row: Sequence[object]) -> dict[str, object]:
     (job_id, host, user, state, since, until, created, started, finished, updated, preview,
      totals, wait, error) = row
+    counts = json.loads(cast(str, totals))
+    counts.setdefault("held", 0)  # Jobs started before review counts were recorded.
+    hint = ("Run `quotemem import held` for this user to review the original messages "
+            "in your own copy and confirm or drop each item." if counts["held"] else None)
     return {"job_id": job_id, "host": host, "user_id": user, "state": state,
             "range": {"since_ms": since, "until_ms": until}, "created_ms": created,
             "started_ms": started, "finished_ms": finished, "updated_ms": updated,
-            "preview": json.loads(cast(str, preview)), "totals": json.loads(cast(str, totals)),
+            "preview": json.loads(cast(str, preview)), "totals": counts, "held_hint": hint,
             "wait": wait, "error": error}
 
 

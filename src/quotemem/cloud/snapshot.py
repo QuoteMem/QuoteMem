@@ -36,8 +36,7 @@ from typing import Any, Final, cast
 from quotemem.agent.photos import prune_copy, shred_seq
 from quotemem.cloud.formats import COPIED_FILES, IDENTITY_FILES, REQUIRED_IDENTITY, CloudError
 from quotemem.cloud.sqlite_pages import ScrubResult, scrub_database
-from quotemem.core.platform_files import ensure_private_directory, open_private_file
-from quotemem.forget.recall_hide import hidden_in
+from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
 from quotemem.store.erasure_gate import known_gate
 from quotemem.store.records_scrub import compacted_at, queued_scopes, scrub_seq
 
@@ -161,7 +160,7 @@ def quiet_reason(writer: Any, deleting: Callable[[], bool], *, now: int) -> str 
     reader = writer.indexed_reader()
     for row in _scope_rows(writer):
         scope = cast(str, row["key"]).split(":", 1)[1]
-        if reader.scope_fences(scope) or hidden_in(writer, scope, now=now):
+        if reader.scope_fences(scope):
             return "forget_open"
     if queued_scopes(writer):
         return "scrub_pending"
@@ -209,7 +208,7 @@ def _digest(path: Path) -> str:
 
 def _backup(source: sqlite3.Connection, staged: Path) -> ScrubResult:
     os.close(open_private_file(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-    target = sqlite3.connect(staged)
+    target = sqlite3.connect(sqlite_uri(staged), uri=True)
     try:
         # Staging is discarded after an interrupted run and rebuilt before the next upload.
         target.execute("PRAGMA synchronous = OFF")
@@ -222,7 +221,7 @@ def _backup(source: sqlite3.Connection, staged: Path) -> ScrubResult:
 
 
 def _uri(path: Path) -> str:
-    return f"{path.as_uri()}?mode=ro"
+    return sqlite_uri(path, "mode=ro")
 
 
 def staging_bytes(data_dir: Path) -> int:

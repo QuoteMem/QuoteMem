@@ -17,7 +17,7 @@ name: Release
 # trusts the GitHub OIDC token of this repository's owner.
 #
 # Nothing is published until the commit passes CI (including npm tests on Node 20 and 24)
-# and the `verify`, `validate-server-json` and desktop bundle jobs pass: the
+# and the `strict`, `verify`, `validate-server-json` and desktop bundle jobs pass: the
 # package contents, the server smoke test, the built wheel installed in a fresh
 # environment with every dependency resolved from PyPI alone, so a dependency
 # that is not on PyPI yet stops the release before anything is uploaded, and
@@ -49,6 +49,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  strict:
+    name: Strict Pyright (Python 3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.11.21"
+          python-version: "3.12"
+          enable-cache: false
+
+      # Install the project from pyproject.toml, with the transitive versions it
+      # was tested with held by .github/ci/constraints.txt.
+      - name: Install from pyproject.toml
+        run: |
+          uv venv .venv
+          uv pip install --constraints .github/ci/constraints.txt --editable ".[dev,bench]"
+
+      - name: Type check (pyright, strict)
+        run: uv run --no-sync pyright
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -369,6 +398,7 @@ jobs:
           trap 'hdiutil detach "$mount" -quiet || true' EXIT
           uv run --no-project --python 3.12 -- python -I .github/ci/bundle_smoke.py \
             --tree "$mount/QuoteMem.app/Contents/Resources" --work "$RUNNER_TEMP/smoke"
+          uv run --no-project --python 3.12 -- python -I .github/ci/macos_menu.py "$mount/QuoteMem.app"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundle-macos-arm64-${{ github.ref_name }}
@@ -381,7 +411,7 @@ jobs:
     # this repository, running in the `pypi` environment. The desktop bundle
     # jobs gate it too: they are the release's first run of the wheel on
     # Windows and macOS. publish-npm runs after it, so they gate npm as well.
-    needs: [build, verify, verify-ci, validate-server-json, bundle-windows, bundle-macos-arm64]
+    needs: [build, strict, verify, verify-ci, validate-server-json, bundle-windows, bundle-macos-arm64]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
@@ -607,32 +637,44 @@ jobs:
           ls -l "${files[@]}"
           notes="**${VERSION} starts with an empty folder. Import your conversations.**
 
-          Keep the old folder separate. QuoteMem ${VERSION} cannot open data from earlier versions. After setup, run \`quotemem import claude-code\`, \`quotemem import codex\` or \`quotemem import cursor\` and check the preview.
+          Stop the old service and move its data folder aside, even if you used 0.6.0. Previous forget requests do not carry over, so ask again after the import.
 
-          ## What’s new since 0.5.0
+          ## What’s new since 0.6.0
 
-          - Set up the desktop app on Windows or a Mac with Apple silicon. Preview the cost of importing your chats before you confirm.
-          - Share memories with WorkBuddy, Claude Desktop and Cherry Studio. Choose separate models for chat, review and embeddings.
-          - Ask the console assistant about a memory or two people, then follow a quote back to the original text. Add photos and dated diary entries. Forgetting someone also deletes photos they’re tagged in, including group pictures.
-          - Choose your own figure on the **You** card in Parallel City, Cloud Isles and Pixel. In Parallel City, open **Place** to try [Lyon, Place Bellecour](https://github.com/QuoteMem/QuoteMem/releases/tag/lyon-bellecour-2-1.0) (50 MB download, 94 MB on disk). Map data from Métropole de Lyon, 2018 to 2023.
-          - Give a new value and ask QuoteMem to forget the old one in the same message. QuoteMem now nearly always keeps the new value. In our small test of four situations tried three times each, a prerelease build of ${VERSION} removed the old value and kept the new one in 11 of 12 tries. Version 0.5.5 did both in none of 12.
-          - QuoteMem checks what you can still read before saying it has forgotten something. It can tell people apart in one message and keep their facts when you correct a name.
-          - Forget by ID without a model using \`local_only\`. In our scripted test on a large store, a standard forget by ID took a few minutes, down from over a quarter of an hour.
-          - QuoteMem filters recognised forgotten details from old imports and late messages. Supported chat hooks can mask them when you resume a conversation.
+          - **The rest of the message stays.** 0.6.0 often hid other facts told in the same message. ${VERSION} decides about each memory and each sentence by itself.
+          - **Questions with numbers.** If your request is unclear, QuoteMem asks, usually with numbered choices. One of them changes nothing. Answer with the number in your next message.
+          - **The reply names what is left.** If another memory still tells the fact, the reply says \`incomplete\` and shows it. If a request cannot be carried out, the reply says so and your message is saved all the same.
+          - **Say which value you mean ([#10](https://github.com/QuoteMem/QuoteMem/issues/10)).** If your favorite color changed from turquoise to lavender, forget turquoise and lavender stays. Forget lavender and turquoise stays in the past. Name both to remove both.
+          - **Forget more at once.** Select up to 100 memories in **Memories** or a whole conversation in **Original text**. In a scripted test with 18,000 memories, forgetting one memory by its ID took about 50 seconds instead of 200.
+          - **Review held messages.** An old message that may repeat a forgotten fact waits in **Memories**. Save it or leave it out.
+          - **Embeddings on your computer ([#11](https://github.com/QuoteMem/QuoteMem/issues/11)).** Choose **Local** in setup for Qwen3. The first start downloads about 665 MB. Chat and review still use the chat model you chose.
+          - **Use it on your phone.** On a private network you trust, scan the QR code under [Settings → Phone](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#use-quotemem-on-your-phone).
+          - **Places.** [Build your own square](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/cli.md#build-your-own-place) in Parallel City, or [turn 20 to 200 photos of a statue or a facade into a 3D model](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/cli.md#build-3d-models-of-places-from-your-photos). The photos stay on your computer.
+          - **Fixed.** The menu bar icon shows on Macs with Rosetta. Windows opens data folders with long paths. If your chat provider refuses the key, has no quota left or cannot be reached, saved messages wait and go on later. With privacy data kept, a password that a long message cuts in two is masked in both parts before it goes to a model. The \`place\` and \`compact\` commands work in the desktop and npm versions.
 
-          Thanks to shao-zhijie for [#8](https://github.com/QuoteMem/QuoteMem/pull/8). [Full changelog](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md)
+          [Full changelog](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md)
 
-          ## Known issues
+          ## Import your conversations
 
-          - Forgetting one detail can take nearby facts too. Check what was removed.
-          - If you give the old and new numbers in one sentence, the new number can still appear only in the original text.
-          - For several hundred memories, choose **Continue** if prompted and review the next plan.
-          - A forgotten fact can come back in other words, especially in another language. Check after importing old chats.
-          - MCP-only tools keep their own history. Start a new chat to leave it behind.
+          After setup, run \`quotemem import claude-code\`, \`quotemem import codex\` or \`quotemem import cursor\`. Check the preview before you confirm.
+
+          ## Known limits
+
+          - QuoteMem often asks back although your request seems clear.
+          - A memory you named can stay, more often than in 0.6.0. The reply then says \`incomplete\` or that nothing matched. You can remove any memory yourself in **Memories**.
+          - The reply often says \`incomplete\` when all you asked for is gone.
+          - Ask for one thing in each sentence. If one sentence names two things, QuoteMem often forgets only one of them, even when the reply says “forgotten”.
+          - If you want only a detail gone, QuoteMem may ask for the exact words or offer only the whole memory or nothing.
+          - The fact can stay in an earlier message in other words, and words next to it can be hidden too. Check **Original text**.
+          - Rarely, a forget can take a fact you did not ask about, or say “forgotten” while another memory still tells it. Look in **Memories** after a forget. Tell QuoteMem a missing fact again, or remove a memory that is still there.
+          - QuoteMem is made mainly for English. Most everyday requests in Chinese work, but it asks back or leaves a memory in place more often.
+          - When you resume or import a chat, an unfamiliar wording of a forgotten fact can still reach a model. Tools connected only through MCP keep their own history.
+
+          [All limits and what to do](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/forgetting.md#limits)
 
           ## Downloads
 
-          Install with \`pip install quotemem==${VERSION}\` or \`npm install quotemem@${VERSION}\`. Desktop users can open \`README.txt\` in \`QuoteMem-${VERSION}-windows-x64.zip\` or \`QuoteMem-${VERSION}-macos-arm64.dmg\`. See \`SHA256SUMS\` for checksums. Of the attachments, the wheel, the sdist and the .tgz are the files published to PyPI and npm."
+          Install with \`pip install quotemem==${VERSION}\` or \`npm install quotemem@${VERSION}\`. Desktop users can open \`README.txt\` in \`QuoteMem-${VERSION}-windows-x64.zip\` or \`QuoteMem-${VERSION}-macos-arm64.dmg\`. Both Mac apps are signed ad hoc and lack Apple notarization. See the [first-opening steps](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/desktop.md#mac) if macOS blocks them. See \`SHA256SUMS\` for checksums. Of the attachments, the wheel, the sdist and the .tgz are the files published to PyPI and npm."
           # Only the highest vX.Y.Z tag becomes Latest, so a backport or a rerun of an old tag does not.
           highest="$(gh api --paginate "repos/${GH_REPO}/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
           latest=false

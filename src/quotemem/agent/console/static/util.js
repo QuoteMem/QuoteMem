@@ -298,6 +298,8 @@
     overlays.push(entry);
     requestAnimationFrame(function () {
       backdrop.classList.add("in");
+      /* What opened it may have put the focus on one of its controls already. */
+      if (panel !== document.activeElement && panel.contains(document.activeElement)) { return; }
       var target = panel.querySelector("[autofocus]") || focusables(panel)[0] || panel;
       target.focus();
     });
@@ -538,6 +540,125 @@
   QM.sourceRow = sourceRow;
   QM.sepLine = sepLine;
   QM.el = el;
+
+  /* What a numbered answer to a forget takes (`takes` of its row): the words that label the row,
+     and whether the rows are the ways to answer for one memory, so that one is picked. */
+  var TAKES = { part: "forget.takes_part", whole: "forget.takes_whole", nothing: "forget.takes_nothing" };
+  QM.forgetTakes = {
+    key: function (row) { return Object.prototype.hasOwnProperty.call(TAKES, row.takes) ? TAKES[row.takes] : null; },
+    one: function (rows) {
+      return rows.some(function (row) { return row.takes === "part" || row.takes === "nothing"; });
+    },
+    /* A part that leaves what its memory says now takes only earlier words about it. Its text is
+       then the same as the memory's other rows, so the row says what goes. */
+    earlier: function (rows, row) {
+      return row.takes === "part" && rows.some(function (other) {
+        return other !== row && other.memory_id === row.memory_id && other.statement === row.statement;
+      }) ? "forget.takes_earlier" : null;
+    }
+  };
+
+  /* A choice can follow a write. "Keep this" is an answer, not a receipt. */
+  var FORGET_LINE = { forgotten: "add.r_forget_done", verified: "forget.done", nothing_matched: "add.r_forget_none",
+    which_one: "forget.which_line", choose: "add.r_forget_choose", incomplete: "add.r_forget_part",
+    not_done: "add.r_forget_not_done", left: "add.r_forget_left" };
+
+  function changed(f) { return f.forgotten > 0 || f.withheld_spans > 0; }
+
+  /* Where else a forget that did what was asked found something that may still tell it:
+     "messages", "memories", or null when the answer says that anything else is left to do. */
+  QM.forgetRest = function (f) {
+    var left = Array.isArray(f.remains) ? f.remains : [];
+    if (f.status !== "incomplete" || !left.length || !left.every(function (r) {
+      return r && (r.kind === "readable" || r.kind === "unchecked") &&
+        (r.surface === "evidence" || r.surface === "memory" || r.surface === "memory_head");
+    })) { return null; }
+    return left.some(function (r) { return r.surface === "evidence"; }) ? "messages" : "memories";
+  };
+
+  QM.forgetLine = function (f) {
+    if (changed(f) && QM.forgetRest(f)) { return "add.r_forget_rest"; }
+    if (f.status === "left" && changed(f)) { return "add.r_forget_left_part"; }
+    if (f.status === "nothing_matched" && f.withheld_spans > 0) { return "forget.words_withheld"; }
+    if (f.status === "choose" || f.status === "which_one") {
+      if (changed(f)) { return "add.r_forget_choose"; }
+      var rows = f.choices || [];
+      if (f.part_only || rows.some(function (row) { return row.takes === "part"; }) && rows.every(function (row) {
+        return row.memory_id === rows[0].memory_id;
+      })) { return "forget.part_line"; }
+    }
+    return FORGET_LINE[f.status] || "add.r_forget_pending";
+  };
+
+  QM.forgetCounts = function (f) {
+    var parts = [];
+    if (f.forgotten > 0) { parts.push(QM.tn("forget.n_memories", f.forgotten)); }
+    if (f.withheld_spans > 0) {
+      parts.push(QM.tn(parts.length ? "forget.n_more_sentences" : "forget.n_sentences", f.withheld_spans));
+    }
+    return parts.join(" · ");
+  };
+
+  /* The service's standard notices (api/memory_forget.py) and the console's own words for them. */
+  var NOTICES = {
+    "What was clear is already forgotten. The lines are what is left to decide.": "forget.part_done",
+    "Nothing has changed yet. One line takes only what is clear. Every other line that takes something takes that too.": "forget.part_waits",
+    "No memory matched. The words that tell it in your messages are withheld.": "forget.words_withheld"
+  };
+
+  /* Translate the standard notices. Keep a specific explanation as plain text. `alone`: the lines
+     of the question aren't shown beside it. */
+  QM.forgetNotice = function (f, alone) {
+    var message = typeof f.message === "string" ? f.message.trim() : "";
+    var key = Object.prototype.hasOwnProperty.call(NOTICES, message) ? NOTICES[message] : null;
+    if (alone && key === "forget.part_waits") { key = "forget.part_waits_alone"; }
+    return [QM.forgetCounts(f), key ? QM.t(key) : message].filter(Boolean).join(" · ");
+  };
+
+  QM.forgetReport = function (f) {
+    var notice = QM.forgetNotice(f, true);
+    if (f.status === "choose" || f.status === "which_one") {
+      return notice ? notice + " " + QM.t("add.r_forget_choose") : QM.t(QM.forgetLine(f));
+    }
+    if (f.status === "nothing_matched") {
+      if (f.withheld_spans > 0 && !f.forgotten && !f.message) { return notice + " · " + QM.t("forget.words_withheld"); }
+      if (notice) { return notice; }
+      if (f.earlier && f.earlier.in_chat === "forgotten") { return QM.t("forget.earlier_in_chat"); }
+    }
+    return [notice, QM.t(QM.forgetLine(f))].filter(Boolean).join(" · ");
+  };
+
+  /* Rows of one question that say the same words of different memories: `put(index, line)` gets
+     what tells each apart, when it was said and, where that is the same too, its id's end. The
+     memories are read once for one list of rows, however often it is drawn. */
+  var saidOf = new WeakMap();
+  QM.tellApart = function (user, rows, put) {
+    function words(row) { return String(row.statement || "").trim(); }
+    var same = rows.filter(function (row) {
+      return row.memory_id && rows.some(function (other) {
+        return other.memory_id && other.memory_id !== row.memory_id && words(other) === words(row);
+      });
+    });
+    if (!same.length) { return; }
+    if (!saidOf.has(rows)) {
+      var ids = Array.from(new Set(same.map(function (row) { return row.memory_id; })));
+      saidOf.set(rows, QM.api.memories({ user_id: user, status: "all", memory_ids: ids, limit: ids.length }).then(function (data) {
+        var said = {};
+        (data && data.memories || []).forEach(function (m) { said[m.memory_id] = m.quotes && m.quotes[0] ? m.quotes[0].said_at_ms : null; });
+        return said;
+      }, function () { return {}; }));
+    }
+    saidOf.get(rows).then(function (said) {
+      function when(row) { return absTime(said[row.memory_id]); }
+      same.forEach(function (row) {
+        var alone = when(row) && same.every(function (other) {
+          return other.memory_id === row.memory_id || words(other) !== words(row) || when(other) !== when(row);
+        });
+        put(rows.indexOf(row), [when(row) ? QM.t("forget.said_at", { date: when(row) }) : "",
+          alone ? "" : "…\u2060" + String(row.memory_id).slice(-6)].filter(Boolean).join(" · "));
+      });
+    });
+  };
   QM.svg = svg;
   QM.clear = clear;
   QM.icon = icon;

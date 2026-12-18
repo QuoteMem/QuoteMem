@@ -5,10 +5,13 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import sys
 import threading
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import BinaryIO
 
@@ -17,7 +20,7 @@ import httpx
 from quotemem.core import platform_files as fs
 from quotemem.core.errors import QuoteMemError
 
-from .archive import BLOCK, Pack, Refusal, installed_size, unpack
+from .archive import BLOCK, Pack, Refusal, installed_size, places_directory, unpack
 from .archive import PACKS as PACKS
 from .archive import asset as asset
 from .download import download as fetch_pack
@@ -48,28 +51,35 @@ class Failure(StrEnum):
 WATERFRONT = {"id": "waterfront", "built_in": True, "state": State.READY, "installed_bytes": 0}
 
 
-def _file(path: Path) -> BinaryIO:
+def private_file(path: Path) -> BinaryIO:
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NONBLOCK", 0)
     return os.fdopen(fs.open_private_file(path, flags), "r+b")
 
 
-def _try_lock(file: BinaryIO) -> bool:
+def try_lock(file: BinaryIO) -> bool:
     try:
         fs.lock_exclusive(file.fileno())
     except BlockingIOError:
-        return False
+        # On Windows a terminated worker can signal exit just before its locks clear.
+        if sys.platform != "win32":
+            return False
+        time.sleep(0.025)
+        try:
+            fs.lock_exclusive(file.fileno())
+        except BlockingIOError:
+            return False
     return True
 
 
 def _wait_lock(file: BinaryIO) -> None:
     end = time.monotonic() + 15
-    while not _try_lock(file):
+    while not try_lock(file):
         if time.monotonic() > end:
             raise Refusal(Failure.REFUSED)
         time.sleep(0.025)
 
 
-def _failure(error: Exception) -> str:
+def failure_code(error: Exception) -> str:
     if isinstance(error, Refusal) and str(error) in Failure:
         return str(error)
     if isinstance(error, httpx.HTTPError):
@@ -77,6 +87,23 @@ def _failure(error: Exception) -> str:
     if isinstance(error, OSError) and error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
         return Failure.DISK_FULL
     return Failure.REFUSED
+
+
+def _is_digest(name: str) -> bool:
+    return len(name) == 64 and all(c in "0123456789abcdef" for c in name)
+
+
+def retry_sharing(operation: Callable[[], object]) -> None:
+    """Give a Windows reader or scanner a moment to release a handle before giving up."""
+    for delay in (0.025, 0.05, 0.1, 0.2, 0.4):
+        try:
+            operation()
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+    operation()
 
 
 class Place:
@@ -89,7 +116,7 @@ class Place:
     def __init__(self, data_dir: Path, pack: Pack) -> None:
         self.root = data_dir
         self.pack = pack
-        self.folder = data_dir / "places" / pack.name
+        self.folder = places_directory(data_dir) / pack.name
         self.ready = self.folder / pack.sha256
         self.partial = self.folder / (pack.sha256 + ".part")
         self.stage = self.folder / ".stage"
@@ -110,6 +137,8 @@ class Place:
         }
         if state == State.READY:
             row["installed_bytes"] = installed_size(self.root, self.pack, verify=verify)
+        elif state in (State.ABSENT, State.FAILED) and self.pack.url and self._has_previous():
+            row["update"] = f"New version, {(self.pack.size + 500_000) // 1_000_000} MB"
         if state == State.DOWNLOADING:
             row["bytes_done"] = self._done()
         if error == Failure.DISK_FULL:
@@ -127,6 +156,21 @@ class Place:
 
     def _required(self) -> int:
         return self.pack.size - self._done() + self.pack.installed
+
+    def _has_previous(self) -> bool:
+        """Look for a completed install without trusting its contents for rendering."""
+        with suppress(OSError, ValueError):
+            for folder in (self.root, self.folder.parent, self.folder):
+                fs.validate_private_path(folder, directory=True)
+            for path in self.folder.iterdir():
+                if path == self.ready or not _is_digest(path.name):
+                    continue
+                with suppress(OSError, ValueError):
+                    fs.validate_private_path(path, directory=True)
+                    fs.validate_private_path(path / ".verified")
+                    fs.validate_private_path(path / "pack.json")
+                    return True
+        return False
 
     def _ready(self) -> bool:
         try:
@@ -152,7 +196,7 @@ class Place:
                     return stack.enter_context(os.fdopen(fd, "rb"))
 
                 _wait_lock(existing(self.folder / ".control"))
-                if not _try_lock(existing(self.folder / ".job")):
+                if not try_lock(existing(self.folder / ".job")):
                     return self._busy()
                 if self._recover():
                     return self._row(State.READY)
@@ -161,7 +205,7 @@ class Place:
         except FileNotFoundError:
             return self._row(State.ABSENT)
         except (OSError, ValueError) as error:
-            return self._row(State.FAILED, _failure(error))
+            return self._row(State.FAILED, failure_code(error))
 
     def _check(self) -> None:
         if not self.status.exists():
@@ -181,7 +225,7 @@ class Place:
         for path in (retired, self.stage):
             if path.exists():
                 fs.validate_private_path(path, directory=True)
-                shutil.rmtree(path)
+                retry_sharing(partial(shutil.rmtree, path))
 
     def _clean(self, *, keep: Path | None = None) -> None:
         """Unpublish by rename before deleting the first file."""
@@ -190,19 +234,18 @@ class Place:
         for path in self.folder.iterdir():
             if path == keep or path.name.startswith("."):
                 continue
-            name = path.name.removesuffix(".part")
-            if len(name) != 64 or any(c not in "0123456789abcdef" for c in name):
+            if not _is_digest(path.name.removesuffix(".part")):
                 continue
             if path.suffix == ".part":
                 path.unlink()
             else:
                 fs.validate_private_path(path, directory=True)
-                path.rename(retired)
-                shutil.rmtree(retired)
+                retry_sharing(partial(path.rename, retired))
+                retry_sharing(partial(shutil.rmtree, retired))
 
     def _transfer(self, local: Path | None) -> None:
         self._discard_staging()
-        with _file(self.partial) as file:
+        with private_file(self.partial) as file:
             if local is not None:
                 file.truncate(0)
             if self._required() > shutil.disk_usage(self.folder).free:
@@ -222,12 +265,16 @@ class Place:
             fs.ensure_private_directory(self.stage)
             unpack(self.pack, file, self.stage, self._check)
         self._check()
-        self.stage.rename(self.ready)
+        if not self.pack.url:
+            from .local import write_pin
+
+            write_pin(self.stage, self.pack)
+        retry_sharing(partial(self.stage.rename, self.ready))
         self._clean(keep=self.ready)
         self.status.unlink(missing_ok=True)
 
     def _write(self, code: str) -> None:
-        with _file(self.status) as status:
+        with private_file(self.status) as status:
             status.write(code.ljust(32).encode("ascii"))
             status.truncate()
 
@@ -237,7 +284,7 @@ class Place:
                 self._transfer(local)
                 return self._row(State.READY)
             except Exception as error:  # One content-free failure at the thread boundary.
-                code = _failure(error)
+                code = failure_code(error)
                 with suppress(OSError, QuoteMemError):
                     if self.stage.exists():
                         fs.validate_private_path(self.stage, directory=True)
@@ -257,25 +304,29 @@ class Place:
             self.root.parent.mkdir(parents=True, exist_ok=True)
             for folder in (self.root, self.folder.parent, self.folder):
                 fs.ensure_private_directory(folder)
-            with _file(self.folder / ".control") as control, ExitStack() as owned:
+            with private_file(self.folder / ".control") as control, ExitStack() as owned:
                 _wait_lock(control)
-                job = owned.enter_context(_file(self.folder / ".job"))
+                job = owned.enter_context(private_file(self.folder / ".job"))
                 if action in (Action.CANCEL, Action.REMOVE):
-                    active = not _try_lock(job)
+                    active = not try_lock(job)
                     self.status.unlink(missing_ok=True)
                     if active:
                         _wait_lock(job)
                     self.status.unlink(missing_ok=True)
                     if action == Action.REMOVE:
                         self._clean()
+                        if not self.pack.url:
+                            from .local import clear_replies
+
+                            clear_replies(self.folder.parent)
                     elif active and self._ready():
                         # Cancellation raced the final publication rename.
-                        self.ready.rename(self.folder / ".retired")
-                        shutil.rmtree(self.folder / ".retired")
+                        retry_sharing(partial(self.ready.rename, self.folder / ".retired"))
+                        retry_sharing(partial(shutil.rmtree, self.folder / ".retired"))
                     return self._row(State.READY if self._recover() else State.ABSENT)
-                if action != Action.INSTALL:
+                if action != Action.INSTALL or (not self.pack.url and local is None):
                     raise Refusal(Failure.REFUSED)
-                if not _try_lock(job):
+                if not try_lock(job):
                     return self._busy()
                 if self._recover(resume=True):
                     try:
@@ -283,7 +334,7 @@ class Place:
                     except (FileNotFoundError, Refusal):
                         # The current generation is incomplete. Keep old generations
                         # until the replacement has passed all of its checks.
-                        self.ready.rename(self.folder / ".retired")
+                        retry_sharing(partial(self.ready.rename, self.folder / ".retired"))
                     else:
                         self._clean(keep=self.ready)
                         return current
@@ -298,9 +349,16 @@ class Place:
                 owned.pop_all()
             return self._worker(job, local)
         except (OSError, ValueError, RuntimeError) as error:
-            return self._row(State.FAILED, _failure(error))
+            return self._row(State.FAILED, failure_code(error))
 
 
 def listing(data_dir: Path) -> dict[str, object]:
     """List built-in and optional places for the console and CLI."""
-    return {"places": [WATERFRONT, *(Place(data_dir, pack).view() for pack in PACKS.values())]}
+    from .local import local_packs
+
+    rows = [WATERFRONT, *(Place(data_dir, pack).view() for pack in PACKS.values())]
+    for pack in local_packs(data_dir):
+        row = Place(data_dir, pack).view()
+        if row["state"] != State.ABSENT:
+            rows.append(dict(row, local=True))
+    return {"places": rows}

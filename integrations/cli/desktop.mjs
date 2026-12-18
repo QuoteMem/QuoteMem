@@ -30,6 +30,8 @@ const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name))
 // Every module the uninstall needs is loaded here, at load time: once the app is in the Trash,
 // the setup page's server keeps running from it but could load nothing more.
 const { RUNTIME_FILE, bundledRuntime, dataDirOf, readServiceEnv, serviceEnvironment, servicePaths, stopService } = await core('autostart.mjs');
+const { namesIn } = await core('folders.mjs');
+const { dropKeptEverywhere } = await core('history-kept.mjs');
 const { shutdownLifecycle } = await core('lifecycle.mjs');
 const { homeDir, powershellEnv, powershellPath } = await core('proc.mjs');
 
@@ -227,41 +229,45 @@ export function autostartState({ env = process.env, platform = process.platform,
   };
 }
 
+/** What setAutostart did, for the setup page's own words (setup-ui/setup.js, `autostart-<code>`). */
+export const AUTOSTART_CODES = Object.freeze(['on', 'off', 'kept', 'no-app', 'unsupported']);
+
 /**
  * Turn the start at sign-in on (for this app's launcher) or off.
- * @returns {{ok: boolean, on: boolean, target: string|null, message: string}}
+ * @returns {{ok: boolean, on: boolean, target: string|null, code?: string, message: string}} -
+ *   `code`: one of AUTOSTART_CODES; none when the system refused (`message` says why).
  */
 export function setAutostart(on, { env = process.env, platform = process.platform, registry, launcher } = {}) {
   const own0 = launcher === undefined ? desktopLauncher({ env, platform }) : launcher;
   // A launcher in a place that goes away (transientPath) is never written into the sign-in entry.
   const own = own0 && !transientPath(own0, { env, platform }) ? own0 : null;
-  if (platform !== 'win32' && platform !== 'darwin') return { ok: !on, on: false, target: null, message: 'Starting at sign-in is offered on Windows and macOS only.' };
+  if (platform !== 'win32' && platform !== 'darwin') return { ok: !on, on: false, target: null, code: 'unsupported', message: 'Starting at sign-in is offered on Windows and macOS only.' };
   try {
     if (platform === 'win32') {
       const reg = registry ?? windowsRegistry({ env });
       if (on) {
-        if (!own) return { ok: false, on: false, target: null, message: 'No QuoteMem desktop app was found to start at sign-in.' };
+        if (!own) return { ok: false, on: false, target: null, code: 'no-app', message: 'No QuoteMem desktop app was found to start at sign-in.' };
         reg.write(runCommand(own));
-        return { ok: true, on: true, target: own, message: `QuoteMem starts when you sign in (${own}).` };
+        return { ok: true, on: true, target: own, code: 'on', message: `QuoteMem starts when you sign in (${own}).` };
       }
       const data = reg.read();
-      if (data !== null && !launcherOfRunValue(data)) return { ok: true, on: false, target: null, message: `The Run entry ${RUN_VALUE} does not start QuoteMem, so it is kept.` };
+      if (data !== null && !launcherOfRunValue(data)) return { ok: true, on: false, target: null, code: 'kept', message: `The Run entry ${RUN_VALUE} does not start QuoteMem, so it is kept.` };
       if (data !== null) reg.remove();
-      return { ok: true, on: false, target: null, message: 'QuoteMem no longer starts when you sign in.' };
+      return { ok: true, on: false, target: null, code: 'off', message: 'QuoteMem no longer starts when you sign in.' };
     }
     const file = agentFile(env, platform);
     if (on) {
-      if (!own) return { ok: false, on: false, target: null, message: 'No QuoteMem desktop app was found to start at sign-in.' };
+      if (!own) return { ok: false, on: false, target: null, code: 'no-app', message: 'No QuoteMem desktop app was found to start at sign-in.' };
       fs.mkdirSync(path.dirname(file), { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, agentPlist(own), { mode: 0o644 });
       fs.renameSync(tmp, file);
-      return { ok: true, on: true, target: own, message: `QuoteMem starts when you sign in (${file}).` };
+      return { ok: true, on: true, target: own, code: 'on', message: `QuoteMem starts when you sign in (${file}).` };
     }
     const text = readAgent(file);
-    if (text !== null && !launcherOfAgent(text)) return { ok: true, on: false, target: null, message: `${file} is not QuoteMem's, so it is kept.` };
+    if (text !== null && !launcherOfAgent(text)) return { ok: true, on: false, target: null, code: 'kept', message: `${file} is not QuoteMem's, so it is kept.` };
     if (text !== null) fs.rmSync(file, { force: true });
-    return { ok: true, on: false, target: null, message: 'QuoteMem no longer starts when you sign in.' };
+    return { ok: true, on: false, target: null, code: 'off', message: 'QuoteMem no longer starts when you sign in.' };
   } catch (error) {
     return { ok: false, on: !on, target: null, message: autostartError('change', error) };
   }
@@ -489,6 +495,27 @@ function removeDesktop(target, { env, trash, reveal, registry, ownPython, servic
     } catch (error) {
       step('runtime', false, [`Could not delete ${record} (${error?.code ?? error?.message ?? 'error'}).`]);
     }
+  }
+
+  if (stopped && !steps.some((item) => !item.ok)) {
+    const folders = new Set([path.join(homeDir(env), '.quotemem')]);
+    if (env.QUOTEMEM_STATE_DIR) folders.add(path.resolve(env.QUOTEMEM_STATE_DIR));
+    for (const folder of folders) {
+      const dir = path.join(folder, 'forgotten');
+      try {
+        for (const file of namesIn(dir)) {
+          const owner = file.slice(0, 16);
+          if (owner.length === 16 && [...owner].every((c) => '0123456789abcdef'.includes(c))
+              && [owner + '.json', owner + '.time.json'].includes(file)) {
+            fs.unlinkSync(path.join(dir, file));
+          }
+        }
+      } catch {
+        step('apps', false, ['Could not clear plugin forget requests.']);
+      }
+    }
+    // The ranges kept for old chat messages (history-kept.mjs) go with the apps.
+    if (dropKeptEverywhere(path.join(homeDir(env), '.quotemem'), env)) step('apps', false, ['Could not clear the kept ranges of old chat messages.']);
   }
 
   const trashed = [];

@@ -29,12 +29,13 @@ from quotemem.core.controls import (
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.provider_diagnostics import access_refused
 from quotemem.core.query import ScopeV1
+from quotemem.core.request_budget import MAX_OWNER_RESUMES
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.ingestion.owner_recovery import explicit_resume_allowance, provider_failure
 from quotemem.providers.auth import AuthProvider, AuthRequest
 from quotemem.service.bench_workers import RetiredOwnerJoined
 from quotemem.store.extraction_budget import resumed_call_allowance, resumed_outage_allowances
-from quotemem.store.owner_pause import PROVIDER_PAUSE_FAILURE_CODE, paused_index
+from quotemem.store.owner_pause import PROVIDER_PAUSE_FAILURE_CODE, paused_index, provider_outage
 from quotemem.store.request_completion import (
     REFUSED_OWNER_FAILURE_CODE,
     read_budget,
@@ -120,8 +121,13 @@ class WriterRecoveryStore:
                 selection.owner_run_id, budget.version, value.recovery_count,
             ) != (request.owner_run_id, request.budget_version, request.recovery_count):
                 raise QuoteMemError("operation_conflict", "The observed provider budget changed")
+            # Keep the new attempt (it fences late replies), but waiting for the provider
+            # spent no repair.
+            pause = paused_index(writer, selection.owner_run_id)
+            outage = pause is not None and provider_outage(pause[1])
             allowance = explicit_resume_allowance(
-                recovery_count=value.recovery_count,
+                recovery_count=min(value.recovery_count, MAX_OWNER_RESUMES - 1) if outage
+                else value.recovery_count,
                 admitted_epochs=(value.erase_epoch, value.consent_epoch),
                 current_epochs=self._epochs(scope), heartbeat_at=self._heartbeat(scope, owner),
                 now=now, allowance_ms=self._allowance(
@@ -132,7 +138,7 @@ class WriterRecoveryStore:
                 **value.model_dump(mode="json"), "state": "active",
                 "owner_attempt": owner["attempt"] + 1, "admitted_at": allowance.admitted_at,
                 "deadline_at": allowance.deadline_at,
-                "recovery_count": allowance.recovery_count,
+                "recovery_count": value.recovery_count if outage else allowance.recovery_count,
             })
             from quotemem.store.writer import RowWrite
 
@@ -201,7 +207,8 @@ class WriterRecoveryStore:
 
         The observed budget must still be the owner's current one; the resume
         grants the requested (else this store's, else the scope's) allowance and
-        counts against the owner's shared resume cap, as every counted resume does.
+        counts as every counted resume does. A used-up count stays at its cap and refuses
+        no repair: the scope has no other way out.
         """
         from quotemem.store.owner_lease import repair_quarantine
         from quotemem.store.writer import RowWrite
@@ -219,7 +226,7 @@ class WriterRecoveryStore:
                 raise QuoteMemError("operation_conflict",
                                     "The observed budget is no longer current")
             allowance = explicit_resume_allowance(
-                recovery_count=value.recovery_count,
+                recovery_count=min(value.recovery_count, MAX_OWNER_RESUMES - 1),
                 admitted_epochs=(value.erase_epoch, value.consent_epoch),
                 current_epochs=self._epochs(scope), heartbeat_at=self._heartbeat(scope, owner),
                 now=now, allowance_ms=self._allowance(scope, work_budget_ms),

@@ -189,10 +189,19 @@ export function requestOn(connection, url, { method = 'GET', headers = {}, body,
     }, (response) => {
       const chunks = [];
       let size = 0;
-      response.on('data', (chunk) => {
-        size += chunk.length;
-        if (size > maxBytes) request.destroy(Object.assign(new Error('response too large'), { code: 'ERESPONSE_TOO_LARGE' }));
-        else chunks.push(chunk);
+      // Drain buffered bytes on readiness. Switching to flowing mode can
+      // cost another event-loop turn during OpenCode's model startup.
+      response.on('readable', () => {
+        let chunk;
+        while ((chunk = response.read()) !== null) {
+          size += chunk.length;
+          if (size > maxBytes) {
+            reject(Object.assign(new Error('response too large'), { code: 'ERESPONSE_TOO_LARGE' }));
+            response.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        }
       });
       response.on('error', reject);
       response.on('end', () => resolve({ status: response.statusCode ?? 0, headers: response.headers, body: Buffer.concat(chunks) }));

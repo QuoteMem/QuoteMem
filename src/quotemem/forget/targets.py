@@ -57,14 +57,14 @@ def _touches_cased_letter(folded: ViewText, start: int, end: int) -> bool:
 
 
 def short_value_spans(
-    text: str, wanted: set[str] | None = None,
+    text: str, wanted: set[str] | None = None, *, width: int = 3,
 ) -> Iterator[tuple[str, int, int]]:
-    """Read whole three-digit values and their source character bounds."""
+    """Read whole fixed-width values and their source character bounds."""
     folded, digits = apply(text, (View.FOLD, View.DIGITS))
     candidates = [
         (value, start, end)
         for value, start, end in _mapped_runs(digits)
-        if len(value) == 3 and (wanted is None or value in wanted)
+        if len(value) == width and (wanted is None or value in wanted)
         and not _touches_cased_letter(folded, start, end)
     ]
     if not candidates:

@@ -17,6 +17,8 @@ from another account.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sys
 from collections.abc import Callable, Mapping
@@ -160,3 +162,21 @@ def kept_main_user(data_dir: Path, candidate: str) -> str:
     with os.fdopen(descriptor, "wb") as kept:
         kept.write(candidate.encode("utf-8"))
     return candidate
+
+
+def remove_plugin_forgets(user_id: str, port: int) -> None:
+    """Remove local replay files for one deleted user on this service's port."""
+    from quotemem.agent.address import DEFAULT_PORT, EARLIER_DEFAULT_PORT
+
+    folders = {Path.home() / ".quotemem"}
+    if named := os.environ.get("QUOTEMEM_STATE_DIR"):
+        folders.add(Path(named).expanduser())
+    # Match capture.mjs ownerKey, including its shared default-port identity.
+    number = EARLIER_DEFAULT_PORT if port == DEFAULT_PORT else port
+    for host in ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", "[::]"):
+        body = json.dumps(["owner", f"http://{host}:{number}", user_id],
+                          ensure_ascii=False, separators=(",", ":"))
+        owner = hashlib.sha256(body.encode()).hexdigest()[:16]
+        for folder in folders:
+            for suffix in (".json", ".time.json"):
+                (folder / "forgotten" / (owner + suffix)).unlink(missing_ok=True)

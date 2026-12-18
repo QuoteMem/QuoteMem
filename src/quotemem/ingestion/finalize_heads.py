@@ -27,12 +27,11 @@ from typing import cast
 from pydantic import ValidationError
 
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.identity import ContentBindingDigest, base64url, canonical_json
+from quotemem.core.identity import ContentBindingDigest, base64url
 from quotemem.core.query import ScopeV1
 from quotemem.core.technical_types import SupportRangeKeyV1
 from quotemem.core.work import FinalizeSourceHeaderV1
 from quotemem.ingestion.finalize_receipts import inspect_finalize_receipts
-from quotemem.store.domain import EvidenceRowV1
 from quotemem.store.indexed import (
     MAX_PAGE_SIZE,
     FinalizeEvidenceCursor,
@@ -43,12 +42,11 @@ from quotemem.store.read_model import SnapshotReadGuard
 from quotemem.store.row_cache import (
     MEMBERSHIP_ANY,
     MISSING,
-    ScanMemo,
     membership_family,
     membership_key,
     note_unprovable_read,
 )
-from quotemem.store.scope_evidence import RowElement
+from quotemem.store.scope_evidence import EvidenceBinding, RowElement, memoize_evidence_binding
 from quotemem.store.writer import Writer
 
 
@@ -72,31 +70,6 @@ def _check_borrow(writer: Writer, scope: ScopeV1, guard: SnapshotReadGuard) -> N
     if writer.mutex._is_owned():  # pyright: ignore[reportPrivateUsage]
         raise QuoteMemError("reader_busy", "Finalize row scans must run outside the Writer mutex")
     guard.check_operation(writer, scope)
-
-
-def _row_binding(
-    writer: Writer, memo: ScanMemo, token: int, row: EvidenceRowV1,
-) -> tuple[str, ContentBindingDigest, int, int]:
-    """Return one Evidence row's canonical bytes and row-state digest, memoized per row.
-
-    The same rows are canonicalized by the input digest and bound by the
-    source inventory, and every Add opens a finalize cycle that repeats both.
-    Canonicalizing one row of a 2,048-value embedding space costs 0.61 ms, so
-    the bytes are memoized beside the row-state digest under the row's key;
-    any mutation of the row retires both. ``token`` must be the
-    admission token the caller read before the row.
-    """
-    key = ("row-binding", row.object_id)
-    memoized = memo.lookup(key)
-    if memoized is not MISSING:
-        return cast(tuple[str, ContentBindingDigest, int, int], memoized)
-    dumped = row.model_dump(mode="json")
-    value = (
-        canonical_json(dumped), writer.bind_content("row-state", dumped),
-        row.byte_start, row.byte_end,
-    )
-    memo.store(key, token, (("evidence", row.object_id),), value)
-    return value
 
 
 def read_finalize_evidence_digest(
@@ -147,7 +120,7 @@ def support_headers(
     return headers
 
 
-_KNOWN = cast(tuple[str, ContentBindingDigest, int, int], ("", "", -1, -1))
+_KNOWN = cast(EvidenceBinding, (None, "", -1, -1))
 """Placeholder of a row whose binding the caller already holds."""
 
 
@@ -205,7 +178,7 @@ def row_elements(
         if binding is None:
             result.append(known[header.object_id])
             continue
-        value = (binding[1], evidence_element(writer, binding[1]))
+        value = (binding, evidence_element(writer, binding))
         fresh[header.object_id] = value
         result.append(value)
     if fresh:
@@ -217,12 +190,12 @@ def evidence_bindings(
     writer: Writer, reader: IndexedReader, query: FinalizeEvidenceQuery,
     headers: Sequence[FinalizeSourceHeaderV1],
     recheck: Callable[[], None], known: Container[str] = frozenset(),
-) -> tuple[tuple[str, ContentBindingDigest] | None, ...]:
-    """Return each header's row canonical bytes and row-state digest, in page order.
+) -> tuple[ContentBindingDigest | None, ...]:
+    """Return each header's full row-state digest in page order.
 
     ``headers`` is ``support_headers``'s rows. A row whose
     identity is in ``known`` is neither looked up nor read; its value is None.
-    A row whose bytes the binding memo still proves unchanged is not read
+    A row whose digest the binding memo still proves unchanged is not read
     again; the memo misses are read in full by locator
     (``IndexedReader.finalize_evidence_rows``, at most ``MAX_PAGE_SIZE`` a read),
     under the same eligibility, and each must match its header. A late Add of a
@@ -233,15 +206,13 @@ def evidence_bindings(
     check before this function reports the changed rows.
     """
     memo = writer.binding_memo()
-    found: list[tuple[str, ContentBindingDigest, int, int] | None] = []
+    found: list[EvidenceBinding | None] = []
     for header in headers:
         if header.object_id in known:
             found.append(_KNOWN)
             continue
         memoized = memo.lookup(("row-binding", header.object_id))
-        found.append(None if memoized is MISSING else cast(
-            tuple[str, ContentBindingDigest, int, int], memoized,
-        ))
+        found.append(None if memoized is MISSING else cast(EvidenceBinding, memoized))
     missing = [index for index, value in enumerate(found) if value is None]
     for first in range(0, len(missing), MAX_PAGE_SIZE):
         chunk = missing[first:first + MAX_PAGE_SIZE]
@@ -256,8 +227,8 @@ def evidence_bindings(
             )) != header:
                 raise QuoteMemError("stale_evidence",
                                     "Finalize Evidence changed during its header scan")
-            found[index] = _row_binding(writer, memo, token, row)
-    result: list[tuple[str, ContentBindingDigest] | None] = []
+            found[index] = memoize_evidence_binding(writer, memo, token, row)
+    result: list[ContentBindingDigest | None] = []
     for header, value in zip(headers, found, strict=True):
         if value is _KNOWN:
             result.append(None)
@@ -265,7 +236,7 @@ def evidence_bindings(
         if value is None or (value[2], value[3]) != (header.byte_start, header.byte_end):
             raise QuoteMemError("stale_evidence",
                                 "Finalize Evidence changed during its header scan")
-        result.append((value[0], value[1]))
+        result.append(value[1])
     return tuple(result)
 
 

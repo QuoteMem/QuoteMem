@@ -223,10 +223,13 @@ def parse_add_body(body: bytes) -> AddRequestV1:
             role = "system"
         allowed = {"role", "content", "timestamp", "utc_offset_minutes", "undated_import"}
         if role == MESSAGE_ROLE_USER:
-            allowed.add("forget_turn_key")
+            allowed |= {"forget_turn_key", "attributed"}
         if source_version == 1 and role in ("user", "assistant"):
             allowed |= {"speaker", "source_participant"}
         fields = {key: value for key, value in supplied.items() if key in allowed}
+        if role == MESSAGE_ROLE_USER and any(
+                supplied.get(name) is not None for name in ("speaker", "source_participant")):
+            fields["attributed"] = True
         fields["role"] = role
         for name in ("timestamp", "utc_offset_minutes"):
             if name in fields:

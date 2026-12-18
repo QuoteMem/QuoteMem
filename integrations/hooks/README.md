@@ -8,7 +8,9 @@ These adapters give more agents the same automatic memory as the DSH plugin:
   the relevant memories, with their quoted source lines, are added to the
   model's context.
 - **Silent forget.** When the user asks to forget something, it is forgotten
-  and the model gets one short note so it can confirm.
+  and the model gets one short note so it can confirm. If the request is
+  unclear, the note holds numbered choices, and the user answers with a number
+  in the next message.
 
 The QuoteMem MCP tools stay available for explicit requests. All behaviour
 comes from the shared [adapter core](../core/README.md). Every agent uses the
@@ -371,6 +373,13 @@ Hooks do not run in Restricted Mode.
 The [`openclaw`](../openclaw) folder is a native plugin. It runs in the
 Gateway process:
 - `before_prompt_build` does recall and forget and returns `prependContext`;
+- `before_model_request` masks matches in the outgoing history when
+  you grant the plugin access to conversations and model requests and
+  allow it to change prompts. In OpenClaw 2026.12.11, set
+  `allowConversationAccess`, `allowModelRequest` and
+  `allowPromptModification` to `true` under
+  `plugins.entries.quotemem.hooks`. This gives the plugin access to
+  the model request, including earlier messages.
 - `agent_end` captures the turn;
 - `session_end` flushes the session.
 

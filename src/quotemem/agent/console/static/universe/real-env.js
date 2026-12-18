@@ -365,7 +365,9 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   const add = (o) => { scene.add(o); parts.push(o); return o; };
   // a real place (real-twin.js, only with ?twin=<site>): its chunks, ground and trees in place of the
   // procedural plaza, quay, water, town and far shore, and the sun where it really stands now
-  const place = twin ? twin.create({ twin, site, renderer, keep, bakeHidden, arrivals, air: withAir, stone: () => stone, toneExposure: EXPOSURE }) : null;
+  const local = Boolean(twin?.pack);
+  const place = twin ? twin.create({ twin, site, renderer, keep, bakeHidden, arrivals,
+    air: local ? undefined : withAir, stone: () => stone, toneExposure: EXPOSURE }) : null;
   // the procedural ground: in the site, or held back for the twin (its paving put back if the pack cannot load)
   const land = place ? new THREE.Group() : site;
 
@@ -388,9 +390,11 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   sun.shadow.camera.far = 160 * M;
   sun.shadow.bias = -0.0002;
   sun.shadow.normalBias = 0.02 * M;
-  sun.shadow.radius = 2.6;
+  sun.shadow.radius = local ? 1.1 : 2.6;
   const sunShadows = createSunShadows(sun, camera, (plazaR + 30) * M); // each cascade drawn only as often as it needs
   add(sun);
+  const fill = local ? new THREE.HemisphereLight(0xc3ddff, 0xffddbd, 0) : null;
+  if (fill) { add(fill); }
   // the twin's sun: its real place in the sky for the site and the clock, its colour and strength
   // there (the site frame turned into the world: the root only scales); its sky: the panorama's light
   // and the backdrop set to the twin's one exposure model (real-twin.js), each by its own measured
@@ -399,7 +403,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   const twinDir = new THREE.Vector3();
   let twinSky = 0; // the sky's horizontal irradiance in the scene's units
   const skyOwn = { hdr: 0, plate: 0 }; // the panorama's and the backdrop's own (at intensity 1), once read
-  const day = place ? place.createDaySky({ rotation: SKY_BEHIND.uSkyRot }) : null; // the computed sky that takes over by day
+  const day = place ? place.createDaySky({ rotation: SKY_BEHIND.uSkyRot, local }) : null; // the computed sky that takes over by day
   let sunU = 0.5; let panorama = null; // the photographed panorama's own sun (0..1 across), and the panorama
   const dayFog = new THREE.Color(); const lensEdge = stage.lens.uniforms.uVignette.value; // the stage lens's own
   function twinLight() {
@@ -429,6 +433,10 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     // the air: the evening's or the night's haze, the day's own horizon instead as it takes over
     dayFog.setRGB(day.horizon[0], day.horizon[1], day.horizon[2]).multiplyScalar(twinSky * place.DAY_SKY.shown);
     fog.color.copy(day.air).lerp(dayFog, w);
+    if (fill) {
+      fill.intensity = 0.42 * w;
+      fog.color.lerp(new THREE.Color(0xb3c8df), 0.72 * w);
+    }
     haze.material.uniforms.uDay.value = w;
     // the look's dark corners are for a lit stage: a real place at any hour keeps a hint of them, by day none; the lens's colour
     // fringes blur a photographed wall
@@ -1154,7 +1162,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     lampView.setFromProjectionMatrix(lampM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
     return lampsAt.some((l) => { lampAt.copy(l); site.localToWorld(lampAt); return lampView.planes.every((p, i) => p.distanceToPoint(lampAt) > (i < 4 ? -2 * M : 0)); });
   }
-  const post = createRealPost({ stage, M, lut, arrivals, lampsInView, beforeScene: () => sunShadows.arm(), afterScene: () => sunShadows.disarm(), placed: coreReady });
+  const post = createRealPost({ stage, M, lut, local, arrivals, lampsInView, beforeScene: () => sunShadows.arm(), afterScene: () => sunShadows.disarm(), placed: local ? Promise.all([coreReady, place.walkable]) : coreReady });
   let shown = false; let aloft = false; // aloft: the twin seen from high above (no contact shading to see from there)
   function releaseSunShadow() {
     sun.shadow.dispose();
@@ -1184,7 +1192,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     post.setAO(shown && full && !aloft);
     mirror.on = shown && full && !place ? 1 : 0;
     if (mirror.on) { mirror.tick = 30; } else { mirror.target.dispose(); }
-    post.setSamples(full ? 4 : 2);
+    post.setSamples(local || full ? 4 : 2);
     const shadowSize = full ? 2048 : 1024;
     if (sun.shadow.mapSize.x !== shadowSize) {
       releaseSunShadow();
@@ -1311,6 +1319,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     if (day && day.weight > 0) { // a summer day's air: a trace of haze over the hill, a kilometre off (the evening keeps its own)
       fog.near += (dist + 220 * M - fog.near) * day.weight; fog.far += (dist + 5200 * M - fog.far) * day.weight;
     }
+    if (local) { place.streetFog(camera.position, fog, M, overhead); }
     fogAt.near = fog.near; fogAt.far = fog.far; stepHaze();
     haze.position.copy(camera.position);
     wn.offset.set(t * 0.0035, t * 0.002);
@@ -1367,7 +1376,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   return {
     sun, sunDir, span, fog, metal, stone, quayZ, fountainAt, overlays, makeThing, box, frame, lineupLight, setVisible, dispose, twin: place,
     ready: Promise.all([skyReady, propsReady, birdsReady, probesReady, vegReady, townReady, ...(place ? [place.ready] : [])]).then((x) => { grower.stop(); stage.holdTier(false); return x; }), coreReady, arrivals,
-    post,
+    post, skyReady,
     debug: { grid, sun, sunShadows, culler, post, mirror, camera, composer: stage.composer },
     stats() { return { props: props.size, ao: post.ao, post: post.stats(), skyWidth: skyPlate?.image.width || 0, shadows: Boolean(sun.shadow.map), city: cityCount, town: Boolean(town && town.group.visible), veg: veg.stats(), farShore: farShore.buildings, probes: packed ? probeTotal : 0, baking: bakeAt >= 0 ? bakePass + ":" + bakeAt : "" }; },
   };

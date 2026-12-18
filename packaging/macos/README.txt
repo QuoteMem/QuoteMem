@@ -7,10 +7,9 @@ QuoteMem 给 WorkBuddy、Claude Desktop、Cursor 等应用加上长期记忆。�
 安装
 1. 把 QuoteMem 和 QuoteMem Settings 拖到“应用程序”(Applications) 文件夹。
 2. 在“应用程序”里双击 QuoteMem。
-   第一次打开时，macOS 会提示“无法验证开发者”或“Apple 无法检查其是否包含恶意软件”：
-   提示可能会提供“移到废纸篓”。点“完成”或“取消”，然后打开“系统设置” > “隐私与安全性”，
-   在页面下方找到“已阻止 QuoteMem”，
-   点“仍要打开”，输入登录密码，再点“打开”。之后不会再问。
+   两个应用都使用临时签名，未经 Apple 公证。首次打开时若提示无法验证开发者，
+   点“完成”或“取消”。仅在确认下载来源可信后，到“系统设置”→“隐私与安全性”，
+   找到 QuoteMem，点“仍要打开”，按提示验证身份，再点“打开”。
 3. 设置页面会在浏览器中打开：填入模型密钥，勾选要连接的应用，选择是否登录时自动启动，
    然后点“保存”。
 4. WorkBuddy：打开 WorkBuddy 的 MCP 设置，在 quotemem 旁点“信任”，然后重启 WorkBuddy。
@@ -21,6 +20,15 @@ QuoteMem 给 WorkBuddy、Claude Desktop、Cursor 等应用加上长期记忆。�
 - 更换密钥或模型、连接新装的应用、开关登录时启动：打开 QuoteMem Settings。
   第一次打开时 macOS 同样会提示，按上面第 2 步为 QuoteMem Settings 单独点“仍要打开”。
 - 运行记录在 ~/.quotemem/launch.log。
+
+升级
+新版本从空的记忆文件夹开始，不能使用旧版本保存的记忆。
+1. 退出已连接的应用。按住 Control 点菜单栏的 QuoteMem 图标，选“停止记忆服务”。
+2. 在 Finder 里选“前往”→“前往文件夹…”，输入 ~/.local/share。把 quotemem 改个名字，
+   例如 quotemem-old，并保留它。如果你设置过 QUOTEMEM_DATA_DIR，请把它改成一个新的空文件夹。
+3. 用新的 QuoteMem 和 QuoteMem Settings 替换“应用程序”里的旧版本，再打开 QuoteMem。
+需要以前的聊天时，可以重新导入：
+https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#import-past-conversations
 
 卸载
 1. 打开 QuoteMem Settings，在页面底部点“卸载 QuoteMem…”，再点“卸载”确认。QuoteMem 会关闭
@@ -43,10 +51,10 @@ carries everything it needs: no Python, Node or Terminal.
 Install
 1. Drag QuoteMem and QuoteMem Settings to the Applications folder.
 2. Open QuoteMem from Applications.
-   The first time, macOS says it cannot verify the developer (or that Apple could not check
-   it for malicious software). The dialog may offer Move to Trash. Click Done or Cancel, then
-   open System Settings > Privacy & Security and find "QuoteMem was blocked" near the bottom.
-   Click Open Anyway, enter your login password and click Open. macOS does not ask again.
+   Both apps are signed ad hoc and lack Apple notarization. If macOS cannot verify the
+   developer on first opening, click Done or Cancel. Only if you trust the download, open
+   System Settings > Privacy & Security, scroll down to QuoteMem and click Open Anyway.
+   Authenticate if asked and click Open.
 3. The setup page opens in your browser: enter your model key, tick the apps to connect,
    choose whether QuoteMem starts when you sign in, and click Save.
 4. WorkBuddy: open WorkBuddy's MCP settings, click Trust next to quotemem, and restart
@@ -59,6 +67,19 @@ Use
   sign-in on or off: open QuoteMem Settings. The first time, macOS asks about it too. Follow
   step 2 again to click Open Anyway separately for QuoteMem Settings.
 - Each run is logged in ~/.quotemem/launch.log.
+
+Upgrade
+The new version starts with an empty memory folder. It cannot use memories saved by an
+earlier version.
+1. Quit the connected apps. Control-click the QuoteMem icon in the menu bar and choose
+   Stop memory service.
+2. In Finder, choose Go > Go to Folder and enter ~/.local/share. Rename quotemem, for example
+   to quotemem-old, and keep it. If you set QUOTEMEM_DATA_DIR, point it to a new, empty
+   folder instead.
+3. Replace QuoteMem and QuoteMem Settings in Applications with the new ones, then open
+   QuoteMem.
+To bring back past chats, import them again:
+https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#import-past-conversations
 
 Uninstall
 1. Open QuoteMem Settings, click "Uninstall QuoteMem…" at the bottom of the page, then click

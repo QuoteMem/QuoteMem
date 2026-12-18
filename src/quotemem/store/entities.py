@@ -222,14 +222,15 @@ SCHEMA_SPECS: dict[str, PhysicalSchemaSpec] = {
             **_fields(
                 identifier="scope_id current_revision_id",
                 short64="entity_id statement_digest",
-                integer="commit_seq",
+                integer="commit_seq history_from",
+                json="ended",
                 timestamp="retired_at created_at updated_at",
             ),
             "scope_kind": "scope_kind",
             "lifecycle_state": "memory_lifecycle",
             "activation_mode": "activation_mode",
         },
-        optional="retired_at",
+        optional="retired_at ended history_from",
         indexes=(
             ("ix_item_entity", ("scope_kind", "scope_id", "entity_id", "lifecycle_state")),
             ("ix_item_digest", ("scope_kind", "scope_id", "statement_digest")),
@@ -286,7 +287,7 @@ SCHEMA_SPECS: dict[str, PhysicalSchemaSpec] = {
                 ),
                 integer="unit_no position reentry_count created_commit_seq commit_seq",
                 boolean="hold_evidence",
-                json="target_memory_ids evidence_ids",
+                json="target_memory_ids evidence_ids held_evidence_ids",
                 timestamp="created_at terminal_at",
             ),
             "scope_kind": "scope_kind",
@@ -294,8 +295,8 @@ SCHEMA_SPECS: dict[str, PhysicalSchemaSpec] = {
             "reason_code": "reason_code",
         },
         optional=(
-            "entity_id judge_result_ref memory_id revision_id last_input_digest "
-            "last_wake_digest terminal_at"
+            "entity_id judge_result_ref memory_id revision_id held_evidence_ids "
+            "last_input_digest last_wake_digest terminal_at"
         ),
         unique=(("owner_run_id", "unit_no", "position"),),
         indexes=(

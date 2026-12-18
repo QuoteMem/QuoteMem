@@ -57,7 +57,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from quotemem.core.forget_match import TIES, ties, word_ties
+from quotemem.core.forget_match import TIES, tied_name, ties, word_ties
 from quotemem.core.statement import (
     MAX_KEYWORD_CHARS,
     canonical_statement,
@@ -1010,6 +1010,27 @@ def generic_descriptor(entity_type: str, change: DescriptorChangeV1) -> str | No
     return value
 
 
+def qualified_role(statement: str, name: str) -> str | None:
+    """Read a role with a capitalized subject area, as in “Lin is the user's Go teacher.”
+
+    Only the modifier can change case for the naming grammar. Keep the original
+    words for the description, and require an actual relationship as the head.
+    """
+    pieces = statement.rsplit(" ", 2)
+    if len(pieces) != 3 or not statement.startswith(name + " "):
+        return None
+    before, modifier, role = pieces
+    if not ties(role) or token_contained(name, modifier):
+        return None
+    found = tied_name(" ".join((before, modifier.lower(), role)))
+    if found is None or found[1] != name:
+        return None
+    description = " ".join((modifier, role)).rstrip(".")
+    if found[0] != description.lower():
+        return None
+    return statement[len(name):].strip().partition(" ")[2].rstrip(".")
+
+
 def relational_descriptor(statements: Sequence[str], change: DescriptorChangeV1) -> str | None:
     """The possessive description a renamed entity is identified by, for a name.
 
@@ -1028,10 +1049,24 @@ def relational_descriptor(statements: Sequence[str], change: DescriptorChangeV1)
         str | None: The description, starting in lowercase, or None.
     """
     for statement in statements:
+        # The correction can repeat the old spelling after the role. Read
+        # only the role, leaving the actual statement and its quotes intact.
+        prefix = None
+        if change.naming and len(spans := exact_name_spans(change.old, statement)) == 2:
+            if descriptor_change(statement) != change:
+                continue
+            start, end = spans[0]
+            prefix = statement[:start].rstrip()
+            statement = prefix + statement[end:]
         match = _RELATIONAL_SUBJECT.match(statement) or _RELATIONAL_OBJECT.match(statement)
         if match is None:
+            subject = qualified_role(statement, change.old)
+            if subject is None:
+                continue
+        else:
+            subject = match["subject"]
+        if prefix is not None and subject != prefix:
             continue
-        subject = match["subject"]
         if token_contained(change.old, subject) or token_contained(change.new, subject):
             continue
         return subject[:1].lower() + subject[1:] if subject.startswith("The ") else subject
@@ -1049,6 +1084,7 @@ __all__ = [
     "kind_assertion",
     "kind_change",
     "named_kinds",
+    "qualified_role",
     "repaired_keywords",
     "repaired_statement",
 ]

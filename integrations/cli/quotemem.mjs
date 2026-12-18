@@ -56,7 +56,7 @@ const HOOKS = {
 const HOOK_ALIASES = { claude: 'claude-code', 'gemini-cli': 'gemini', windsurf: 'devin' };
 
 /** Commands of the Python service, handed to `uvx quotemem` unchanged. */
-const SERVICE_COMMANDS = ['serve', 'check', 'memories', 'import', 'export', 'rebuild', 'delete-user', 'repair', 'bench', 'cloud'];
+const SERVICE_COMMANDS = ['serve', 'check', 'memories', 'import', 'export', 'rebuild', 'delete-user', 'repair', 'bench', 'cloud', 'forget', 'compact', 'phone', 'place'];
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 const SERVICE_PORT = String(DEFAULT_PORT);
 /** How long a SIGINT may take to reach the service on its own before it is passed on. */
@@ -113,7 +113,13 @@ service commands (run as \`uvx quotemem <command> ...\` with the settings of
                                       (claude-code, codex, cursor): a preview of the
                                       last 30 days first; nothing is sent until you
                                       confirm. \`quotemem import status\` shows imports
-  quotemem export | rebuild | delete-user | repair
+  quotemem forget ...                 forget selected memories or a conversation
+  quotemem place list | build | install | remove
+                                      Parallel City places (\`quotemem place --help\`)
+  quotemem place model status | build | list | ...
+                                      3D models of places from your own photos
+  quotemem phone on | off | status    connect a phone on a private network
+  quotemem export | rebuild | delete-user | repair | compact
                                       store maintenance; \`quotemem <command> --help\`
   quotemem bench ...                  the benchmark tools
   quotemem cloud ...                  the encrypted cloud copy (see quotemem cloud --help)
@@ -136,7 +142,7 @@ function parseArgs(argv) {
   const rest = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (['--write', '--help', '-h', '--yes', '--no-check', '--remove', '--detect', '--json', '--all', '--import-history'].includes(arg)) flags[arg.replace(/^-+/, '')] = true;
+    if (['--write', '--help', '-h', '--yes', '--local-embeddings', '--no-check', '--remove', '--detect', '--json', '--all', '--import-history'].includes(arg)) flags[arg.replace(/^-+/, '')] = true;
     else if (arg.startsWith('--') && arg.includes('=')) flags[arg.slice(2, arg.indexOf('='))] = arg.slice(arg.indexOf('=') + 1);
     else if (['--codex-home', '--dir', '--project', '--node', ...SETUP_OPTIONS].includes(arg) && i + 1 < argv.length) flags[arg.slice(2)] = argv[++i];
     else rest.push(arg);

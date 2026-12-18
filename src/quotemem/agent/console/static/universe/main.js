@@ -8,13 +8,14 @@ import { renderCard, createCardHistory } from "./card.js";
 import { wireSound } from "./sound.js";
 import { createFigures } from "./figures.js";
 import { onChoice, dropChoices, syncChoices, retryChoices } from "./figure-choice.js";
-import { countPhotos, readPending, readMark, graphDigest, LoadError } from "./data.js";
+import { countPhotos, readPending, readMark, graphDigest, readNeighbourhood, LoadError, followConsoleLinks, onSessionOver } from "./data.js";
+import { createTogether } from "./together.js";
 import { graph, changedBefore } from "./early.js";
 import { readyShaders } from "./warm.js";
 import { SKIN, TWOS, COMIC, PIXEL, REAL, switchSkin, adoptSkin } from "./skin.js";
 import { renderGuide } from "./guide.js";
 import { ISLES } from "./skin.js";
-import { attachAssistant, addAssistantButton, assistantLang, assistantSelection, dropAssistant, placeAssistantButton } from "./assist.js";
+import { attachAssistant, addAssistantButton, assistantLang, assistantSelection, dropAssistant, placeAssistantButton, showKeptResult } from "./assist.js";
 
 const VIEW_MODULES = { // in the tabs' order: wide to close
   web: () => import("./web.js"),
@@ -510,7 +511,8 @@ function showLoading() {
    signal), the page comes back from the back/forward cache or into view, a forget happened
    anywhere (the forget mark, read every 30 s while visible and whenever another view is opened:
    views are kept as they were built), or, after a long time hidden, the graph itself reads
-   differently. Returns the check. */
+   differently. So it does when the console session has ended: the page empties itself and, loaded
+   again, finds no graph to read and says so. Returns the check. */
 function watchChanges(loaded) {
   const atLoad = changedBefore; // noted before the graph was asked for
   const mark = loaded.data.forget_mark;
@@ -531,6 +533,7 @@ function watchChanges(loaded) {
       }
     } finally { busy = false; }
   }
+  onSessionOver(clearAndReload);
   window.addEventListener("storage", (ev) => {
     if (ev.key === null || (ev.key === CHANGED_KEY && ev.newValue !== atLoad)) { clearAndReload(); }
   });
@@ -597,7 +600,7 @@ async function boot() {
     const query = new URLSearchParams(window.location.search);
     const keep = new URLSearchParams();
     const site = query.get("twin");
-    if (REAL && site && /^[a-z0-9-]+$/.test(site)) {
+    if (REAL && site === "lyon-bellecour") {
       keep.set("twin", site);
       const at = query.get("twinAt");
       if (at && Number.isFinite(Date.parse(at))) { keep.set("twinAt", at); }
@@ -607,6 +610,7 @@ async function boot() {
   }
   wireLang(hash);
   selectTab(titleView);
+  followConsoleLinks(); // framed over the console: its links close the frame (data.js)
   wireBack();
   // The web also imports the menu when building the scene. A missing module
   // goes through buildView's normal retry path.
@@ -636,6 +640,8 @@ async function boot() {
   if (!loaded.data.memories.length || !loaded.data.range) {
     $("screen").insertBefore($("forget-status"), $("screen-link"));
     showState("empty");
+    attachAssistant({ changed: clearAndReload, user: () => loaded.user, lang: getLang, select() {} });
+    showKeptResult(t("assist.name")); // the last memory may just have been forgotten
     return;
   }
   wireNotices(loaded);
@@ -650,10 +656,41 @@ async function boot() {
   });
   state.photoUser = loaded.user;
   countPhotos(loaded.user, data.memories).catch(() => { /* Cards can still read their own index. */ });
+  // Local squares live only in this tab's running scene. Release the old
+  // canvas and its render targets before building the next web.
+  state.replacePlace = (build) => {
+    const section = $("view-web");
+    const old = views.web;
+    if (!REAL || !old || webContext) { return; }
+    const controls = $("skin-switch");
+    if (section.contains(controls)) { $("stage").append(controls); }
+    old.hide();
+    old.dispose();
+    section.replaceChildren();
+    const view = build(section);
+    views.web = view;
+    building.set("web", Promise.resolve(view));
+    watchWebContext(state, view);
+    if (state.view !== "web") { return; }
+    section.querySelector(".u-controls").prepend(controls);
+    const line = document.createElement("div");
+    line.className = "tele-pending";
+    section.querySelector(".web-tele")?.append(line);
+    showPending();
+    view.show();
+    view.resize();
+  };
   state.prepareLook = (look, build) => prepareLook(state, look, build); // the real skin's easter egg (web.js)
   const debug = hash.debug === "1";
   const bench = debug && hash.bench === "1"; // the smoothness pass runs only under #debug=1
-  if (debug) { window.__quotemem_universe = state; } // #debug=1 only: for debugging and the screenshot tool; never data entry
+  // #debug=1&warm=0: the views not shown are not built at idle. A screenshot waits for the graphics
+  // card, which a warm-up keeps busy for seconds without a GPU (the screenshot tools)
+  const warm = !bench && !(debug && hash.warm === "0");
+  if (debug) { // #debug=1 only: for debugging and the screenshot tool; never data entry
+    window.__quotemem_universe = state;
+    // A hidden stage can be built at idle. Follow the picture on screen, even during a switch.
+    window.__qmu_probe = (kind, text) => views[onScreen]?.stage?.probe?.(kind, text) ?? null;
+  }
 
   const webgl = hasWebGL();
   // without WebGL only the transit map (plain SVG) can be drawn: it opens instead of a fallback screen
@@ -720,7 +757,9 @@ async function boot() {
   wireTopbar(state);
   wireTimebar(state);
   wireCard(state);
+  wireTogether(state, loaded);
   wireAssistant(state, loaded.user);
+  showKeptResult(t("assist.name"));
   wirePicks(state);
   wireLegend(state, hash.legend === "1");
   wireKeys(state);
@@ -733,8 +772,9 @@ async function boot() {
 
   state.on("view", (v) => { showView(state, v); recheck(false); });
   await showView(state, state.view);
+  assistantSelection(); // a panel opened before the view makes way for its controls
   if (state.view !== "web" || !webContext) { $("screen").hidden = true; }
-  if (!bench) { state.on("ready", () => warmViews(state)); }
+  if (warm) { state.on("ready", () => warmViews(state)); }
   if (bench && webgl) {
     // #debug=1&bench=1: the scripted smoothness pass on this machine's GPU (a private dev module).
     try {
@@ -1163,6 +1203,8 @@ function wireTimebar(state) {
   const track = $("scrub-track");
   const canvas = document.createElement("canvas");
   canvas.className = "density";
+  // Before the stylesheet arrives, the canvas must not size the track we measure to draw it.
+  canvas.style.position = "absolute";
   track.appendChild(canvas);
   const perMonth = new Map();
   for (const m of data.memories) {
@@ -1306,6 +1348,7 @@ function stopPlay(state) {
    shown here, in the view the viewer is in. */
 function wireAssistant(state, user) {
   attachAssistant({
+    changed: clearAndReload,
     user: () => user,
     lang: () => getLang(),
     where: () => ({ page: state.view === "web" ? "web" : "universe", view: SKIN }),
@@ -1346,6 +1389,7 @@ function wireCard(state) {
   state.on("moment", () => { if (state.selection) { render(); } });
   state.on("view", () => { if (state.selection) { render(); } });
   state.on("figures", () => { if (state.selection) { render(); } }); // people were drawn, or one was given another figure
+  state.on("together", () => { if (state.selection) { render(); } }); // the line naming what the same message formed
   state.on("lang", render);
   render();
   // Back: Alt+Left anywhere, or Backspace while the focus is in the card (not in a text field).
@@ -1360,6 +1404,24 @@ function wireCard(state) {
   });
 }
 
+/* "Said together" (together.js): the memories the selected one's message also formed, a strand to
+   each in the view on screen, as that view draws them (its memoryPoint). */
+function wireTogether(state, loaded) {
+  createTogether(state, {
+    user: loaded.user, mark: loaded.data.forget_mark, read: readNeighbourhood, readMark, host: $("stage"),
+    pointOf: (id, near) => {
+      const view = views[state.view];
+      if (!view || !view.memoryPoint || $("view-" + state.view).hidden) { return null; }
+      const p = view.memoryPoint(id, near);
+      // a memory the open card covers (the transit map's right pane, a phone's sheet) gets no strand
+      const card = $("card-panel");
+      if (!p || card.hidden) { return p; }
+      const r = card.getBoundingClientRect();
+      return p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom ? null : p;
+    },
+  });
+}
+
 function wireLegend(state, open) {
   const legend = $("legend");
   const btn = $("legend-toggle");
@@ -1368,6 +1430,9 @@ function wireLegend(state, open) {
     if (value) { legend.scrollTop = 0; } // opens at its heading
     document.body.classList.toggle("has-legend", Boolean(value)); // the telemetry steps aside under it
     btn.setAttribute("aria-expanded", String(value));
+    // On a phone the guide hides the assistant button: if it had the focus, this control takes it.
+    const at = document.activeElement;
+    if (value && at && at.matches(".u-fab") && !at.offsetWidth) { btn.focus({ preventScroll: true }); }
   }
   set(open);
   btn.addEventListener("click", () => set(legend.hidden));

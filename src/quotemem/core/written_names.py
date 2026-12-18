@@ -26,6 +26,7 @@ from unicodedata import combining, normalize
 
 from quotemem.core.entities import EntityChoiceV1, UnresolvedChoiceV1
 from quotemem.core.identity import canonical_json
+from quotemem.core.statement import own_token, token_contained, token_seq
 
 STORE_AS_WRITTEN: bool = True
 """Whether an ``agent`` Add keeps a fact whose written name it cannot place, or whose person
@@ -155,6 +156,11 @@ def _gendered(first: str, second: str) -> bool:
             and {first[-1], second[-1]} in ({"o", "a"}, {"a", "e"}))
 
 
+def possible_typo(word: str) -> bool:
+    """A folded Latin word outside the common word and given name sets."""
+    return _LATIN.match(word) is not None and word not in COMMON_WORDS and word not in GIVEN_NAMES
+
+
 def near_spelling(token: str, name: str) -> bool:
     """Whether a written word reads as a misspelling of a stored one-word name.
 
@@ -167,15 +173,33 @@ def near_spelling(token: str, name: str) -> bool:
     ("Jhon", "Bela", "Mjke"); 8 letters or more, two at most ("Cristina").
     """
     token, name = fold(token), fold(name)
-    if (token == name or _LATIN.match(token) is None or _LATIN.match(name) is None
+    if (token == name or not possible_typo(token) or _LATIN.match(name) is None
             or token[0] != name[0] or len(token) < 3 or len(name) < 3
             or token in (name + "s", name + "es") or name in (token + "s", token + "es")
-            or token in COMMON_WORDS or token in GIVEN_NAMES or _gendered(token, name)):
+            or _gendered(token, name)):
         return False
     if len(name) == 3:
         return len(token) == 4 and any(
             token[i] == token[i + 1] and token[:i] + token[i + 1:] == name for i in range(3))
     return _osa(token, name, 2) <= (1 if len(name) <= 7 else 2)
+
+
+def misspelt_in(text: str, name: str) -> frozenset[str]:
+    """The words of ``text`` that write ``name`` a letter or two off: "Kathrin" for Katrin, and
+    of a Chinese name one character that differs after the same first one ("陈小雨" for 陈晓雨).
+    None when the text writes the name itself."""
+    if token_contained(name, text):
+        return frozenset()
+    found = {word for word in latin_words(text)
+             if any(near_either(word, other) for other in latin_words(name))}
+    tokens = token_seq(name)
+    if 2 <= len(tokens) <= 4 and all(own_token(token) for token in tokens):
+        written = token_seq(text)
+        found |= {"".join(run) for at in range(len(written) - len(tokens) + 1)
+                  if (run := written[at:at + len(tokens)])[0] == tokens[0]
+                  and all(own_token(token) for token in run)
+                  and sum(a != b for a, b in zip(run, tokens, strict=True)) == 1}
+    return frozenset(found)
 
 
 def near_either(first: str, second: str) -> bool:

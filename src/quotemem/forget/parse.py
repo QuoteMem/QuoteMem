@@ -11,9 +11,8 @@ text; code finds each quote in its source and rejects a reply whose quote is not
 substring. Before a chat request stands, one intent vote checks the proposals against the
 complete message. No free text of a reply is read.
 
-A split, an unsure reply or a failed provider has one safe side, ``ask``: the sentence may be a
-request. Its facts are stored hidden from recall until the user answers
-(`ForgetRequestHiddenV2`, `d7_outcome`), and a fact naming the user is never hidden.
+A split, an unsure reply or a failed provider returns ``ask``. Admission reads
+the original sentence coordinates even when the request remains unresolved.
 
 The module reads no language itself: it holds no pattern, word list or wording, only the prompt
 file it sends.
@@ -33,6 +32,7 @@ from collections.abc import Callable, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
+from itertools import pairwise
 from typing import Any, Final, Literal, Protocol, TypedDict, cast, get_args
 from uuid import uuid4
 
@@ -40,19 +40,31 @@ from pydantic import ConfigDict, Field
 
 from quotemem.api.memory_forget import MAX_READ_REQUESTS
 from quotemem.core import privacy_epoch
+from quotemem.core.admission import session_request_family
 from quotemem.core.early_check import beyond_latin
 from quotemem.core.entities import USER, QuoteSpanV1
+from quotemem.core.forget_left import ask_clause
+from quotemem.core.forget_match import negated, prohibits_forget
 from quotemem.core.forget_pick import MAX_FORGET_STATEMENT_CHARS
 from quotemem.core.forget_remainder import readable_text
-from quotemem.core.forget_reword import change_parts, code_ranges
+from quotemem.core.forget_reword import (
+    change_parts,
+    code_ranges,
+    command_object,
+    listed_values,
+    possessive_reference,
+)
+from quotemem.core.forget_time import source_reference
 from quotemem.core.identity import ContentBindingDigest, forget_turn_binding
-from quotemem.core.privacy import naming_value
+from quotemem.core.message_offsets import MessageByte, MessageOffsets, RenderedByte
+from quotemem.core.privacy import clause_pieces, naming_value
 from quotemem.core.query import ScopeV1
 from quotemem.core.quote_location import NormalizedText
 from quotemem.core.readability import WITHHELD_MARKER
 from quotemem.core.readmission import admitted_request_ids
-from quotemem.core.recall_agent import content_terms, request_sentences
-from quotemem.core.statement import name_norm, token_spans
+from quotemem.core.recall_agent import content_terms, distinct_name_head, request_sentences
+from quotemem.core.run_inputs import SessionInventoryDurableRunInputV2
+from quotemem.core.statement import name_norm, own_token, token_contained, token_spans
 from quotemem.core.technical_types import ReadAbout, ReadHolding, ReadKind, ReadSource
 from quotemem.decide.records import DecisionRecordV1
 from quotemem.decide.typed_call import (
@@ -66,25 +78,37 @@ from quotemem.decide.typed_call import (
     call,
     resume,
 )
-from quotemem.forget.hidden import HIDDEN_TTL_MS as HIDDEN_TTL_MS
-from quotemem.forget.hidden import HiddenSource, HiddenSpanV2, Span
+from quotemem.forget.hidden import Span
 from quotemem.forget.parse_reply import (
     HELD,
     PARSE_SCHEMA_ID,
     PREVIOUS,
     SCREEN_SCHEMA_ID,
+    UNSOURCED,
     ParseReplyV1,
     QuoteV1,
     RequestAnswer,
     ScreenReplyV1,
 )
 from quotemem.forget.plan import VALUE, PlanRequest
-from quotemem.ingestion.forget_requests import MAX_CHAT_FORGETS, requested
+from quotemem.forget.request_record import ParsedRequest
+from quotemem.forget.rules import asks_topic, chosen_kind, limits_apart, limits_within
+from quotemem.ingestion.forget_requests import (
+    MAX_CHAT_FORGETS,
+    command_target,
+    direct_object,
+    points_back,
+    reports_change,
+    requested,
+    unlabelled,
+    withdrawn,
+)
 from quotemem.service.forget_hooks import (
     AddParseInput,
     AddReadRequest,
     AddReadSource,
     AddTurnSource,
+    AskedAt,
     AskedWords,
     ForgetHooks,
     HookStore,
@@ -93,6 +117,7 @@ from quotemem.service.forget_hooks import (
     ReadMode,
     ReadQuote,
     ReadRequest,
+    ReadVariant,
     RequestRange,
     SentenceParse,
     add_read_slot,
@@ -108,7 +133,13 @@ from quotemem.store.forget_ledger import (
     UnsettledRangeV1,
     ledger_behind,
 )
-from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows, EvidenceRows, MemoryTableRows
+from quotemem.store.indexed import (
+    MAX_PAGE_SIZE,
+    EntityNameRows,
+    EvidenceRows,
+    MemoryTableRows,
+    RunRows,
+)
 from quotemem.store.metadata import StrictModel
 
 Kind = ReadKind
@@ -116,9 +147,12 @@ Kind = ReadKind
 one value, or one statement."""
 About = ReadAbout
 NoneReason = Literal["dismissal", "reminder", "question", "instruction", "plan", "report", "none"]
-Confidence = Literal["agreed", "split", "unsure", "unavailable"]
+Confidence = Literal["agreed", "split", "unsure", "unavailable", "refused"]
 """How a parse was settled: the votes agreed, or the safe side after a split, an unsure answer
 or no usable answer."""
+Unmet = Literal["command", "doubt"]
+"""Why a sentence the count calls no request is still answered: others heard a command in it
+too, or a single reader called it a request, which counts in a message without another."""
 D7Outcome = Literal["request", "store", "store_hidden"]
 """What an Add does with a sentence's facts: none stored (a request), stored, or stored hidden
 from recall until the user answers."""
@@ -132,6 +166,10 @@ _ATTRIBUTE: Final[Kind] = "attribute"
 _UNCLEAR: Final[About] = "unclear"
 _DISMISSAL: Final = get_args(NoneReason)[0]
 _QUESTION: Final = get_args(NoneReason)[2]
+_INSTRUCTION: Final = get_args(NoneReason)[3]
+_PLAN: Final = get_args(NoneReason)[4]
+_REPORT: Final = get_args(NoneReason)[5]
+_COMMAND, _DOUBT = get_args(Unmet)
 PARSE_DECISION: Final = "forget_parse"
 PARSE_PROMPT_VERSION: Final = "forget-parse-v2"
 PARSE_PROMPT: Final = files("quotemem.forget").joinpath(
@@ -158,6 +196,9 @@ after it that may say what changed."""
 READING_KEYS: Final = tuple(ParseReplyV1.model_fields)
 """The keys a vote's readings settle on, one per reply field."""
 _KIND_KEY: Final = READING_KEYS[1]
+_ABOUT_KEY: Final = READING_KEYS[2]
+_SCOPE_KEY: Final = READING_KEYS[4]
+_REPLACEMENT_KEY: Final = READING_KEYS[5]
 _REQUEST_KEY: Final = READING_KEYS[0]
 _ASKED_KEY: Final = READING_KEYS[3]
 _NONE_REASON_KEY: Final = READING_KEYS[-1]
@@ -165,6 +206,11 @@ _YES: Final = get_args(RequestAnswer)[0]
 _NO: Final = get_args(RequestAnswer)[1]
 _UNSURE: Final = get_args(RequestAnswer)[2]
 _AGREED: Final[Confidence] = "agreed"
+_DISPUTED: Final[Confidence] = "split"
+_OUTAGE: Final[Confidence] = "unavailable"
+"""The provider gave no answer, and may give one later."""
+_REFUSED: Final[Confidence] = "refused"
+"""The provider refused the call for good, or gave no valid reply: an answer, not an outage."""
 UNSURE: Final = frozenset({_UNSURE})
 """The canonical readings that mean unsure, for every key."""
 
@@ -194,20 +240,43 @@ class Parse(_Frozen):
     decision_id: str | None
     projection_ready: bool = False
     whole: bool = False
+    part_only: bool = Field(default=False, exclude_if=lambda value: not value)
     """A settled request for all of who or what its words name: its kind is one of
     `_WHOLE_KINDS` (``entity`` or ``tie``), or every vote that answered gave one of the two."""
 
+    split: bool = Field(default=False, exclude_if=lambda value: not value)
+    """The votes did not agree on ``kind``: the store chose it (``rules.chosen_kind``)."""
+    mostly_whole: bool = Field(default=False, exclude_if=lambda value: not value)
+    """More votes read it as asking for all of a thing than for one detail of it."""
     unnamed: bool = False
     """An unsettled request that could not name what it asks (`Reading.unnamed`)."""
     pending_start: int | None = Field(default=None, exclude=True)
     """A disjoint replacement before every possible target of an unresolved read."""
 
+    pending_end: int | None = Field(default=None, exclude=True)
+    """Start of a replacement that follows every proposed target."""
+
     @property
     def held_sentence(self) -> Span:
         """Only the disputed part is held. A settled read always uses its full sentence."""
-        if self.settled or self.pending_start is None:
+        if self.settled or (self.pending_start is None and self.pending_end is None):
             return self.sentence
-        return Span(source=self.sentence.source, start=self.pending_start, end=self.sentence.end)
+        return Span(source=self.sentence.source, start=self.pending_start or self.sentence.start,
+                    end=self.pending_end or self.sentence.end)
+
+    variants: tuple[tuple[tuple[Span, ...], tuple[Span, ...]], ...] = Field(
+        default=(), exclude=True)
+    """Per-vote target and scope quotes for an immediate, source-bound part decision."""
+
+    possible_referent: Span | None = Field(default=None, exclude=True)
+    """A disputed referent for a question only. Never an actionable target."""
+
+    unmet: Unmet | None = Field(default=None, exclude=True)
+    """No request by the count, though a reader called it one or every reader heard a command
+    to forget something it names. It takes nothing and holds nothing: it is only answered."""
+
+    unheard: bool = Field(default=False, exclude=True)
+    """Unsettled for want of an answer, and no reader called it a request."""
 
     attribute_vote: bool = False
     """At least one vote read an attribute. Only used for reporting possible loss."""
@@ -294,7 +363,21 @@ class Reading:
     """The quotes each vote that read a request gave, settled or not."""
     scopes: tuple[str, ...] = ()
     """Each request vote's scope, including an empty scope."""
+    replacements: tuple[str, ...] = ()
+    """Each request vote's replacement, including an empty one."""
+    denied: bool = False
+    suffix: str | None = None
     prefix: int | None = None
+    field_request: str | None = None
+    """The one complete field list every affirmative reader identified."""
+    possible_referent: str | None = None
+    """The common source coordinates when only the referent is in dispute."""
+    joined: str | None = None
+    """The one quote that holds every quote of all but one reader (`_joined_majority`)."""
+    called: bool = False
+    """Whether a vote called it a request, or could not tell."""
+    denials: tuple[str | None, ...] = ()
+    """What each vote that read no request heard instead."""
     question: bool = False
     """Whether a vote read no request because the sentence is a question."""
 
@@ -320,38 +403,53 @@ def render(texts: Mapping[str, str], target: str) -> str:
     return json.dumps(message, ensure_ascii=False)
 
 
-def _located(quote: QuoteV1, texts: Mapping[str, str]) -> tuple[str, int, int] | None:
-    """Where a quote stands in its offered text, or None when it is not an exact substring."""
-    source = texts.get(quote.source)
+def _located(quote: QuoteV1, texts: Mapping[str, str],
+             target: str | None = None) -> tuple[str, int, int] | None:
+    """Where a quote stands in its offered text, or None when it is not an exact substring.
+    A quote that names no source (`UNSOURCED`) is words of the ``target`` sentence alone. With
+    no message before this one, "previous" can only mean a sentence shown here: the one
+    sentence that holds the quoted words is where it stands."""
+    key = target if quote.source == UNSOURCED else quote.source
     words = unicodedata.normalize("NFC", quote.text)
-    if source is None or quote.source == HELD or not words:
+    if key == PREVIOUS and words and not texts.get(PREVIOUS):
+        homes = [name for name, text in texts.items()
+                 if name != HELD and words in unicodedata.normalize("NFC", text)]
+        key = homes[0] if len(homes) == 1 else None
+    source = None if key is None else texts.get(key)
+    if key is None or key == HELD or source is None or not words:
         return None
     normalized = unicodedata.normalize("NFC", source)
     at = normalized.find(words)
     if at < 0 or normalized.find(words, at + 1) >= 0:
         return None
-    return quote.source, at, at + len(words)
+    return key, at, at + len(words)
 
 
-def _coordinates(quotes: Sequence[QuoteV1], texts: Mapping[str, str]) -> str | None:
-    found = [_located(quote, texts) for quote in quotes]
+def _coordinates(quotes: Sequence[QuoteV1], texts: Mapping[str, str],
+                 target: str | None = None) -> str | None:
+    # An empty quote beside one that names words names nothing more.
+    worded = [quote for quote in quotes if quote.text] or quotes
+    found = [_located(quote, texts, target) for quote in worded]
     if any(place is None for place in found):
         return None
     return json.dumps(sorted({place for place in found if place is not None}))
 
 
-def read(reply: ParseReplyV1, texts: Mapping[str, str]) -> dict[str, str] | None:
+def read(reply: ParseReplyV1, texts: Mapping[str, str],
+         target: str | None = None) -> dict[str, str] | None:
     """One vote's canonical readings by key, ids and coordinates only; None for a reply that
     quotes words not in its source. A request that quotes nothing says it cannot name what it
-    asks from what it was shown (`Reading.unnamed`)."""
+    asks from what it was shown (`Reading.unnamed`). ``target`` is the id of the sentence the
+    vote was asked about, where a quote without a source must stand."""
     if reply.request != _YES:
         denied = reply.request == _NO
         return {"request": reply.request, "kind": "none" if denied else _UNSURE,
                 "about": "none", "asked": "[]", "scope": "[]", "replacement": "null",
                 "none_reason": reply.none_reason if denied else _UNSURE}
-    asked = _coordinates(reply.asked, texts)
-    scope = _coordinates(reply.scope, texts)
-    replacement = _coordinates([] if reply.replacement is None else [reply.replacement], texts)
+    asked = _coordinates(reply.asked, texts, target)
+    scope = _coordinates(reply.scope, texts, target)
+    replacement = _coordinates(
+        [] if reply.replacement is None else [reply.replacement], texts, target)
     if asked is None or scope is None or replacement is None:
         return None
     return {"request": reply.request, "kind": reply.kind, "about": reply.about, "asked": asked,
@@ -393,6 +491,28 @@ def _widest(asked: Sequence[str]) -> str | None:
         for ((source, start, end),) in quotes) else None
 
 
+def _common_objects(asked: Sequence[str], unattended: Callable[[], bool] | None) -> str | None:
+    """With nobody to ask, keep one complete list whose words every reader quoted.
+
+    The objects must be separate and match in order, each inside the corresponding
+    quote of every other reader. Never join parts of different lists.
+    """
+    if unattended is None or not asked:
+        return None
+    lists: list[list[tuple[str, int, int]]] = [json.loads(vote) for vote in asked]
+    size = len(lists[0])
+    if size < 2 or any(len(items) != size for items in lists):
+        return None
+    common = min(lists, key=lambda items: sum(end - start for _, start, end in items))
+    for items in lists:
+        if any(a[0] == b[0] and a[2] > b[1] for a, b in pairwise(items)):
+            return None
+        for (source, start, end), (key, low, high) in zip(items, common, strict=True):
+            if source == PREVIOUS or source != key or not start <= low < high <= end:
+                return None
+    return json.dumps(common) if unattended() else None
+
+
 type Holds = Callable[[str], ReadHolding | None]
 """What the store holds under exactly these words as a stored name; None when they name no one
 (`held_under`)."""
@@ -418,20 +538,111 @@ def _split_kind(voted: Sequence[str], held: ReadHolding | None) -> Kind | None:
     return max(ranked, key=voted.count) if ranked else _NAMES
 
 
+def _dismissed(reason: str | None) -> bool:
+    """Whether a reader heard a conversational dismissal."""
+    return reason == _DISMISSAL
+
+
 def _unsettled(span: Span, reading: Reading, confidence: Confidence) -> Parse:
     """A sentence that may ask to forget something: the safe side, nothing else is known."""
     return Parse(sentence=span, is_request=True, kind=None, about=None, asked=[], scope=[],
                  replacement=None, none_reason=None, confidence=confidence,
-                 decision_id=reading.decision_id, unnamed=reading.unnamed)
+                 decision_id=reading.decision_id, unnamed=reading.unnamed,
+                 unheard=confidence in (_OUTAGE, _REFUSED) and not reading.called)
+
+
+def _unmet(reading: Reading, text: str) -> Unmet | None:
+    """Whether a sentence the count calls no request is answered all the same. What a reader
+    heard as the report of something said or done asks for nothing."""
+    heard = set(reading.denials)
+    if reading.kinds and _REPORT not in heard:
+        return _COMMAND if heard & {_INSTRUCTION, _DISMISSAL, _PLAN} else _DOUBT
+    return _COMMAND if heard and heard <= {_INSTRUCTION, _DISMISSAL} and (
+        command_objects(text)) else None
+
+
+def _covering_scope(scopes: Sequence[str]) -> str | None:
+    """Keep one actually voted set of limits that covers every quoted limit."""
+    for candidate in scopes:
+        limits = json.loads(candidate)
+        if limits and all(any(k == key and a <= low < high <= b for k, a, b in limits)
+                          for vote in scopes for key, low, high in json.loads(vote)):
+            return candidate
+    return None
+
+
+def _held_target(
+    context: ParseContext, sentence: int, reading: Reading,
+) -> tuple[str, str] | None:
+    """Resolve an entity only where at least three readers quote its sole held name.
+
+    For a nested description the other words must also have been quoted as
+    a limit. Never promote a second, unrelated target from one ballot.
+    """
+    key = context.key(sentence)
+    text = context.words(context.span(sentence))
+    name, = context.held
+    if not name or text.count(name) != 1 or len(reading.asked) != len(reading.scopes):
+        return None
+    low = text.index(name)
+    high = low + len(name)
+    votes = [json.loads(v) for v in reading.asked]
+    matching = [i for i, parts in enumerate(votes)
+                if any(k == key and a <= low < high <= b for k, a, b in parts)]
+    if len(matching) < 3:
+        return None
+    first = [votes[i][0] for i in matching]
+    extras = {tuple(parts[1]) for parts in votes if len(parts) == 2}
+    # The same trailing words are one reading whether a reader quotes them beside the
+    # entity or as its limit: only the field differs, never the target.
+    beside = {tuple(limit) for scope in reading.scopes for limit in json.loads(scope)}
+    if (len(matching) == len(votes) and all(part == first[0] for part in first)
+            and all(k == KINDS[0] for k in reading.kinds)
+            and len(extras) == 1 and all(k == key and a >= high
+                                         and possessive_reference(text[a:b]) for k, a, b in extras)
+            and all(part[0] == key and part[1] <= low < high <= part[2] for part in first)
+            and beside <= extras
+            and any(len(vote) == 1 for vote in votes)
+            and all(len(vote) <= 2 for vote in votes)):
+        # The entity itself is the common target of the whole-entity votes.
+        # Leave all longer alternatives attached for the candidate checks.
+        return json.dumps(first[:1]), "[]"
+    limits = sorted({(k, a, b) for i in matching
+                     for k, a, b in json.loads(reading.scopes[i])})
+    if (not limits or any(k != key or b > low for k, _, b in limits)
+            or any(len(vote) != 1 for vote in votes)
+            or any(tuple(vote[0]) not in limits for i, vote in enumerate(votes)
+                   if i not in matching)
+            or sum(part == [key, low, high] for part in first) < 2):
+        return None
+    return json.dumps([[key, low, high]]), json.dumps(limits)
+
+
+def _all_heard(context: ParseContext, text: str, asked: Sequence[Span], beside: Sequence[Span],
+               *, alone: bool, question: bool) -> bool:
+    """Whether three readers of four leave nothing of a sentence unread that the fourth, who
+    heard no request, may have meant: the words they ask for are all that is commanded, or
+    they quote a limit or a new value beside them. ``alone``: nobody can be asked instead."""
+    if len(asked) == 1 and context.words(asked[0]) == direct_object(unlabelled(text)):
+        return True
+    return bool(asked) and not question and (alone or any(
+        limit.source != part.source or limit.end <= part.start or part.end <= limit.start
+        for limit in beside for part in asked))
 
 
 def from_reading(sentence: int, context: ParseContext, reading: Reading, *,
-                 holds: Holds | None = None) -> Parse:
+                 holds: Holds | None = None, unattended: Callable[[], bool] | None = None) -> Parse:
     """The parse of a sentence from the typed call's readings (the safe side unless the votes
     agreed whether it is a request). With ``holds``, votes that name the same words and split
     on the kind alone are settled by what the store holds under them (`_split_kind`)."""
     span = context.span(sentence)
     request = _agreed(reading, "request")
+    text = context.words(span)
+    dismissed = withdrawn(text)
+    if dismissed or reports_change(text) or prohibits_forget(text):
+        return Parse(sentence=span, is_request=False, kind=None, about=None, asked=[],
+                     scope=[], replacement=None, none_reason=_DISMISSAL if dismissed else None,
+                     confidence=_AGREED, decision_id=reading.decision_id)
     if request is None or (request == _YES and reading.unnamed):
         reason = reading.reasons.get("request", "unavailable")
         confidence: Confidence = _UNSURE if reason == _AGREED else reason
@@ -442,30 +653,110 @@ def from_reading(sentence: int, context: ParseContext, reading: Reading, *,
                             if choice == reason_value), None)
         return Parse(sentence=span, is_request=False, kind=None, about=None, asked=[],
                      scope=[], replacement=None, none_reason=none_reason, confidence=_AGREED,
-                     decision_id=reading.decision_id)
+                     decision_id=reading.decision_id,
+                     unmet=_unmet(reading, text))
     kind_value = _agreed(reading, "kind")
     about_value = _agreed(reading, "about")
+    # The message can be an instruction to disregard what another
+    # person said. A dismissal vote, or a split between that person's
+    # whole identity and one attribute, cannot authorize a deletion.
+    if (about_value not in (_USER, _UNCLEAR, None) and (
+            reading.denied or (len(set(reading.asked)) > 1
+                               and _ATTRIBUTE in reading.kinds
+                               and _WHOLE_KINDS.intersection(reading.kinds)))):
+        return _unsettled(span, reading, "split")
     asked_value = _agreed(reading, "asked")
-    if asked_value is None and reading.unanimous:
+    if reading.field_request:
+        asked_value = reading.field_request
+        kind_value = _ATTRIBUTE
+    if asked_value is None and (reading.unanimous or reading.denied):
         asked_value = _widest(reading.asked)
+        if asked_value is None:
+            asked_value = _common_objects(reading.asked, unattended)
     scope_value = _agreed(reading, "scope")
-    # A qualifier already inside the identical asked value adds no limit. Keep its
-    # words in the target. Never discard a separate limit or an unavailable vote.
-    if (scope_value is None and reading.unanimous and kind_value == "value"
-            and reading.reasons.get("scope") == "split" and _agreed(reading, "asked")
-            and reading.scopes and len(reading.scopes) == len(reading.asked)):
+    if reading.field_request:
+        scope_value = "[]"
+    elif _agreed(reading, "replacement") == "[]":
+        if (reading.unanimous and len(set(reading.asked)) == 1 and asked_value
+                and scope_value is None and len(reading.scopes) == len(reading.asked)):
+            # Keep a quoted exception on an attribute. An unresolved time or
+            # value limit still needs a decision before projecting the request.
+            if (kind_value is None and about_value == _USER
+                    and set(reading.kinds) == {_ATTRIBUTE, KINDS[-1]}):
+                scope_value = _covering_scope(reading.scopes)
+                if scope_value:
+                    kind_value = _ATTRIBUTE
+            elif kind_value == KINDS[0] and "[]" not in reading.scopes:
+                scope_value = _covering_scope(reading.scopes)
+        if (kind_value == KINDS[0] and not asked_value and len(context.held) == 1
+                and not reading.denied and not reading.question):
+            resolved = _held_target(context, sentence, reading)
+            if resolved:
+                asked_value, scope_value = resolved
+    if reading.denied and len(set(reading.scopes)) > 1:
+        # Who heard no request heard no limit and no new value. Keep what the others quoted.
+        scope_value = _covering_scope(reading.scopes)
+    if asked_value is None:
+        # After every narrower resolution: the words all but one reader hold in common.
+        asked_value = reading.joined
+    # Pass the readers' own target and scope coordinates along. Agreement
+    # about the request cannot be supplied by the later part vote.
+    variants = ()
+    if ((reading.unanimous or len(reading.asked) >= 3 and not reading.denied)
+            and not reading.field_request and kind_value is not None
+            and asked_value and len(reading.asked) >= 2
+            and len(reading.scopes) == len(reading.asked)
+            and (len(set(reading.asked)) > 1 or len(set(reading.scopes)) > 1)):
+        variants = tuple(
+            (tuple(_spans(words, sentence, context)), tuple(_spans(limit, sentence, context)))
+            for words, limit in zip(reading.asked, reading.scopes, strict=True))
+        # A qualifier already inside the agreed words adds no limit. This
+        # also applies to an entity such as the user's previous flight.
+        # Never discard a separate limit or a missing vote.
         agreed = _spans(asked_value, sentence, context)
-        if len(agreed) == 1 and all(
-                part.source == agreed[0].source
-                and agreed[0].start <= part.start < part.end <= agreed[0].end
-                for vote in reading.scopes for part in _spans(vote, sentence, context)):
+        if (scope_value is None and reading.reasons.get("scope") == _DISPUTED
+                and len(agreed) == 1 and all(
+                    part.source == agreed[0].source
+                    and agreed[0].start <= part.start < part.end <= agreed[0].end
+                    for _, limits in variants for part in limits)):
             scope_value = "[]"
-    replacement_value = _agreed(reading, "replacement")
+    replacement_value = (_covering_scope(reading.replacements)
+                         if reading.denied and len(set(reading.replacements)) > 1
+                         else _agreed(reading, "replacement"))
+    # Readers can quote a value or its enclosing clause. The wider quote
+    # only protects text, and cannot resolve disagreement on a target.
+    if (replacement_value is None and reading.unanimous and reading.suffix is not None
+            and _agreed(reading, _ASKED_KEY) and scope_value is not None):
+        # A shared component could be withheld on both sides. Only
+        # distinct names with a common ending can safely share a word.
+        told, = _spans(reading.suffix, sentence, context)
+        words = content_terms(context.words(told))
+        parts = _spans(asked_value, sentence, context)
+        if any(words & content_terms(context.words(part)) for part in parts) and not (
+                len(parts) == 1 and kind_value == KINDS[0]
+                and distinct_name_head(context.words(parts[0]), context.words(told))):
+            return _unsettled(span, reading, "split")
+        replacement_value = reading.suffix
     replacement = _spans(replacement_value, sentence, context)
     asked = _spans(asked_value, sentence, context)
+    scope = _spans(scope_value, sentence, context)
+    if scope_value is None and asked and not replacement:
+        # A separate limit can only narrow a request. Keep its coordinates even
+        # when some readers missed it, without settling the reading or its kind.
+        apart = _spans(_covering_scope(reading.scopes), sentence, context)
+        scope = [part for part in apart if part.source == span.source
+                 and span.start <= part.start < part.end <= span.end
+                 and all(word.source != part.source or word.end <= part.start
+                         or part.end <= word.start for word in asked)]
+    if reading.denied and not _all_heard(
+            context, context.words(span), asked, (*scope, *replacement),
+            alone=unattended is not None and unattended(), question=reading.question):
+        return _unsettled(span, reading, "split")
+    split = False
     if kind_value is None and asked and holds is not None:
-        kind_value = _split_kind(reading.kinds, holds(
+        chosen = _split_kind(reading.kinds, holds(
             " ".join(context.words(part) for part in asked)))
+        kind_value, split = chosen, chosen_kind(chosen, reading.kinds)
     if about_value is None and kind_value is not None:
         # Whose it is decides only whether a name asked is the user's own: a name the votes do
         # not agree on is not read as one, so the user's own names stay protected.
@@ -475,18 +766,20 @@ def from_reading(sentence: int, context: ParseContext, reading: Reading, *,
         kind=next((kind for kind in KINDS if kind == kind_value), None),
         about=next((about for about in get_args(About) if about == about_value), None),
         asked=asked,
-        scope=_spans(scope_value, sentence, context),
+        scope=scope,
         replacement=replacement[0] if replacement else None, none_reason=None,
         confidence=_AGREED, decision_id=reading.decision_id,
         projection_ready=None not in (kind_value, about_value, asked_value, scope_value,
                                       replacement_value),
-        whole=kind_value in _WHOLE_KINDS or (bool(reading.kinds) and all(
-            kind in _WHOLE_KINDS for kind in reading.kinds)),
-        attribute_vote=_ATTRIBUTE in reading.kinds)
+        whole=kind_value in _WHOLE_KINDS or (kind_value is None and bool(reading.kinds)
+                                             and all(k in _WHOLE_KINDS for k in reading.kinds)),
+        attribute_vote=_ATTRIBUTE in reading.kinds, variants=variants, split=split,
+        mostly_whole=sum((kind in _WHOLE_KINDS) - (kind in _DETAIL_KINDS)
+                         for kind in reading.kinds) > 0)
 
 
 def parse(sentence: int, context: ParseContext, *, decide: ParseDecider,
-          holds: Holds | None = None) -> Parse:
+          holds: Holds | None = None, unattended: Callable[[], bool] | None = None) -> Parse:
     """Parse one sentence of a user message (its index in ``context.sentences``).
 
     The sentence is read without the user's previous message first: shown it at once, the model
@@ -508,16 +801,29 @@ def parse(sentence: int, context: ParseContext, *, decide: ParseDecider,
         return reading.unanimous and read.settled and read.is_request and bool(read.asked)
 
     first = decide(alone, key)
-    found = from_reading(sentence, context, first, holds=holds)
+    found = from_reading(sentence, context, first, holds=holds, unattended=unattended)
+    if found.is_request and found.kind is None and first.possible_referent:
+        parts = _spans(first.possible_referent, sentence, context)
+        if len(parts) == 1 and parts[0].source == found.sentence.source:
+            found = found.model_copy(update={"possible_referent": parts[0]})
+    if not found.is_request and withdrawn(texts[key]):
+        return found
+    if found.is_request and first.suffix is not None:
+        told, = _spans(first.suffix, sentence, context)
+        found = found.model_copy(update={"pending_end": told.start})
     if first.prefix is not None and found.is_request:
         found = found.model_copy(update={"pending_start": found.sentence.start + first.prefix})
     if first.question and not (found.settled and found.is_request):
         wanted = decide(alone, key, question=True)
-        read = from_reading(sentence, context, wanted, holds=holds)
+        # Keep the first reading's limits and corrections in doubt on a split.
+        protected = any(value != "[]" for value in (*first.scopes, *first.replacements))
+        read = from_reading(sentence, context, wanted, holds=holds,
+                            unattended=None if protected else unattended)
         if names(wanted, read) or not read.settled or not read.is_request:
-            return read
+            return read if read.is_request or read.unmet or not first.kinds else (
+                read.model_copy(update={"unmet": _DOUBT}))
         return _unsettled(context.span(sentence), wanted, "split")
-    if not context.previous or not (found.unnamed or found.none_reason == _DISMISSAL):
+    if not context.previous or not (found.unnamed or _dismissed(found.none_reason)):
         return found
 
     reading = decide(texts, key)
@@ -566,6 +872,7 @@ def to_old_reading(parse: Parse, context: ParseContext) -> tuple[str, ...]:
 
 
 _WHOLE_KINDS: Final = frozenset((KINDS[0], KINDS[2]))
+_DETAIL_KINDS: Final[frozenset[Kind]] = frozenset((_ATTRIBUTE, "value"))
 """The kinds that ask for all of who or what the words name: ``entity`` and ``tie``."""
 _WHOLE_KEPT: Final = 1024
 _whole: OrderedDict[str, tuple[int, int, bool, bool]] = OrderedDict()
@@ -652,7 +959,8 @@ def _render_vote(inputs: Inputs, ballot: Ballot) -> str:
 
 def _read_vote(reply: StrictModel, ballot: Ballot, inputs: Inputs) -> dict[str, str] | None:
     del ballot
-    return read(reply, _quoted(inputs)) if isinstance(reply, ParseReplyV1) else None
+    return read(reply, _quoted(inputs), inputs.texts[TARGET]) \
+        if isinstance(reply, ParseReplyV1) else None
 
 
 def _read_beside(reply: StrictModel, ballot: Ballot, inputs: Inputs) -> dict[str, str] | None:
@@ -692,6 +1000,120 @@ QUESTION_SPEC: Final = replace(
     PARSE_SPEC, prompt_version=QUESTION_PROMPT_VERSION, prompt=QUESTION_PROMPT,
     prompt_digest=QUESTION_PROMPT_DIGEST)
 """The parse of a sentence worded as a question."""
+
+
+def _agreed_suffix(
+    target: str, votes: Sequence[Mapping[str, str] | None],
+) -> str | None:
+    """Find a common replacement strictly after every proposed request.
+
+    A missing vote is never evidence. A reader that sees no replacement
+    can still agree on the target. Disjoint alternatives stay disputed.
+    """
+    proposals = [vote for vote in votes if vote and vote[_REQUEST_KEY] == _YES]
+    if any(not vote or vote[_REQUEST_KEY] not in (_YES, _NO) for vote in votes):
+        return None
+    quotes = [vote["replacement"] for vote in proposals if vote["replacement"] != "[]"]
+    wide = _widest(quotes)
+    if not wide or len(quotes) < 2:
+        return None
+    spans = [json.loads(quote)[0] for quote in quotes]
+    if max(span[1] for span in spans) >= min(span[2] for span in spans):
+        return None
+    ((source, start, _),) = json.loads(wide)
+    if source != target or any(
+            not json.loads(vote[_ASKED_KEY]) or any(
+                key != target or end > start
+                for field in (_ASKED_KEY, "scope") for key, _, end in json.loads(vote[field]))
+            for vote in proposals):
+        return None
+    return wide
+
+
+def _joined_majority(
+    texts: Mapping[str, str], votes: Sequence[Mapping[str, str] | None],
+) -> str | None:
+    """The narrowest quote of this message that holds every quote of all but one reader.
+
+    Readers name the same words in one run, in pieces or in fewer of them, and the vote
+    rule accepts all but one of four (`policy.settle`). The words may stand in a sentence
+    beside the one that asks ("My cat is ill and my dog limps. Forget both."). Four readers must
+    read a request and quote something; a missing vote is never evidence, it counts as the
+    one outside. A reader who quotes only the limit of the object names it by that. A reader
+    outside keeps its own quote for the later part decision. Nothing
+    wider than a quote a reader gave is chosen. A field quoted with its examples is read by
+    `_agreed_field` alone.
+    """
+    given = [vote for vote in votes if vote is not None]
+    if len(given) < 4 or any(vote.get(_REQUEST_KEY) != _YES for vote in given):
+        return None
+    asked = [[tuple(quote) for quote in json.loads(vote[_ASKED_KEY])
+              or json.loads(vote[_SCOPE_KEY])] for vote in given]
+    if any(not quotes for quotes in asked):
+        return None
+    runs = sorted({quotes[0] for quotes in asked if len(quotes) == 1
+                   and quotes[0][0] != PREVIOUS},
+                  key=lambda run: (run[2] - run[1], run[0], run[1]))
+    for source, start, end in runs:
+        holds = sum(all(key == source and start <= low < high <= end
+                        for key, low, high in quotes) for quotes in asked)
+        if holds >= len(votes) - 1:
+            listing = listed_values(texts[source][start:], require_personal_label=False)
+            if listing is not None and listing.inclusive:
+                return None
+            return json.dumps([[source, start, end]])
+    return None
+
+
+def _agreed_field(
+    text: str, target: str, votes: Sequence[Mapping[str, str] | None],
+    *, expand: bool = False,
+) -> str | None:
+    """The same field quoted alone, in pieces or with its examples is one target."""
+    if len(votes) < 2:
+        return None
+    starts: set[int] = set()
+    for vote in votes:
+        if (vote is None or vote.get(_REQUEST_KEY) != _YES or vote.get("about") != _USER
+                or vote.get("replacement") != "[]"):
+            return None
+        asked = json.loads(vote[_ASKED_KEY])
+        if not asked or any(key != target for key, _, _ in asked):
+            return None
+        starts.add(min(low for _, low, _ in asked))
+    if len(starts) != 1:
+        return None
+    start, = starts
+    clause = text[start:]
+    listing = listed_values(clause, require_personal_label=not expand)
+    if not listing or not listing.inclusive or ask_clause(clause) != clause:
+        return None
+    label_end = start + len(listing.label)
+    end = len(text.rstrip(" .。"))
+    anchored = listed_values(clause) is not None
+    complete = 0
+    for vote in votes:
+        assert vote is not None
+        asked = json.loads(vote[_ASKED_KEY])
+        anchored &= any(low == start and high >= label_end for _, low, high in asked)
+        scope = json.loads(vote["scope"])
+        for key, low, high in scope:
+            if key != target or low < label_end or high < end:
+                return None
+            if text[label_end:low].strip(" ,，"):
+                quoted = listed_values(text[low:high])
+                if quoted is None or quoted.values != listing.values:
+                    return None
+        examples = [text[max(low, label_end):high] for _, low, high in (*asked, *scope)
+                    if high > label_end]
+        if all(any(token_contained(value, quote) for quote in examples)
+               for value in listing.values):
+            complete += 1
+    # For a clause label or shorter field quotes, the list itself needs
+    # corroboration, separate from agreement on the start of the field.
+    if not anchored and (not expand or complete < 2):
+        return None
+    return json.dumps([[target, start, end]])
 
 
 def _agreed_prefix(
@@ -737,6 +1159,7 @@ def decider(
     *, send: Send, bind: Bind, operation: str, store_version: int,
     recorded: Sequence[DecisionRecordV1] = (),
     on_record: Callable[[DecisionRecordV1], None] | None = None,
+    expand_fields: bool = False,
 ) -> ParseDecider:
     """The parse decider over the typed-call envelope: a resumed operation reads its recorded
     votes back (``recorded``) and never asks them again; every decision's record goes to
@@ -758,13 +1181,50 @@ def decider(
             return tuple(request[key] for request in requests if key in request)
 
         asked = readings(_ASKED_KEY)
-        return Reading(values={key: found.value for key, found in decision.outcomes.items()},
-                       reasons={key: found.reason for key, found in decision.outcomes.items()},
+        counted = [vote.readings for vote in decision.record.votes]
+        denials = [vote.get(_NONE_REASON_KEY) for vote in counted
+                   if vote is not None and vote.get(_REQUEST_KEY) == _NO]
+        # Preserve agreement on the quoted object without promoting it to
+        # a request. Missing replies alone are not evidence of a dispute.
+        referent = None
+        scopes = readings(_SCOPE_KEY)
+        joined = _joined_majority(texts, counted)
+        if (any(kind in _WHOLE_KINDS for kind in readings(_KIND_KEY))
+                and all(vote is None or (vote.get(_REQUEST_KEY) == _YES
+                                         and vote.get(_REPLACEMENT_KEY) == "[]")
+                        for vote in counted)):
+            if (any(decision.outcomes[key].reason == _DISPUTED for key in (_KIND_KEY, _ABOUT_KEY))
+                    and len(set(asked)) == 1 and set(scopes) == {"[]"}):
+                referent = asked[0]
+            else:
+                # A disputed limit inside the agreed description can justify
+                # asking about it. Never omit an outside limit or another object.
+                target_vote = decision.outcomes[_ASKED_KEY]
+                named = target_vote.value
+                if (decision.outcomes[_SCOPE_KEY].reason == _DISPUTED
+                        and target_vote.reason == _AGREED and named and named != "[]"
+                        and set(asked) <= {named, "[]"}
+                        and _covering_scope((named, *scopes)) == named):
+                    referent = named
+        return Reading(possible_referent=referent,
+                       values={key: found.value for key, found in decision.outcomes.items()},
+                       reasons={key: _REFUSED if decision.refused and found.reason == _OUTAGE
+                                else found.reason for key, found in decision.outcomes.items()},
                        decision_id=decision.decision_id, kinds=readings(_KIND_KEY),
-                       unnamed="[]" in asked, unanimous=len(requests) == len(decision.record.votes),
-                       asked=asked, scopes=readings("scope"),
-                       prefix=_agreed_prefix(texts[target], target, [
-                           vote.readings for vote in decision.record.votes]),
+                       # A run that holds every reader's words names the object for them all.
+                       unnamed="[]" in asked and joined is None,
+                       unanimous=len(requests) == len(decision.record.votes),
+                       asked=asked, scopes=scopes, replacements=readings(_REPLACEMENT_KEY),
+                       prefix=_agreed_prefix(texts[target], target, counted),
+                       field_request=_agreed_field(texts[target], target, counted,
+                                                   expand=expand_fields),
+                       joined=joined,
+                       suffix=_agreed_suffix(target, counted),
+                       denied=any(vote is not None and vote.get(_REQUEST_KEY) == _NO
+                                  for vote in counted),
+                       called=any(vote is not None and vote.get(_REQUEST_KEY) != _NO
+                                  for vote in counted),
+                       denials=tuple(denials),
                        question=any(vote.readings is not None
                                     and vote.readings.get(_NONE_REASON_KEY) == _QUESTION
                                     for vote in decision.record.votes))
@@ -864,6 +1324,7 @@ def _check_intent(context: ParseContext, parses: list[Parse], send: Send, bind: 
                 for index, (start, _) in enumerate(context.sentences) if start in positions}
     asks: list[str] = []
     unsure = list(proposed)
+    doubt: Confidence = _UNSURE
     decision_id = None
     if len(proposed) <= MAX_SCREENED and len(context.text) <= MAX_SCREENED * MAX_SCREEN_CHARS:
         texts = {key: context.words(parses[pos].sentence) for key, pos in proposed.items()}
@@ -874,28 +1335,36 @@ def _check_intent(context: ParseContext, parses: list[Parse], send: Send, bind: 
         answer = decision.outcomes[SCREEN_KEY].value
         if answer is not None:
             asks, unsure = json.loads(answer)
+        elif decision.outcomes[SCREEN_KEY].reason == _OUTAGE:
+            doubt = _REFUSED if decision.refused else _OUTAGE
     for key, pos in proposed.items():
-        if key in asks:
+        # A vote can recognize a request about a past conversation, but only
+        # a choice from dated user sources can identify which memory to take.
+        if key in asks and source_reference(context.words(parses[pos].sentence)) is None:
             continue
-        uncertain = key in unsure
+        uncertain = key in unsure or key in asks
         parses[pos] = Parse(
             sentence=parses[pos].sentence, is_request=uncertain, kind=None, about=None, asked=[],
             pending_start=parses[pos].pending_start if uncertain else None,
+            pending_end=parses[pos].pending_end if uncertain else None,
             scope=[], replacement=None, none_reason=None,
-            confidence=_UNSURE if uncertain else _AGREED, decision_id=decision_id)
+            confidence=doubt if uncertain else _AGREED, decision_id=decision_id)
 
 
 def screen(sentences: Sequence[str], *, send: Send, bind: Bind, operation: str,
            previous: str = "") -> frozenset[int]:
     """The indexes of the sentences the parse reads."""
-    picked, _ = _screen(sentences, send=send, bind=bind, operation=operation, previous=previous)
+    picked, _, _ = _screen(
+        sentences, send=send, bind=bind, operation=operation, previous=previous)
     return picked
 
 
 def _screen(sentences: Sequence[str], *, send: Send, bind: Bind, operation: str,
-            previous: str) -> tuple[frozenset[int], dict[int, str]]:
-    """Picked sentence indexes and the decision ID of every sentence passed over."""
+            previous: str) -> tuple[frozenset[int], dict[int, str], frozenset[int]]:
+    """Picked sentence indexes, the decision ID of every sentence passed over, and the indexes
+    picked only for want of an answer."""
     picked: set[int] = set()
+    blind: set[int] = set()
     passed: dict[int, str] = {}
     for first in range(0, len(sentences), MAX_SCREENED):
         part = sentences[first:first + MAX_SCREENED]
@@ -905,14 +1374,14 @@ def _screen(sentences: Sequence[str], *, send: Send, bind: Bind, operation: str,
                         operation=operation, store_version=0)
         outcome = decision.outcomes[SCREEN_KEY]
         if outcome.value is None:
-            picked.update(range(first, first + len(part)))
+            blind.update(range(first, first + len(part)))
             continue
         keys = {_screen_id(index): index for index in range(len(part))}
         selected = {first + keys[key] for key in json.loads(outcome.value)}
         picked.update(selected)
         passed.update((index, decision.decision_id) for index in range(first, first + len(part))
                       if index not in selected)
-    return frozenset(picked), passed
+    return frozenset(picked | blind), passed, frozenset(blind)
 
 
 def plan_request(found: Parse, context: ParseContext, request_key: str) -> PlanRequest | None:
@@ -976,6 +1445,47 @@ def store_override(text: str, store: ParseStore | None,
     return None if made is None else _statements(made[1], made[0])
 
 
+def statement_reading(text: str, store: ParseStore) -> ReadRequest | None:
+    """Recover the one request of a direct prepare from its own bound read.
+
+    The statement is the whole input. An instruction beside the request limits it,
+    while another request has its own scope and cannot lend this one its kind.
+    """
+    made = _statement_parses(text, store, None, ask=False)
+    if made is None or made[0].received != text:
+        return None
+    rows = project_reading(*made, bind=store.bind_content)
+    requests = [row for row in rows if row.status != _NO]
+    if len(requests) != 1 or not requests[0].settled:
+        return None
+    request, = requests
+    beside = tuple(row.sentence for row in rows if row.reason == _INSTRUCTION)
+    message = replace(request.sentence, byte_start=0, byte_end=len(text.encode()), text=text)
+    return replace(request, start=0, end=len(text), sentence=message,
+                   scope=(*request.scope, *beside))
+
+
+def split_breadth(text: str, target: str, store: ParseStore) -> bool:
+    """A scoped statement reading may justify asking about a match, never deleting it."""
+    made = _statement_parses(text, store, None, ask=False)
+    if made is None or len(made[1]) != 1:
+        return False
+    context, (found,) = made
+    return (found.possible_referent is not None
+            and context.words(found.possible_referent) == target)
+
+
+def unsettled_question(text: str, store: ParseStore) -> bool:
+    """A split on one question can offer choices, never authorize an erasure."""
+    if not text.rstrip().endswith(("?", "？")):
+        return False
+    made = _statement_parses(text, store, None, ask=False)
+    if made is None or len(made[1]) != 1:
+        return False
+    found, = made[1]
+    return found.is_request and found.confidence in ("split", "unsure")
+
+
 def own_name_reading(text: str, store: ParseStore | None,
                      previous: str | None = None) -> OwnNameReading | None:
     """Whether a request forgets one of the user's own names, as its prepare's settled parse
@@ -1030,6 +1540,8 @@ def _now_ms() -> int:
 
 _READ_KEPT: Final = 1024
 READ_TTL_MS: Final = 10 * 60 * 1000
+OUTAGE_MS: Final = 10 * 60 * 1000
+"""How long a message the provider gave no answer about is read again when its Add comes again."""
 READ_WAIT_S: Final = 120.0
 
 type _MessageRead = tuple[ParseContext, tuple[Parse, ...]]
@@ -1037,7 +1549,7 @@ type _MessageRead = tuple[ParseContext, tuple[Parse, ...]]
 _read: OrderedDict[str, tuple[int, _MessageRead]] = OrderedDict()
 _read_lock = threading.Lock()
 _reading: dict[str, tuple[ParseContext, Future[_MessageRead]]] = {}
-_add_slots: OrderedDict[str, tuple[int, str | None]] = OrderedDict()
+_add_slots: OrderedDict[str, tuple[int, str | None, MessageOffsets | None]] = OrderedDict()
 _read_epoch = privacy_epoch.current()
 
 
@@ -1082,13 +1594,20 @@ def _read_context(
 
 type _Held = Callable[[str], Sequence[str]]
 """Looks up the words of one message the store holds (`held_names`)."""
+type _Attested = Callable[[Sequence[str], Callable[[str], bool]], bool]
+
+
+type _Current = Callable[[Sequence[str]], bool]
+"""Whether a named object appears on a current personal statement."""
 
 
 def read_messages(
     scope_id: str, texts: Sequence[str], *, send: Send, bind: Bind,
     previous: str = "", held: Sequence[str] | _Held = (),
+    current: _Current | None = None, quoted: _Attested | None = None,
     holds: Holds | None = None, identities: Sequence[ReadIdentity | None] | None = None,
     sources: Sequence[str | None] = (), mode: ReadMode = "turn",
+    unattended: Callable[[], bool] | None = None,
 ) -> list[_MessageRead]:
     """Read each source once for the given workspace, identity and exact input context.
 
@@ -1139,7 +1658,8 @@ def read_messages(
 
     try:
         found = _read_fresh(contexts, fresh, send=send_current, bind=bind, mode=mode,
-                            held=held if callable(held) else None, holds=holds)
+                            held=held if callable(held) else None, holds=holds, current=current,
+                            quoted=quoted, unattended=unattended)
     except BaseException as error:
         with _read_lock:
             if _sync_read_epoch() == epoch:
@@ -1152,7 +1672,8 @@ def read_messages(
         if _sync_read_epoch() == epoch:
             for position, reading in zip(fresh, found, strict=True):
                 key = contexts[position].binding
-                _read[key] = (_now_ms(), reading)
+                if not _unanswered(reading[1]):
+                    _read[key] = (_now_ms(), reading)
                 del _reading[key]
             while len(_read) > _READ_KEPT:
                 _read.popitem(last=False)
@@ -1165,74 +1686,363 @@ def read_messages(
     return results
 
 
+def _command_proposal(context: ParseContext, record: DecisionRecordV1) -> Parse | None:
+    """Intersect an imperative with the actual quotes before checking intent.
+
+    A denial need not indicate a different object. Every positive vote must
+    cover the same complete object, with any explicit keep quoted in full.
+    A separate intent decision over the original message is still mandatory.
+    """
+    sentence = context.span(0)
+    text = context.words(sentence)
+    if (text != context.text.strip() or withdrawn(text) or prohibits_forget(text)
+            or reports_change(text) or source_reference(text) is not None):
+        return None
+    body = command_object(text)
+    if not body:
+        return None
+    key = context.key(0)
+    _, tail = change_parts(direct_object(text))
+    tail = tail.strip()
+    limit = _coordinates([QuoteV1(source=key, text=tail)], {key: text}) if tail else "[]"
+    if limit is None:
+        return None
+    targets: set[str] = set()
+    kinds: set[str] = set()
+    subjects: set[str] = set()
+    limits: set[str] = set()
+    denied = False
+    for ballot in record.votes:
+        vote = ballot.readings
+        if vote is None:
+            return None
+        if vote[_REQUEST_KEY] == _NO:
+            reason = vote[_NONE_REASON_KEY]
+            if not _dismissed(reason) and reason != _INSTRUCTION:
+                return None
+            denied = True
+            continue
+        if (vote[_REQUEST_KEY] != _YES or vote["replacement"] != "[]"
+                or vote["scope"] not in ("[]", limit)):
+            return None
+        targets.add(vote[_ASKED_KEY])
+        kinds.add(vote[_KIND_KEY])
+        subjects.add(vote["about"])
+        limits.add(vote["scope"])
+    if (not denied or len(targets) != 1 or limit not in limits
+            or not kinds <= {KINDS[0], _ATTRIBUTE}
+            or len(subjects) != 1 or not subjects <= {_USER, _UNCLEAR}):
+        return None
+    asked = _spans(targets.pop(), 0, context)
+    if len(asked) != 1 or asked[0].source != sentence.source:
+        return None
+    name = context.words(asked[0])
+    if (not command_target(body, name) or body != name and body in context.held
+            or points_back(name) or negated(name) or not content_terms(name)):
+        return None
+    # A keep cannot be discarded by interpreting the target as a whole entity.
+    if tail and _ATTRIBUTE not in kinds:
+        return None
+    kind = _ATTRIBUTE if _ATTRIBUTE in kinds else KINDS[0]
+    return Parse(sentence=sentence, is_request=True, kind=kind,
+                 about=_USER if _USER in subjects else _UNCLEAR,
+                 asked=asked, scope=_spans(limit, 0, context),
+                 replacement=None, none_reason=None, confidence=_AGREED,
+                 decision_id=record.decision_id, projection_ready=True,
+                 attribute_vote=kind == _ATTRIBUTE, whole=kind == KINDS[0],
+                 part_only=kind == _ATTRIBUTE)
+
+
+def _part_proposal(context: ParseContext, record: DecisionRecordV1) -> Parse | None:
+    """Gather a contiguous target in a message with independently bounded clauses."""
+    sentence = context.span(0)
+    text = context.words(sentence)
+    if (text != context.text.strip() or withdrawn(text) or prohibits_forget(text)
+            or reports_change(text) or source_reference(text) is not None):
+        return None
+    key = context.key(0)
+    targets: set[str] = set()
+    qualifiers: list[str] = []
+    kinds: set[str] = set()
+    heard = 0
+    denied = 0
+    for ballot in record.votes:
+        vote = ballot.readings
+        if vote is None:
+            return None
+        answer = vote[_REQUEST_KEY]
+        if answer not in get_args(RequestAnswer):
+            return None
+        if answer == _NO:
+            if vote[_NONE_REASON_KEY] != _INSTRUCTION:
+                return None
+            denied += 1
+        elif answer == _YES:
+            kind = vote[_KIND_KEY]
+            if (vote["about"] != _USER or vote["replacement"] != "[]"
+                    or kind not in (KINDS[0], KINDS[-1], _ATTRIBUTE)):
+                return None
+            heard += 1
+            kinds.add(kind)
+            targets.add(vote[_ASKED_KEY])
+            qualifiers.append(vote["scope"])
+    if not denied or heard <= denied or len(targets) != 1 or len(kinds) != 1:
+        return None
+    asked = _spans(targets.pop(), 0, context)
+    if len(asked) != 1 or asked[0].source != sentence.source:
+        return None
+    part, = asked
+    name = context.words(part)
+    if not content_terms(name) or points_back(name) or negated(name):
+        return None
+    # Keep spans on the original message. Clause offsets are UTF-8 byte
+    # offsets and the parse uses normalized character offsets.
+    start = len(text[:part.start - sentence.start].encode("utf-8"))
+    stop = start + len(name.encode("utf-8"))
+    clauses = clause_pieces(text)
+    target = next(((a, b) for a, b in clauses if a <= start < stop <= b), None)
+    if target is None or len(clauses) < 2:
+        return None
+    limits: list[Span] = []
+    confirmed = 0
+    for clause in qualifiers:
+        complete = False
+        for source, lo, hi in json.loads(clause):
+            extent = len(text[:lo].encode("utf-8")), len(text[:hi].encode("utf-8"))
+            if source != key or extent[0] < target[0] or extent[1] > target[1]:
+                return None
+            complete |= extent == target
+        confirmed += int(complete)
+        limits.extend(_spans(clause, 0, context))
+    if confirmed < 2:
+        # Empty limits can propose discovery across clauses only when
+        # the store independently recognizes both sides. No partial
+        # limit can be dropped. The full message must still pass intent.
+        raw = text.encode("utf-8")
+        outside = [raw[a:b].decode() for a, b in clauses if (a, b) != target]
+        named = {term for term in context.held if token_contained(term, name)}
+        nearby = {term for term in context.held if any(
+            token_contained(term, clause) for clause in outside)}
+        if limits or text.count(name) != 1 or not named or not nearby or named & nearby:
+            return None
+
+    return Parse(sentence=sentence, is_request=True, kind=_ATTRIBUTE,
+                 about=_USER, asked=asked, scope=list(dict.fromkeys(limits)),
+                 replacement=None, none_reason=None, confidence=_AGREED,
+                 decision_id=record.decision_id, projection_ready=True,
+                 attribute_vote=True, whole=False, part_only=True)
+
+
 def _read_fresh(contexts: Sequence[ParseContext], fresh: Sequence[int], *,
                 send: Send, bind: Bind, mode: ReadMode, held: _Held | None,
-                holds: Holds | None) -> list[_MessageRead]:
+                holds: Holds | None, current: _Current | None,
+                quoted: _Attested | None, unattended: Callable[[], bool] | None = None,
+                ) -> list[_MessageRead]:
     """Batch the new sources' screen and parse the selected sentences in parallel."""
     if not fresh:
         return []
     passed: dict[int, str] = {}
-    if mode == "statement":
+    heard = set[tuple[str, int]]()
+    turn = mode == "turn"
+    if not turn:
         jobs = [(position, index) for position in fresh for index in _sentences(contexts[position])]
     else:
         flat = [(position, index) for position in fresh
                 for index in range(len(contexts[position].sentences))]
-        picked, passed = _screen(
+        picked, passed, blind = _screen(
             [contexts[position].words(contexts[position].span(index)) for position, index in flat],
             send=send, bind=bind, previous=contexts[fresh[0]].previous,
             operation=bind("forget-screen-add", [contexts[position].binding for position in fresh]),
         )
         jobs = [flat[at] for at in sorted(picked)]
+        heard = {(contexts[flat[at][0]].binding, flat[at][1]) for at in picked - blind}
         passes: dict[int, list[tuple[int, str]]] = {position: [] for position in fresh}
         for at, decision_id in passed.items():
             position, index = flat[at]
             passes[position].append((index, decision_id))
         asking = {position for position, _ in jobs} if held is not None else set[int]()
+
+        def held_words(context: ParseContext) -> tuple[str, ...]:
+            assert held is not None
+            words = tuple(held(context.text))
+            if words or current is None or len(context.sentences) != 1:
+                return words
+            # The Add's Search may see its own source before admission. Only
+            # an independently stored current object may supply the missing
+            # context. The normal intent check still owns authorization.
+            objects = command_objects(context.text)
+            return objects if len(objects) == 1 and current(objects) else ()
+
         contexts = [replace(
             context, screen_passes=tuple(passes[position]),
-            held=tuple(held(context.text)) if held is not None and position in asking
-            else context.held,
+            held=held_words(context) if position in asking else context.held,
         ) if position in passes else context for position, context in enumerate(contexts)]
     found: dict[int, list[Parse]] = {position: [] for position in fresh}
+
+    def read_one(context: ParseContext, index: int) -> Parse:
+        records: list[DecisionRecordV1] = []
+        decide = decider(send=send, bind=bind, operation=context.binding,
+                         store_version=0, on_record=records.append,
+                         expand_fields=turn and context.identity is not None)
+        result = parse(index, context, decide=decide, holds=holds, unattended=unattended)
+        if result.unheard and turn and (context.binding, index) in heard:
+            result = result.model_copy(update={"unheard": False})  # The screen picked it.
+        if (turn and not result.projection_ready and len(context.sentences) == 1
+                and len(records) == 1):
+            return (_command_proposal(context, records[0])
+                    or (_part_proposal(context, records[0]) if len(contexts) == 1 else None)
+                    or result)
+        return result
+
     if jobs:
         with ThreadPoolExecutor(max_workers=min(MAX_ADD_PARSES, len(jobs))) as pool:
-            futures = [pool.submit(parse, index, contexts[position], decide=decider(
-                send=send, bind=bind, operation=contexts[position].binding,
-                store_version=0), holds=holds) for position, index in jobs]
+            futures = [pool.submit(read_one, contexts[position], index)
+                       for position, index in jobs]
             for (position, _), future in zip(jobs, futures, strict=True):
                 found[position].append(future.result())
-            if mode == "turn":
+            if turn:
                 checks = [pool.submit(_check_intent, contexts[position], found[position],
                                       send, bind) for position in fresh if found[position]]
                 for check in checks:
                     check.result()
+    if turn:
+        for position in fresh:
+            context = contexts[position]
+            if current is not None:
+                _check_object(context, found[position], current)
+            if context.identity is None:
+                found[position] = [_fact_items(context, row, quoted) for row in found[position]]
     return [(contexts[position], tuple(found[position])) for position in fresh]
 
 
-def _leading_value(sentence: ReadQuote, told: ReadQuote | None, asked: Sequence[ReadQuote],
-                   scope: Sequence[ReadQuote]) -> int | None:
-    """Cut a leading replacement only when all requested words follow it."""
-    if (told is not None and told.source == sentence.source and asked
-            and sentence.byte_start == told.byte_start < told.byte_end < sentence.byte_end
-            and all(q.source == sentence.source and told.byte_end <= q.byte_start
-                    and q.byte_end <= sentence.byte_end for q in (*asked, *scope))):
-        return told.byte_end
-    return None
+def command_objects(text: str) -> tuple[str, ...]:
+    """Object phrases eligible to nominate a choice after an unresolved command.
+
+    Use only a direct imperative. Neither reported speech nor a negative or
+    dismissed request can borrow authority from a word in a stored fact.
+    This lookup never licenses a deletion.
+    """
+    clause = ask_clause(text)
+    if withdrawn(text) or not text.startswith(clause):
+        return ()
+    target = command_object(clause)
+    if not target or negated(target) or points_back(target):
+        return ()
+    listing = listed_values(target)
+    objects = sorted(listing.values) if listing else target.split("、")
+    return tuple(part for part in objects if content_terms(part)
+                 or len(part) == 1 and own_token(part))
+
+
+def _crosses(joined: str, before: str, after: str, name: str) -> bool:
+    """The full stored wording needs material on both sides of the proposed break."""
+    return (token_contained(name, joined) and not token_contained(name, before)
+            and not token_contained(name, after))
+
+
+def _fact_items(context: ParseContext, found: Parse, current: _Attested | None) -> Parse:
+    """Keep an attested name across a break between two quoted objects.
+
+    Resolve the boundary before the reading is recorded. A later receipt must
+    use the same boundaries even after the memory supplying the name is gone.
+    """
+    if (found.kind != KINDS[-1] or not found.projection_ready or found.scope
+            or found.part_only or found.replacement or len(found.asked) < 2
+            or any(q.source == PREVIOUS for q in found.asked)):
+        return found
+    items: list[Span] = []
+    for part in found.asked:
+        if items and items[-1].end <= part.start:
+            left = items[-1]
+            joined = context.text[left.start:part.end]
+            across = functools.partial(_crosses, joined, context.text[left.start:part.start],
+                                       context.text[left.end:part.end])
+            if any(map(across, context.held)) or (current and current((joined,), across)):
+                items[-1] = left.model_copy(update={"end": part.end})
+                continue
+        items.append(part)
+    return found.model_copy(update={"asked": items})
+
+
+def _check_object(context: ParseContext, parses: list[Parse], current: _Current) -> None:
+    """A missed command naming a current object warrants a question, never an erasure.
+
+    Keep the original decision and source offsets even when the screen passed it over.
+    A separate keep clause stays outside the unresolved range.
+    """
+    if len(context.sentences) != 1 or any(found.is_request for found in parses):
+        return
+    sentence = context.span(0)
+    words = context.words(sentence)
+    terms = command_objects(words)
+    if not terms or not current(terms):
+        return
+    before = change_parts(ask_clause(words))[0].rstrip()
+    decision = parses[0].decision_id if parses else dict(context.screen_passes).get(0)
+    parses[:] = [Parse(
+        sentence=sentence, is_request=True, kind=None, about=None, asked=[], scope=[],
+        pending_end=sentence.start + len(before) if before != words else None,
+        replacement=None, none_reason=None, confidence="split", decision_id=decision)]
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestWindow:
+    """Request end and, for a preceding replacement, its exact interval."""
+
+    end: int
+    prefix_start: int | None = None
+    prefix_end: int | None = None
+
+
+def _request_window(
+    sentence: Span | ReadQuote, told: Span | ReadQuote | None,
+    asked: Sequence[Span | ReadQuote], scope: Sequence[Span | ReadQuote],
+) -> _RequestWindow:
+    """Place the request relative to the quoted replacement in the source's own units.
+
+    A reader may quote just the new value inside a longer introductory clause.
+    Treat it as preceding the request only if every object and qualifier follows.
+    The Add's character spans and the ledger's byte ranges must choose the same side.
+    """
+    def offsets(q: Span | ReadQuote) -> tuple[int, int]:
+        return (q.start, q.end) if isinstance(q, Span) else (q.byte_start, q.byte_end)
+
+    def same_source(q: Span | ReadQuote) -> bool:
+        if isinstance(sentence, Span):
+            return isinstance(q, Span) and q.source == sentence.source
+        return (isinstance(q, ReadQuote) and q.source == sentence.source
+                and q.source_digest == sentence.source_digest)
+
+    start, stop = offsets(sentence)
+    if told is None or not same_source(told):
+        return _RequestWindow(stop)
+    low, high = offsets(told)
+    if (start <= low < high < stop and asked and all(
+            same_source(q) and high <= offsets(q)[0] < offsets(q)[1] <= stop
+            for q in (*asked, *scope))):
+        return _RequestWindow(stop, low, high)
+    return _RequestWindow(low if start < low < stop else stop)
+
+
+def command_range(row: ReadRequest) -> tuple[int, int]:
+    """The original byte interval, omitting a replacement on either side."""
+    if not row.settled:
+        return row.sentence.byte_start, row.hold_end
+    window = _request_window(row.sentence, row.replacement, row.asked, row.scope)
+    return window.prefix_end or row.sentence.byte_start, window.end
 
 
 def _add_sentence(found: Parse) -> SentenceParse:
-    start, end = found.held_sentence.start, found.sentence.end
-    if found.is_request and found.replacement is not None and (
-            found.replacement.source == "message" and start < found.replacement.start < end):
-        end = found.replacement.start  # what is told after the request is no part of it
-    told = found.replacement
-    if (found.settled and found.is_request and told is not None and told.source == "message"
-            and start == told.start < told.end < end and found.asked
-            and all(q.source == "message" and told.end <= q.start and q.end <= end
-                    for q in (*found.asked, *found.scope))):
-        start = told.end
-    return SentenceParse(start, end, refuses=found.settled and found.is_request,
-                         hidden=not found.settled, decision_id=found.decision_id)
+    sentence = found.held_sentence
+    window = _request_window(sentence, found.replacement if found.is_request else None,
+                             found.asked if found.settled else (), found.scope)
+    return SentenceParse(window.prefix_end or sentence.start, window.end,
+                         refuses=found.settled and found.is_request,
+                         hidden=not found.settled, decision_id=found.decision_id,
+                         asked=tuple((part.start, part.end) for part in found.asked
+                                     if part.source == sentence.source and not (
+                                         sentence.start < part.end and part.start < sentence.end))
+                         if found.settled and found.is_request else ())
 
 
 def _bound_add_read(
@@ -1263,7 +2073,9 @@ def _bound_add_read(
     return reading if _keep_slot(slot, reading, epoch) else None
 
 
-def _keep_slot(slot: str, reading: _MessageRead, epoch: int) -> bool:
+def _keep_slot(
+    slot: str, reading: _MessageRead, epoch: int, offsets: MessageOffsets | None = None,
+) -> bool:
     """Keep which reading an Add's message was admitted with; False when the epoch moved or
     the same message was admitted with another reading."""
     with _read_lock:
@@ -1273,9 +2085,9 @@ def _keep_slot(slot: str, reading: _MessageRead, epoch: int) -> bool:
         key = reading[0].binding
         prior = _add_slots.get(slot)
         if prior is not None and prior[0] >= now - READ_TTL_MS and prior[1] != key:
-            _add_slots[slot] = (now, None)
+            _add_slots[slot] = (now, None, None)
             return False
-        _add_slots[slot] = (now, key)
+        _add_slots[slot] = (now, key, offsets)
         _add_slots.move_to_end(slot)
         while len(_add_slots) > _READ_KEPT:
             _add_slots.popitem(last=False)
@@ -1286,9 +2098,7 @@ def _add_parse(request: AddParseInput) -> dict[str, tuple[SentenceParse, ...]] |
     """The ``add_parse`` hook: the parse of every sentence the screen picks in the fresh user
     sources (`read_messages`), shown the words the user's store holds as a forget by statement
     shows them, and no parse for a source whose sentences it picked none of
-    (the source was read: admission takes no request from it by rule). An unsettled
-    sentence's original byte coordinates accompany the accepted extraction reply.
-    The Writer binds them before later publication can cover its revisions."""
+    (the source was read: admission takes no request from it by rule)."""
     if request.send is None or request.bind is None:
         return None
     sources = [(source_id, text, spans) for source_id, text, spans in request.sources
@@ -1305,7 +2115,7 @@ def _add_parse(request: AddParseInput) -> dict[str, tuple[SentenceParse, ...]] |
         reading = _bound_add_read(request.scope_id, text, turn, request.bind) if (
             turn is not None and tagged) else None
         record = None if turn is None or reading is not None or ledger is None else _kept_record(
-            ledger, request.scope_id, _source_of(turn).record(request.bind), text)
+            ledger, request.scope_id, _source_of(turn).record(request.bind), text, turn.offsets)
         readings.append(reading)
         kept.append(record)
         if reading is None and record is None and not (tagged and ledger is None):
@@ -1318,33 +2128,26 @@ def _add_parse(request: AddParseInput) -> dict[str, tuple[SentenceParse, ...]] |
         request.scope_id, [sources[index][1] for index in fresh],
         send=cast(Send, request.send), bind=request.bind, sources=slots,
         **_lookups(request.store, request.scope_id, next(
-            (turn.request_id for turn in turns if turn is not None), None)),
+            (turn for turn in turns if turn is not None), None)),
     ), strict=True):
         readings[index] = reading
+        turn = turns[index]
         if slot is not None:
-            _keep_slot(slot, reading, epoch)
-        if ledger is not None and (turn := turns[index]) is not None:
-            _keep_record(ledger, request.scope_id, _source_of(turn), reading, request.bind)
+            _keep_slot(slot, reading, epoch, turn.offsets if turn else None)
+        if ledger is not None and turn is not None:
+            _keep_record(ledger, request.scope_id, _source_of(turn), reading, request.bind,
+                         turn.offsets)
     found: dict[str, tuple[SentenceParse, ...]] = {}
-    for (source_id, text, spans), reading, record in zip(sources, readings, kept, strict=True):
+    for (source_id, text, _), reading, record, turn in zip(
+            sources, readings, kept, turns, strict=True):
         if reading is not None:
             parsed = tuple(_add_sentence(sentence) for sentence in reading[1])
         elif record is not None:
-            parsed = _recorded_sentences(record, text)
+            parsed = _recorded_sentences(record, text, turn.offsets if turn else None)
         else:
             continue
         # Read: the parse, not the request rules, decides it.
         found[source_id] = (*found.get(source_id, ()), *parsed)
-        for sentence in parsed:
-            if sentence.hidden and request.stage_hidden is not None:
-                stored = tuple(
-                    HiddenSpanV2(evidence_id=span.evidence_id, byte_start=span.byte_start,
-                                 byte_end=span.byte_end)
-                    for span in spans(sentence.start, sentence.end) or ()
-                    if isinstance(span, QuoteSpanV1)
-                )
-                if stored:
-                    request.stage_hidden(HiddenSource(stored, sentence.decision_id))
     return found or None
 
 
@@ -1354,6 +2157,33 @@ def _source_of(turn: AddTurnSource) -> AddReadSource:
 
 
 # How a message was read, kept --------------------------------------------------------------
+def _scope_ranges(sentence: ReadQuote, qualifiers: Sequence[ReadQuote]) -> list[RequestQuoteV1]:
+    """Keep only ranges recoverable from the authenticated original sentence."""
+    return [RequestQuoteV1(byte_start=q.byte_start, byte_end=q.byte_end)
+            for q in qualifiers if q.source == sentence.source != PREVIOUS
+            and sentence.byte_start <= q.byte_start < q.byte_end <= sentence.byte_end]
+
+
+def _prior_replacement(row: ReadRequest | None) -> RequestQuoteV1 | None:
+    """Preserve the read's evidence of a correction outside the planner's sentence.
+
+    The two intervals stay disjoint. No replacement text becomes part of the request.
+    """
+    if (row is None or row.status != _YES or row.kind != VALUE or row.about != _USER
+            or row.part_only or row.whole or row.refers_back or len(row.asked) != 1):
+        return None
+    told, sentence = row.replacement, row.sentence
+    if (told is None or sentence.source != "message" or not sentence.source_digest
+            or not 0 <= told.byte_start < told.byte_end <= sentence.byte_start
+            or any(q.source != sentence.source or q.source_digest != sentence.source_digest
+                   or len(q.text.encode("utf-8")) != q.byte_end - q.byte_start
+                   for q in (told, *row.asked, *row.scope))
+            or any(not sentence.byte_start <= q.byte_start < q.byte_end <= sentence.byte_end
+                   for q in (*row.asked, *row.scope))):
+        return None
+    return RequestQuoteV1(byte_start=told.byte_start, byte_end=told.byte_end)
+
+
 def message_record(
     context: ParseContext, parses: Sequence[Parse], rows: Sequence[ReadRequest],
     key: Callable[[tuple[int, int]], str], coordinate: ContentBindingDigest,
@@ -1364,13 +2194,20 @@ def message_record(
     ready = {row.sentence.byte_start: row for row in rows if row.status == _YES}
     requests: list[TurnRequestV1] = []
     unsettled: list[UnsettledRangeV1] = []
+    unmet: list[UnsettledRangeV1] = []
     for found in parses:
         sentence = _bound_quote(context, found.held_sentence, "")
-        if sentence is None or (found.settled and not found.is_request):
+        if sentence is None:
             continue
         span = (sentence.byte_start, sentence.byte_end)
+        if found.settled and not found.is_request:
+            if found.unmet == _COMMAND or found.unmet and not any(
+                    row.is_request for row in parses):
+                unmet.append(UnsettledRangeV1(byte_start=span[0], byte_end=span[1]))
+            continue
         if not found.settled:
-            unsettled.append(UnsettledRangeV1(byte_start=span[0], byte_end=span[1]))
+            unsettled.append(UnsettledRangeV1(
+                byte_start=span[0], byte_end=span[1], unheard=found.unheard))
             continue
         told = None if found.replacement is None or found.replacement.source == PREVIOUS \
             else _bound_quote(context, found.replacement, "")
@@ -1378,26 +2215,38 @@ def message_record(
                  if (quote := _bound_quote(context, part, "")) is not None]
         scope = [quote for part in found.scope
                  if (quote := _bound_quote(context, part, "")) is not None]
+        complete = len(asked) == len(found.asked) and len(scope) == len(found.scope)
+        window = _request_window(sentence, told, asked if complete else (), scope)
         requests.append(TurnRequestV1(
             sentence_start=span[0], request_key=ContentBindingDigest(key(span)),
             reading=RequestReadingV1(
-                end=told.byte_start if told is not None and span[0] < told.byte_start < span[1]
-                else span[1], stop=span[1],
-                prefix_end=_leading_value(sentence, told, asked, scope)
-                if len(asked) == len(found.asked) and len(scope) == len(found.scope) else None,
+                end=window.end, stop=span[1], prefix_start=window.prefix_start,
+                prefix_end=window.prefix_end, prior_replacement=_prior_replacement(
+                    ready.get(span[0])),
                 asked=[RequestQuoteV1(
                     previous=quote.source == PREVIOUS, byte_start=quote.byte_start,
                     byte_end=quote.byte_end)
                        for quote in asked][:MAX_READING_QUOTES]
                 if len(asked) == len(found.asked) else [],
+                scope=_scope_ranges(sentence, scope),
                 kind=found.kind, about=found.about, whole=found.whole,
-                ready=span[0] in ready)))
-    if not requests and not unsettled:
+                ready=span[0] in ready, part_only=found.part_only, split=found.split,
+                mostly_whole=found.mostly_whole)))
+    if not requests and not unsettled and not unmet:
         return None
     return ForgetTurnRequestsV1(
         context=coordinate, requests=requests[:MAX_READ_REQUESTS],
-        unsettled=unsettled[:MAX_READ_REQUESTS], length=len(context.received.encode("utf-8")),
+        unsettled=unsettled[:MAX_READ_REQUESTS], unmet=unmet[:MAX_READ_REQUESTS],
+        length=len(context.received.encode("utf-8")),
+        unanswered=_unanswered(parses), refused=_unanswered(parses) and not any(
+            not found.settled and found.confidence == _OUTAGE for found in parses),
         read_at=_now_ms())
+
+
+def _unanswered(parses: Sequence[Parse]) -> bool:
+    """Whether the provider gave no reading of a sentence, by an outage or a refusal. A doubt
+    of its votes is a reading."""
+    return any(not found.settled and found.confidence in (_OUTAGE, _REFUSED) for found in parses)
 
 
 def read_record(
@@ -1412,15 +2261,15 @@ def read_record(
         sentence_start=row.sentence.byte_start,
         request_key=ContentBindingDigest(key(spans[row.sentence.byte_start])),
         reading=RequestReadingV1(
-            end=row.sentence.byte_end if (told := row.replacement) is None
-            or told.source != row.sentence.source
-            or not row.sentence.byte_start < told.byte_start < row.sentence.byte_end
-            else told.byte_start, stop=row.sentence.byte_end,
-            prefix_end=_leading_value(row.sentence, row.replacement, row.asked, row.scope),
+            end=window.end, stop=row.sentence.byte_end, prefix_start=window.prefix_start,
+            prefix_end=window.prefix_end, prior_replacement=_prior_replacement(row),
             asked=[RequestQuoteV1(previous=quote.source == PREVIOUS, byte_start=quote.byte_start,
                                   byte_end=quote.byte_end) for quote in row.asked],
-            kind=row.kind, about=row.about, whole=row.whole, ready=True))
-        for row in rows if row.status == _YES and len(row.asked) <= MAX_READING_QUOTES]
+            scope=_scope_ranges(row.sentence, row.scope),
+            kind=row.kind, about=row.about, whole=row.whole, ready=True, part_only=row.part_only,
+            split=row.split, mostly_whole=row.mostly_whole))
+        for row in rows if row.status == _YES and len(row.asked) <= MAX_READING_QUOTES
+        for window in (_request_window(row.sentence, row.replacement, row.asked, row.scope),)]
     unsettled = [UnsettledRangeV1(byte_start=row.sentence.byte_start, byte_end=row.hold_end)
                  for row in rows if row.status == _UNSURE]
     if not requests and not unsettled:
@@ -1435,39 +2284,99 @@ def _digests(bind: Bind) -> Callable[[str, object], ContentBindingDigest]:
 
 
 def _kept_record(ledger: ForgetLedger, scope_id: str, binding: str,
-                 text: str) -> ForgetTurnRequestsV1 | None:
+                 text: str, offsets: MessageOffsets | None = None) -> ForgetTurnRequestsV1 | None:
     """The kept reading of a message of exactly this length; None without one."""
     record = ledger.turn(scope_id, ContentBindingDigest(binding))
-    return record if record is not None and record.length == len(text.encode("utf-8")) else None
+    length = offsets.size if offsets is not None else len(text.encode())
+    return record if record is not None and record.length == length else None
+
+
+def _message_positions(
+    record: ForgetTurnRequestsV1, offsets: MessageOffsets,
+) -> ForgetTurnRequestsV1:
+    """Publish only original coordinates. No later reader needs the rendered source."""
+    def at(position: int) -> MessageByte:
+        return offsets.message(RenderedByte(position))
+
+    def quote(q: RequestQuoteV1) -> RequestQuoteV1:
+        if q.previous:
+            return q
+        return RequestQuoteV1(byte_start=at(q.byte_start), byte_end=at(q.byte_end))
+
+    def sentence(q: UnsettledRangeV1) -> UnsettledRangeV1:
+        return q.model_copy(update={"byte_start": at(q.byte_start), "byte_end": at(q.byte_end)})
+
+    def original(entry: TurnRequestV1) -> TurnRequestV1:
+        reading = entry.reading
+        if reading is not None:
+            prior = reading.prior_replacement
+            start = reading.prefix_start
+            reading = reading.model_copy(update={
+                "end": at(reading.end), "stop": at(reading.stop),
+                "prefix_start": at(start) if start is not None else None,
+                "prefix_end": at(reading.prefix_end) if reading.prefix_end is not None else None,
+                "prior_replacement": quote(prior) if prior else None,
+                "asked": [quote(q) for q in reading.asked],
+                "scope": [quote(q) for q in reading.scope],
+            })
+        return TurnRequestV1(sentence_start=at(entry.sentence_start),
+                             request_key=entry.request_key, reading=reading)
+
+    return ForgetTurnRequestsV1(
+        context=record.context, read_at=record.read_at, length=offsets.size,
+        unanswered=record.unanswered, refused=record.refused,
+        requests=[original(entry) for entry in record.requests],
+        unsettled=[sentence(q) for q in record.unsettled],
+        unmet=[sentence(q) for q in record.unmet])
 
 
 def _keep_record(ledger: ForgetLedger | None, scope_id: str, source: AddReadSource,
-                 reading: _MessageRead, bind: Bind) -> ForgetTurnRequestsV1:
+                 reading: _MessageRead, bind: Bind,
+                 offsets: MessageOffsets | None = None) -> ForgetTurnRequestsV1:
     """Keep how an Add's message was read; a message that asks nothing keeps nothing."""
     context, parses = reading
     binding = source.record(bind)
-    message = bind("forget-add-message", [source.request_id, source.ordinal])
     digest = _digests(bind)
     coordinate = turn_context(digest, binding, context.received_previous)
+    # A first turn can be read before the user's scope exists. Its Add
+    # then persists the issued reading for the first time. Keep the key
+    # the plugin already received for that very sentence.
+    identity = context.identity
+    turn = identity.turn_key if identity is not None and context.add_turn == binding else None
+    message = None if turn is not None else bind(
+        "forget-add-message", [source.request_id, source.ordinal])
     record = message_record(
         context, parses, project_reading(context, parses, bind=bind),
         lambda span: mint(digest, scope_id=scope_id, session_id=source.session_id,
-                          request_id=message, received_text=context.received, span=span),
+                          turn_key=turn, request_id=message, received_text=context.received,
+                          previous=context.received_previous, span=span),
         coordinate)
     if record is None:
-        return ForgetTurnRequestsV1(context=coordinate, requests=[])
+        if ledger is None or ledger.turn(scope_id, ContentBindingDigest(binding)) is None:
+            return ForgetTurnRequestsV1(context=coordinate, requests=[])
+        # It asks nothing after all: that replaces what an outage left open.
+        record = ForgetTurnRequestsV1(context=coordinate, requests=[],
+                                      length=len(context.received.encode("utf-8")))
+    if offsets is not None:
+        record = _message_positions(record, offsets)
     return record if ledger is None else ledger.keep_turn(
         scope_id, ContentBindingDigest(binding), record)
 
 
-def _recorded_sentences(record: ForgetTurnRequestsV1, text: str) -> tuple[SentenceParse, ...]:
+def _recorded_sentences(
+    record: ForgetTurnRequestsV1, text: str, offsets: MessageOffsets | None,
+) -> tuple[SentenceParse, ...]:
     data = text.encode("utf-8")
 
     def at(byte: int) -> int:
-        return len(data[:byte].decode("utf-8"))
+        index = offsets.rendered(MessageByte(byte)) if offsets is not None else byte
+        return len(data[:index].decode("utf-8"))
 
     return tuple(sorted((
-        *(SentenceParse(at(entry.request_start), at(entry.reading.end), refuses=True)
+        *(SentenceParse(at(entry.request_start), at(entry.reading.end), refuses=True, asked=tuple(
+            (at(quote.byte_start), at(quote.byte_end)) for quote in entry.reading.asked
+            if not quote.previous and not (entry.sentence_start < quote.byte_end
+                                           and quote.byte_start < entry.reading.stop)))
           for entry in record.requests if entry.reading is not None),
         *(SentenceParse(at(span.byte_start), at(span.byte_end), hidden=True)
           for span in record.unsettled)), key=lambda sentence: sentence.start))
@@ -1507,21 +2416,32 @@ def recorded_request(
     assert reading is not None and reading.kind is not None and reading.about is not None
     digest = bind("forget-read-source", [binding, "message"])
     start, stop = entry.sentence_start, reading.stop
+    # The part vote checks every quote against this sentence, including a
+    # correction. Saved offsets are message-relative UTF-8 bytes.
+    data = sentence.encode("utf-8")
+    qualifiers = tuple(ReadQuote(
+        "message", digest, q.byte_start, q.byte_end,
+        data[q.byte_start - start:q.byte_end - start].decode("utf-8")) for q in reading.scope)
+    replacement = None
+    if reading.prefix_end is not None or reading.end < stop:
+        low, high = ((reading.prefix_start or start, reading.prefix_end)
+                     if reading.prefix_end is not None else (reading.end, stop))
+        text = data[low - start:high - start].decode("utf-8")
+        replacement = ReadQuote("message", digest, low, high, text)
     return ReadRequest(
         start=0, end=len(sentence), statement=_bounded(" ".join(part.text for part in asked)),
         kind=reading.kind, status=_YES,
         refers_back=any(part.source == PREVIOUS or part.byte_start < start for part in asked),
         scope_id=scope_id, identity=None, context_digest=binding, mode=mode,
         sentence=ReadQuote("message", digest, start, stop, sentence), about=reading.about,
-        whole=reading.whole, asked=asked, scope=(),
-        replacement=ReadQuote("message", digest, start, reading.prefix_end, "")
-        if reading.prefix_end is not None else None if reading.end >= stop else ReadQuote(
-            "message", digest, reading.end, stop, ""),
-        decision_id=None, reason=None)
+        whole=reading.whole, asked=asked, scope=qualifiers,
+        replacement=replacement, decision_id=None, reason=None, part_only=reading.part_only,
+        corrected_earlier=reading.prior_replacement is not None, split=reading.split,
+        mostly_whole=reading.mostly_whole)
 
 
 def issued_request(record: ForgetTurnRequestsV1, request_key: str, scope_id: str, binding: str,
-                   statement: str, bind: Bind) -> ReadRequest | None:
+                   statement: str, bind: Bind, *, original: str) -> ReadRequest | None:
     """A kept reading for a prepare, whose client sends back the words the read gave it; None
     for a key the message's reading does not list as ready."""
     entry = next((entry for entry in record.requests if entry.request_key == request_key), None)
@@ -1540,7 +2460,7 @@ def issued_request(record: ForgetTurnRequestsV1, request_key: str, scope_id: str
                             quote.byte_start, quote.byte_end, text)
                   for quote, text in zip(quotes, texts, strict=True)
                   for source in (_quoted_in(quote),))
-    return replace(recorded_request(scope_id, entry, binding, asked, statement, bind),
+    return replace(recorded_request(scope_id, entry, binding, asked, original, bind),
                    statement=statement)
 
 
@@ -1565,7 +2485,9 @@ def chat_statements(scope_id: str, texts: Sequence[str],
     return tuple(statements)
 
 
-def _staged_read(scope_id: str, slot: str | None) -> _MessageRead | None:
+def _staged_read(
+    scope_id: str, slot: str | None,
+) -> tuple[_MessageRead, MessageOffsets | None] | None:
     if slot is None:
         return None
     with _read_lock:
@@ -1574,13 +2496,14 @@ def _staged_read(scope_id: str, slot: str | None) -> _MessageRead | None:
         stage = _add_slots.get(slot)
         cached = (None if stage is None or stage[1] is None or stage[0] < cutoff
                   else _read.get(stage[1]))
-        if cached is None or cached[0] < cutoff or cached[1][0].scope_id != scope_id:
+        if (stage is None or cached is None or cached[0] < cutoff
+                or cached[1][0].scope_id != scope_id):
             return None
-        return cached[1]
+        return cached[1], stage[2]
 
 
-def _screen_texts(scope_id: str, messages: Sequence[tuple[str, AddReadSource]],
-                  store: HookStore) -> list[str]:
+def screen_texts(scope_id: str, messages: Sequence[tuple[str, AddReadSource]],
+                 store: HookStore) -> list[str]:
     """A wholly withheld Add can skip extraction and its request reading.
     The fallback screen gets the same blank bytes as admission, even after
     restart. Keep the original offsets for any request beside a blank.
@@ -1606,8 +2529,26 @@ def _screen_texts(scope_id: str, messages: Sequence[tuple[str, AddReadSource]],
             after = page[-1]["object_id"]
         if page or after is not None:
             break
+
     return [readable_text(text, 0, hidden[item.ordinal]) if item.ordinal in hidden else text
             for text, item in messages]
+
+
+def _reading_text(scope_id: str, text: str, source: AddReadSource, store: HookStore,
+                  record: ForgetTurnRequestsV1) -> str | None:
+    """Never project offsets in a rendered source onto the original UTF-8 bytes."""
+    if ledger_behind(store) is None:
+        return text
+    masked, = screen_texts(scope_id, [(text, source)], store)
+    return masked if record.length == len(masked.encode("utf-8")) else None
+
+
+def waits_for_answer(record: ForgetTurnRequestsV1) -> bool:
+    """Whether a message the provider gave no answer about is read again: within
+    `OUTAGE_MS` of the first try, and always while a sentence was not heard at all. After
+    that the person is told it could not be read."""
+    return record.unanswered and (any(span.unheard for span in record.unsettled)
+                                  or _now_ms() < (record.read_at or 0) + OUTAGE_MS)
 
 
 def _add_records(scope_id: str, messages: Sequence[tuple[str, AddReadSource]],
@@ -1622,8 +2563,8 @@ def _add_records(scope_id: str, messages: Sequence[tuple[str, AddReadSource]],
         record = None if ledger is None else _kept_record(
             ledger, scope_id, source.record(bind), text)
         if record is None and (staged := _staged_read(scope_id, source.slot(bind))) is not None:
-            record = _keep_record(ledger, scope_id, source, staged, bind)
-        if record is not None:
+            record = _keep_record(ledger, scope_id, source, staged[0], bind, staged[1])
+        if record is not None and not (ask and waits_for_answer(record)):
             records[index] = record
     unread = [index for index in range(len(messages)) if index not in records]
     if not ask:
@@ -1636,15 +2577,67 @@ def _add_records(scope_id: str, messages: Sequence[tuple[str, AddReadSource]],
         # Only a persisted Add has sealed Evidence. An unbound reader
         # can be asked before it has a workspace or a stored scope.
         pending = [messages[index] for index in unread]
-        texts = _screen_texts(scope_id, pending, store) if ledger is not None else [
+        texts = screen_texts(scope_id, pending, store) if ledger is not None else [
             text for text, _ in pending]
         for index, slot, reading in zip(unread, slots, read_messages(
                 scope_id, texts,
                 send=cast(Send, store.judge_send), bind=bind, sources=slots,
-                **_lookups(store, scope_id, messages[0][1].request_id)), strict=True):
+                **_lookups(store, scope_id, messages[0][1])), strict=True):
             _keep_slot(slot, reading, epoch)
             records[index] = _keep_record(ledger, scope_id, messages[index][1], reading, bind)
     return [records[index] for index in range(len(messages))]
+
+
+def _separate_facts(source: AddReadSource, reading: RequestReadingV1) -> bool:
+    """One source of item boundaries for execution, receipts and source withholding."""
+    return (source.turn_binding is None and reading.ready and reading.kind == KINDS[-1]
+            and not reading.part_only and not reading.scope and reading.end == reading.stop
+            and reading.prefix_end is None and reading.prior_replacement is None
+            and len(reading.asked) > 1 and not any(q.previous for q in reading.asked)
+            and all(a.byte_end <= b.byte_start
+                    for a, b in zip(reading.asked, reading.asked[1:], strict=False)))
+
+
+def _limits_apart(reading: RequestReadingV1) -> tuple[tuple[int, int], ...]:
+    """Where the message limits a kept reading outside its asked words (``limits_apart``)."""
+    return limits_apart(*_own_places(reading))
+
+
+def _own_places(reading: RequestReadingV1) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Where this message says what a reading asks for, and what limits it."""
+    asked, limits = ([(quote.byte_start, quote.byte_end) for quote in quotes
+                      if not quote.previous] for quotes in (reading.asked, reading.scope))
+    return asked, limits
+
+
+def _entry_places(entry: TurnRequestV1, reading: RequestReadingV1) -> ParsedRequest:
+    """A kept reading's own ranges: the command and the one object it points at in another
+    sentence, what it keeps and what it tells instead. A qualifier within the words of what is
+    asked says which thing is meant and keeps nothing."""
+    start, limits = entry.sentence_start, _limits_apart(reading)
+    told = None
+    if reading.prefix_end is not None:
+        told = (start if reading.prefix_start is None else reading.prefix_start,
+                reading.prefix_end)
+    elif reading.end < reading.stop:
+        told = reading.end, reading.stop
+    elsewhere = _object_elsewhere(entry, reading)
+    return ParsedRequest(asked=tuple(sorted((
+        (entry.request_start, reading.end), *(() if elsewhere is None else (elsewhere,))))),
+        limits=limits, selects=limits_within(*_own_places(reading)), told=told,
+        named=() if any(q.previous for q in reading.asked) else tuple(
+            (quote.byte_start, quote.byte_end) for quote in reading.asked),
+        whole=reading.whole or reading.kind == _NAMES)
+
+
+def _object_elsewhere(
+    entry: TurnRequestV1, reading: RequestReadingV1,
+) -> tuple[int, int] | None:
+    """Where the one object of a request stands in another sentence of its message."""
+    if len(reading.asked) != 1 or (quote := reading.asked[0]).previous or (
+            entry.sentence_start < quote.byte_end and quote.byte_start < reading.stop):
+        return None
+    return quote.byte_start, quote.byte_end
 
 
 def chat_add_statements(
@@ -1665,40 +2658,147 @@ def chat_add_statements(
         # A queued repeat of a command can lose its object before the
         # screen reads it. Report an unresolved command locally without
         # exposing the object or claiming another verified erasure.
-        if (not record.requests and not record.unsettled and source.turn_binding is None
+        if (not record.requests and not record.unsettled and not record.unmet
+                and source.turn_binding is None
                 and requested(text, complete=True) and ledger_behind(store) is not None
-                and _screen_texts(scope_id, [(text, source)], store)[0] != text):
+                and screen_texts(scope_id, [(text, source)], store)[0] != text):
             asked.setdefault(WITHHELD_MARKER, AskedWords(WITHHELD_MARKER, unsettled=True))
+        if not record.requests and not record.unsettled and not record.unmet:
+            continue
+        visible = _reading_text(scope_id, text, source, store, record)
+        if visible is None:
+            asked.setdefault(WITHHELD_MARKER, AskedWords(WITHHELD_MARKER, unsettled=True))
+            continue
+        text = visible
         data = text.encode("utf-8")
         for span in record.unsettled:
             words = data[span.byte_start:span.byte_end].decode("utf-8")
-            asked.setdefault(words, AskedWords(words, unsettled=True))
+            asked.setdefault(words, AskedWords(
+                words, unsettled=True, ordinal=source.ordinal, waits=waits_for_answer(record),
+                refused=record.refused, unheard=span.unheard,
+                at=AskedAt(text, ParsedRequest(asked=((span.byte_start, span.byte_end),)))))
+        for span in record.unmet:
+            # Without a place nobody is offered a choice for it.
+            words = data[span.byte_start:span.byte_end].decode("utf-8")
+            asked.setdefault(words, AskedWords(words, unsettled=True, ordinal=source.ordinal))
         for entry in record.requests:
             if entry.reading is None or not (entry.reading.ready or source.turn_binding is None):
                 continue
             quotes = _recorded_words(record, entry, source.record(bind), text, source.previous,
                                      bind)
-            if quotes and (words := _bounded(" ".join(part.text for part in quotes))):
-                asked.setdefault(words, AskedWords(
-                    words, entry.reading.whole, entry.reading.kind == _NAMES,
-                    attribute=entry.reading.kind == _ATTRIBUTE))
+            if not quotes:
+                continue
+            reading = entry.reading
+            # Independent quoted facts need independent searches. A scope,
+            # replacement or plugin key belongs to its whole reading.
+            separate = _separate_facts(source, reading)
+            spans = tuple((part.byte_start, part.byte_end) for part in quotes)
+            items = [(part.text, ParsedRequest(
+                asked=(span,), named=(span,), siblings=tuple(s for s in spans if s != span)))
+                     for part, span in zip(quotes, spans, strict=True)] if separate else [
+                (" ".join(part.text for part in quotes), _entry_places(entry, reading))]
+            for item, places in items:
+                if words := _bounded(item):
+                    asked.setdefault(words, AskedWords(
+                        words, reading.whole, reading.kind == _NAMES,
+                        attribute=reading.kind == _ATTRIBUTE, ordinal=source.ordinal,
+                        at=AskedAt(text, places)))
     return tuple(asked.values())[:MAX_CHAT_FORGETS]
 
 
 class _Lookups(TypedDict):
     held: Sequence[str] | _Held
     holds: Holds | None
+    current: _Current | None
+    quoted: _Attested | None
+    unattended: Callable[[], bool] | None
 
 
-def _lookups(store: HookStore | None, scope_id: str, request_id: str | None) -> _Lookups:
+def add_unattended(store: HookStore, scope_id: str, source: AddReadSource | AddTurnSource) -> bool:
+    """Read the original Add's decision, including after re-admission or a restart."""
+    scope = ScopeV1(scope_kind="user", scope_id=scope_id)
+    reader = store.indexed_reader()
+    for admitted in admitted_request_ids(source.request_id):
+        family = session_request_family(scope, source.session_id, admitted)
+        query = RunRows(run_kind="session_ingestion", idempotency_key=family)
+        after = None
+        while page := reader.page(query, after=after, limit=MAX_PAGE_SIZE):
+            for run in store.get_rows("run", [row["object_id"] for row in page]):
+                if (run is None or run["scope_id"] != scope_id or run["scope_kind"] != "user"
+                        or run["input_ref"] is None):
+                    continue
+                body = store.read_logical(run["input_ref"], "run_input")
+                if (isinstance(body, SessionInventoryDurableRunInputV2)
+                        and body.admission_digest == run["admission_digest"]
+                        and body.business_key.session_id == source.session_id
+                        and body.business_key.request_id == admitted):
+                    return body.unattended
+            if len(page) < MAX_PAGE_SIZE:
+                break
+            after = page[-1]["object_id"]
+    return False
+
+
+def _lookups(store: HookStore | None, scope_id: str,
+             source: AddReadSource | AddTurnSource | None) -> _Lookups:
     """What an Add's reading looks up in the user's store: the words it holds of a message
     besides the Add ``request_id`` itself (`held_names`) and what it holds under a name
     (`held_under`)."""
     if store is None:
-        return {"held": (), "holds": None}
-    return {"held": functools.partial(held_names, store, "user", scope_id,
+        return {"held": (), "holds": None, "current": None, "quoted": None, "unattended": None}
+    request_id = source.request_id if source else None
+    return {"unattended": (functools.partial(add_unattended, store, scope_id, source)
+                           if source else None),
+            "held": functools.partial(held_names, store, "user", scope_id,
                                       but=request_id),
+            "current": functools.partial(_current_object, store, "user", scope_id, request_id),
+            "quoted": functools.partial(_current_object, store, "user", scope_id, request_id),
             "holds": functools.partial(held_under, store, "user", scope_id)}
+
+
+def _current_object(store: HookStore, scope_kind: str, scope_id: str,
+                    request_id: str | None, objects: Sequence[str],
+                    across: Callable[[str], bool] | None = None) -> bool:
+    """Only current personal statements count. The incoming Add cannot prove itself.
+
+    A readable quote can additionally attest a name boundary between two
+    already authorized objects. It never supplies authority for a command.
+    """
+    reader = store.indexed_reader()
+    query = MemoryTableRows(scope_kind=cast(Any, scope_kind), scope_id=scope_id,
+                            entity_id=USER, lifecycle_state="active")
+    after: str | None = None
+    while True:
+        page = reader.page(query, after=after, limit=MAX_PAGE_SIZE)
+        heads = [str(row["current_revision_id"]) for row in page]
+        spans: list[QuoteSpanV1] = []
+        for row in store.get_rows("revision", heads):
+            if row is None:
+                continue
+            snapshot = row["snapshot"]
+            if any(token_contained(obj, str(snapshot["statement"])) for obj in objects):
+                if request_id is None or not _written_by(
+                        store, scope_kind, scope_id, request_id, row["evidence_ids"]):
+                    return True
+            if across is not None:
+                spans.extend(QuoteSpanV1.model_validate(q) for q in snapshot.get("quote_spans", ()))
+        if spans and across is not None:
+            ids = list(dict.fromkeys(q.evidence_id for q in spans))
+            parts = dict(zip(ids, store.get_rows("evidence", ids), strict=True))
+            for q in spans:
+                part = parts[q.evidence_id]
+                if not part or part["request_id"] == request_id or not part["text"] or any(
+                        span["byte_start"] < q.byte_end and q.byte_start < span["byte_end"]
+                        for span in part["withheld_spans"] or ()):
+                    continue
+                base = int(part["byte_start"])
+                raw = str(part["text"]).encode()[q.byte_start - base:q.byte_end - base]
+                text = raw.decode()
+                if across(text) or any(token_contained(obj, text) for obj in objects):
+                    return True
+        if len(page) < MAX_PAGE_SIZE:
+            return False
+        after = str(page[-1]["object_id"])
 
 
 def held_under(store: HookStore, scope_kind: str, scope_id: str, words: str) -> ReadHolding | None:
@@ -1832,15 +2932,50 @@ def message_ranges(scope_id: str, text: str, source: AddReadSource,
     (record,) = _add_records(scope_id, [(text, source)], store)
     if record.unsettled and not source.include_pending:
         return None
-    settled = [RequestRange(
-        entry.request_start, entry.reading.end, entry.reading.stop,
-        tuple((quote.byte_start, quote.byte_end) for quote in entry.reading.asked
-              if not quote.previous and entry.sentence_start <= quote.byte_start
-              and quote.byte_end <= entry.reading.end))
-        for entry in record.requests if entry.reading is not None]
-    pending = [RequestRange(span.byte_start, span.byte_end, span.byte_end)
+    settled: list[RequestRange] = []
+    for entry in record.requests:
+        reading = entry.reading
+        if reading is None:
+            continue
+        if _separate_facts(source, reading):
+            # An object quoted from another sentence owns only its exact bytes.
+            # Within the command, partition the original range without overlapping
+            # a sibling. This also keeps the source words bound on a retry.
+            start = entry.request_start
+            for index, quote in enumerate(reading.asked):
+                low, high = quote.byte_start, quote.byte_end
+                if entry.sentence_start <= low and high <= reading.end:
+                    end = reading.end if index == len(reading.asked) - 1 else high
+                    settled.append(RequestRange(start, end, end, ((low, high),)))
+                    start = end
+                else:
+                    settled.append(RequestRange(low, high, high, ((low, high),)))
+            if start < reading.end:
+                settled.append(RequestRange(start, reading.end, reading.stop))
+            continue
+        asked = tuple((quote.byte_start, quote.byte_end) for quote in reading.asked
+                      if not quote.previous and entry.sentence_start <= quote.byte_start
+                      and quote.byte_end <= reading.end)
+        found = RequestRange(
+            entry.request_start, reading.end, reading.stop, asked,
+            part_only=reading.ready and reading.part_only,
+            scoped=bool(reading.scope),
+            topic=asks_topic(reading.kind, reading.whole or reading.split),
+            kind=None if reading.split else reading.kind, separate=bool(_limits_apart(reading)),
+            mostly_whole=reading.mostly_whole)
+        if source.turn_binding is None and (
+                elsewhere := _object_elsewhere(entry, reading)) is not None:
+            # The one object stands in another sentence: it is this request's own range
+            # there, as each of several facts is, and the command keeps its bytes.
+            low, high = elsewhere
+            settled.append(replace(found, start=low, end=high, stop=high, asked=((low, high),)))
+            found = RequestRange(found.start, found.end, found.stop)
+        settled.append(found)
+    pending = [RequestRange(span.byte_start, span.byte_end, span.byte_end, pending=True)
                for span in record.unsettled]
-    return tuple(sorted((*settled, *pending), key=lambda row: row.start))
+    # The Add admits at most MAX_CHAT_FORGETS items, even when a single
+    # sentence names several. Pending spans have their own admission.
+    return tuple(sorted((*settled[:MAX_CHAT_FORGETS], *pending), key=lambda row: row.start))
 
 
 def _bound_quote(context: ParseContext, span: Span, source_digest: str) -> ReadQuote | None:
@@ -1914,12 +3049,23 @@ def project_reading(context: ParseContext, parses: tuple[Parse, ...], *,
             status, reason, statement = _UNSURE, "unbound_request", sentence.text
         refers_back = any(part.source == "previous" or part.byte_start < sentence.byte_start
                           for part in asked)
+        variants: list[ReadVariant] = []
+        if ready and status == _YES:
+            for words, limits in found.variants:
+                targets = tuple(q for q in map(quote, words) if q is not None)
+                qualifiers = tuple(q for q in map(quote, limits) if q is not None)
+                if len(targets) != len(words) or len(qualifiers) != len(limits):
+                    variants.clear()
+                    break
+                variants.append(ReadVariant(targets, qualifiers))
         rows.append(ReadRequest(
             start=beginning, end=beginning + len(sentence.text), statement=statement,
             kind=found.kind, status=status, refers_back=refers_back, scope_id=context.scope_id,
             identity=context.identity, context_digest=context.binding, mode=context.mode,
             sentence=sentence, about=found.about, whole=found.whole, asked=asked, scope=scope,
-            replacement=replacement, decision_id=found.decision_id, reason=reason))
+            replacement=replacement, decision_id=found.decision_id, reason=reason,
+            variants=tuple(variants), part_only=found.part_only, split=found.split,
+            mostly_whole=found.mostly_whole))
     return tuple(rows) if context.epoch == privacy_epoch.current() else ()
 
 
@@ -1948,8 +3094,14 @@ def read_add_requests(
             ledger, scope_id, source.record(bind), text) for text, source in messages]
     projected: list[AddReadRequest] = []
     for (text, source), record in zip(messages, records, strict=True):
-        for entry in () if record is None else record.requests:
-            if record is None or entry.reading is None or not entry.reading.ready:
+        if record is None or not record.requests:
+            continue
+        visible = _reading_text(scope_id, text, source, store, record)
+        if visible is None:
+            continue
+        text = visible
+        for entry in record.requests:
+            if entry.reading is None or not entry.reading.ready:
                 continue
             binding = source.record(bind)
             asked = _recorded_words(record, entry, binding, text, source.previous, bind)
@@ -1973,6 +3125,7 @@ def read_text(
         scope_id, [text], send=cast(Send, store.judge_send), bind=store.bind_content,
         previous=previous, held=held_names(store, scope_kind, scope_id, text),
         holds=functools.partial(held_under, store, scope_kind, scope_id),
+        current=functools.partial(_current_object, store, scope_kind, scope_id, None),
         identities=(identity,), mode=mode)
     bind = store.bind_content
     rows = project_reading(context, parses, bind=bind)

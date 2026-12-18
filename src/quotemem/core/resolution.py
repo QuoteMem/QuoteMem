@@ -347,6 +347,8 @@ class ResolutionMemberV1(StrictModel):
     revised: tuple[str, ...] = ()
     settle: bool = False
     memory_kind: MemoryKind | None = None
+    clause_start: int | None = None
+    """First position of an independently grounded split within this unit."""
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
@@ -793,6 +795,8 @@ class _Round:
                  carried: Mapping[PositionKey, frozenset[str]] | None = None,
                  stale: Mapping[PositionKey, frozenset[str]] | None = None,
                  namings: NamingLinks | None = None,
+                 directed: Set[PositionKey] = frozenset(),
+                 summaries: Set[PositionKey | str] = frozenset(),
                  ) -> None:
         self.kinds = kinds
         self.written = written or {}
@@ -801,6 +805,8 @@ class _Round:
         self.kept = kept or {}
         self.carried = carried or {}
         self.stale = stale or {}
+        self.directed = directed
+        self.summaries = summaries
         self.namings = namings or {}
         self.replaced = replaced or {}
         self.requested = requested
@@ -948,16 +954,19 @@ class _Round:
                 state.alias_added = True
         stale = self.stale.get(state.m.position_key, frozenset[str]())
         for handle in [handle for handle, relation in relations.items()
-                       if relation == "independent" and handle in heads
-                       and heads[handle].memory_id in stale]:
+                       if handle in heads and heads[handle].memory_id in stale
+                       and (relation == "independent" or (
+                           position in self.directed and relation in ("contradicts", "unclear")))]:
             # A rename that gives its old name as a former one ends a naming head that states
             # nothing but that old name ("The user's sister is named Clara." beside "named
             # Clare, formerly Clara"), whichever head the judge read it against.
             relations[handle] = "update"
         keeps = self.kept.get(state.m.position_key, frozenset[str]())
         for handle in [handle for handle, relation in relations.items()
-                       if relation in ("update", "correct") and handle in heads
-                       and heads[handle].memory_id in keeps]:
+                       if handle in heads and heads[handle].memory_id in keeps
+                       and (relation in ("update", "correct") or (
+                           relation in ("contradicts", "unclear") and position in self.namings
+                           and heads[handle].memory_id not in self.namings))]:
             # A member that gives the head's ones no name, and none of the head's names as a
             # former one, would leave them without the name the head gives: it is another
             # fact beside the head, never a rename and never refused for it ("The user's cat
@@ -1047,10 +1056,23 @@ class _Round:
                    evidence: Set[str]) -> bool:
         """Whether ``resolve``'s ``kinds`` make the member's relation to ``other`` (a sibling
         position or a head's memory id quoting ``evidence``) count as ``independent``."""
+        # A summary can repeat a fact, but cannot replace a selectable
+        # memory with a row available only to summary reads.
+        if (state.m.position_key in self.summaries and other not in self.summaries
+                and relation in _SUPERSEDE):
+            return True
         kinds = self.kinds
         if kinds is None or relation not in _KIND_BOUND:
             return False
-        mine, theirs = kinds.get(state.m.position_key), kinds.get(other)
+        # A change of name can be an event supported by the earlier
+        # naming and a new quote. The earlier state is still superseded.
+        key = state.m.position_key
+        if (key in self.directed and relation in _SUPERSEDE
+                and isinstance(other, str) and other in self.stale.get(key, ())
+                and any(quote.user_message and quote.span.evidence_id not in evidence
+                        for quote in state.m.quotes)):
+            return False
+        mine, theirs = kinds.get(key), kinds.get(other)
         if mine is None or theirs is None or mine == theirs:
             return False
         return relation in ("same", "supplement") or bool(
@@ -1100,6 +1122,13 @@ class _Round:
                 return state.done("relation_unclear")
             if (relation in _KIND_BOUND and state.primary == sibling.primary
                     and (state.m.position_key, sibling.m.position_key) in separate):
+                continue
+            # A second independently quoted predicate adds information, but
+            # cannot absorb its sibling just because the judge called it a supplement.
+            if (relation == _SUPPLEMENT and state.primary == sibling.primary
+                    and state.m.clause_start is not None
+                    and state.m.clause_start == sibling.m.clause_start
+                    and state.m.position_key[:2] == sibling.m.position_key[:2]):
                 continue
             if relation == "same":
                 if not self.separate_change(state, sibling):
@@ -1574,6 +1603,8 @@ def resolve(
     carried: Mapping[PositionKey, frozenset[str]] | None = None,
     stale: Mapping[PositionKey, frozenset[str]] | None = None,
     namings: NamingLinks | None = None,
+    directed: Set[PositionKey] = frozenset(),
+    summaries: Set[PositionKey | str] = frozenset(),
 ) -> ResolutionPlanV1:
     """Resolve one owner's round into dispositions, writes and re-review requests.
 
@@ -1654,7 +1685,9 @@ def resolve(
             one. Its ``update`` or ``correct`` of such a head counts as ``independent``: the
             member is stored beside the head, which keeps the names it gives, instead of
             ending them with no name in their place or being refused as an unclear change of
-            a naming memory. None keeps the judged relations.
+            a naming memory. A directed rename also keeps a separate fact of that bearer
+            that uses the old name, even on an unclear or contradictory relation.
+            None keeps the judged relations.
         carried (Mapping[PositionKey, frozenset[str]] | None): By position, the issued
             naming heads (memory ids) that state more than the names they give, all of which the
             member's statement writes, when the member gives none of their ones a name or a
@@ -1665,6 +1698,10 @@ def resolve(
             the old value ends while the names stay. Otherwise the change is
             ``relation_unclear``, as for any member that names none of a naming head's ones.
             None carries nothing.
+        summaries: Positions and heads stored outside the selectable corpus as session
+            rollups.
+        directed (Set[PositionKey]): Quoted corrections with a confirmed bearer and
+            direction. Only these settle a disputed relation to a stale naming head.
         stale (Mapping[PositionKey, frozenset[str]] | None): By position, the issued naming
             heads (memory ids) that state nothing but a name the member's own annotations give
             its anchor as a former name beside a new one (``review_round._stale_namings``):
@@ -1685,7 +1722,7 @@ def resolve(
             issued.
     """
     resolution = _Round(members, round_no, kinds, replaced, requested, written, spelled, held,
-                        kept, carried, stale, namings)
+                        kept, carried, stale, namings, directed, summaries)
     referents: dict[EntityKey, set[EntityKey]] = {}
     for state in resolution.order:
         if state.m.settled is None:

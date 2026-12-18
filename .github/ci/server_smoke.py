@@ -45,9 +45,32 @@ CHAT_MODEL = "stub-chat"
 EMBED_MODEL = "stub-embed"
 START_TIMEOUT = 180.0
 STOP_TIMEOUT = 90.0
+OUTPUT_TAIL = 6000
 WINDOWS = os.name == "nt"
 # How Windows ends a console program that a Ctrl+Break stops (STATUS_CONTROL_C_EXIT).
 WINDOWS_BREAK_EXIT = 0xC000013A
+
+
+def failure_output(lines: list[str]) -> str:
+    """Keep the last 40 lines and enough preceding text for short stack frames."""
+    recent = "\n".join(lines[-40:])
+    if len(recent) >= OUTPUT_TAIL:
+        return recent
+    return "\n".join(lines)[-OUTPUT_TAIL:]
+
+
+def _shared_axes() -> dict[str, list[int]]:
+    """Give each matching calibration pair a shared direction in the stub."""
+    path = Path(__file__).resolve().parents[2] / "src/quotemem/core/calibration.json"
+    axes: dict[str, list[int]] = {}
+    for i, (kind, _, left, right, _) in enumerate(json.loads(path.read_bytes())):
+        if kind in {"same", "cross", "query_hit"}:
+            axes.setdefault(left, []).append(i)
+            axes.setdefault(right, []).append(i)
+    return axes
+
+
+_AXES = _shared_axes()
 
 
 def _vector(text: str, dimensions: int) -> list[float]:
@@ -59,6 +82,8 @@ def _vector(text: str, dimensions: int) -> list[float]:
         values.extend((byte - 127.5) / 127.5 for byte in digest)
         counter += 1
     values = values[:dimensions]
+    for axis in _AXES.get(text, []):
+        values[axis % dimensions] += math.sqrt(dimensions)
     norm = math.sqrt(sum(value * value for value in values)) or 1.0
     return [value / norm for value in values]
 
@@ -265,11 +290,11 @@ def main(argv: list[str] | None = None) -> None:
             except subprocess.TimeoutExpired:
                 server.kill()
                 code = server.wait()
-                print("\n".join(lines[-40:]), file=sys.stderr)
+                print(failure_output(lines), file=sys.stderr)
                 raise SystemExit(f"SMOKE FAIL: the service did not stop after {stop}") from None
             reader.join(timeout=5)
             if code not in stopped:
-                print("\n".join(lines[-40:]), file=sys.stderr)
+                print(failure_output(lines), file=sys.stderr)
             _check(code in stopped, f"the service stops on {stop} (exit {code})")
     finally:
         stub.shutdown()

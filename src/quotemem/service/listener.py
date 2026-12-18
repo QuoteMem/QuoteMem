@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
+import ssl
+import sys
 import time
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, ClassVar
 
 import uvicorn
 from starlette.applications import Starlette
 from starlette.types import ASGIApp, Receive, Scope, Send
+from uvicorn.protocols.http.h11_impl import H11Protocol
+from uvicorn.protocols.utils import get_remote_addr
 
 from quotemem.core.errors import QuoteMemError
 
@@ -32,6 +40,74 @@ class _NothingCancelled(logging.Filter):
 
 
 logging.getLogger("uvicorn.error").addFilter(_NothingCancelled())
+
+_ACCEPT_TROUBLE = (
+    "socket.accept() out of system resource",
+    "Exception in callback BaseSelectorEventLoop._start_serving",
+)
+
+ACCEPT_REPORT_SECONDS = 60.0
+"""Seconds between two reports of failing accepts; the ones between are only counted."""
+
+
+class _AcceptTrouble(logging.Filter):
+    """Report failing accepts in one short line per interval.
+
+    At the descriptor limit asyncio logs a traceback for every queued connection and
+    for every accept retry. A LAN flood of the phone port wrote 96 MB of them in two
+    minutes. One line per interval names the error and how many reports it replaced.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._next = 0.0
+        self._dropped = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.msg
+        if not isinstance(message, str) or not message.startswith(_ACCEPT_TROUBLE):
+            return True
+        now = time.monotonic()
+        if now < self._next:
+            self._dropped += 1
+            return False
+        self._next = now + ACCEPT_REPORT_SECONDS
+        error = record.exc_info[1] if record.exc_info else None
+        record.msg = "%s: %s (%d similar reports suppressed)"
+        record.args = (message.partition("\n")[0], error, self._dropped)
+        record.exc_info = record.exc_text = None
+        self._dropped = 0
+        return True
+
+
+logging.getLogger("asyncio").addFilter(_AcceptTrouble())
+
+DESCRIPTOR_TARGET = 65536
+"""Soft descriptor limit a service asks for when its hard limit allows it."""
+
+
+def raise_descriptor_limit() -> int | None:
+    """Raise the soft open-file limit toward the hard one; the new soft limit or None.
+
+    A terminal-started process on macOS gets 256 descriptors and a Linux one 1024,
+    shared by both listeners, the store and the provider clients. macOS refuses a
+    soft limit above its per-process maximum even when the hard limit is unlimited,
+    so smaller steps are tried. Windows has no such limit to raise.
+    """
+    if sys.platform == "win32":
+        return None
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    top = DESCRIPTOR_TARGET if hard == resource.RLIM_INFINITY else min(hard, DESCRIPTOR_TARGET)
+    for target in (top, 10240, 4096):
+        if soft != resource.RLIM_INFINITY and soft < target <= top:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+            except (ValueError, OSError):
+                continue
+            return target
+    return None
 
 
 class _Server(uvicorn.Server):
@@ -88,6 +164,174 @@ measurement timeout.
 """
 
 
+@dataclass(frozen=True)
+class ConnectionLimits:
+    """Admission for a TLS listener that any host on a network can reach.
+
+    A connection over either cap is closed right after accept, before any TLS work.
+    A client gets ``first_request_seconds`` from accept to finish the handshake and
+    send its first request's headers, and as long again from the first byte of any
+    later request. Without them about 1,000 idle connections from one unpaired LAN
+    host took every descriptor of the process, and the loopback listener with it.
+    """
+
+    total: int = 64
+    per_client: int = 8
+    first_request_seconds: float = 10.0
+    backlog: int = 16
+    """Connections asyncio accepts in one loop pass, and the kernel queue length.
+
+    asyncio accepts up to the backlog in one pass before any of them can be refused,
+    and Uvicorn's 2048 let a reconnecting flood hold a thousand descriptors at once.
+    """
+
+    def __post_init__(self) -> None:
+        if not 0 < self.per_client <= self.total or not 0 < self.first_request_seconds < 3600 \
+                or not 0 < self.backlog:
+            raise ValueError("Connection limits must be positive")
+
+
+class _Admission:
+    """The admitted connections of one listener, counted per client address."""
+
+    def __init__(self, limits: ConnectionLimits, context: ssl.SSLContext) -> None:
+        self.limits = limits
+        self.context = context
+        self.live: set[_LimitedH11] = set()
+        self._clients: Counter[str] = Counter()
+
+    def admit(self, connection: _LimitedH11) -> bool:
+        client = connection.client_address
+        if len(self.live) >= self.limits.total or \
+                self._clients[client] >= self.limits.per_client:
+            return False
+        self.live.add(connection)
+        self._clients[client] += 1
+        return True
+
+    def release(self, connection: _LimitedH11) -> None:
+        if connection in self.live:
+            self.live.discard(connection)
+            self._clients[connection.client_address] -= 1
+            if not self._clients[connection.client_address]:
+                del self._clients[connection.client_address]
+
+    def abort(self) -> None:
+        for connection in tuple(self.live):
+            connection.end()
+
+
+class _LimitedH11(H11Protocol):
+    """Admit a plain TCP connection, then run TLS and HTTP on it under a deadline.
+
+    Uvicorn's TLS server would start a handshake for every accepted socket and wait
+    for a first request without end. This protocol counts the socket first, starts
+    TLS itself and becomes an ordinary H11 connection once the handshake completes.
+    """
+
+    admission: ClassVar[_Admission]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.client_address = ""
+        self._raw: asyncio.Transport | None = None
+        self._early: list[bytes] = []
+        self._deadline: asyncio.TimerHandle | None = None
+        self._owed = True
+        self._started: object = None
+        self._made = False
+
+    def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
+        peer = get_remote_addr(transport)
+        self.client_address = peer[0] if peer else ""
+        self._raw = transport
+        if not self.admission.admit(self):
+            self._raw = None
+            transport.abort()
+            return
+        # Nothing is read before TLS owns the socket.
+        transport.pause_reading()
+        self._arm()
+        task = self.loop.create_task(self._secure(transport))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _secure(self, raw: asyncio.Transport) -> None:
+        secured: asyncio.Transport | None = None
+        try:
+            if self._raw is not None:
+                # A refused, reset or timed-out handshake closes only this connection.
+                with contextlib.suppress(Exception):
+                    secured = await self.loop.start_tls(
+                        raw, self, self.admission.context, server_side=True,
+                        ssl_handshake_timeout=self.admission.limits.first_request_seconds,
+                    )
+        finally:
+            if secured is None or self._raw is None:
+                self.end()
+        if secured is None or self._raw is None:
+            return
+        self._made = True
+        super().connection_made(secured)
+        early, self._early = self._early, []
+        for data in early:
+            self.data_received(data)
+
+    def data_received(self, data: bytes) -> None:
+        if not self._made:
+            # TLS can deliver the first request before the handshake waiter resumes.
+            self._early.append(data)
+            return
+        super().data_received(data)
+        self._track(arrived=True)
+
+    def on_response_complete(self) -> None:
+        super().on_response_complete()
+        self._owed = True
+        self._track(arrived=False)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self.end()
+        if self._made:
+            super().connection_lost(exc)
+
+    def _track(self, *, arrived: bool) -> None:
+        """Hold a deadline only while the client owes a started request's headers."""
+        if self.cycle is not self._started:
+            self._started = self.cycle
+            self._owed = False
+            self._disarm()
+        elif self._owed and arrived and self._deadline is None:
+            self._arm()
+
+    def _arm(self) -> None:
+        self._deadline = self.loop.call_later(
+            self.admission.limits.first_request_seconds, self.end)
+
+    def _disarm(self) -> None:
+        if self._deadline is not None:
+            self._deadline.cancel()
+            self._deadline = None
+
+    def end(self) -> None:
+        """Release the admission slot and abort the socket at once; idempotent."""
+        self._disarm()
+        self.admission.release(self)
+        raw, self._raw = self._raw, None
+        if raw is not None:
+            raw.abort()
+
+
+def _limited(limits: ConnectionLimits, tls: tuple[str, str]) -> type[_LimitedH11]:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(tls[0], tls[1])
+
+    class Limited(_LimitedH11):
+        admission = _Admission(limits, context)
+
+    return Limited
+
+
 class UvicornListener:
     """Run one TCP HTTP server in the composition's existing asyncio loop.
 
@@ -97,12 +341,24 @@ class UvicornListener:
     configured response budget belongs to the HTTP/application composition.
     """
 
-    def __init__(self, app: ASGIApp, *, host: str, port: int) -> None:
+    def __init__(self, app: ASGIApp, *, host: str, port: int,
+                 tls: tuple[str, str] | None = None,
+                 limits: ConnectionLimits | None = None) -> None:
         if type(host) is not str or not host or type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("Listener requires a host and a valid TCP port")
+        if limits is not None and tls is None:
+            raise ValueError("Connection limits apply to a TLS listener")
+        # A limited listener runs TLS itself, after admission; Uvicorn sees plain TCP.
+        protocol = _limited(limits, tls) if limits is not None and tls is not None else None
+        uvicorn_tls = tls if protocol is None else None
+        self._tls = tls is not None
+        self._admission = protocol.admission if protocol is not None else None
         self._server = _Server(uvicorn.Config(
-            _measured_app(app), host=host, port=port, loop="asyncio", http="h11", ws="none",
-            lifespan="off", access_log=False, log_config=None,
+            _measured_app(app), host=host, port=port, loop="asyncio",
+            http=protocol or "h11", ws="none", lifespan="off", access_log=False, log_config=None,
+            ssl_certfile=uvicorn_tls[0] if uvicorn_tls else None,
+            ssl_keyfile=uvicorn_tls[1] if uvicorn_tls else None,
+            proxy_headers=tls is None, backlog=limits.backlog if limits is not None else 2048,
             timeout_graceful_shutdown=0, timeout_keep_alive=KEEP_ALIVE_IDLE_SECONDS,
         ))
         self._task: asyncio.Task[None] | None = None
@@ -170,8 +426,15 @@ class UvicornListener:
         self._server.should_exit = True
         for server in self._server.servers:
             server.close()
+        if self._admission is not None:
+            # Connections still in their TLS handshake are not Uvicorn connections yet.
+            self._admission.abort()
         for connection in tuple(self._server.server_state.connections):
-            connection.shutdown()
+            # Revocation must not wait for a phone to acknowledge TLS close_notify.
+            if self._tls and isinstance(connection, H11Protocol):
+                connection.transport.abort()
+            else:
+                connection.shutdown()
 
     async def drain(self, deadline: float) -> bool:
         """Join actual server, ASGI tasks and connections; retain everything on timeout.

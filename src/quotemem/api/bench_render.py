@@ -190,8 +190,6 @@ def render_projections(
         seen.add(target.object_id)
         if projection.memory is not None and target.kind == "memory":
             memory = projection.memory
-            if not memory.quotes.lines:
-                raise QuoteMemError("delivery_stale", "Memory rendering requires a readable quote")
             validity = _validity(memory)
             if validity is not None and (
                 reading := relative_reading(memory.statement, memory.said)

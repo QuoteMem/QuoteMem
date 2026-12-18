@@ -94,29 +94,19 @@ Ask in chat, choose a memory in the console, or use the HTTP prepare and confirm
 For example, "Forget my cat's name" can remove the name and keep the fact that you
 have a cat.
 
-Check the preview for other facts and photos. If you forget a person,
-QuoteMem deletes the whole photo when that person is tagged, even if the
-picture also shows someone else. When several past values match, QuoteMem
-can ask which one you mean. A receipt can flag another spelling for review.
+QuoteMem takes what you asked for and keeps the other facts from the same
+message. If it isn't sure, it shows numbered choices, and one of them changes
+nothing. If you forget a person, QuoteMem deletes the whole photo when that
+person is tagged, even if the picture also shows someone else. A receipt can
+flag another spelling for review.
 
 A forget reports `verified` when its checks pass. Read an `incomplete`
 answer to see what needs attention. For one memory ID, the API also
 offers [a local check](forgetting.md#forget-one-memory-by-id)
 with `"local_only": true`. It uses stored text and vectors without a model call.
-In a scripted test with 18,000 memories, a standard forget by ID took
-about 3½ minutes, down from about 17½ minutes.
 
-**Known issues**
-
-- Forgetting one detail can hide or remove other facts in the same memory.
-  The answer identifies affected memories. Check replacement values too.
-- A request covering several hundred memories can pause partway through.
-  Choose **Continue** and review the next plan before confirming it.
-- QuoteMem usually filters forgotten facts out of imports and late
-  messages. They can still come back in other words, especially in
-  another language. Check after import.
-- MCP-only tools keep their own chat history. Start a new chat to leave
-  the old conversation behind.
+[What can go wrong and what to do then](forgetting.md#limits)
+lists the limits.
 
 ## What Search returns
 
@@ -187,7 +177,9 @@ the saved messages and forgets. A store's Add mode, review level and
 embedding model are fixed when you create it. To change them within the
 same release, stop the service first. The `export` command writes the
 messages and forgets to a journal. The `rebuild` command can read that
-journal or the original store and replay it into an empty data folder.
+journal or the original store and replay it into an empty data folder. Both
+work within the same release only: a journal or store of another release is
+refused.
 Rebuilding calls your configured models. See
 [Export and rebuild](architecture.md#export-rebuild-and-deleting-a-user).
 

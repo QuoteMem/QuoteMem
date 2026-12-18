@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from quotemem.core.platform_files import sqlite_uri
+
 _U16: Final = struct.Struct(">H")
 _U32: Final = struct.Struct(">I")
 _PAIR: Final = struct.Struct(">II")
@@ -250,7 +252,7 @@ def scrub_database(path: Path) -> ScrubResult:
         layout = _Layout.read(image)
         roots = [1]
         try:
-            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1",
+            with closing(sqlite3.connect(sqlite_uri(path, "mode=ro&immutable=1"),
                                          uri=True)) as db:
                 roots.extend(row[0] for row in db.execute(
                     "SELECT rootpage FROM sqlite_schema WHERE rootpage > 1"))

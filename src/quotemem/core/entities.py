@@ -50,6 +50,7 @@ from quotemem.core.semantic import (
     TimeGranularity,
     TrustTier,
     UnitFloat,
+    UtcOffsetMinutes,
     validate_support_groups,
 )
 from quotemem.core.sensitivity import SensitivityClass
@@ -318,6 +319,9 @@ class WithheldSpanV1(StrictModel):
     byte_start: _Offset
     byte_end: _Offset
     reason: WithheldReason
+    whole_conversation: bool = Field(default=False, exclude_if=lambda value: not value)
+    review: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    """The refused statement’s digest sealed to this exact range, for a repeat forget."""
     run_id: Annotated[ULID, RefSpec("run", ref_mode="historical_locator", fulfillment="none")]
     echoes: Annotated[
         list[Annotated[ULID, OpaqueIdSpec("local")]],
@@ -332,6 +336,8 @@ class WithheldSpanV1(StrictModel):
     def check_range(self) -> Self:
         """Require ``0 <= byte_start < byte_end <= 1,048,576``."""
         _check_range(self.byte_start, self.byte_end)
+        if self.whole_conversation and (self.review or self.echoes):
+            raise ValueError("A conversation cut cannot be reviewed")
         return self
 
 
@@ -508,6 +514,33 @@ _ERASED_VALUES: dict[str, object] = {
     "verdict_ref": None,
 }
 """Every snapshot field read or derived from source text, at its erased value."""
+
+
+class EndedV1(StrictModel):
+    """When a superseded memory ended, kept on its own row once its successor is forgotten.
+
+    The forget that deletes an ``update`` link writes what the link said on the memory it
+    ended, at the granularity and offset a read rendered it, so forgetting the newer memory
+    takes nothing from the older one (``core.readability``). An undated update ended it at no
+    known time.
+    """
+
+    model_config = ConfigDict(frozen=True)
+    at: HistoricalTimestamp | None
+    basis: EffectiveBasis | None
+    granularity: TimeGranularity | None
+    utc_offset_minutes: UtcOffsetMinutes | None = None
+
+    @model_validator(mode="after")
+    def check_time(self) -> Self:
+        """A dated end has its basis and granularity; an undated one has nothing."""
+        if (self.at is None) != (self.basis is None) or (
+            (self.at is None) != (self.granularity is None)
+        ):
+            raise ValueError("An end's time, basis and granularity are set together")
+        if self.utc_offset_minutes is not None and self.basis != "valid_from":
+            raise ValueError("Only an end read from a window has its offset")
+        return self
 
 
 class MemorySnapshotV2(StrictModel):

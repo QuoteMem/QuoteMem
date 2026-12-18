@@ -28,10 +28,8 @@
 // this one, QUOTEMEM_STATE_DIR's, each one in ~/.quotemem, the Codex and
 // Claude Code plugins' own, and each one a hook listed in ~/.quotemem/folders
 // (listStateFolder). None is given
-// - for FORGOTTEN_KEEP_MS after a forget they or the kept forgets of this
-//   computer know of: one kept to apply again (forget.mjs noteForgotten),
-//   one carried out through an MCP server that saves no chat
-//   (noteForgetTime: its time only), one finished (its outcome), one still
+// - for FORGOTTEN_KEEP_MS after a forget known on this computer, including
+//   a timestamp saved by noteForgetTime, one finished (its outcome), one still
 //   running when its note was given, and one the service reported carrying
 //   out while it stored a batch (its own check of the chat for requests). A
 //   message said after a forget may state again what it took, in other
@@ -439,9 +437,7 @@ function forgetsIn(dir, owners) {
   return latest;
 }
 
-// The latest time of a forget of `owners` kept to apply again (forget.mjs
-// noteForgotten), or noted with no words (noteForgetTime): in the folders of
-// forgottenFiles and in each state folder's own.
+// Latest forget time for these owners across shared and host state folders.
 function keptForgets(env, user, folders, owners) {
   const dirs = new Set(forgottenFiles(env, user).map((file) => path.dirname(file)));
   for (const dir of folders) dirs.add(path.join(dir, 'forgotten'));

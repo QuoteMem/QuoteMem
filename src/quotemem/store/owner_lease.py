@@ -322,6 +322,14 @@ def admit_finalize(
                 ))
             ):
                 raise QuoteMemError("operation_conflict", "Finalize admission has another state")
+            current = writer.get_control("lease:writer")
+            if current is not None and current["value"]["writer_epoch"] != previous["writer_epoch"]:
+                # The process that wrote this Run died before its lease. Nothing was done under
+                # it, so it starts now, in this process and at the scope's present epochs.
+                previous = dict(
+                    previous, writer_epoch=current["value"]["writer_epoch"],
+                    admitted_erase_epoch=writer.get_counter(f"erase_epoch:{scope.scope_id}"),
+                    admitted_consent_epoch=writer.get_counter(f"consent_epoch:{scope.scope_id}"))
             write_ticket = WriteTicket(
                 previous["writer_epoch"], previous["object_id"], scope.scope_kind,
                 scope.scope_id, previous["admitted_erase_epoch"],

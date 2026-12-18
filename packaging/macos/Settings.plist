@@ -26,6 +26,9 @@
   <string>@VERSION@</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.productivity</string>
+  <!-- The shell launcher must start native helpers, including the menu bar app. -->
+  <key>LSArchitecturePriority</key>
+  <array><string>arm64</string></array>
   <key>LSMinimumSystemVersion</key>
   <string>@MINIMUM@</string>
   <key>LSUIElement</key>

@@ -160,16 +160,11 @@ $ node examples/demo/demo.mjs
 
 The model writes the statements, picks the quotes and gives the reasons, so
 their wording can differ from run to run. How it splits chat 1 decides what
-the forget does. In 12 runs on one service, with the default preset:
+the forget does:
 
-- 9 runs stored 4 facts from chat 1, among them "The user has a cat." and
-  "The user's cat is named Bob.". The forget deleted the memory that gives
-  the name, and its history answered 404 `memory_not_found`. The receipt
-  showed 1 tombstone and 2 sentences withheld.
-- 3 runs stored 3 facts, with "The user's cat is named Bob." as the only
-  memory about the cat. The forget reworded it to "The user has a cat."
-  (`prepare, reworded to: ...`), and it kept its id. The receipt showed 2
-  tombstones and 1 sentence withheld.
-
-Every run then showed no memory, search hit or history that names the cat,
-and chat 4 was refused with `denied_by_forget`.
+- Chat 1 can become 4 facts, among them "The user has a cat." and
+  "The user's cat is named Bob.". The forget then deletes the memory that gives
+  the name, and its history answers 404 `memory_not_found`.
+- It can become 3 facts, with "The user's cat is named Bob." as the only
+  memory about the cat. The forget then rewords it to "The user has a cat."
+  (`prepare, reworded to: ...`), and it keeps its id.

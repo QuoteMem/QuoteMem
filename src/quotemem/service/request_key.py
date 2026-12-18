@@ -18,15 +18,17 @@ import hashlib
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Self
 
 from pydantic import ConfigDict, Field, model_validator
 
-from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget import MAX_REMAINS as MAX_REMAINS
 from quotemem.core.forget import ForgetReceiptV3
+from quotemem.core.forget import ForgetRemainV1 as ForgetRemainV1
+from quotemem.core.forget import RemainKind as RemainKind
 from quotemem.core.identity import ULID, ArtifactId, ContentBindingDigest, IntegrityDigest
-from quotemem.core.technical_types import ContentDigest, PositiveInt
+from quotemem.core.technical_types import ContentDigest
 from quotemem.store.metadata import StrictModel
 
 if TYPE_CHECKING:
@@ -34,13 +36,8 @@ if TYPE_CHECKING:
 
 REQUEST_KEY_PURPOSE: Final = "forget-request-key"
 """The keyed-digest purpose of a request key."""
-MAX_READINGS: Final = 1024
-MAX_REMAINS: Final = 256
-"""Remains one answer lists; the count of the last says how many more."""
-
 RequestKey = ContentDigest
 LocalState = Literal["checked", "unchecked", "hits"]
-RemainKind = Literal["unchecked", "restated", "readable", "protected", "bundled", "changed"]
 
 
 def mint(bind: Callable[[str, object], ContentBindingDigest], *, session_id: str,
@@ -93,76 +90,59 @@ def turn_context(
     return bind("forget-turn-context", [turn, digest])
 
 
+MAX_EARLY_READS: Final = 1024
+"""How many of these wait in one process; the oldest goes first."""
+
+
 @dataclass(frozen=True, slots=True)
-class _IssuedKey:
+class EarlyRead:
+    """A request read before its user had anything stored: no record can be kept of it yet."""
+
     scope_id: str
     session_id: str
-    statement: ContentBindingDigest
+    principal_id: str
+    prepare_binding: ContentBindingDigest
+    """Who may prepare it and with which words (``core.identity.prepare_binding``)."""
     turn: ForgetTurnCoordinate
     read: ForgetTurnRequestsV1
+    sealed_text: str = field(repr=False)
     expires_at: int
 
 
-class IssuedKeys:
-    """The request keys the service's reads issued within one workspace: which caller each was
-    issued to, for which words (a keyed digest), for which sentence of which turn and how that
-    turn was read. It keeps no text, so an erasure elsewhere takes no issued key with it."""
+class EarlyReads:
+    """The requests of users nothing was ever stored for, until their first Add.
 
-    def __init__(self, bind: Callable[[str, object], ContentBindingDigest],
-                 clock: Callable[[], int], ttl_ms: int) -> None:
-        self._bind, self._clock, self._ttl_ms = bind, clock, ttl_ms
+    A plugin reads a message before it stores the turn before it. In a person's very first
+    conversation that read comes before the user exists, so the store can hold no record of
+    it. It waits here, its text sealed, and the first prepare after the Add writes the record.
+    """
+
+    def __init__(self, clock: Callable[[], int], ttl_ms: int) -> None:
+        self._clock, self._ttl_ms = clock, ttl_ms
         self._lock = threading.Lock()
-        self._issued: OrderedDict[RequestKey, _IssuedKey] = OrderedDict()
+        self._reads: OrderedDict[RequestKey, EarlyRead] = OrderedDict()
 
-    def _words(self, statement: str) -> ContentBindingDigest:
-        return self._bind("forget-issued-statement", statement)
-
-    def keep(self, key: RequestKey, *, scope_id: str, session_id: str, statement: str,
-             turn: ForgetTurnCoordinate, read: ForgetTurnRequestsV1) -> None:
-        """Keep whom this key was issued to and for what.
-
-        Raises:
-            QuoteMemError: If the key is live for other inputs.
-        """
-        issued = _IssuedKey(scope_id, session_id, self._words(statement), turn, read,
-                            self._clock() + self._ttl_ms)
+    def keep(self, key: RequestKey, read: Callable[[int], EarlyRead]) -> None:
+        """Keep a read for the key it issued; ``read`` is given when it expires."""
+        found = read(self._clock() + self._ttl_ms)
         with self._lock:
-            known = self._issued.get(key)
-            if known is not None and self._clock() < known.expires_at and replace(
-                    known, expires_at=issued.expires_at, read=read) != issued:
-                raise QuoteMemError("binding_mismatch", "The issued request read changed")
-            self._issued[key] = issued
-            self._issued.move_to_end(key)
-            while len(self._issued) > MAX_READINGS:
-                self._issued.popitem(last=False)
+            self._reads[key] = found
+            self._reads.move_to_end(key)
+            while len(self._reads) > MAX_EARLY_READS:
+                self._reads.popitem(last=False)
 
-    def resolve(self, key: RequestKey, *, scope_id: str, session_id: str,
-                statement: str) -> tuple[ForgetTurnCoordinate, ForgetTurnRequestsV1]:
-        """The sentence a key was issued for, and how its turn was read.
-
-        Raises:
-            QuoteMemError: If the key is stale, unknown, or was issued for other inputs.
-        """
+    def take(self, key: RequestKey, *, scope_id: str, session_id: str, principal_id: str,
+             prepare_binding: ContentBindingDigest) -> EarlyRead | None:
+        """The read this key was issued by, for the caller and the words it was issued for."""
         with self._lock:
-            known = self._issued.get(key)
-            if known is not None and self._clock() >= known.expires_at:
-                self._issued.pop(key)
-                known = None
-        if known is None or (known.scope_id, known.session_id, known.statement) != (
-                scope_id, session_id, self._words(statement)):
-            raise QuoteMemError("binding_mismatch",
-                                "Prepare requires a matching read of the original message")
-        return known.turn, known.read
-
-
-class ForgetRemainV1(StrictModel):
-    """One thing a forget left: the surface, the row, the kind and how many; never text."""
-
-    model_config = ConfigDict(frozen=True)
-    surface: Annotated[str, Field(min_length=1, max_length=64)]
-    row_ref: Annotated[str, Field(min_length=1, max_length=256)]
-    kind: RemainKind
-    count: PositiveInt = 1
+            found = self._reads.get(key)
+            if found is None or self._clock() >= found.expires_at:
+                self._reads.pop(key, None)
+                return None
+            if (found.scope_id, found.session_id, found.principal_id, found.prepare_binding) != (
+                    scope_id, session_id, principal_id, prepare_binding):
+                return None
+            return self._reads.pop(key)
 
 
 class ForgetAnswerExtrasV1(StrictModel):

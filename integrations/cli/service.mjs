@@ -51,6 +51,29 @@ const COMPETITION = Object.freeze({
   QUOTEMEM_EMBED_MODEL: 'qwen3.7-text-embedding',
 });
 
+export const LOCAL_MODEL = 'quotemem-qwen3-0.6b-q8-v1';
+
+export function useLocal(values) {
+  delete values.QUOTEMEM_EMBED_BASE_URL;
+  delete values.QUOTEMEM_EMBED_API_KEY;
+  values.QUOTEMEM_EMBED_PROVIDER = 'local';
+  values.QUOTEMEM_EMBED_MODEL = LOCAL_MODEL;
+  return values;
+}
+
+// Do this before saving even if the user skips the online check.
+export function fitsStore(dataDir, values, previous) {
+  const local = values.QUOTEMEM_EMBED_PROVIDER === 'local';
+  if (!local && previous.QUOTEMEM_EMBED_PROVIDER !== 'local') return true;
+  if (local && (previous.QUOTEMEM_EMBED_COMMAND || ['0', 'false'].includes(previous.QUOTEMEM_EMBED_SEND_DIMENSIONS))) return false;
+  try {
+    const binding = JSON.parse(fs.readFileSync(path.join(dataDir, 'agent.json'), 'utf8'));
+    return binding.embedding_model === values.QUOTEMEM_EMBED_MODEL && (!local || binding.embedding_dimensions === 1024);
+  } catch (error) {
+    return error.code === 'ENOENT';
+  }
+}
+
 /** The ready-made model settings `setup` offers; `custom` asks for each value instead. */
 export const PRESETS = Object.freeze({
   default: Object.freeze({
@@ -61,8 +84,12 @@ export const PRESETS = Object.freeze({
     label: 'fast: the same models, thinking off; faster and cheaper',
     values: Object.freeze({ ...COMPETITION, QUOTEMEM_CHAT_REASONING: CHAT_REASONING.off }),
   }),
+  local: Object.freeze({
+    label: 'local embeddings (Qwen3 0.6B, about 665 MB download) with DeepSeek chat on Model Studio',
+    values: Object.freeze(useLocal({ ...COMPETITION, QUOTEMEM_CHAT_REASONING: CHAT_REASONING.off })),
+  }),
 });
-const PRESET_NAMES = ['default', 'fast', 'custom'];
+const PRESET_NAMES = ['default', 'fast', 'custom', 'local'];
 /** `--chat-reasoning` choices: thinking high, off, or the provider's default (nothing sent). */
 const REASONING_CHOICES = { high: CHAT_REASONING.high, off: CHAT_REASONING.off, default: CHAT_REASONING.none };
 
@@ -102,7 +129,7 @@ export function reviewOf(serviceEnv) {
 export const MANAGED = [
   'QUOTEMEM_CHAT_BASE_URL', 'QUOTEMEM_CHAT_MODEL', 'QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_CHAT_STRUCTURED_OUTPUT',
   'QUOTEMEM_CHAT_REASONING', 'QUOTEMEM_CHAT_MODEL_PATTERN',
-  'QUOTEMEM_EMBED_BASE_URL', 'QUOTEMEM_EMBED_MODEL', 'QUOTEMEM_EMBED_API_KEY',
+  'QUOTEMEM_EMBED_PROVIDER', 'QUOTEMEM_EMBED_BASE_URL', 'QUOTEMEM_EMBED_MODEL', 'QUOTEMEM_EMBED_API_KEY',
   REVIEW, USER,
 ];
 const KEYS = new Set(['QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_EMBED_API_KEY']);
@@ -132,16 +159,18 @@ presets (--preset NAME):
             minutes), and thinking adds output tokens to the bill.
   fast      the same models with thinking off: memories are saved in
             seconds.
+  local     fast chat through Model Studio and Qwen3 embeddings on
+            this computer (about 665 MB on first use).
   custom    any OpenAI-compatible chat and embedding endpoints, models and
             keys.
-Both presets take a Model Studio API key from ${MODEL_STUDIO_CONSOLE}
+Default, fast and local take a Model Studio API key from ${MODEL_STUDIO_CONSOLE}
 (China region). A DeepSeek platform key or an international Model Studio key
 is refused there.
 
 review (--review NAME; asked after the models, Enter keeps the saved one,
 else standard). It decides whether a new memory repeats, updates or corrects
 a stored one, and it is fixed when the memory store is created: to change it
-for an existing store, rebuild the store (\`quotemem rebuild --from <data dir>
+within the same release, rebuild the store (\`quotemem rebuild --from <data dir>
 --to <new data dir> --review NAME\`, then point QUOTEMEM_DATA_DIR at the new one).
   fast      local review rules only, as in the competition submission: no
             review calls, the fastest and cheapest. A change said outright
@@ -152,7 +181,8 @@ for an existing store, rebuild the store (\`quotemem rebuild --from <data dir>
             careful, with the most model calls.
 
 options (each skips its question):
-  --preset default|fast|custom   (the fast preset turns thinking off; it is not
+  --local-embeddings             Qwen3 0.6B on this computer (about 665 MB on first use)
+  --preset default|fast|custom|local   (the fast preset turns thinking off; it is not
                the fast review)
   --review fast|standard|full         written as QUOTEMEM_REVIEW
   --user NAME  the memory name every agent saves under (asked last; Enter keeps
@@ -553,6 +583,17 @@ export async function runServiceCommand(command, argv, { env = process.env, stdi
   const launcher = serviceLauncher(runEnv, { release, extra: command === 'bench' ? 'bench' : null, ...launcherOptions });
   if (!launcher) return { code: 127, uvx: null, launcher: null };
   const child = spawn(launcher.command, [...launcher.args, command, ...argv], { stdio, env: launchEnvironment(launcher, runEnv) });
+  if (command === 'delete-user') {
+    // A deleted user's kept ranges for old chat messages go too (they hold no
+    // text; every other user's are kept anew by their next answered check).
+    child.once('exit', async (code) => {
+      if (code !== 0) return;
+      try {
+        const { homeDir } = await core('proc.mjs');
+        (await core('history-kept.mjs')).dropKeptEverywhere(path.join(homeDir(env), '.quotemem'), env);
+      } catch { /* they expire unused */ }
+    });
+  }
   return { child, uvx: launcher.kind === 'uvx' ? launcher.command : null, launcher };
 }
 
@@ -576,6 +617,7 @@ function override(values, base, flags, env) {
   const fromEnv = [];
   const given = (flag, name) => {
     if (flags[flag] !== undefined) return String(flags[flag]);
+    if (name.startsWith('QUOTEMEM_EMBED_') && (flags['local-embeddings'] || base.QUOTEMEM_EMBED_PROVIDER === 'local')) return undefined;
     if (env?.[name]?.trim()) {
       fromEnv.push(name);
       return env[name];
@@ -619,6 +661,9 @@ function settingsWithoutQuestions(presetName, flags, env, previous) {
   if (env.QUOTEMEM_CHAT_API_KEY?.trim()) fromEnv.push('QUOTEMEM_CHAT_API_KEY');
   else if (dashscope) fromEnv.push('DASHSCOPE_API_KEY');
   put(values, 'QUOTEMEM_CHAT_API_KEY', env.QUOTEMEM_CHAT_API_KEY?.trim() || dashscope || savedKey(previous, values, 'QUOTEMEM_CHAT_API_KEY'));
+  if (flags['local-embeddings'] || values.QUOTEMEM_EMBED_PROVIDER === 'local' || env.QUOTEMEM_EMBED_PROVIDER === 'local') {
+    return { values: useLocal(values), fromEnv };
+  }
   if (env.QUOTEMEM_EMBED_API_KEY?.trim()) fromEnv.push('QUOTEMEM_EMBED_API_KEY');
   // Without its own key, the embedding endpoint uses the chat key when it is
   // on the same host (written out: the service would otherwise take
@@ -633,6 +678,10 @@ async function askKeys(ask, out, values, previous, preset) {
   const sharedHost = sameHost(embedUrlOf(values), values.QUOTEMEM_CHAT_BASE_URL);
   const savedChat = savedKey(previous, values, 'QUOTEMEM_CHAT_API_KEY');
   out.write('\n');
+  if (values.QUOTEMEM_EMBED_PROVIDER === 'local') {
+    values.QUOTEMEM_CHAT_API_KEY = (await askKey(ask, 'Chat API key', Boolean(savedChat), null, out)) ?? savedChat;
+    return;
+  }
   if (preset && sharedHost) {
     // Both models, DeepSeek included, are called through Model Studio with its key.
     const modelStudio = values.QUOTEMEM_CHAT_BASE_URL === DASHSCOPE_URL;
@@ -670,6 +719,7 @@ async function askCustom(ask, out, flags, previous) {
   const samePlace = previous.QUOTEMEM_CHAT_MODEL === values.QUOTEMEM_CHAT_MODEL && previous.QUOTEMEM_CHAT_BASE_URL === values.QUOTEMEM_CHAT_BASE_URL;
   put(values, 'QUOTEMEM_CHAT_MODEL_PATTERN', flags['chat-model-pattern'] ?? (samePlace ? previous.QUOTEMEM_CHAT_MODEL_PATTERN : ''));
 
+  if (flags['local-embeddings']) return useLocal(values);
   out.write('\nEmbedding model (OpenAI-compatible; it searches memories):\n');
   put(values, 'QUOTEMEM_EMBED_BASE_URL', flags['embed-url'] ?? await askUrl(ask, out, '  base URL (Enter uses the chat URL): ', values.QUOTEMEM_CHAT_BASE_URL));
   const savedModel = embedUrlOf(previous) === values.QUOTEMEM_EMBED_BASE_URL ? previous.QUOTEMEM_EMBED_MODEL : undefined;
@@ -746,7 +796,11 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     return 0;
   }
   if (flags.preset !== undefined && !PRESET_NAMES.includes(flags.preset)) {
-    process.stderr.write('quotemem setup: --preset is default, fast or custom\n');
+    process.stderr.write('quotemem setup: --preset is default, fast, local or custom\n');
+    return 2;
+  }
+  if ((flags['local-embeddings'] || flags.preset === 'local') && (flags['embed-url'] || flags['embed-model'])) {
+    process.stderr.write('Choose local embeddings or an embedding URL and model.\n');
     return 2;
   }
   if (flags['chat-reasoning'] !== undefined && !Object.hasOwn(REASONING_CHOICES, flags['chat-reasoning'])) {
@@ -783,7 +837,8 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     put(values, REVIEW, review ?? (envReview || normalReview(previous[REVIEW]) || DEFAULT_REVIEW));
     put(values, USER, flags.user ?? savedUser);
     output.write(`preset: ${presetName}${result.fromEnv.length > 0 ? `; from the environment: ${result.fromEnv.join(', ')}` : ''}\n`);
-    const missing = ['QUOTEMEM_CHAT_BASE_URL', 'QUOTEMEM_CHAT_MODEL', 'QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_EMBED_MODEL', 'QUOTEMEM_EMBED_API_KEY'].filter((name) => !values[name]);
+    const missing = ['QUOTEMEM_CHAT_BASE_URL', 'QUOTEMEM_CHAT_MODEL', 'QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_EMBED_MODEL', 'QUOTEMEM_EMBED_API_KEY']
+      .filter((name) => !values[name] && !(name === 'QUOTEMEM_EMBED_API_KEY' && values.QUOTEMEM_EMBED_PROVIDER === 'local'));
     if (missing.length > 0) {
       process.stderr.write(`quotemem setup: missing ${missing.join(', ')} (give the options, or set them in the environment; keys only in the environment)\n`);
       return 2;
@@ -803,6 +858,7 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
           const savedPreset = presetOf(nonKeys(previous));
           options.push({ label: `keep the saved settings (${savedPreset ? `preset ${savedPreset}` : `${previous.QUOTEMEM_CHAT_BASE_URL}, ${previous.QUOTEMEM_CHAT_MODEL}`})`, value: 'keep' });
         }
+        options.push({ label: PRESETS.local.label, value: 'local' });
         choice = await menu(ask.ask, output, 'Models:', options);
       }
       let keyPreset = null;
@@ -817,6 +873,7 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
       } else {
         values = await askCustom(ask.ask, output, flags, previous);
       }
+      if (flags['local-embeddings']) useLocal(values);
       // The review after the models, then the keys.
       put(values, REVIEW, review ?? await askReview(ask.ask, output, previous));
       await askKeys(ask.ask, output, values, previous, keyPreset);
@@ -862,6 +919,14 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     }
   }
 
+  const storeDir = dataDirOf(serviceEnvironment(env, previous), paths.dir);
+  if (!fitsStore(storeDir, values, previous)) {
+    echo.write('Settings unchanged. Local Qwen needs a new or rebuilt 1024-dimensional store. Remove any embedding command and enable dimensions.\n');
+    return 2;
+  }
+  if (values.QUOTEMEM_EMBED_PROVIDER === 'local') {
+    output.write('Local Qwen3 embeddings download about 665 MB on first use. Chat still uses the configured provider.\n');
+  }
   writeServiceEnv(paths, serialize(values, previous));
   writePluginUser(pluginEnvFile(env), values[USER]);
   if (!resumeService(env, bundledRuntime())) {
@@ -877,7 +942,7 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
   if (savedReview !== values[REVIEW] && fs.existsSync(path.join(dataDir, 'workspace'))) {
     output.write([
       `note: the memory store in ${dataDir} keeps the review it was created with${savedReview ? ` (${savedReview}, as saved before)` : ''}, and the`,
-      `service refuses to open it with review ${values[REVIEW]}. To move it: \`quotemem stop\`, then`,
+      `service refuses to open it with review ${values[REVIEW]}. Within the same release, run \`quotemem stop\`, then`,
       `\`quotemem rebuild --from ${dataDir} --to <new data dir> --review ${values[REVIEW]}\`, and set QUOTEMEM_DATA_DIR=<new data dir> in ${paths.envFile}.`,
       `To keep the store as it is, run \`quotemem setup --review ${savedReview ?? DEFAULT_REVIEW}\`.`,
     ].join('\n') + '\n');
@@ -886,7 +951,10 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     output.write('Not checked (--no-check); `quotemem check` checks the settings.\n');
     return 0;
   }
-  const oneKey = values.QUOTEMEM_CHAT_API_KEY === values.QUOTEMEM_EMBED_API_KEY;
+  const oneKey = values.QUOTEMEM_EMBED_PROVIDER === 'local' || values.QUOTEMEM_CHAT_API_KEY === values.QUOTEMEM_EMBED_API_KEY;
+  if (values.QUOTEMEM_EMBED_PROVIDER === 'local') {
+    output.write('Preparing local Qwen3 embeddings. Allow up to 25 minutes for downloads (about 665 MB). QuoteMem retries automatically and can switch to ModelScope for the weights. If interrupted, run `quotemem check` to resume.\n');
+  }
   output.write(`Checking the ${oneKey ? 'key' : 'keys'} (one call to each model; the first check downloads the service)...\n`);
   // The check's report (one JSON line) and its errors are read, not shown: setup sums them up.
   const { child } = await runServiceCommand('check', [], { env, stdio: ['ignore', 'pipe', 'pipe'], release, exact: true });
@@ -943,6 +1011,9 @@ export function checkFailure(report, exitCode, preset) {
   const code = plainCode(report?.code);
   if (!report || !code) {
     return [`Check failed: \`quotemem check\` exited with ${exitCode}.`, 'Run `quotemem check` to see why; the settings are saved.'];
+  }
+  if (code === 'schema_mismatch' && typeof report.upgrade === 'string' && printable(report.upgrade)) {
+    return [`Check failed: ${code}.`, report.upgrade];
   }
   if (report.status === 'failed') {
     const message = typeof report.message === 'string' && printable(report.message) ? report.message : 'Run `quotemem check` to see why.';
@@ -1080,7 +1151,7 @@ export async function cmdStop(env = process.env, argv = []) {
 function reviewLine(serviceEnv) {
   const review = reviewOf(serviceEnv);
   if (!review.value) return `${REVIEW}=${serviceEnv[REVIEW]} in service.env is not fast, standard or full; the service refuses it (run \`quotemem setup\`)`;
-  return `${review.value}${review.source === 'default' ? ' (the default)' : ''}; fixed when a store is created, \`quotemem rebuild --review\` moves a store to another`;
+  return `${review.value}${review.source === 'default' ? ' (the default)' : ''}; fixed when a store is created`;
 }
 
 // The service's defaults when service.env names no model (src/quotemem/core/model_identity.py).
@@ -1103,9 +1174,10 @@ export function modelsLine(serviceEnv) {
   const judge = judgeSet
     ? `${v('QUOTEMEM_JUDGE_MODEL') || 'the chat model'} at ${hostOf(v('QUOTEMEM_JUDGE_BASE_URL') || chatUrl)}`
     : 'follows chat';
-  const embed = `${v('QUOTEMEM_EMBED_MODEL') || `${DEFAULT_EMBED_MODEL} (default)`} at ${hostOf(v('QUOTEMEM_EMBED_BASE_URL') || chatUrl)}`;
+  const local = v('QUOTEMEM_EMBED_PROVIDER') === 'local';
+  const embed = local ? 'Qwen3 0.6B Q8 on this computer' : `${v('QUOTEMEM_EMBED_MODEL') || `${DEFAULT_EMBED_MODEL} (default)`} at ${hostOf(v('QUOTEMEM_EMBED_BASE_URL') || chatUrl)}`;
   const key = (name) => (v(name) ? 'set' : 'not set');
-  return `models: chat ${chat}; judge ${judge}; embeddings ${embed}; keys: chat ${key('QUOTEMEM_CHAT_API_KEY')}, embeddings ${key('QUOTEMEM_EMBED_API_KEY')} (not shown; \`quotemem check\` calls each model, and the memory console's Settings changes them)`;
+  return `models: chat ${chat}; judge ${judge}; embeddings ${embed}; keys: chat ${key('QUOTEMEM_CHAT_API_KEY')}, embeddings ${local ? 'none needed' : key('QUOTEMEM_EMBED_API_KEY')} (not shown; \`quotemem check\` calls each model, and the memory console's Settings changes them)`;
 }
 
 /** Doctor lines about the setup and autostart: [good (true/false/null), text]. */
