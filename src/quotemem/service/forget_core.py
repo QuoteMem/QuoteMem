@@ -1158,11 +1158,15 @@ class ForgetCore:
         if record.state == _OPEN:
             return self._standing(scope, record)
         if record.state == _READ:
+            answerable = self._answerable(record, at)
             record = self._close(scope, record, proposal, send=send, bind=bind,
-                                 alone=not self._answerable(record, at), protected=at.protected)
-        if preview:
-            return self._preview(scope, record, at, bind=bind)
+                                 alone=not answerable, protected=at.protected,
+                                 choosing=preview and answerable)
         several = bool(proposal.all_of or proposal.selects or record.selects)
+        if preview:
+            return self._preview(scope, record, at, bind=bind,
+                                 several=several and not proposal.naming,
+                                 itself=frozenset(proposal.itself))
         return self._decide(scope, grant, record, at, carry, bind=bind,
                             several=several and not proposal.naming)
 
@@ -1294,11 +1298,13 @@ class ForgetCore:
 
     def _close(self, scope: ScopeV1, record: ForgetRequestV1, proposal: Proposal, *,
                send: Send, bind: Bind, alone: bool = False,
-               protected: frozenset[str] = frozenset()) -> ForgetRequestV1:
+               protected: frozenset[str] = frozenset(),
+               choosing: bool = False) -> ForgetRequestV1:
         """Close the record's units from a proposal and store every unit's votes.
 
         ``alone``: nobody is there to answer a question. A row still in doubt is then read once
-        more, and most votes decide (``units.without_asking``).
+        more, and most votes decide (``units.without_asking``). ``choosing``: the person sees a
+        preview before anything goes (`_bounded_by`).
         """
         statements = (proposal.refers,) if proposal.refers else asked_words(record)
         # A reading can recognise a limit without locating it. The rest
@@ -1311,7 +1317,8 @@ class ForgetCore:
             shown = self._bounded(apart)
             self._records.close_units(
                 scope, record.id, self._bounded_by(
-                    record, shown, prior=prior, unresolved=unresolved, rows=pool), (),
+                    record, shown, prior=prior, unresolved=unresolved, rows=pool,
+                    choosing=choosing), (),
                 proposal.unread + len(apart) - len(shown),
                 proposal.unseen)
             self._records.record_votes(scope, record.id, {})
@@ -1851,7 +1858,7 @@ class ForgetCore:
         closed = self._bounded_by(
             record, [unit.model_copy(update={"votes": ()}) if unit.details and unit.row in picked
                      else unit for unit in final],
-            rest, agreed, prior=prior, unresolved=unresolved, rows=rows)
+            rest, agreed, prior=prior, unresolved=unresolved, rows=rows, choosing=choosing)
         # What stays although three of four votes asked for it is named too.
         if unsettled := missing | {key for key, given in tallies.items() if len(given) > 2
                                    and 2 * given.count(_VOTE_ASKED) > len(given)}:
@@ -1917,10 +1924,19 @@ class ForgetCore:
         *, prior: Mapping[str, tuple[QuoteSpanV1, ...]] = MappingProxyType({}),
         unresolved: bool = False,
         rows: Mapping[str, CandidateRow] = MappingProxyType({}),
+        choosing: bool = False,
     ) -> tuple[UnitV1, ...]:
-        """Close each choice with its limit, independent of later votes or answers."""
+        """Close each choice with its limit, independent of later votes or answers.
+
+        ``choosing``: the person is shown what the request would do before anything goes (a
+        preview). A whole memory that only a detail every vote refused holds, and that some
+        vote called the one asked about or could not tell, is then a line the person may pick
+        (`UnitV1.choosable`). No vote alone carries it out, and the refused detail stays held.
+        """
         held = {u.n for u in units} if unresolved else self._protected(
             record, units, rest, agreed, prior)
+        free = held - self._protected(record, units, rest, agreed, prior, choosing=True) if (
+            choosing and not unresolved) else set[int]()
         # A previous edit can leave the old citation unreadable while
         # another fact still quotes its surviving words. Approval of the
         # old statement cannot take those words from a refused fact.
@@ -1936,19 +1952,24 @@ class ForgetCore:
                        for span, text in zip(row.quotes, row.quote_texts, strict=False) if not text
                        for part in kept if meets(span, (part,)) for source in u.sources):
                     held.add(u.n)
-        return tuple(unit.model_copy(update={"protected": unit.n in held, "votes": ()})
-                     for unit in units)
+                    free.discard(u.n)
+        return tuple(unit.model_copy(update={
+            "protected": unit.n in held - free, "choosable": unit.n in free, "votes": ()})
+            for unit in units)
 
     def _protected(
         self, record: ForgetRequestV1, units: Sequence[UnitV1],
         rest: Set[str], agreed: Set[tuple[str, tuple[int, int]]],
         prior: Mapping[str, tuple[QuoteSpanV1, ...]] = MappingProxyType({}),
+        *, choosing: bool = False,
     ) -> set[int]:
         """Choices that would also take what stays, in a statement or its source.
 
         A cut cannot separate the request from the rest if every vote still asks
         for the remainder. A refused detail on a surviving memory also bounds a
-        different memory's use of the very same bytes.
+        different memory's use of the very same bytes. With ``choosing`` such a detail
+        does not hold a whole memory some vote called the one asked about, or could not
+        tell: what that frees is only ever a line the person picks (`_bounded_by`).
         """
         words = record.words or ""
         raw = words.encode()
@@ -2021,9 +2042,12 @@ class ForgetCore:
                     token_contained(phrase, text) or (token_contained(phrase, unit.now or "")
                     and not token_contained(phrase, unit.after or "")) for phrase in phrases):
                 held.add(unit.n)
-            # A vote for part of a memory invites a choice about the whole.
+            # A vote for part of a memory invites a choice about the whole, and so does a vote
+            # that calls the whole the one asked about, or cannot tell, when the person picks.
             # Only the person can set a limit on that explicit choice.
-            if not record.limits and _whole(unit) and _PART in unit.votes:
+            if not record.limits and _whole(unit) and (
+                    _PART in unit.votes
+                    or choosing and {_VOTE_ASKED, _VOTE_UNSURE} & set(unit.votes)):
                 continue
             withheld = content_terms(text)
             removed = content_terms(unit.now or "") - content_terms(unit.after or "")
@@ -2712,7 +2736,15 @@ class ForgetCore:
     def _settled_for(self, record: ForgetRequestV1, at: At) -> Decision:
         """The table's decision over the stored votes, which hold the rules' verdicts
         (``forget.rules``) since the units were closed."""
-        decision = self._table(record.units, answerable=self._answerable(record, at))
+        answerable = self._answerable(record, at)
+        decision = self._table(record.units, answerable=answerable)
+        # A choosable whole goes only by the person's pick: each is a line of its own.
+        picks = [n for n in decision.take if any(
+            unit.choosable for unit in record.units if unit.n == n)]
+        if picks:
+            decision = replace(decision, take=tuple(n for n in decision.take if n not in picks),
+                               ask=(*decision.ask, *((n,) for n in picks)) if answerable
+                               else decision.ask)
         held = {unit.n for unit in record.units if unit.protected}
         if not held:
             return decision
@@ -2730,13 +2762,34 @@ class ForgetCore:
         return at.person and record.origin == _PERSON and not record.said.imported
 
     def _preview(self, scope: ScopeV1, record: ForgetRequestV1, at: At, *,
-                 bind: Bind) -> Outcome:
-        """Show what the votes allow and take none of it."""
+                 bind: Bind, several: bool = False,
+                 itself: Set[str] = frozenset()) -> Outcome:
+        """Show what the votes allow and take none of it.
+
+        A preview never stands in for the memory the request is about: while a whole memory
+        most readings called the asked fact ``itself`` is in doubt, the person may take it,
+        some vote asked for it or could not tell, and the agreed change touches no such
+        memory, the person is asked first, as `_decide` asks (`still_open`), with that change as
+        one more line: a preview takes nothing anyway. Any other row in doubt is named as left.
+        """
         decision = self._settled_for(record, at)
         if not decision.take:
-            question = self._question(scope, record, decision, at, bind) if (
+            question = self._question(scope, record, decision, at, bind, itself=itself) if (
                 decision.ask and self._answerable(record, at)) else None
             return self._close_out(scope, record, _Ran(), at, question=question)
+        open_decision, waits = still_open(record.units, decision)
+        doubted = {n for line in open_decision.ask for n in line}
+        subject = {unit.n for unit in record.units if unit.row in itself and _whole(unit)
+                   and not unit.protected and {_VOTE_ASKED, _VOTE_UNSURE} & set(unit.votes)}
+        touched = {unit.row for unit in record.units if unit.n in decision.take}
+        if (waits and not several and subject & doubted and not touched & itself
+                and self._answerable(record, at)):
+            # Nothing is taken before the confirmation: the agreed change is one more choice.
+            asking = replace(open_decision, take=(),
+                             ask=(*open_decision.ask, tuple(open_decision.take)))
+            question = self._question(scope, record, asking, at, bind, itself=itself)
+            if question is not None:
+                return self._close_out(scope, record, _Ran(), at, question=question)
         now = self._clock()
         shown = (tuple(decision.take),)
         question = QuestionV1(
@@ -2986,7 +3039,8 @@ class ForgetCore:
 
     # Questions --------------------------------------------------------------------------
     def _question(self, scope: ScopeV1, record: ForgetRequestV1, decision: Decision, at: At,
-                  bind: Bind, *, waits: Sequence[int] = ()) -> QuestionV1 | None:
+                  bind: Bind, *, waits: Sequence[int] = (),
+                  itself: Set[str] = frozenset()) -> QuestionV1 | None:
         """The numbered question for the rows in doubt, ordered by how little goes: every
         smaller change, then "nothing", then each whole row. The first line never takes a
         whole memory, and "nothing" is always there. An administrator's record asks nobody.
@@ -2996,6 +3050,9 @@ class ForgetCore:
 
         ``waits`` are the numbers every vote asked for that wait for the answer: one line takes
         them alone, and each other line that takes something takes them too.
+
+        ``itself``: the memories most readings called the asked fact. While every choice of
+        one of them that a vote asked for, or could not tell, is held, no list stands in for it.
         """
         if record.origin != _PERSON:
             return None
@@ -3020,6 +3077,14 @@ class ForgetCore:
         waiting = waits and protected.intersection(numbers)
         numbers = [n for n in numbers if n not in blocked]
         if not numbers and not waiting:
+            return None
+        # A list never offers only what stands beside the memory the request is about while
+        # every choice of that memory is held: nobody could pick it. Nothing is asked then, and
+        # the outcome names what stays.
+        subjects = {unit.row for unit in record.units if unit.row in itself and _whole(unit)
+                    and {_VOTE_ASKED, _VOTE_UNSURE} & set(unit.votes)}
+        if not record.limits and any(all(unit.n in protected for unit in record.units
+                                          if unit.row == row) for row in subjects):
             return None
         secret = sensitive_rows(self._rows, scope, [
             unit for unit in record.units if unit.n in numbers])

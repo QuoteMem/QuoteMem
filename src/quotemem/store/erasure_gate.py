@@ -944,6 +944,9 @@ def hold_generation(writer: object, scope_id: str) -> int:
 def hold_epoch(writer: object, scope_id: str) -> str:
     """`ErasureGate.epoch` of ``scope_id`` in ``writer``'s store, named by its gate
     (``<instance>.<epoch>``), so it never recurs across gates (a restart makes a new one); empty
-    for a store without a gate."""
+    for a store without a gate, and for a gate that never withheld anything of the scope
+    (epoch 0): reads see the same as without one, so a first forget that takes nothing leaves
+    every view mark as it was."""
     gate = known_gate(writer)
-    return "" if gate is None else f"{gate.instance}.{gate.epoch(scope_id)}"
+    epoch = 0 if gate is None else gate.epoch(scope_id)
+    return f"{gate.instance}.{epoch}" if gate is not None and epoch else ""

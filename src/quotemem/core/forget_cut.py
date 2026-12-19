@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from itertools import groupby
+from typing import Final
 
 from quotemem.core.ended_parts import replaced_part
 from quotemem.core.entities import USER, QuoteSpanV1
@@ -29,6 +30,7 @@ from quotemem.core.forget_parts import (
 )
 from quotemem.core.forget_reword import (
     _DANGLING,  # pyright: ignore[reportPrivateUsage]
+    _REMOVABLE,  # pyright: ignore[reportPrivateUsage]
     _STARTS,  # pyright: ignore[reportPrivateUsage]
     Projection,
     code_ranges,
@@ -40,6 +42,11 @@ from quotemem.core.recall_agent import content_terms, sentences
 from quotemem.core.statement import canonical_statement, token_contained, token_seq, token_spans
 
 _SEPARATORS = ",，、"
+_CARRIED: Final = frozenset(
+    word for word in _REMOVABLE if _DANGLING.fullmatch(word)) - _STARTS - {"and"}
+"""The connectors a value's phrase takes with it ("at the mill", "from Leeds") that also leave
+a sentence dangling when they end it: the prepositions of `_REMOVABLE`, without its articles
+and its conjunction."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,6 +629,7 @@ def optional_details(row: Parts) -> tuple[Parts, tuple[Part, ...]]:
     """
     if not {BEARER, RELATION} <= {part.kind for part in row.parts}:
         return row, ()
+    row = _handed(row)
     row = replace(row, parts=tuple(_connected(row, part) for part in row.parts))
     told = replaced_part(row.statement)
     start = 0 if told is None else len(row.statement[:row.statement.find(told[1])
@@ -638,6 +646,89 @@ def optional_details(row: Parts) -> tuple[Parts, tuple[Part, ...]]:
             continue
         found.append(part)
     return row, tuple(found)
+
+
+def _handed(row: Parts) -> Parts:
+    """Give a relation's last word to the bare detail right after it, when that word is a
+    connector the detail's phrase takes with it (`_CARRIED`).
+
+    A reading can end the relation with the connector ("works at" | "the mill" | "in Leeds").
+    The bare detail then cannot leave alone, though "at the mill" can. The word moves only
+    where the relation keeps a content word without it, the detail follows with nothing but
+    space between them, is no required part, names no connector of its own, and another
+    detail stands after it: the relation never stays with nothing to complete it. The quote
+    gives the word over too, where it shows the same word right before the detail's quote;
+    otherwise the quote's spans stay as they are.
+    """
+    parts = list(row.parts)
+    raw = row.statement.encode()
+    for at, relation in enumerate(parts[:-1]):
+        detail = parts[at + 1]
+        if (relation.kind != RELATION or relation.value != relation.text
+                or detail.kind not in (PLACE, VALUE, NAME, NUMBER)
+                or detail.id in row.required
+                or token_seq(detail.text.partition(detail.value)[0])
+                or not any(p.kind not in (BEARER, RELATION) for p in parts[at + 2:])
+                or raw[relation.end:detail.start].strip()):
+            continue
+        cut = _last_connector(relation.text)
+        if cut is None:
+            continue
+        head, word = cut
+        start = relation.start + len(relation.text[:word].encode())
+        parts[at] = replace(relation, text=head, value=head,
+                            end=relation.start + len(head.encode()))
+        parts[at + 1] = replace(detail, start=start,
+                                text=raw[start:detail.end].decode())
+        if (quoted := _handed_quote(row, relation, detail, token_seq(
+                relation.text[word:])[0])) is not None:
+            parts[at] = replace(parts[at], quote=quoted[0], quoted=quoted[1],
+                                quoted_value=quoted[1])
+            parts[at + 1] = replace(parts[at + 1], quote=quoted[2], quoted=quoted[3])
+    return replace(row, parts=tuple(parts))
+
+
+def _last_connector(text: str) -> tuple[str, int] | None:
+    """``text`` without its last word and where that word starts, when the word is a
+    `_CARRIED` connector ending ``text`` and a content word stays before it."""
+    words = token_spans(text, original=True)
+    if len(words) < 2 or words[-1][0] not in _CARRIED or text[words[-1][2]:]:
+        return None
+    word = words[-1][1]
+    head = text[:word].rstrip()
+    if not content_terms(head) or head == text[:word]:
+        return None
+    return head, word
+
+
+def _handed_quote(
+    row: Parts, relation: Part, detail: Part, connector: str,
+) -> tuple[QuoteSpanV1, str, QuoteSpanV1, str] | None:
+    """The relation's and the detail's quote spans and words with ``connector`` moved from one
+    to the other, or None where the relation's quote does not end with it right before the
+    detail's quote, with nothing but space between them."""
+    told, given = relation.quote, detail.quote
+    if (told is None or given is None or told.evidence_id != given.evidence_id
+            or relation.quoted != relation.quoted_value or told.byte_end > given.byte_start):
+        return None
+    cut = _last_connector(relation.quoted)
+    if cut is None or token_seq(relation.quoted[cut[1]:]) != [connector]:
+        return None
+    head, word = cut
+    for span, text in row.sources:
+        raw = text.encode()
+        if (span.evidence_id != told.evidence_id or len(raw) != span.byte_end - span.byte_start
+                or not span.byte_start <= told.byte_start <= given.byte_end <= span.byte_end):
+            continue
+        low = span.byte_start
+        if (raw[told.byte_start - low:told.byte_end - low] != relation.quoted.encode()
+                or raw[told.byte_end - low:given.byte_start - low].strip()):
+            return None
+        start = told.byte_start + len(relation.quoted[:word].encode())
+        return (told.model_copy(update={"byte_end": told.byte_start + len(head.encode())}), head,
+                given.model_copy(update={"byte_start": start}),
+                raw[start - low:given.byte_end - low].decode())
+    return None
 
 
 def _apart(row: Parts, part: Part) -> bool:

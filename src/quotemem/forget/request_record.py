@@ -165,6 +165,9 @@ class UnitV1(_Frozen):
     """The smaller change was agreed but its remainder could not be checked."""
     exact_sources: bool = Field(default=False, exclude_if=lambda value: not value)
     """Even for a whole memory, only the listed bytes may leave its current quote."""
+    choosable: bool = Field(default=False, exclude_if=lambda value: not value)
+    """A whole memory a refused detail alone would hold, freed only as a line the person picks:
+    no vote alone carries it out (`allowed`)."""
 
     @model_validator(mode="after")
     def says_what_stays(self) -> Self:
@@ -676,7 +679,8 @@ def allowed(record: ForgetRequestV1,
 
     An administration's record allows the units the store computed. Else the person picked
     every one of the numbers from the shown question, or every vote called every row of every
-    one of them asked. Nothing else allows anything, and no number is allowed in part.
+    one of them asked; a choosable unit (`UnitV1.choosable`) only after the person answered.
+    Nothing else allows anything, and no number is allowed in part.
 
     Raises:
         ConsentRefused: One of the numbers is not allowed, or there is none.
@@ -691,6 +695,7 @@ def allowed(record: ForgetRequestV1,
         return ADMIN, units
     if record.answer is not None and set(wanted) <= set(record.answer.numbers):
         return BY_ANSWER, units
-    if all(unit.asked for unit in units):
+    if all(unit.asked for unit in units) and (
+            record.answer is not None or not any(unit.choosable for unit in units)):
         return BY_VOTES, units
     raise ConsentRefused("Not every vote called this asked, and nobody picked it")

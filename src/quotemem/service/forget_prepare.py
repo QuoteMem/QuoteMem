@@ -1891,7 +1891,8 @@ class StatementPrepare(StatementForgetBase):
             spans=[] if asks else list(plan.judged),
             decision=None if asks else plan.decision, calls=calls, earlier=plan.earlier,
             possible_matches=labels,
-            message=part_question(request.statement, labels) if asks else None)
+            message=part_question(request.statement, labels, matches=len(dict.fromkeys(
+                row.memory_id for row in doubted)) if there else 0) if asks else None)
 
         def publish_open() -> MemoryForgetStatementPreparedV1:
             if not asks and plan.handled is not None:

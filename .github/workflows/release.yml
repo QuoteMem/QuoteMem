@@ -635,28 +635,17 @@ jobs:
           files+=(release/SHA256SUMS)
           cat release/SHA256SUMS
           ls -l "${files[@]}"
-          notes="**${VERSION} starts with an empty folder. Import your conversations.**
+          notes="**${VERSION} makes forgetting one detail of a memory work far more often.**
 
-          Stop the old service and move its data folder aside, even if you used 0.6.0. Previous forget requests do not carry over, so ask again after the import.
+          ${VERSION} opens the data folder of 0.6.1 as it is. From 0.6.0 or an earlier release, start with an empty folder and import your conversations, as for 0.6.1.
 
-          ## What’s new since 0.6.0
+          ## What’s new since 0.6.1
 
-          - **The rest of the message stays.** 0.6.0 often hid other facts told in the same message. ${VERSION} decides about each memory and each sentence by itself.
-          - **Questions with numbers.** If your request is unclear, QuoteMem asks, usually with numbered choices. One of them changes nothing. Answer with the number in your next message.
-          - **The reply names what is left.** If another memory still tells the fact, the reply says \`incomplete\` and shows it. If a request cannot be carried out, the reply says so and your message is saved all the same.
-          - **Say which value you mean ([#10](https://github.com/QuoteMem/QuoteMem/issues/10)).** If your favorite color changed from turquoise to lavender, forget turquoise and lavender stays. Forget lavender and turquoise stays in the past. Name both to remove both.
-          - **Forget more at once.** Select up to 100 memories in **Memories** or a whole conversation in **Original text**. In a scripted test with 18,000 memories, forgetting one memory by its ID took about 50 seconds instead of 200.
-          - **Review held messages.** An old message that may repeat a forgotten fact waits in **Memories**. Save it or leave it out.
-          - **Embeddings on your computer ([#11](https://github.com/QuoteMem/QuoteMem/issues/11)).** Choose **Local** in setup for Qwen3. The first start downloads about 665 MB. Chat and review still use the chat model you chose.
-          - **Use it on your phone.** On a private network you trust, scan the QR code under [Settings → Phone](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#use-quotemem-on-your-phone).
-          - **Places.** [Build your own square](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/cli.md#build-your-own-place) in Parallel City, or [turn 20 to 200 photos of a statue or a facade into a 3D model](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/cli.md#build-3d-models-of-places-from-your-photos). The photos stay on your computer.
-          - **Fixed.** The menu bar icon shows on Macs with Rosetta. Windows opens data folders with long paths. If your chat provider refuses the key, has no quota left or cannot be reached, saved messages wait and go on later. With privacy data kept, a password that a long message cuts in two is masked in both parts before it goes to a model. The \`place\` and \`compact\` commands work in the desktop and npm versions.
+          - **Forget one detail.** Ask QuoteMem to forget one detail of a memory, and the rest of that memory stays. 0.6.1 often offered only the whole memory or nothing.
+          - **The memory you named is one of the choices.** When the memory assistant asks with numbered choices, the memory your request is about is one of them.
+          - **A new README** with short demos of Place, quotes, forgetting and the Memory universe.
 
           [Full changelog](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md)
-
-          ## Import your conversations
-
-          After setup, run \`quotemem import claude-code\`, \`quotemem import codex\` or \`quotemem import cursor\`. Check the preview before you confirm.
 
           ## Known limits
 
@@ -664,7 +653,7 @@ jobs:
           - A memory you named can stay, more often than in 0.6.0. The reply then says \`incomplete\` or that nothing matched. You can remove any memory yourself in **Memories**.
           - The reply often says \`incomplete\` when all you asked for is gone.
           - Ask for one thing in each sentence. If one sentence names two things, QuoteMem often forgets only one of them, even when the reply says “forgotten”.
-          - If you want only a detail gone, QuoteMem may ask for the exact words or offer only the whole memory or nothing.
+          - If you want only a detail gone, QuoteMem can still ask for the exact words or offer only the whole memory, less often than in 0.6.1.
           - The fact can stay in an earlier message in other words, and words next to it can be hidden too. Check **Original text**.
           - Rarely, a forget can take a fact you did not ask about, or say “forgotten” while another memory still tells it. Look in **Memories** after a forget. Tell QuoteMem a missing fact again, or remove a memory that is still there.
           - QuoteMem is made mainly for English. Most everyday requests in Chinese work, but it asks back or leaves a memory in place more often.

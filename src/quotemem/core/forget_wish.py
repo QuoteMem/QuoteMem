@@ -77,9 +77,13 @@ def _choices(request: str, parts: Sequence[Part], owners: dict[str, Parts]) -> s
 
 def part_question(
     request: str, names: list[str], *, asked: str = "", part_only: bool = False,
-    answered: bool = False,
+    answered: bool = False, matches: int = 0,
 ) -> str:
-    """Ask once for the detail, then point to the preview on the Memories page."""
+    """Ask once for the detail, then point to the preview on the Memories page.
+
+    ``matches``: how many memories are in doubt when none of them can be named (they are
+    private). Over one, the question says how many and asks for other words, never a bare
+    "which"."""
     chinese = any("\u4e00" <= c <= "\u9fff" for c in request)
     if part_only:
         if answered:
@@ -102,6 +106,11 @@ def part_question(
             return f"Forget only {take} (keep “{keep}”), the whole sentence, or leave it?"
     if len(names) == 1:
         return f"你想忘掉的是“{names[0]}”吗？" if chinese else f"Did you mean {names[0]}?"
+    if not names and matches > 1:
+        if chinese:
+            return f"有 {matches} 条私密记忆符合，没有改动。是哪一条？请换个说法，比如何时说的。"
+        return (f"{matches} private memories match, so nothing changed. Which one do you mean? "
+                "Say it in other words, for example when you said it.")
     if chinese:
         return "你想忘掉哪一项" + ("，" + "还是".join(names[:4]) if names else "") + "？"
     if names:

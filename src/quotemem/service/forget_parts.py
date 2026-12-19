@@ -21,6 +21,7 @@ from quotemem.core.controls import MAX_STATEMENT_RESUME_CHARS, ForgetKeptPlanV1
 from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_cut import (
+    _CARRIED,  # pyright: ignore[reportPrivateUsage]
     denied,
     omitted_interval,
     optional_details,
@@ -39,6 +40,7 @@ from quotemem.core.forget_parts import (
     COMPANION,
     MAX_QUOTES,
     MAX_ROWS,
+    NAME,
     NUMBER,
     PLACE,
     RELATION,
@@ -49,6 +51,8 @@ from quotemem.core.forget_parts import (
     ForgetPartsReplyV1,
     Part,
     Parts,
+    PhraseV1,
+    ReadingV1,
     Source,
     Target,
     Wish,
@@ -59,6 +63,7 @@ from quotemem.core.forget_parts import (
     whole,
 )
 from quotemem.core.forget_reword import (
+    _REMOVABLE,  # pyright: ignore[reportPrivateUsage]
     _STARTS,  # pyright: ignore[reportPrivateUsage]
     left_out,
     listed_names,
@@ -244,7 +249,8 @@ def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Spl
     if (reading and elapsed <= _TIMEOUT_MS
             and [r.id for r in reading.rows] == [h for h, _ in offered]):
         rows = tuple(
-            (parallel_parts(source, proposal) or row) if row.parts[0].kind == WHOLE else row
+            (parallel_parts(source, proposal) or retiled(source, proposal) or row)
+            if row.parts[0].kind == WHOLE else row
             for (_, source), proposal, row in zip(offered, reading.rows, rows, strict=True)
         )
     failed = sum(row.parts[0].kind == WHOLE for row in rows)
@@ -269,6 +275,115 @@ def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Spl
                                 for piece in proposal.parts)):
                     valued.add(part.id)
     return Split(result, calls, failed, elapsed, loose, frozenset(valued), alone)
+
+
+_DETAILS: Final = frozenset({VALUE, PLACE, TIME, COMPANION, NUMBER, NAME})
+
+
+def retiled(source: Source, reading: ReadingV1) -> Parts | None:
+    """The statement's own split from a reading that does not tile it, where only words that
+    are no part of the statement's phrases stand in the way; None otherwise.
+
+    One sentence often tells several memories, so the quote says more than the statement:
+    "I volunteer as a tutor at Maple Library in Leeds" beside "The user volunteers at Maple
+    Library in Leeds.". A reading of that statement may then:
+
+    - give a phrase, or a run of words inside one, that only the quote says ("as a tutor",
+      "volunteers as a tutor at"): those words are no part of the statement (`_stated`);
+    - leave the connector of a detail between two phrases ("volunteers" | "Maple Library", or
+      "Maple Library" | "Leeds"): it goes to the detail after it (`_with_connector`).
+
+    Every check of the grounding still applies to the result: each phrase once and in order,
+    the whole statement covered, each quoted phrase exact, unique and apart from the others.
+    Nothing is inferred from the model's offsets.
+    """
+    statement = source.statement
+    pieces = [said for piece in reading.parts if (said := _stated(source, piece)) is not None]
+    fixed: list[PhraseV1] = []
+    cursor = 0
+    for piece in pieces:
+        start = statement.find(piece.text)
+        if start < cursor or statement.find(piece.text, start + 1) >= 0:
+            return None
+        end = start + len(piece.text)
+        gap = statement[cursor:start]
+        if fixed and token_seq(gap):
+            joined = _with_connector(source, piece, gap)
+            if joined is None:
+                return None
+            piece = joined
+        fixed.append(piece)
+        cursor = end
+    if fixed == list(reading.parts):
+        return None
+    row, = ground(((reading.id, source),),
+                  ForgetPartsReplyV1(rows=[reading.model_copy(update={"parts": fixed})]))
+    return None if row.parts[0].kind == WHOLE else row
+
+
+def _stated(source: Source, piece: PhraseV1) -> PhraseV1 | None:
+    """A phrase of a reading as the statement says it: None for an optional one whose content
+    words the statement never says; without the one run of words the statement never says
+    for a phrase that the statement holds once without them. Those words must stand in the
+    phrase's quote. Any other phrase comes back as it is."""
+    statement = source.statement
+    if (piece.text in statement or piece.kind == BEARER or piece.q >= len(source.quotes)
+            or piece.quoted not in source.quotes[piece.q][1]):
+        return piece
+    shown = content_terms(statement)
+    terms = content_terms(piece.text)
+    if terms and not terms & shown:
+        return piece if piece.required else None
+    words = token_spans(piece.text, original=True)
+    said = set(token_seq(statement))
+    found: set[str] = set()
+    for low in range(len(words)):
+        for high in range(low + 1, len(words) + 1):
+            run = piece.text[words[low][1]:words[high - 1][2]]
+            if (high - low == len(words) or not content_terms(run) or run not in piece.quoted
+                    or any(token in said for token, _, _ in words[low:high])):
+                continue
+            text = " ".join(filter(None, (piece.text[:words[low][1]].strip(),
+                                          piece.text[words[high - 1][2]:].strip())))
+            if statement.count(text) == 1:
+                found.add(text)
+    if len(found) != 1:
+        return piece
+    text, = found
+    if piece.value in (piece.text, ""):
+        value = text if piece.value else ""
+    elif piece.value in text:
+        value = piece.value
+    else:
+        return piece
+    return piece.model_copy(update={"text": text, "value": value})
+
+
+def _with_connector(source: Source, piece: PhraseV1, gap: str) -> PhraseV1 | None:
+    """A detail with the connector a reading left before it; None where the words before it
+    are more than a connector or its quote does not have them right before it.
+
+    A connector is one of the words that lead a value's phrase (`_CARRIED`: "at", "in"), maybe
+    with an article after it ("at the"). It joins the detail on the statement and on the
+    quote. The detail's value stays its own words."""
+    words = token_seq(gap)
+    if (piece.kind not in _DETAILS or len(gap.split()) != len(words) or not words
+            or words[0] not in _CARRIED or not set(words[1:]) <= _STARTS & _REMOVABLE
+            or piece.q >= len(source.quotes)):
+        return None
+    if not piece.value and not piece.quoted_value:
+        piece = piece.model_copy(update={"value": piece.text, "quoted_value": piece.quoted})
+    quote = source.quotes[piece.q][1]
+    at = quote.find(piece.quoted)
+    if at < 0 or quote.find(piece.quoted, at + 1) >= 0:
+        return None
+    before = token_spans(quote[:at], original=True)[-len(words):]
+    if ([token for token, _, _ in before] != words
+            or len(quote[before[0][1]:at].split()) != len(words)
+            or quote[at - 1:at].strip()):
+        return None
+    return piece.model_copy(update={"text": gap.lstrip() + piece.text,
+                                    "quoted": quote[before[0][1]:at] + piece.quoted})
 
 
 _JOINED_DETAILS: Final = 4

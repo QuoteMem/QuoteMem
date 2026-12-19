@@ -306,7 +306,10 @@ async def _forget_read(question: Question, reads: Reads) -> dict[str, object] | 
         case {"status": "yes"} if len(items(result.get("requests"))) > 1:
             return {"status": "several"}  # The page prepares one request at a time, and says so.
         case {"status": "no"} if question.choose_ref:
-            if parse_choice(question.text, 5) == ():  # the service's own reading of "none"
+            # A reply that is wholly a pick of the shown list (numbers, "all", "none"), by the
+            # service's own reading, changed nothing: the pick of "nothing" or of a choice that
+            # expired. The page says so; the model never reads a pick as a question.
+            if parse_choice(question.text, 5) is not None:
                 return {"status": "no"}
             return None  # An unrelated question still gets its normal answer.
         case _:

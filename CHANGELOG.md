@@ -4,6 +4,73 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.6.2 - 2026-12-19
+
+**0.6.2 makes forgetting one detail of a memory work far more often.**
+
+0.6.2 opens the data folder of 0.6.1 as it is: stop the service, update
+QuoteMem and start it again. From 0.6.0 or an earlier release, start with an
+empty folder and import your conversations, as described for 0.6.1 below.
+
+### Forgetting
+
+- **Forget one detail.** Ask QuoteMem to forget one detail of a memory, such
+  as the library where you volunteer, and the rest of the memory stays: you
+  still volunteer in the same town. 0.6.1 often offered only the whole
+  memory or nothing, or kept the detail and said `incomplete`. This works
+  the same way in chat, in the console and through a plugin.
+- **The memory you named is one of the choices.** When the memory assistant
+  asks with numbered choices, the memory your request is about is one of
+  them. In 0.6.1 the list could hold only other memories that mention the
+  same thing.
+
+### Documentation
+
+- A new README with short demos: Place, answers that lead back to your
+  exact words, forgetting in chat and in **Memories**, the Memory universe
+  and building your own square.
+
+### Known limits
+
+- QuoteMem often asks back although your request seems clear. A question
+  shows at most four choices.
+- A memory you named can stay, more often than in 0.6.0. The reply then says
+  `incomplete` or that nothing matched. You can remove any memory yourself in
+  **Memories**.
+- The reply often says `incomplete` when all you asked for is gone.
+- Ask for one thing in each sentence. If one sentence names two things, such
+  as “Forget my locker number and my shoe size”, QuoteMem often forgets only
+  one of them, even when the reply says “forgotten”.
+- If you want only a detail gone, QuoteMem can still ask for the exact words
+  or offer only the whole memory, less often than in 0.6.1. This happens
+  more when the memory tells two details as one, such as a place and its
+  town.
+- If you say that something is no longer true and ask to forget it, a new
+  memory can stay that says it ended.
+- If no memory holds what you want to forget, nothing is forgotten. The words
+  stay readable in **Original text** and Search, and so does your request.
+- The fact can stay in an earlier message in other words or in another
+  language, and the reply may not name it.
+- Words next to the forgotten ones can be hidden in **Original text** too,
+  also single words in old messages that you import after a forget.
+- Rarely, a forget can take a fact you did not ask about, or say “forgotten”
+  while another memory still tells it. Look in **Memories** after a forget:
+  tell QuoteMem a missing fact again in a new message, or remove a memory
+  that is still there.
+- QuoteMem is made mainly for English. Most everyday requests in Chinese
+  work, but it asks back or leaves a memory in place more often.
+- When you resume or import a chat, an unfamiliar wording of a forgotten fact
+  can still reach a model. Tools connected only through MCP keep their own
+  history, so start a new chat to leave it behind.
+- A remark about your work can become a personal memory, and in a chat
+  without names QuoteMem can miss what the second person said.
+- With more than a thousand memories, saving a message that asks to forget
+  something can take two to four minutes. 0.6.1 and 0.6.2 use 10 to 20
+  percent more memory than 0.6.0, about 2.4 GB with 18,000 memories.
+- A rebuild cannot bring back a memory whose original words were removed.
+  The plan lists such memories first. A rebuild reads only a journal that
+  the same release exported.
+
 ## 0.6.1 - 2026-12-18
 
 **0.6.1 starts with an empty folder. Import your conversations.**
