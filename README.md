@@ -8,9 +8,9 @@
 [![Website](https://img.shields.io/badge/website-quotemem.github.io-1f4e5f)](https://quotemem.github.io/QuoteMem/) [![npm](https://img.shields.io/npm/v/quotemem)](https://www.npmjs.com/package/quotemem) [![PyPI](https://img.shields.io/pypi/v/quotemem)](https://pypi.org/project/quotemem/) [![CI](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml) [![QuoteMem MCP server](https://glama.ai/mcp/servers/QuoteMem/QuoteMem/badges/score.svg)](https://glama.ai/mcp/servers/QuoteMem/QuoteMem)
 
 <p align="center">
-  <a href="https://quotemem.github.io/QuoteMem/"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-place.webp" width="800" alt="Friends stand around you on Place Bellecour in Lyon. You pick Noah and Emma, they walk over to each other, and the assistant answers with the two memories of their last visit."></a>
+  <a href="https://quotemem.github.io/QuoteMem/"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-place.webp" width="800" alt="A high view of Place Bellecour in Lyon glides down to a group of friends; the user picks Noah and Emma, Noah walks over to stand beside Emma, and the Memory assistant answers that they last came over on 2026-12-06 for a board game night and an apple pie. The camera then pulls back and rises until the square becomes a globe in space and then the Cosmos memory web, and three clicks switch the same web to the Cloud Isles, Pixel and Comic looks before the clip loops."></a>
   <br>
-  <sub>The people you talk about stand on a real square, and the assistant answers from what you told it.</sub>
+  <sub>The people you talk about stand on a real square and the assistant answers from what you told it; pull back to space and switch the same memory web between looks with one click each.</sub>
 </p>
 
 **Memory that can quote its source** for Claude Code, Codex, Cursor and other AI tools.
