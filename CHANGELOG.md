@@ -4,6 +4,11 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.6.5 - 2026-12-21
+
+- QuoteMem now hides more repeats of a forgotten detail in later messages, even when someone switches languages or says it another way in English.
+- When you name someone, QuoteMem is less likely to replace their name with another person’s name from your saved memories.
+
 ## 0.6.4 - 2026-12-21
 
 **0.6.4 checks what a forget request would change before it acts.**

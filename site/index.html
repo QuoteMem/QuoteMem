@@ -38,7 +38,7 @@
     "url": "https://quotemem.github.io/QuoteMem/",
     "inLanguage": "en",
     "image": "https://quotemem.github.io/QuoteMem/assets/og-image.png",
-    "softwareVersion": "0.6.4",
+    "softwareVersion": "0.6.5",
     "screenshot": "https://quotemem.github.io/QuoteMem/assets/console-overview.webp",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Windows, macOS, Linux",
@@ -96,71 +96,79 @@ quotemem setup</code>
         </div>
       </div>
       <figure class="hero-art">
-        <div class="hero-mark">
-          <img src="assets/icon.svg" alt="" width="188" height="188" loading="lazy">
-        </div>
         <figcaption class="source">
           <span class="source-label">Source quote</span>
           <blockquote>I moved from Beijing to <mark>Shanghai</mark> last month.</blockquote>
         </figcaption>
+        <div class="hero-mark">
+          <img src="assets/icon.svg" alt="" width="188" height="188" loading="lazy">
+        </div>
       </figure>
     </section>
 
     <section class="section shell showcase" aria-labelledby="showcase-title">
-      <div class="section-intro split">
-        <h2 id="showcase-title">Watch your memory grow</h2>
-        <p>The memory web shows who’s connected. The memory universe shows how those connections change over time. Play the timeline to see when each person joins.</p>
-      </div>
-      <div class="clip-grid">
-        <figure class="clip">
-          <picture>
-            <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-web-isles-still.webp">
-            <img src="assets/memory-web-isles.webp" alt="Bridges link the islands of people who share a memory." width="900" height="563" loading="lazy" decoding="async">
-          </picture>
-          <figcaption><strong>Memory web</strong> · Cloud Isles</figcaption>
-        </figure>
-        <figure class="clip">
-          <div class="demo">
-            <video src="assets/memory-web-real.mp4" poster="assets/memory-web-real-still.webp" width="1120" height="776" muted loop playsinline controls preload="none" loading="lazy" aria-label="You select Emma and Noah on Place Bellecour in Lyon. They meet, and the assistant recalls board games and apple pie on their last visit."></video>
-            <img src="assets/memory-web-real-still.webp" alt="Nine friends stand around you on Place Bellecour in Lyon, joined to you by the memories you share." width="900" height="563" loading="lazy" decoding="async">
-          </div>
-          <figcaption><strong>Memory web</strong> · Parallel City, in Lyon. Map data: Métropole de Lyon and IGN</figcaption>
-        </figure>
-        <figure class="clip">
-          <picture>
-            <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-isles-still.webp">
-            <img src="assets/memory-universe-isles.webp" alt="A path opens above the clouds for each new person." width="900" height="563" loading="lazy" decoding="async">
-          </picture>
-          <figcaption><strong>Memory universe</strong> · Cloud Isles</figcaption>
-        </figure>
-        <figure class="clip">
-          <picture>
-            <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-cosmos-still.webp">
-            <img src="assets/memory-universe-cosmos.webp" alt="Each planet traces a timeline. Each mark is a memory." width="900" height="563" loading="lazy" decoding="async">
-          </picture>
-          <figcaption><strong>Memory universe</strong> · Cosmos</figcaption>
-        </figure>
-      </div>
-      <div class="look-grid" role="group" aria-label="Memory web looks" tabindex="0">
+      <h2 class="section-intro" id="showcase-title">Watch your memory grow</h2>
+      <section class="showcase-group">
+        <h3>Memory web</h3>
+        <p>Shows who is connected, and how.</p>
+        <div class="clip-grid">
+          <figure class="clip">
+            <figcaption><strong>Cloud Isles</strong></figcaption>
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-web-isles-still.webp">
+              <img src="assets/memory-web-isles.webp" alt="Bridges link the islands of people who share a memory." width="900" height="563" loading="lazy" decoding="async">
+            </picture>
+          </figure>
+          <figure class="clip">
+            <figcaption><strong>Parallel City, in Lyon</strong>. Map data: Métropole de Lyon and IGN</figcaption>
+            <div class="demo">
+              <video src="assets/memory-web-real.mp4" poster="assets/memory-web-real-still.webp" width="1120" height="776" muted loop playsinline controls preload="none" loading="lazy" aria-label="You select Emma and Noah on Place Bellecour in Lyon. They meet, and the assistant recalls board games and apple pie on their last visit."></video>
+              <img src="assets/memory-web-real-still.webp" alt="Nine friends stand around you on Place Bellecour in Lyon, joined to you by the memories you share." width="900" height="563" loading="lazy" decoding="async">
+            </div>
+          </figure>
+        </div>
+      </section>
+      <section class="showcase-group">
+        <h3>Memory universe</h3>
+        <p>Shows how those connections change over time. Play the timeline to see when each person joins.</p>
+        <div class="clip-grid">
+          <figure class="clip">
+            <figcaption><strong>Cloud Isles</strong></figcaption>
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-isles-still.webp">
+              <img src="assets/memory-universe-isles.webp" alt="A path opens above the clouds for each new person." width="900" height="563" loading="lazy" decoding="async">
+            </picture>
+          </figure>
+          <figure class="clip">
+            <figcaption><strong>Cosmos</strong></figcaption>
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-cosmos-still.webp">
+              <img src="assets/memory-universe-cosmos.webp" alt="Each planet traces a timeline. Each mark is a memory." width="900" height="563" loading="lazy" decoding="async">
+            </picture>
+          </figure>
+        </div>
+      </section>
+      <h3 id="looks-title">Memory web looks</h3>
+      <div class="look-grid" role="group" aria-labelledby="looks-title" tabindex="0">
         <figure>
-          <img src="assets/look-isles.webp" alt="Wooden bridges between grassy islands above the clouds." width="540" height="338" loading="lazy" decoding="async">
           <figcaption><strong>Cloud Isles</strong>Bridges in the sky</figcaption>
+          <img src="assets/look-isles.webp" alt="Wooden bridges between grassy islands above the clouds." width="540" height="338" loading="lazy" decoding="async">
         </figure>
         <figure>
-          <img src="assets/look-real.webp" alt="People on the plaza beside the sunlit water." width="540" height="338" loading="lazy" decoding="async">
           <figcaption><strong>Parallel City</strong>Sunset by the water, or a square in Lyon</figcaption>
+          <img src="assets/look-real.webp" alt="People on the plaza beside the sunlit water." width="540" height="338" loading="lazy" decoding="async">
         </figure>
         <figure>
-          <img src="assets/look-pixel.webp" alt="Pixel characters on islands above a patchwork of fields." width="540" height="338" loading="lazy" decoding="async">
           <figcaption><strong>Pixel</strong>Tiny figures in the sky</figcaption>
+          <img src="assets/look-pixel.webp" alt="Pixel characters on islands above a patchwork of fields." width="540" height="338" loading="lazy" decoding="async">
         </figure>
         <figure>
-          <img src="assets/look-cosmos.webp" alt="Glowing paths between planets in a star field." width="540" height="338" loading="lazy" decoding="async">
           <figcaption><strong>Cosmos</strong>Planets and starlight</figcaption>
+          <img src="assets/look-cosmos.webp" alt="Glowing paths between planets in a star field." width="540" height="338" loading="lazy" decoding="async">
         </figure>
         <figure>
-          <img src="assets/look-comic.webp" alt="Bright planets around a sun drawn in ink." width="540" height="338" loading="lazy" decoding="async">
           <figcaption><strong>Comic</strong>Ink and halftone dots</figcaption>
+          <img src="assets/look-comic.webp" alt="Bright planets around a sun drawn in ink." width="540" height="338" loading="lazy" decoding="async">
         </figure>
       </div>
     </section>
@@ -172,33 +180,33 @@ quotemem setup</code>
       </div>
       <div class="look-grid">
         <figure>
-          <a href="assets/place-macao.webp"><img src="assets/place-macao.webp" alt="Friends stand between sunlit pastel buildings and a shaded arcade." width="720" height="400" loading="lazy" decoding="async"></a>
           <figcaption><strong>Macao</strong>Largo do Senado</figcaption>
+          <a href="assets/place-macao.webp"><img src="assets/place-macao.webp" alt="Friends stand between sunlit pastel buildings and a shaded arcade." width="720" height="400" loading="lazy" decoding="async"></a>
         </figure>
         <figure>
-          <a href="assets/place-siena.webp"><img src="assets/place-siena.webp" alt="Friends meet in the morning sun in front of three pale arches." width="720" height="400" loading="lazy" decoding="async"></a>
           <figcaption><strong>Siena</strong>Piazza Indipendenza</figcaption>
+          <a href="assets/place-siena.webp"><img src="assets/place-siena.webp" alt="Friends meet in the morning sun in front of three pale arches." width="720" height="400" loading="lazy" decoding="async"></a>
         </figure>
         <figure>
-          <a href="assets/place-shanghai.webp"><img src="assets/place-shanghai.webp" alt="Friends gather between red shopfronts with upturned eaves." width="720" height="400" loading="lazy" decoding="async"></a>
           <figcaption><strong>Shanghai</strong>Old City</figcaption>
+          <a href="assets/place-shanghai.webp"><img src="assets/place-shanghai.webp" alt="Friends gather between red shopfronts with upturned eaves." width="720" height="400" loading="lazy" decoding="async"></a>
         </figure>
         <figure>
-          <a href="assets/place-trinidad.webp"><img src="assets/place-trinidad.webp" alt="Friends stand on the lawn and paths in front of a yellow church." width="720" height="400" loading="lazy" decoding="async"></a>
           <figcaption><strong>Trinidad</strong>Plaza Mayor</figcaption>
+          <a href="assets/place-trinidad.webp"><img src="assets/place-trinidad.webp" alt="Friends stand on the lawn and paths in front of a yellow church." width="720" height="400" loading="lazy" decoding="async"></a>
         </figure>
       </div>
       <p><a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a></p>
     </section>
 
     <section class="section shell assistant" aria-labelledby="assistant-title">
-      <div class="section-intro split">
-        <h2 id="assistant-title">Ask your memories</h2>
-        <p>With a chat model set up, the assistant answers questions from your memories and shows you which ones it used.</p>
-      </div>
-      <figure class="demo assistant-demo">
-        <video class="screenshot" src="assets/assistant-memories-en.mp4" poster="assets/assistant-en.webp" width="1412" height="1000" muted loop playsinline controls preload="none" loading="lazy" aria-label="The assistant works out how long a project took and shows the memories it used."></video>
-        <img class="screenshot" src="assets/assistant-en.webp" alt="The assistant shows a project timeline with links to the original memories." width="1412" height="1000" loading="lazy">
+      <h2 id="assistant-title">Ask your memories</h2>
+      <figure>
+        <figcaption>With a chat model set up, the assistant answers questions from your memories and shows you which ones it used.</figcaption>
+        <div class="demo assistant-demo">
+          <video class="screenshot" src="assets/assistant-memories-en.mp4" poster="assets/assistant-en.webp" width="1412" height="1000" muted loop playsinline controls preload="none" loading="lazy" aria-label="The assistant works out how long a project took and shows the memories it used."></video>
+          <img class="screenshot" src="assets/assistant-en.webp" alt="The assistant shows a project timeline with links to the original memories." width="1412" height="1000" loading="lazy">
+        </div>
       </figure>
     </section>
 
@@ -237,8 +245,8 @@ quotemem setup</code>
       </div>
       <figure class="flow">
         <a href="assets/how-quotemem-works.svg">
-          <img src="assets/how-quotemem-works.svg" alt="A conversation becomes a byte-range quote, is reviewed against related memories, and can then be recalled, updated or forgotten." width="970" height="264" loading="lazy">
           <span>Open the workflow diagram</span>
+          <img src="assets/how-quotemem-works.svg" alt="A conversation becomes a byte-range quote, is reviewed against related memories, and can then be recalled, updated or forgotten." width="970" height="264" loading="lazy">
         </a>
       </figure>
       <div class="story-grid">
@@ -281,31 +289,29 @@ quotemem setup</code>
     </section>
 
     <section class="section shell" id="console" aria-labelledby="console-title">
-      <div class="section-intro split">
-        <h2 id="console-title">See your memory</h2>
-        <p>Open the console with <code>quotemem open</code> or a click on the tray icon. Right-click the icon (Control-click on macOS) for its menu.</p>
-      </div>
-      <figure class="console-overview">
-        <picture class="screenshot">
+      <h2 id="console-title">See your memory</h2>
+      <figure>
+        <figcaption>Open the console with <code>quotemem open</code> or a click on the tray icon. Right-click the icon (Control-click on macOS) for its menu.</figcaption>
+        <picture class="screenshot console-overview">
           <source media="(prefers-color-scheme: dark)" srcset="assets/console-overview-dark.webp">
           <img src="assets/console-overview.webp" alt="The overview shows 203 current memories, two hours of activity and both models working." width="2880" height="1800" loading="lazy">
         </picture>
       </figure>
       <div class="console-grid">
         <figure>
-          <img class="screenshot" src="assets/console-agents.webp" alt="Claude Code is using memory. Codex and Claude Desktop are connected, and every card shows zero errors." width="2880" height="1800" loading="lazy">
           <figcaption><strong>See which agents are active.</strong> Check who is connected and what each tool has done recently.</figcaption>
+          <img class="screenshot" src="assets/console-agents.webp" alt="Claude Code is using memory. Codex and Claude Desktop are connected, and every card shows zero errors." width="2880" height="1800" loading="lazy">
         </figure>
         <figure>
-          <img class="screenshot" src="assets/console-memory.webp" alt="A memory about a 10 km run with Mike is open beside the list, with the original quote, subjects and dates." width="2880" height="1800" loading="lazy">
           <figcaption><strong>Inspect and manage every memory.</strong> Read its quotes and history. Add, correct or forget memories by hand.</figcaption>
+          <img class="screenshot" src="assets/console-memory.webp" alt="A memory about a 10 km run with Mike is open beside the list, with the original quote, subjects and dates." width="2880" height="1800" loading="lazy">
         </figure>
         <figure class="system-data">
+          <figcaption><strong>Look inside the tables.</strong> Open System data to see every memory, its versions and the rows behind it. Under Subjects, you can attach one photo to yourself, a person or a pet, and it stays encrypted on your computer.</figcaption>
           <picture class="screenshot">
             <source media="(prefers-color-scheme: dark)" srcset="assets/console-system-dark.webp">
             <img src="assets/console-system.webp" alt="The Versions table shows an office location corrected from Pudong to Xuhui in consecutive rows." width="2880" height="1800" loading="lazy">
           </picture>
-          <figcaption><strong>Look inside the tables.</strong> Open System data to see every memory, its versions and the rows behind it. Under Subjects, you can attach one photo to yourself, a person or a pet, and it stays encrypted on your computer.</figcaption>
         </figure>
       </div>
     </section>

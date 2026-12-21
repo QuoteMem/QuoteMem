@@ -635,20 +635,14 @@ jobs:
           files+=(release/SHA256SUMS)
           cat release/SHA256SUMS
           ls -l "${files[@]}"
-          notes="**${VERSION} checks what a forget request would change before it acts.**
+          notes="**${VERSION} recognizes more ways a forgotten detail can come up again.**
 
-          If you use 0.6.1 or 0.6.2, keep your data folder. Stop the service, update QuoteMem and start it again. From 0.6.0 or earlier, start with an empty folder and import your conversations.
+          If you use 0.6.1, 0.6.2 or 0.6.4, keep your data folder. Stop the service, update QuoteMem and start it again. From 0.6.0 or earlier, start with an empty folder and import your conversations.
 
-          ## What’s new since 0.6.2
+          ## What’s new since 0.6.4
 
-          - A forget now changes only what you named: anything else it would have removed or cut is kept, and the reply says what stays.
-          - For a broad request, QuoteMem normally needs three of four readings to agree before it removes a whole memory. If only two agree, it removes just the detail it can match to your request and the original text. If it cannot find such a detail, it keeps the memory.
-          - Before it acts, QuoteMem looks for other memories and passages that still contain what you asked it to forget. It checks those changes too.
-          - If two memories quote the same passage, forgetting one used to delete a photo attached to the other. QuoteMem now keeps the photo when it can still match it to the memory you kept.
-          - QuoteMem reads a forget request several times. If three readings agree on what to forget and the fourth names nothing, QuoteMem now follows the three that agree. Before, the empty reading could stop the request.
-          - Suppose you ask QuoteMem to forget everything about one subject and nobody is there to answer a follow-up question. If two readings point to the whole subject and two to a single fact, QuoteMem now looks for everything about the subject. If your words match a saved fact exactly, the request still applies to that fact. Check **Memories** and **Original text** for anything it missed.
-          - When you correct a fact, QuoteMem checks which earlier memory you meant. This helps it keep a similar fact about someone else.
-          - When you import older messages, QuoteMem can keep a separate event even if it shares words with something you forgot.
+          - QuoteMem now hides more repeats of a forgotten detail in later messages, even when someone switches languages or says it another way in English.
+          - When you name someone, QuoteMem is less likely to replace their name with another person’s name from your saved memories.
 
           [Full changelog](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md)
 

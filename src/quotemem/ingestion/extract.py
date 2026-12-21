@@ -105,6 +105,7 @@ from quotemem.core.statement import fit_statement
 from quotemem.decide.transport import provider_sender
 from quotemem.ingestion.context import ExtractionContext, build_request
 from quotemem.ingestion.extraction_admission import Admission, admit, split_proposals
+from quotemem.ingestion.person_names import ground_people
 from quotemem.ingestion.sources import RenderedSource
 from quotemem.providers.adapters import ProviderError
 from quotemem.providers.attempts import (
@@ -912,6 +913,8 @@ def extract(
             output, context, agent=agent_release(policy),
             model_review=policy.parameters.judge_mode != JUDGE_MODES["lean-local"],
         )
+    if agent_release(policy):
+        output = ground_people(output, context)
     admission = admitted_reply(output)
     if admission.check_items:
         items = admission.check_items

@@ -18,7 +18,14 @@ from quotemem.core.forget_forms import form_digest
 from quotemem.core.forget_left import user_verb, value_candidates
 from quotemem.core.forget_match import clauses, negated, ties
 from quotemem.core.forget_reword import is_code, year_at
-from quotemem.core.forgotten_names import gives_name, kind_of, names_of, occurrences, tie_of
+from quotemem.core.forgotten_names import (
+    gives_name,
+    kind_of,
+    names_of,
+    occurrences,
+    tie_of,
+    written_form,
+)
 from quotemem.core.judge_structure import distinctive_words
 from quotemem.core.privacy import clause_words, fact_terms, shown_terms
 from quotemem.core.readmission import is_readmission
@@ -360,7 +367,7 @@ def _claims(statement: str) -> tuple[str, ...]:
         return (statement,)
     result = [parts[0]]
     offset = statement.index(parts[0]) + len(parts[0])
-    for part in parts[1:]:
+    for number, part in enumerate(parts[1:], 1):
         start = statement.index(part, offset)
         # A denied alternative after a comma shares the preceding
         # subject. Both values of that correction are forgotten.
@@ -373,7 +380,12 @@ def _claims(statement: str) -> tuple[str, ...]:
         terms = fact_terms(part)
         # A name followed by another action introduces a new subject.
         labels = " ".join(word for word in part.split() if word[0].isupper() or word[0].isdigit())
-        if len(terms) < RESTATE_TERMS or (
+        # An unfinished subject can precede the conjunction.
+        # Two numbers on either side may also delimit a single interval.
+        linked = separator.isalpha() and not ties(part) and not user_verb(part) and (
+            (number == 1 and not fact_terms(parts[0]))
+            or (parts[number - 1][-1].isdecimal() and part[0].isdecimal()))
+        if linked or len(terms) < RESTATE_TERMS or (
                 terms <= fact_terms(labels) and not ties(part) and not user_verb(part)):
             result[-1] += " " + part
         else:
@@ -382,10 +394,37 @@ def _claims(statement: str) -> tuple[str, ...]:
 
 
 def _same_claims(claims: tuple[str, ...], sentence: str) -> bool:
-    """Reordering claims preserves their bindings only within each claim."""
+    """Compare bindings after the caller has verified equal content."""
     if len(claims) == 1:
         return True
-    return {fact_terms(p) for p in claims} == {fact_terms(p) for p in _claims(sentence)}
+    later = _claims(sentence)
+    # Two actions can share an object which moves next to the first
+    # action in the repeat. Do not pool them for a partial match.
+    if (len(claims) == 2 and len(later) == 1 and len(fact_terms(claims[0])) < RESTATE_TERMS
+            and not ties(claims[1]) and not user_verb(claims[1])):
+        return True
+    return {fact_terms(p) for p in claims} == {fact_terms(p) for p in later}
+
+
+def _aligned_claims(claims: tuple[str, ...], parts: tuple[str, ...],
+                    terms: frozenset[str], years: set[str]) -> bool:
+    """Require independent support for each clause of a paraphrase.
+
+    Added words need not appear in the original. A clause that borrows
+    another claim's terms must still carry all its own, so exchanging
+    two objects cannot make either match.
+    """
+    if len(claims) < 2 or len(parts) != len(claims):
+        return False
+    for claim, part in zip(claims, parts, strict=True):
+        wanted = fact_terms(claim)
+        shown = terms & shown_terms(part)
+        shared = wanted & shown
+        if (len(shared) < max(RESTATE_TERMS, RESTATED_SHARE * len(wanted))
+                or not years & wanted <= shared or ties(part) != ties(claim)
+                or not (shown <= wanted or wanted <= shown)):
+            return False
+    return True
 
 
 def _assertions(statement: str, text: str, hits: list[tuple[int, int]],
@@ -486,6 +525,52 @@ def _scope_hit(source: str, text: str, start: int, end: int, *, complete: bool) 
     return False
 
 
+def _quoted_repeats(statement: str, quote: str, text: str,
+                    hits: list[tuple[int, int]]) -> Iterator[tuple[int, int]]:
+    """Check the original words when extraction used another language.
+
+    A withheld quote can supply the terms of a claim that the normalized
+    statement cannot. Keep only that quote's own candidate spans, and only
+    in a clause that also carries the rest of the claim. An insertion in
+    an unsegmented script may split an adjacent pair without losing either
+    character.
+    """
+    terms = fact_terms(quote)
+    if len(terms) < RESTATE_TERMS:
+        return
+    other_scripts = letter_scripts(quote).keys() - letter_scripts(statement).keys()
+    if not other_scripts and (terms & fact_terms(statement) or not asserts_personal_fact(quote)):
+        return
+    words = clause_words(quote)
+    ordered = sorted(set(hits))
+    # A translated cut can span several clauses. Only the complete
+    # quotation establishes their original bindings across the break.
+    if sum(bool(part) for part in clauses(quote, min_terms=0)) > 1:
+        for start, end in written_form(quote, text, folded=True):
+            index = bisect_left(ordered, (start, 0))
+            while index < len(ordered) and ordered[index][0] < end:
+                if ordered[index][1] <= end:
+                    yield ordered[index]
+                index += 1
+        return
+    for low, high in request_sentences(text):
+        offset = low
+        for part in clauses(text[low:high], min_terms=0):
+            start = text.index(part, offset)
+            offset = start + len(part)
+            index = bisect_left(ordered, (start, 0))
+            if index == len(ordered) or ordered[index][0] >= offset:
+                continue
+            shown = shown_terms(part)
+            if (not words <= shown or len(terms & shown) < RESTATE_TERMS
+                    or ties(part) != ties(quote)):
+                continue
+            while index < len(ordered) and ordered[index][0] < offset:
+                if ordered[index][1] <= offset:
+                    yield ordered[index]
+                index += 1
+
+
 def _bound_hits(statement: str, text: str, hits: list[tuple[int, int]],
                 *, loose: bool, sources: set[str], told: set[str]) -> Iterator[tuple[int, int]]:
     """Require evidence from the hit's own clause for a detail of a larger fact.
@@ -557,13 +642,23 @@ def _bound_hits(statement: str, text: str, hits: list[tuple[int, int]],
                     if right <= high and topic == distinctive_words(text[left:right]):
                         yield left, right
                     index += 1
-        complete = terms == shown_terms(sentence) and _same_claims(claims, sentence)
+        sentence_terms = shown_terms(sentence)
+        complete = terms == sentence_terms and _same_claims(claims, sentence)
         parts = (sentence,) if complete else clauses(sentence, min_terms=0)
+        aligned = _aligned_claims(claims, parts, terms, years)
         for part in parts:
             start = text.index(part, offset)
             offset = start + len(part)
             index = bisect_left(pending, (start, 0))
             if index == len(pending) or pending[index][0] >= offset:
+                # A modifier can move past a conjunction, leaving the
+                # matcher with a hit only in the other clause. Withhold
+                # the repeated assertion, not the independent addition.
+                if len(claims) == 1 and terms <= sentence_terms and not loose:
+                    local = shown_terms(part)
+                    if (years <= local <= terms and len(local) > threshold
+                            and ties(part) == ties(statement)):
+                        yield start, offset
                 continue
             shown = shown_terms(part)
             shared = terms & shown
@@ -575,7 +670,7 @@ def _bound_hits(statement: str, text: str, hits: list[tuple[int, int]],
             if len(claims) == 1:
                 if len(shared) < threshold or not years <= shared:
                     continue
-            elif not complete and not any(
+            elif not (complete or aligned) and not any(
                     shown <= claim and years & claim <= shown and ties(part) == subjects
                     and len(shared) >= RESTATED_SHARE * len(claim)
                     for claim, subjects in bindings):
@@ -738,15 +833,20 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
                     if not loose or _scope_hit(source, text, start, end, complete=True)]
             # A cut can also hold an ordinary word of its sentence ("Please"), which
             # tells nothing of the fact wherever it recurs.
-            hits.extend((start, end) for piece in pieces
-                        for start, end in sentence_ranges(piece, text)
-                        if not _ordinary(text[start:end]) and not (
-                            piece in told and _opens(piece, text[start:end], statement))
-                        and (not loose or _scope_hit(piece, text, start, end, complete=(
-                            piece in told or not clause_words(piece) <= words))))
+            repeated: list[tuple[int, int]] = []
+            for piece in pieces:
+                candidates = [(start, end) for start, end in sentence_ranges(piece, text)
+                              if not _ordinary(text[start:end]) and not (
+                                  piece in told and _opens(piece, text[start:end], statement))
+                              and (not loose or _scope_hit(piece, text, start, end, complete=(
+                                  piece in told or not clause_words(piece) <= words)))]
+                hits.extend(candidates)
+                if candidates and not loose:
+                    repeated.extend(_quoted_repeats(statement, piece, text, candidates))
             if hits:
                 hits = list(_bound_hits(statement, text, hits, loose=loose, sources=sources,
                                         told=told))
+                hits.extend(repeated)
             if not hits and not translated:
                 continue
             ranges = found.setdefault(i, [])

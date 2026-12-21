@@ -2276,12 +2276,26 @@ class _NominationPass:
             # A referent kept as written is offered no stored entity: the judge confirms it
             # or finds it ambiguous, and either way the fact keeps its own entity.
             return tuple(chosen.values())
+        # A retrieved memory can be relevant without its owner being an alternative
+        # identity for a named person. Keep the dedicated near-spelling review route.
+        named_person = slot.binding == "nominated" and slot.type_key(entity) == "person" and (
+            slot.name is not None
+            or any(n.slot == slot.slot and n.name_kind == "name" for n in member.naming)
+            or entity is not None and any(
+                n.name_kind in ("name", "alias") and token_contained(n.name, member.statement)
+                for n in entity.names)
+        )
         limit = len(chosen) + policy.entity_candidates
 
         def room(key: str) -> bool:
             return key not in chosen and len(chosen) < limit
 
         def existing(source: CandidateSource, entity_id: str) -> None:
+            # A person and the organization they represent may both fit the
+            # subject of a fact. Only suppress competing personal identities.
+            if (named_person and not names.near and source in ("name_bm25", "third_party")
+                    and index.entities[entity_id].entity_type.casefold() == "person"):
+                return
             if room(entity_id) and entity_id not in slot.apart:
                 chosen[entity_id] = EntityCandidateV1(source, index.entities[entity_id], None, None)
 

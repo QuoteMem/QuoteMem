@@ -261,6 +261,8 @@ h3 {
   background: #1f4e5f;
 }
 
+.source:first-child { border-block-start: 0; border-block-end: 1px solid #7899a477; }
+
 .source-label {
   display: block;
   margin-block-end: .5rem;
@@ -284,6 +286,11 @@ h3 {
 }
 
 .showcase, .places, .assistant { padding-block-start: 0; }
+.showcase-group { margin-block-end: 2.5rem; }
+.showcase-group p { margin-block: .25rem 1rem; color: var(--qm-muted); }
+.showcase h3 + .look-grid { margin-block-start: 1rem; }
+h2 + figure > figcaption { margin-block: 1rem; color: var(--qm-muted); }
+
 .clip-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; }
 
 .clip picture, .demo {
@@ -296,8 +303,21 @@ h3 {
 }
 
 .clip img, .look-grid img { inline-size: 100%; }
-.clip figcaption, .look-grid figcaption { margin-block-start: .75rem; color: var(--qm-muted); }
-.clip strong, .look-grid strong { color: var(--qm-text); }
+.clip figcaption, .look-grid figcaption, .console-grid figcaption { color: var(--qm-muted); }
+.clip strong, .look-grid strong, .console-grid strong { color: var(--qm-text); }
+:is(.clip-grid, .look-grid, .console-grid) figcaption:first-child { margin-block-end: .5rem; }
+:is(.clip-grid, .look-grid, .console-grid) figcaption:last-child { margin-block-start: .75rem; }
+
+/* Align neighboring pictures even when one caption wraps. */
+@supports (grid-template-rows: subgrid) {
+  :is(.clip-grid, .look-grid, .console-grid) figure:has(> figcaption:first-child) {
+    display: grid;
+    grid-row: span 2;
+    grid-template-rows: subgrid;
+    row-gap: 0;
+    align-items: start;
+  }
+}
 
 .look-grid {
   display: grid;
@@ -417,8 +437,6 @@ h3 {
 .screenshot, .screenshot img { display: block; inline-size: 100%; }
 .console-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; margin-block-start: 1.5rem; }
 .system-data { grid-column: 1 / -1; }
-.console-grid figcaption { margin-block-start: .75rem; color: var(--qm-muted); }
-.console-grid strong { color: var(--qm-text); }
 
 .quick-grid, .faq {
   display: grid;

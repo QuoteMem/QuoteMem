@@ -4,7 +4,7 @@ This page covers installing the Python package, running `quotemem serve` and its
 
 ## Start fresh
 
-**From 0.6.1 or 0.6.2, keep your folder.** 0.6.4 opens their data folder as
+**From 0.6.1, 0.6.2 or 0.6.4, keep your folder.** 0.6.5 opens their data folder as
 it is. Stop the service, update QuoteMem and start it again.
 
 **From 0.6.0 or an earlier release, start with an empty folder. Import your

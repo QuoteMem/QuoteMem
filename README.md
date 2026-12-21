@@ -8,9 +8,12 @@
 [![Website](https://img.shields.io/badge/website-quotemem.github.io-1f4e5f)](https://quotemem.github.io/QuoteMem/) [![npm](https://img.shields.io/npm/v/quotemem)](https://www.npmjs.com/package/quotemem) [![PyPI](https://img.shields.io/pypi/v/quotemem)](https://pypi.org/project/quotemem/) [![CI](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml) [![QuoteMem MCP server](https://glama.ai/mcp/servers/QuoteMem/QuoteMem/badges/score.svg)](https://glama.ai/mcp/servers/QuoteMem/QuoteMem)
 
 <p align="center">
-  <a href="https://quotemem.github.io/QuoteMem/"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-place.webp" width="800" alt="A high view of Place Bellecour in Lyon glides down to a group of friends; the user picks Noah and Emma, Noah walks over to stand beside Emma, and the Memory assistant answers that they last came over on 2026-12-06 for a board game night and an apple pie. The camera then pulls back and rises until the square becomes a globe in space and then the Cosmos memory web, and three clicks switch the same web to the Cloud Isles, Pixel and Comic looks before the clip loops."></a>
-  <br>
+  The <strong>Memory web</strong> shows who is connected.<br>
   <sub>The people you talk about stand on a real square, and the assistant answers from what you told it. Pull back to space and switch the look with one click.</sub>
+  <br>
+  <sub>Five looks, one click each: <strong>Cosmos</strong>, <strong>Comic</strong>, <strong>Cloud Isles</strong>, <strong>Pixel</strong> and <strong>Parallel City</strong>.</sub>
+  <br>
+  <a href="https://quotemem.github.io/QuoteMem/"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-place.webp" width="800" alt="A high view of Place Bellecour in Lyon glides down to a group of friends; the user picks Noah and Emma, Noah walks over to stand beside Emma, and the Memory assistant answers that they last came over on 2026-12-06 for a board game night and an apple pie. The camera then pulls back and rises until the square becomes a globe in space and then the Cosmos memory web, and three clicks switch the same web to the Cloud Isles, Pixel and Comic looks before the clip loops."></a>
 </p>
 
 <h3 align="center">Memory that can quote its source.</h3>
@@ -34,24 +37,21 @@ Ask the memory assistant a question. It answers from your memories and
 shows which ones it used. Open one, and the exact words you said light up.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-magic-quote.webp" width="800" alt="The user asks the memory assistant for Grandma Rosa's tomato-sauce secret. It answers from the stored memory; the user opens that memory, then Original text, where the exact sentence the user once said is lit up.">
-  <br>
   <sub>Every answer leads back to the exact words you once said.</sub>
+  <br>
+  <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-magic-quote.webp" width="800" alt="The user asks the memory assistant for Grandma Rosa's tomato-sauce secret. It answers from the stored memory; the user opens that memory, then Original text, where the exact sentence the user once said is lit up.">
 </p>
 
 ## Watch your memory grow
 
-The **Memory web** shows who is connected. The **Memory universe** shows
-how those ties change over time. Press play to see when each person joins.
+The **Memory universe** shows how connections change over time.
+Press play to see when each person joins.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-universe.webp" width="800" alt="The Memory universe playing time: your trace runs through the middle, each person is a lane beside it, each memory a notch, and new people rise from the memories that brought them in.">
-  <br>
   <sub>Play a year of memories. Each person is a lane, and each memory is a notch.</sub>
+  <br>
+  <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-universe.webp" width="800" alt="The Memory universe playing time: your trace runs through the middle, each person is a lane beside it, each memory a notch, and new people rise from the memories that brought them in.">
 </p>
-
-Five looks, one click each: **Cosmos**, **Comic**, **Cloud Isles**,
-**Pixel** and **Parallel City**.
 
 ## Build your own square in Parallel City
 
@@ -69,9 +69,9 @@ builds it on your computer from OpenStreetMap data.
 <sub>© [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)</sub>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-build-square.webp" width="800" alt="Under Place, the user names a new square San Marco, pastes its coordinates and picks a map server. QuoteMem builds Piazza San Marco in Venice from map data, and the friends appear on it in front of the basilica.">
-  <br>
   <sub>Build a square from the coordinates of a real place.</sub>
+  <br>
+  <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-build-square.webp" width="800" alt="Under Place, the user names a new square San Marco, pastes its coordinates and picks a map server. QuoteMem builds Piazza San Marco in Venice from map data, and the friends appear on it in front of the basilica.">
 </p>
 
 Lyon's Place Bellecour is one
@@ -109,18 +109,18 @@ A move, a correction and a change of mind:
 Forget in chat. QuoteMem shows the plan first, then withholds only those words.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-forget-chat.webp" width="800" alt="In the memory assistant, the user asks QuoteMem to forget that Max's kite looks like a red dragon. The plan shows the one memory that goes and the nine that stay. After confirming, Original text shows only those words withheld, and the rest of the message and its other memory stay.">
-  <br>
   <sub>Ask QuoteMem to forget a detail. It shows the plan first.</sub>
+  <br>
+  <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-forget-chat.webp" width="800" alt="In the memory assistant, the user asks QuoteMem to forget that Max's kite looks like a red dragon. The plan shows the one memory that goes and the nine that stay. After confirming, Original text shows only those words withheld, and the rest of the message and its other memory stay.">
 </p>
 
 Or forget in **Memories**. If another memory still mentions the fact, the
 reply shows it.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-forget-memory.webp" width="800" alt="In Memories, the user opens a memory and chooses Forget this memory. The plan shows what will be forgotten. After confirming, the reply names other memories that still mention the fact, and the user chooses Forget this too. Back in the list, both are gone, and a memory that came from the same words shows 'The original words were removed at your request.'">
-  <br>
   <sub>Forget a memory, and QuoteMem tells you where the fact is still mentioned.</sub>
+  <br>
+  <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-forget-memory.webp" width="800" alt="In Memories, the user opens a memory and chooses Forget this memory. The plan shows what will be forgotten. After confirming, the reply names other memories that still mention the fact, and the user chooses Forget this too. Back in the list, both are gone, and a memory that came from the same words shows 'The original words were removed at your request.'">
 </p>
 
 **Known limits.** Forgetting is not perfect: QuoteMem sometimes asks back
