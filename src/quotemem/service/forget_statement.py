@@ -181,7 +181,7 @@ from quotemem.api.memory_forget import (
     MemoryForgetStatementPrepareRequestV1,
     MemoryForgetStatementRequestV1,
 )
-from quotemem.core import privacy_epoch
+from quotemem.core import forget_thinking, privacy_epoch
 from quotemem.core.calibration import calibration
 from quotemem.core.controls import (
     HANDLED_PURPOSE,
@@ -244,6 +244,7 @@ from quotemem.core.forget_left import (
     CALENDAR_NAMES,
     ask_clause,
     untitled,
+    user_verb,
     value_key,
 )
 from quotemem.core.forget_match import (
@@ -364,7 +365,7 @@ from quotemem.core.inference import (
     InferenceBindingV1,
     ReasoningEffort,
 )
-from quotemem.core.judge_structure import distinctive_words
+from quotemem.core.judge_structure import distinctive_words, repeated_predicate
 from quotemem.core.privacy import (
     clause_pieces,
     clause_words,
@@ -401,6 +402,7 @@ from quotemem.core.statement import (
     statement_digest,
     token_contained,
     token_seq,
+    token_spans,
 )
 from quotemem.core.vector_score import UnitVector, cosine, unit_vector
 from quotemem.core.written_names import misspelt_in, writes_near
@@ -409,6 +411,7 @@ from quotemem.forget.effect import Effect
 from quotemem.forget.effect import judge as judge_effects
 from quotemem.forget.effect_target import select_effect_target
 from quotemem.forget.grounded_alias import PlaceAliasProposal, project_place_alias
+from quotemem.forget.guard import same_statement
 from quotemem.forget.past import (
     PastSupport,
     PastValue,
@@ -418,6 +421,7 @@ from quotemem.forget.past import (
 )
 from quotemem.forget.plan import VALUE
 from quotemem.forget.rules import Stored
+from quotemem.forget.seams import Classification
 from quotemem.forget.substitute import deletion
 from quotemem.forget.targets import short_value_spans
 from quotemem.forget.units import CandidateRow
@@ -427,7 +431,9 @@ from quotemem.forget_kernel.needles import copied_identifiers, identifier_spans
 from quotemem.forget_kernel.views import SEPARATOR, digits_text
 from quotemem.identity.index import confirmed_name_occurrences
 from quotemem.ingestion.boundary import AddRequestV1
+from quotemem.ingestion.extraction_admission import is_question
 from quotemem.ingestion.forget_requests import (
+    CONVERSING,
     asked_part,
     asks_email,
     bears_title,
@@ -808,8 +814,14 @@ class _Judged:
     excluded: Exclusion | None = None
     asked: frozenset[int] = frozenset()
     """The requests (positions in the statements judged against) that took it."""
+    nomination: int | None = None
+    """The request that nominated this sentence, even if the pick did not settle it."""
     named: bool = False
     """One vote at least called it the asked fact or a part of it, whatever was decided."""
+    voted: bool = False
+    """The pick established this sentence as a restatement of the selected fact."""
+    primary: tuple[tuple[str, int], ...] = ()
+    calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -999,6 +1011,7 @@ class ChatForgetRequest:
         earlier: Whether the plugin's prepare and confirmation of the same request had
             forgotten it before this Add's in-chat forget read it.
         lost: The other memories this request removed or hid, by id.
+        withheld_spans: Public count including the memories' own source ranges, if different.
     """
 
     statement: str
@@ -1012,6 +1025,7 @@ class ChatForgetRequest:
     remains: tuple[ForgetRemainV1, ...] = ()
     possible_matches: tuple[str, ...] = ()
     detail: ContentBindingDigest | None = None
+    withheld_spans: int | None = None
 
 
 def _joint_pair(statement: str) -> tuple[str, str] | None:
@@ -2121,6 +2135,8 @@ class MemorySentences:
 
     spans: tuple[QuoteSpanV1, ...]
     judged: tuple[_Judged, ...]
+    copies: tuple[QuoteSpanV1, ...] = ()
+    """Whole identifiers and independently bound codes, at their exact occurrences."""
 
 
 @dataclass(frozen=True)
@@ -2247,6 +2263,85 @@ def topic_rows(
              *(entry.text for entry in named)]
     return list({row.memory_id: row for row in (
         *found, *quoting, *_told_with(texts, current))}.values())
+
+
+def _reply_claim(
+    statement: str, text: str, span: QuoteSpanV1,
+) -> tuple[QuoteSpanV1, str] | None:
+    """Isolate a complete, speaker-adjusted repetition after a separate preface."""
+    words = token_seq(statement)
+    tokens = token_spans(text, original=True)
+    if (len(words) < 3 or len(tokens) <= len(words) or is_question(text)
+            or len(text.encode()) != span.byte_end - span.byte_start):
+        return None
+    subject, start, _ = tokens[-len(words)]
+    stop = tokens[-1][2]
+    tail = text[start:stop]
+    if (not CONVERSING.fullmatch(subject) or token_seq(tail)[1:] != words[1:]
+            or not repeated_predicate(tail, statement, subject)
+            or exclusion(statement, tail) is not None):
+        return None
+    return span.model_copy(update={
+        "byte_start": span.byte_start + len(text[:start].encode()),
+        "byte_end": span.byte_start + len(text[:stop].encode())}), tail
+
+
+def _voted_repeat(pick: ForgetPickV1, index: int) -> bool:
+    """Both a complete and a partial restatement count, but never a tied fallback."""
+    if pick.roles[index] not in _PARTS:
+        return False
+    if not pick.primary or not pick.stages:
+        return not any(d.fallback for stage in pick.stages[:1] for d in stage.decisions
+                       if d.key == f"role:{index}")
+    count = sum(n for role, n in pick.primary[index] if role in _PARTS)
+    calls = pick.stages[0].calls
+    return calls == count == 2 or count >= max(3, calls // 2 + 1)
+
+
+def classifications(pick: ForgetPickV1, rows: Sequence[_Candidate]) -> tuple[Classification, ...]:
+    """Bind page-local roles to the heads that were actually shown, before any expansion."""
+    if not pick.primary:
+        return ()
+    slots = tuple(Classification(row.memory_id, row.revision_id, roles,
+                                 pick.stages[0].calls, index in pick.also)
+                  for index, (row, roles) in enumerate(zip(rows, pick.primary, strict=True)))
+    # The presence reader also nominates a row for an independent loss
+    # vote. Keep its nomination distinct from the primary role tally.
+    return (*slots, *(Classification(rows[i].memory_id, rows[i].revision_id, (), 0, True)
+                      for i in sorted(named_by_one(pick)) if i < len(rows)))
+
+
+def sentence_classifications(
+    judged: Iterable[_Judged], current: Sequence[_Candidate], index: int,
+) -> tuple[Classification, ...]:
+    """An independently judged repetition can bind only its own assertion and occurrence."""
+    found: list[Classification] = []
+    for entry in judged:
+        if entry.excluded is not None or len(clause_pieces(entry.text)) != 1:
+            continue
+        voted = entry.target and entry.asked == frozenset((index,))
+        if not voted and entry.nomination != index:
+            continue
+        for row in current:
+            if not _within(entry.span, row.quotes):
+                continue
+            if entry.primary and voted and same_statement(row.statement, entry.text):
+                found.append(Classification(row.memory_id, row.revision_id, entry.primary,
+                                            entry.calls, False))
+            if entry.nomination == index and row.quotes == (entry.span,):
+                # The nomination can put the exact single-source assertion to
+                # the full effect vote. It supplies no classification votes.
+                found.append(Classification(row.memory_id, row.revision_id, (), 0, True))
+        if entry.nomination == index:
+            # A topic nomination reaches a neighboring assertion only
+            # through the same rare term used to find it for the vote.
+            for related in _told_with((entry.text,), current):
+                if (len(related.quotes) == 1
+                        and related.quotes[0].evidence_id == entry.span.evidence_id
+                        and 0 <= related.quotes[0].byte_start - entry.span.byte_end <= 1):
+                    found.append(Classification(
+                        related.memory_id, related.revision_id, (), 0, True))
+    return tuple(found)
 
 
 def not_the_fact(pick: ForgetPickV1 | None, rows: Sequence[_Candidate]) -> set[str]:
@@ -3655,6 +3750,7 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
             writer, owner, ForgetRequests(writer, clock), judge=judge_effects,
             reach=shadow_candidates, clock=clock, parts=cut_offers,
             after=lambda act: self.after_steps()(act),
+            nearby=self.nearby, handled=self.handled_here,
             about=self.who_about,
             clauses=lambda scope, asked, said: self.own_clauses(scope, asked, said),
             sentences=self._picked_sentences,
@@ -7785,6 +7881,41 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
         phrases, calls = self._phrases([statement])
         return (phrases[0] if phrases else None), calls
 
+    def nearby(
+        self, scope: ScopeV1, targets: Sequence[str], *,
+        known: Mapping[str, _Phrase] | None = None, after: int | None = None,
+        reviewed: Sequence[QuoteSpanV1] = (),
+    ) -> tuple[Sequence[str], Sequence[QuoteSpanV1], int]:
+        """Find possible paraphrases using one embedding batch and the existing local scan."""
+        cache = dict(known or {})
+        queries = [probe(text) for text in targets]
+        missing = list(dict.fromkeys(query for query in queries if query not in cache))
+        if missing:
+            cache.update(zip(missing, self._phrases(missing)[0], strict=False))
+        vectors = [cache[q] for q in queries if q in cache]
+        current = self._memories(scope, past=True, after=after)
+        # Rank within each target. A neighbour of a different target in the
+        # same batch must not inherit this one's subject or qualifications.
+        terms = tuple((content_terms(text), user_verb(text)) for text in targets)
+
+        def linked(text: str, claim: tuple[frozenset[str], str | None]) -> bool:
+            target, verb = claim
+            # Shared nouns alone do not bind another action by the same speaker.
+            # Exact values are checked separately in the scope inventory.
+            if verb and (other := user_verb(text)) and verb != other:
+                return False
+            return bool(target) and len(target & content_terms(text)) >= min(2, len(target))
+
+        rows = dict.fromkeys(row.memory_id for target, q in zip(terms, queries, strict=True)
+                             if q in cache
+                             for row in self._nearest(current, cache[q], CANDIDATE_FLOOR)
+                             if linked(row.statement, target))
+        _, sentences, unseen = self._scan(
+            scope, targets, targets, (), phrases=vectors, after=after)
+        spans = tuple(span for span, text in sentences
+                      if not _overlaps(span, reviewed) and any(linked(text, t) for t in terms))
+        return tuple(rows), spans, len(unseen)
+
     def _phrases(self, statements: Sequence[str]) -> tuple[list[_Phrase], int]:
         """The statements' vectors in the workspace's active space, by one embedding call, and
         the calls made (none, and no vectors, without an embedder or a statement)."""
@@ -8387,14 +8518,29 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
                             partial[row.memory_id] = row
                 elif isinstance(row, tuple):
                     span = row[0]
+                    if (why == "negated" and own and own[0] and pick.roles[i] == "same_fact"
+                            and _voted_repeat(pick, i)
+                            and (claim := _reply_claim(judged_against, text, span))):
+                        with self._writer.write_scope():
+                            source = original_evidence(self._writer, span.evidence_id)
+                        if (source is not None and source["role"] == MESSAGE_ROLE_ASSISTANT
+                                and source["request_id"] == own[0]):
+                            span, text = claim
+                            why = None
                     key = (span.evidence_id, span.byte_start, span.byte_end)
                     target = i in chosen and why is None
                     if target:
                         spans[key] = span
                         takers.setdefault(key, set()).add(statements.index(judged_against))
                     if key not in judged or target:
+                        calls = pick.stages[0].calls if pick.stages else 0
                         judged[key] = _Judged(span, text, pick.roles[i], target, why,
-                                              named=i in named)
+                                              nomination=statements.index(
+                                                  judged_against) if i in named else None,
+                                              named=i in named,
+                                              voted=target and _voted_repeat(pick, i),
+                                              primary=pick.primary[i] if pick.primary else (),
+                                              calls=calls)
         picked = [spans[key] for key in sorted(spans)][:MAX_RESTATING_SPANS - len(requests)]
         return (list(memories.values()), [*requests, *picked],
                 sum(pick.calls for pick in decided),
@@ -8557,17 +8703,20 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
                    for part in _naming_clauses(entry.span, entry.text, naming)),
                  *self._naming_sentences(scope, naming)]
         taken = [span for row in self._rows(scope, chain) for span in row.quotes]
+        copies: list[QuoteSpanV1] = []
         echoes = self._echoes(scope, [*quotes, *taken, *spans, *named], values,
-                              sources=rows.values())
+                              sources=rows.values(), copied=copies)
         if unjudged is not None and self._unsettled(
                 scope, statements, rows, [*quotes, *taken, *named, *echoes], naming):
             raise QuoteMemError("provider_unavailable",
                                 "The forget judge could not read what tells the fact") from unjudged
         named_keys = {_key(span) for span in named}
-        return self._id_restatements(
+        result = self._id_restatements(
             scope, list(self._heads(scope, list(rows)).values()), {*rows, *chain},
             list({_key(span): span for span in (*spans, *named, *echoes)}.values()),
             [entry for entry in judged if _key(entry.span) not in named_keys], clauses=True)
+        admitted = set(result.spans)
+        return replace(result, copies=tuple(span for span in copies if span in admitted))
 
     def _unsettled(self, scope: ScopeV1, statements: Sequence[str],
                    rows: Mapping[str, _Candidate], withheld: Sequence[QuoteSpanV1],
@@ -8640,7 +8789,8 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
                 *self._quoted(scope, [span for row in own for span in row.quotes])]
 
     def _echoes(self, scope: ScopeV1, withheld: Sequence[QuoteSpanV1],
-                values: Sequence[str], *, sources: Iterable[_Candidate]) -> list[QuoteSpanV1]:
+                values: Sequence[str], *, sources: Iterable[_Candidate],
+                copied: list[QuoteSpanV1] | None = None) -> list[QuoteSpanV1]:
         """The clauses of the assistant's replies, in the sessions of the Evidence a complete
         forget withholds (``withheld``), that say nothing but the forgotten fact
         (``forget_admission.echoes``): "Shanghai" of "Shanghai, noted." once "I live in
@@ -8712,6 +8862,8 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
                     if not any(first < end and start < last for start, end in occupied):
                         found.append(QuoteSpanV1(evidence_id=row["object_id"],
                                                  byte_start=first, byte_end=last))
+                        if copied is not None:
+                            copied.append(found[-1])
                 # A short number is not an identifier on its own. Only
                 # bind an unquoted, single-value exchange echoed by the
                 # user, assistant and tool in the same Add. Other matches
@@ -8728,6 +8880,8 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
                                 and bound.get((row["session_id"], row["request_id"])) == code):
                             found.append(QuoteSpanV1(evidence_id=row["object_id"],
                                                      byte_start=first, byte_end=last))
+                            if copied is not None:
+                                copied.append(found[-1])
                             continue
                         # Repetition alone can be a shared room number.
                         # Only bind a result with a field boundary before
@@ -8764,6 +8918,8 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
         for roles in copies.values():
             if {MESSAGE_ROLE_USER, MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL} <= roles.keys():
                 found.extend(chain.from_iterable(roles.values()))
+                if copied is not None:
+                    copied.extend(chain.from_iterable(roles.values()))
         return found
 
     def _quoted_request(self, span: QuoteSpanV1) -> bool:
@@ -9522,9 +9678,9 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
             decided = [future.result() for future in futures]
         found: set[str] = set()
         for (_, shared), pick in zip(jobs, decided, strict=True):
-            for i in {*pick.targets, *(i for i, role in enumerate(pick.roles)
-                                       if role in _PARTS)}:
-                found.add(shared[i].memory_id)
+            for i, row in enumerate(shared):
+                if _voted_repeat(pick, i):
+                    found.add(row.memory_id)
         return found, sum(pick.calls for pick in decided)
 
     def _summaries(self, scope: ScopeV1) -> list[_Candidate]:
@@ -9847,6 +10003,7 @@ def forget_pick_sender(
         )
         if hashlib.sha256(request.messages[0].content.encode("utf-8")).hexdigest() != digest:
             raise QuoteMemError("binding_mismatch", "The forget pick changed its pinned prompt")
+        request = forget_thinking.apply(request)
         try:
             output = provider.infer(request).output
         except QuoteMemError as error:
@@ -9857,6 +10014,8 @@ def forget_pick_sender(
             return output
         return None
 
+    if binding.provider == "openai":
+        hedge_seconds = forget_thinking.hedge_seconds(hedge_seconds)
     if hedge_seconds is None:
         return send
 

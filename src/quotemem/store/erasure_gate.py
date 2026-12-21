@@ -42,6 +42,8 @@ about what was erased, and recovery resumes a fence before any request is served
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import math
 import secrets
 import threading
 import time
@@ -49,7 +51,7 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from functools import cached_property
 from itertools import count
 from typing import Final, Protocol
@@ -314,6 +316,12 @@ class Withheld:
 
     memory_ids: frozenset[str] = frozenset()
     spans: tuple[QuoteSpanV1, ...] = ()
+    pending: InitVar[frozenset[str]] = frozenset()
+
+    def __post_init__(self, pending: frozenset[str]) -> None:
+        """Also hold the old version until its approved edit has been published."""
+        if pending:
+            object.__setattr__(self, "memory_ids", self.memory_ids | pending)
 
     def __bool__(self) -> bool:
         return bool(self.memory_ids or self.spans)
@@ -338,6 +346,15 @@ class Withheld:
     def evidence(self, evidence_id: str) -> bool:
         """Whether any span of one Evidence row is withheld."""
         return evidence_id in self._by_evidence
+
+
+def unplaced_vector(identity: str, dimension: int) -> tuple[float, ...]:
+    """Supply a unit vector independent of lost text when a rebuild lacks an embedding."""
+    stream = b""
+    while len(stream) * 8 < dimension:
+        stream += hashlib.sha256(f"{len(stream)}:{identity}".encode()).digest()
+    size = 1 / math.sqrt(dimension)
+    return tuple(size if stream[at // 8] >> at % 8 & 1 else -size for at in range(dimension))
 
 
 @dataclass
@@ -392,6 +409,7 @@ class ErasureGate:
         self._read_waiters: dict[str, int] = {}
         self._unheld: dict[int, list[str]] = {}
         self._attended: dict[str, Withheld] = {}
+        self._verifying: set[tuple[str, int]] = set()
         self._series: dict[str, dict[str, Withheld]] = {}
         self._adding: dict[str, set[object]] = {}
         self._requested: set[str] = set()
@@ -647,7 +665,7 @@ class ErasureGate:
     @contextmanager
     def withhold(
         self, scope_id: str, memory_ids: Sequence[str], spans: Sequence[QuoteSpanV1] = (),
-        *, seconds: float | None = None,
+        *, seconds: float | None = None, pending: frozenset[str] = frozenset(),
     ) -> Iterator[None]:
         """Withhold memories and Evidence spans from reads of one scope for the body.
 
@@ -659,6 +677,8 @@ class ErasureGate:
         never expires: a forget never erases what it has shown again. Its run checks the
         request's end before each admission instead (`check_request_end`).
         """
+        if pending:
+            memory_ids = (*memory_ids, *pending)
         if not memory_ids and not spans:
             yield
             return
@@ -784,6 +804,25 @@ class ErasureGate:
             self._expire()
             return self._epochs.get(scope_id, 0)
 
+    @contextmanager
+    def verifying(self, scope_id: str) -> Iterator[None]:
+        """Read the physical result during the owner's lexical receipt check.
+
+        A transient hold must neither conceal a failed write nor veto the
+        post-write read. Other callers and durable fences see no change.
+        """
+        key = scope_id, threading.get_ident()
+        with self._cond:
+            entered = self.holds(scope_id) and key not in self._verifying
+            if entered:
+                self._verifying.add(key)
+        try:
+            yield
+        finally:
+            if entered:
+                with self._cond:
+                    self._verifying.discard(key)
+
     def withheld(self, scope_id: str) -> Withheld:
         """What reads of ``scope_id`` withhold now (expired holds dropped), with what a forget
         refused for good keeps withheld while its fence waits for repair (`attend`)."""
@@ -798,7 +837,9 @@ class ErasureGate:
             if not self._holds:
                 return attended
             self._expire()
-            holds = [hold for hold in self._holds.values() if hold.scope_id == scope_id]
+            checking = (scope_id, threading.get_ident()) in self._verifying
+            holds = [hold for hold in self._holds.values() if hold.scope_id == scope_id
+                     and not (checking and hold.thread == threading.get_ident())]
         if not holds:
             return attended
         return Withheld(frozenset[str]().union(attended.memory_ids,

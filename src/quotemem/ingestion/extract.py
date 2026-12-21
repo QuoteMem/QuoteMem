@@ -132,7 +132,9 @@ from quotemem.service.forget_hooks import (
     HookStore,
     SentenceParse,
     add_parsed,
+    unattended_server,
 )
+from quotemem.store.extraction_budget import pending_binding
 
 if TYPE_CHECKING:
     from quotemem.ingestion.extraction_stage import StoredReply, UnitCallNumber
@@ -735,70 +737,12 @@ def _start_supplement(
         pool.shutdown(wait=False)
 
 
-def extract(
-    context: ExtractionContext,
-    policy: ExtractionPolicyConfigV2,
-    provider: StructuredInferenceProvider,
-    *,
-    authorize: Callable[[], None],
-    allowance: ExtractionAllowance,
-    bind: Callable[[str, object], ContentBindingDigest] | None = None,
-    store: HookStore | None = None,
-) -> ExtractionResult | None:
-    """Send one logical extraction call for a frozen unit and admit its reply.
-
-    Args:
-        context: the selected or reconstructed context, already persisted.
-        policy: The owner's frozen extraction config, including its template and definitions.
-        provider: the structured provider, which owns retries and regeneration.
-        authorize: Recheck grant, lease, cancellation and privacy validity. Called
-            before allowance creation, before every physical send (including
-            retries), after the reply and after admission. Failures propagate.
-        allowance: Bind the durable reservation and deadline for this unit and
-            logical call, using the supplied frozen binding. Authorization wraps
-            the allowance so a revoked send fails before its reservation.
-        bind: The workspace's keyed content binding, for the name check's request
-            digests; None keeps the unit's.
-        store: The user's store, for the words a message's request parse is shown.
-
-    Returns:
-        The verbatim result and pure admission, or None without allocating an
-        allowance or invoking the provider when no readable fresh source exists.
-
-    Raises:
-        ExtractionRefused: A content fault after the transport finishes its
-            allowed regenerations; output_bound is never regenerated. The
-            original ProviderError remains the cause with its diagnostics.
-        ProviderError: Network failures and invalid provider metadata/envelopes;
-            these pause the owner rather than refusing its extraction output.
-        QuoteMemError: Revoked authority, exhausted owner allowance, or binding mismatch.
-
-    This function performs no persistence. The integration must replay any
-    stored reply with ``replay_admission`` before invoking it, and atomically
-    recheck authority at the Writer boundary before storing reply and admission.
-
-    A policy with a supplement rule sends its supplement request at the same time
-    (`supplement_request`), outside the call's send allowance, and waits for both; the
-    supplement's facts join the reply before admission (`merged_reply`) and its tokens
-    the reply's usage, so the stored reply is the one replay reads. A supplement that
-    fails is left out and the extraction reply stands alone. As soon as the supplement
-    answers, the session rollup request follows it (`rollup_request`), still beside the
-    extraction call; its fact follows the supplement's (`with_rollup`) and its tokens join
-    the usage too. A rollup that fails, or whose fact cannot stand, is left out.
-
-    In an ``agent`` release, when the merged reply's admission needs name checks
-    (``Admission.check_items``: a fact gives a stored one a name a letter or two off one of
-    its names, or writes their name that way), they are asked next (`name_checks`: each call
-    of checks sent twice, as two votes), with their own send allowances, and recorded with
-    the reply (`with_name_checks`), whose admission then reads their votes; their tokens stay
-    apart from the reply's usage. The second admission needs exactly the checks the first did,
-    else ``binding_mismatch``.
-    """
-    authorize()
-    if not any(source.fresh and source.readable_texts() for source in context.sources):
-        return None
-    pipeline = extraction_pipeline(policy.parameters.pipeline_version)
-    binding, request = extraction_request(context, policy)
+def _infer(
+    context: ExtractionContext, policy: ExtractionPolicyConfigV2,
+    provider: StructuredInferenceProvider, authorize: Callable[[], None],
+    allowance: ExtractionAllowance, binding: InferenceBindingV1, request: InferenceRequest,
+) -> tuple[InferenceResult, ReplyStructure | None]:
+    """Collect the extraction and optional supplements before asking the request reader."""
     extra = supplement_request(context, policy)
     supplemented = _Supplemented(None, None)
     check: Callable[[], None] | None = None
@@ -842,6 +786,92 @@ def extract(
             if fact is not None:
                 output = with_rollup(output, fact)
 
+    return result.model_copy(update={"output": output, "usage": usage}), structure
+
+
+def extract(
+    context: ExtractionContext,
+    policy: ExtractionPolicyConfigV2,
+    provider: StructuredInferenceProvider,
+    *,
+    authorize: Callable[[], None],
+    allowance: ExtractionAllowance,
+    bind: Callable[[str, object], ContentBindingDigest] | None = None,
+    store: HookStore | None = None,
+    replies: WriterReplies | None = None,
+    call: UnitCallNumber = 0,
+) -> ExtractionResult | None:
+    """Send one logical extraction call for a frozen unit and admit its reply.
+
+    Args:
+        context: the selected or reconstructed context, already persisted.
+        policy: The owner's frozen extraction config, including its template and definitions.
+        provider: the structured provider, which owns retries and regeneration.
+        authorize: Recheck grant, lease, cancellation and privacy validity. Called
+            before allowance creation, before every physical send (including
+            retries), after the reply and after admission. Failures propagate.
+        allowance: Bind the durable reservation and deadline for this unit and
+            logical call, using the supplied frozen binding. Authorization wraps
+            the allowance so a revoked send fails before its reservation.
+        bind: The workspace's keyed content binding, for the name check's request
+            digests; None keeps the unit's.
+        store: The user's store, for the words a message's request parse is shown.
+        replies: The owner's storage for a paid reply awaiting the request reader.
+        call: Its logical call number.
+
+    Returns:
+        The verbatim result and pure admission, or None without allocating an
+        allowance or invoking the provider when no readable fresh source exists.
+
+    Raises:
+        ExtractionRefused: A content fault after the transport finishes its
+            allowed regenerations; output_bound is never regenerated. The
+            original ProviderError remains the cause with its diagnostics.
+        ProviderError: Network failures and invalid provider metadata/envelopes;
+            these pause the owner rather than refusing its extraction output.
+        QuoteMemError: Revoked authority, exhausted owner allowance, or binding mismatch.
+
+    Only an unanswered read checkpoints a pending reply. The integration must replay any
+    stored reply with ``replay_admission`` before invoking it, and atomically
+    recheck authority at the Writer boundary before storing reply and admission.
+
+    A policy with a supplement rule sends its supplement request at the same time
+    (`supplement_request`), outside the call's send allowance, and waits for both; the
+    supplement's facts join the reply before admission (`merged_reply`) and its tokens
+    the reply's usage, so the stored reply is the one replay reads. A supplement that
+    fails is left out and the extraction reply stands alone. As soon as the supplement
+    answers, the session rollup request follows it (`rollup_request`), still beside the
+    extraction call; its fact follows the supplement's (`with_rollup`) and its tokens join
+    the usage too. A rollup that fails, or whose fact cannot stand, is left out.
+
+    In an ``agent`` release, when the merged reply's admission needs name checks
+    (``Admission.check_items``: a fact gives a stored one a name a letter or two off one of
+    its names, or writes their name that way), they are asked next (`name_checks`: each call
+    of checks sent twice, as two votes), with their own send allowances, and recorded with
+    the reply (`with_name_checks`), whose admission then reads their votes; their tokens stay
+    apart from the reply's usage. The second admission needs exactly the checks the first did,
+    else ``binding_mismatch``.
+    """
+    authorize()
+    if not any(source.fresh and source.readable_texts() for source in context.sources):
+        return None
+    pipeline = extraction_pipeline(policy.parameters.pipeline_version)
+    binding, request = extraction_request(context, policy)
+    waiting = None if replies is None else replies.pending(binding, request, call)
+    if waiting is None:
+        result, structure = _infer(
+            context, policy, provider, authorize, allowance, binding, request,
+        )
+    else:
+        result, structure = waiting, None
+        if not HOOKS.add_parse:
+            raise ProviderError("unavailable")
+    if not isinstance(result.output, ExtractOutputV12):
+        raise QuoteMemError("binding_mismatch", "A pending extraction lost its output")
+    output, usage = result.output, result.usage
+    with provider_attempts(authorize):
+        check = current_provider_attempt()
+
     def admitted_reply(reply: ExtractOutputV12) -> Admission:
         return admit(
             reply, context, pipeline.profile,
@@ -865,8 +895,19 @@ def extract(
                     policy.parameters.pipeline_version).judge_read_timeout_ms), bind),
             bind=bind, store=store,
             turns=add_turn_sources(context)))
+        if (waiting is not None or unattended_server()) and any(
+            span.unanswered for spans in readings.values() for span in spans
+        ):
+            if replies is not None and waiting is None:
+                replies.defer(binding, request, call, result)
+            raise ProviderError("unavailable")
+        if waiting is not None and any(
+            source.source_id not in readings for source in context.sources
+            if source.fresh and source.attribution.authenticated_self and source.readable_texts()
+        ):
+            raise ProviderError("unavailable")
         context = replace(context, request_parses=support_readings(context, readings, store))
-    if structure is None:
+    if structure is None and not (waiting is not None and structure_enabled()):
         output = split_proposals(
             output, context, agent=agent_release(policy),
             model_review=policy.parameters.judge_mode != JUDGE_MODES["lean-local"],
@@ -1028,39 +1069,79 @@ class WriterReplies:
 
     def _identity(
         self, binding: InferenceBindingV1, request: InferenceRequest, call: UnitCallNumber,
+        *, pending: bool = False,
     ) -> OutputIdentity:
         if self.ticket.run_id is None:
             raise QuoteMemError("invalid_write_mode", "A unit's reply needs its admitted Add owner")
         return OutputIdentity(
             run_id=self.ticket.run_id, purpose="extract", input_digest=request.input_digest,
-            inference_binding_digest=integrity_digest(binding), call_no=call,
+            inference_binding_digest=pending_binding(
+                integrity_digest(binding), self.ticket.scope_id, self.ticket.erase_epoch,
+                self.ticket.consent_epoch,
+            ) if pending else integrity_digest(binding), call_no=call,
         )
 
     def _lookup(
         self, binding: InferenceBindingV1, request: InferenceRequest,
-    ) -> dict[UnitCallNumber, tuple[ArtifactId, StoredInferenceOutput]]:
+    ) -> dict[tuple[UnitCallNumber, bool], tuple[ArtifactId, StoredInferenceOutput]]:
         identity = self._identity(binding, request, 0)
-        found: dict[UnitCallNumber, tuple[ArtifactId, StoredInferenceOutput]] = {}
+        staged = self._identity(binding, request, 0, pending=True)
+        found: dict[tuple[UnitCallNumber, bool], tuple[ArtifactId, StoredInferenceOutput]] = {}
         for reference, body in self.writer.find_logical_candidates(identity.run_id,
                                                                    "llm_output"):
             # A unit's replies are those of its input in its context: two units of one Add
             # whose messages repeat the same text share an input digest, not a context
             # (the messages around them), and each keeps its own reply.
             if not isinstance(body, StoredInferenceOutput) or (
-                body.purpose, body.input_digest, body.inference_binding_digest,
-                body.context_digest,
-            ) != (identity.purpose, identity.input_digest, identity.inference_binding_digest,
-                  request.context_digest):
+                body.purpose, body.input_digest, body.context_digest,
+            ) != (identity.purpose, identity.input_digest, request.context_digest):
                 continue
-            if body.call_no in found:
+            pending = body.inference_binding_digest == staged.inference_binding_digest
+            if not pending and body.inference_binding_digest != identity.inference_binding_digest:
+                continue
+            if (body.call_no, pending) in found:
                 raise QuoteMemError("artifact_digest_collision",
                                     "A unit's call has more than one stored reply")
-            call_identity = self._identity(binding, request, body.call_no)
+            call_identity = self._identity(binding, request, body.call_no, pending=pending)
             if body != stored_output(call_identity, request, stored_result(body)):
                 raise QuoteMemError("binding_mismatch",
                                     "A stored reply differs from its frozen request")
-            found[body.call_no] = (reference, body)
+            found[body.call_no, pending] = (reference, body)
         return found
+
+    def pending(
+        self, binding: InferenceBindingV1, request: InferenceRequest, call: UnitCallNumber,
+    ) -> InferenceResult | None:
+        """Recover only a pre-admission reply from the same owner, epochs and frozen inputs."""
+        found = self._lookup(binding, request).get((call, True))
+        if found is None:
+            return None
+        if found[1].admission is not None:
+            raise QuoteMemError("binding_mismatch", "A pending reply cannot decide admission")
+        self.authorize()
+        return stored_result(found[1])
+
+    def defer(
+        self, binding: InferenceBindingV1, request: InferenceRequest, call: UnitCallNumber,
+        result: InferenceResult,
+    ) -> None:
+        """Checkpoint the merged reply under a separate binding before pausing the owner."""
+        body = stored_output(self._identity(binding, request, call, pending=True), request, result)
+        self.authorize()
+        self.writer.put_logical_artifact(
+            self.ticket, "llm_output", body, security_level="restricted", created_at=self.clock(),
+        )
+
+    def _discard_pending(self, waiting: tuple[ArtifactId, StoredInferenceOutput] | None) -> None:
+        """After the admitted reply is durable, retire only its unreferenced checkpoint."""
+        from quotemem.store.finalize_privacy import delete_record_groups
+        from quotemem.store.privacy_compensation import record_groups
+
+        if waiting is not None:
+            with self.writer.write_scope():
+                self.authorize()
+                self.writer.check_ticket(self.ticket)
+                delete_record_groups(self.writer, record_groups(self.writer, [waiting[0]]))
 
     def stored(self, context: ExtractionContext) -> tuple[StoredReply, ...]:
         """Return the unit's stored replies with their admission records, in call order.
@@ -1083,10 +1164,15 @@ class WriterReplies:
 
         binding, request = extraction_request(context, self.policy)
         replies: list[StoredReply] = []
-        for call, (reference, body) in sorted(self._lookup(binding, request).items()):
+        found = self._lookup(binding, request)
+        for (call, pending), (reference, body) in sorted(found.items()):
+            if pending:
+                continue
             if not isinstance(body.output, ExtractOutputV12):
                 raise QuoteMemError("binding_mismatch",
                                     "A unit's stored reply has another output contract")
+            # Also finish cleanup after a crash between the final put and retirement.
+            self._discard_pending(found.get((call, True)))
             replies.append(StoredReply(reference, call, body.output, body.admission))
         return tuple(replies)
 
@@ -1118,7 +1204,8 @@ class WriterReplies:
         if extraction.result.admission != extraction.admission.record:
             raise QuoteMemError("binding_mismatch", "A reply lost its admission record")
         body = stored_output(self._identity(binding, request, call), request, extraction.result)
-        found = self._lookup(binding, request).get(call)
+        stored = self._lookup(binding, request)
+        found = stored.get((call, False))
         if found is not None:
             reference, existing = found
             if canonical_json(existing) != canonical_json(body):
@@ -1128,6 +1215,8 @@ class WriterReplies:
             return reference
         self.authorize()
         now = self.clock()
-        return self.writer.put_logical_artifact(
+        reference = self.writer.put_logical_artifact(
             self.ticket, "llm_output", body, security_level="restricted", created_at=now,
         )
+        self._discard_pending(stored.get((call, True)))
+        return reference

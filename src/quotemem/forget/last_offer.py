@@ -196,7 +196,7 @@ def words_units(words: str, spans: Sequence[QuoteSpanV1],
             n=1, item=ItemRef(memory_id=row.memory_id, revision_id=row.revision_id,
                               part=PART_REWORD, after_digest=row.statement_digest),
             change=CUT, now=row.statement, after=row.statement,
-            statement_digest=row.statement_digest, sources=mine))
+            statement_digest=row.statement_digest, sources=mine, spelling=statement_digest(words)))
     held = [span for unit in units for span in unit.sources]
     if free := tuple(span for span in left if span not in held):
         units.append(UnitV1(n=1, item=None, change=SENTENCE_ONLY, now=words, after=None,

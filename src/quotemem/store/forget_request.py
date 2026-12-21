@@ -24,7 +24,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from pydantic import ValidationError
 
-from quotemem.core.entities import SEALED_STATEMENT_PREFIX, MemorySnapshotV2, QuoteSpanV1
+from quotemem.core.early_check import letter_scripts, marked_terms
+from quotemem.core.entities import SEALED_STATEMENT_PREFIX, USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_consent import (
     CONSENT_PURPOSE,
@@ -34,16 +35,27 @@ from quotemem.core.forget_consent import (
     ItemRef,
     consent_parts,
 )
+from quotemem.core.forget_detail import _FIRST_PERSON  # pyright: ignore[reportPrivateUsage]
+from quotemem.core.forget_left import user_verb, verb_stem
+from quotemem.core.forget_match import negated
 from quotemem.core.forget_receipts import ForgetChangedV1
+from quotemem.core.forget_reword import assigns_only
 from quotemem.core.identity import ContentBindingDigest
+from quotemem.core.privacy import clause_pieces, clause_words
 from quotemem.core.query import ScopeV1
-from quotemem.core.statement import statement_digest
+from quotemem.core.readability import WITHHELD_MARKER
+from quotemem.core.relearn import discourse_word
+from quotemem.core.shared_clause import own_stretches
+from quotemem.core.statement import statement_digest, token_contained, token_spans
+from quotemem.forget.guard import bound_spans, same_statement, valid_edit
 from quotemem.forget.request_record import (
     ADMIN,
     BY_VOTES,
+    DONE,
     EXPIRED,
     JUDGED,
     KEPT,
+    MAX_RANGES,
     MAX_UNITS,
     OPEN,
     OPEN_FAMILY,
@@ -74,10 +86,15 @@ from quotemem.forget.request_record import (
     move,
     with_votes,
 )
-from quotemem.store.entity_ops import TxnRows
+from quotemem.forget.units import lost_words
+from quotemem.store.entity_ops import TxnRows, requoted_from
+from quotemem.store.forget_admission import names_value
+from quotemem.store.forget_guard import accepted_group, grounded, surface
 from quotemem.store.indexed import MAX_PAGE_SIZE, EvidenceRows, MemoryTableRows, RevisionRows
 from quotemem.store.memory_commit import readability
 from quotemem.store.metadata import StrictModel
+from quotemem.store.readable_effect import remaining
+from quotemem.store.withheld_bytes import opened_tombstones, original_row, original_rows
 
 if TYPE_CHECKING:
     from quotemem.store.writer import RowWrite, Writer
@@ -251,6 +268,31 @@ def request_id(writer: Writer, scope: ScopeV1, session: str, turn: str,
         scope.scope_id, session, turn, min((start for start, _ in parse.asked), default=0)])
 
 
+def _command_offset(writer: Writer, scope: ScopeV1, said: SaidV1, words: str,
+                    parse: ParsedRequest) -> int | None:
+    """Bind a read of one command to its unique occurrence in an already stored turn."""
+    if said.evidence is None or not parse.asked:
+        return 0
+    needle = words.encode()
+    if not needle or any(not 0 <= a < b <= len(needle) for a, b in (
+            *parse.asked, *((parse.told,) if parse.told else ()))):
+        return None
+    session, add, ordinal = said.evidence
+    rows = _evidence(writer, EvidenceRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                                          session_id=session, request_id=add))
+    parts = (part for part in rows if part["ordinal"] == ordinal)
+    raw = bytearray()
+    for part in sorted(original_rows(writer, parts), key=lambda row: row["byte_start"]):
+        if (part["role"] != _USER or part["state"] != _ACTIVE
+                or part["byte_start"] != len(raw)):
+            return None
+        raw.extend(part["text"].encode())
+        if part["byte_end"] != len(raw):
+            return None
+    start = raw.find(needle)
+    return start if start >= 0 and raw.find(needle, start + 1) < 0 else None
+
+
 def open_request(writer: Writer, scope: ScopeV1, said: SaidV1, words: str, parse: ParsedRequest,
                  *, principal: str, session: str, turn: str, now: int | None = None) -> str:
     """The record of a request that was just read: the one stored, or a new one.
@@ -279,6 +321,13 @@ def open_request(writer: Writer, scope: ScopeV1, said: SaidV1, words: str, parse
                 raise QuoteMemError("operation_conflict", "The turn repeats with other words")
             return before.id
         received = writer.get_control("commit_seq")
+        # The command window binds the parse. Only the positively named runs in
+        # that window may be hidden, even when the turn arrives after settlement.
+        protected = (*parse.limits, *parse.siblings,
+                     *((parse.told,) if parse.told is not None else ()))
+        outside = remaining(parse.asked, parse.named) if parse.named else ()
+        inside = remaining(parse.asked, outside)
+        masks = tuple(remaining(inside, protected))[:MAX_RANGES]
         return _put(writer, ForgetRequestV1(
             id=key, scope_id=scope.scope_id, principal_id=principal,
             session=_session(writer, scope, session), turn=turn_key(writer, scope, turn),
@@ -286,7 +335,9 @@ def open_request(writer: Writer, scope: ScopeV1, said: SaidV1, words: str, parse
             said=said.model_copy(update={
                 "received_seq": 0 if received is None else int(received["value"]["seq"])}),
             words=_seal(writer, scope.scope_id, key, _SEAL_MESSAGE, words),
-            asked=parse.asked, limits=parse.limits, selects=parse.selects,
+            asked=parse.asked, command_ranges=masks if masks != parse.asked else None,
+            command_offset=_command_offset(writer, scope, said, words, parse),
+            limits=parse.limits, selects=parse.selects,
             told=parse.told, named=parse.named, whole=parse.whole,
             created_at=now, updated_at=now, expires_at=now + READ_TTL_MS), now).id
 
@@ -382,6 +433,11 @@ def close_units(writer: Writer, scope: ScopeV1, record_id: str, units: Sequence[
         found = _live(writer, scope, record_id)
         if found.state != READ:
             raise QuoteMemError("operation_conflict", "The units of the request are closed")
+        if (found.command_offset is None and found.said.evidence and not unread and not unseen
+                and (found.asked if found.command_ranges is None else found.command_ranges)):
+            # No safe location for the command. A successful memory removal
+            # alone cannot certify that the stored request was covered.
+            unread = 1
         _put(writer, _checked(found, now, mentions=tuple(mentions), unread=unread + max(
             0, len(unseen) - MAX_UNITS), unseen=tuple(unseen)[:MAX_UNITS], units=tuple(
             _sealed_unit(writer, scope.scope_id, found.id, unit.model_copy(
@@ -399,14 +455,20 @@ def record_votes(writer: Writer, scope: ScopeV1, record_id: str,
 
 
 def ask_told(writer: Writer, scope: ScopeV1, record_id: str, *, now: int | None = None) -> None:
-    """What the parse took for something told beside the request was asked for too: its words
-    are the request's own from here on (`own_words`)."""
+    """A settled further vote made the putative replacement part of the request."""
     now = _at(now)
     with writer.write_scope():
         found = _live(writer, scope, record_id)
         if found.told is not None:
-            _put(writer, _checked(
-                found, now, told=None, asked=tuple(sorted((*found.asked, found.told)))), now)
+            asked = tuple(sorted(set((*found.asked, found.told))))
+            if len(asked) > MAX_RANGES:
+                return
+            masks = found.asked if found.command_ranges is None else found.command_ranges
+            approved = tuple(sorted(set((*masks, *remaining([found.told], found.limits)))))
+            if len(approved) > MAX_RANGES:
+                return
+            _put(writer, _checked(found, now, told=None, asked=asked,
+                                  command_ranges=None if approved == asked else approved), now)
 
 
 def own_words(writer: Writer, record: ForgetRequestV1) -> tuple[QuoteSpanV1, ...]:
@@ -414,23 +476,46 @@ def own_words(writer: Writer, record: ForgetRequestV1) -> tuple[QuoteSpanV1, ...
     and those of the answer it got, clipped to their Evidence parts. A message whose turn is
     not stored (`link`) has none yet."""
     answer = record.answer
-    return (*_stored_at(writer, record.scope_id, record.said.evidence, record.asked),
+    masks = record.asked if record.command_ranges is None else record.command_ranges
+    return (*_stored_at(writer, record.scope_id, record.said.evidence, record.in_message(masks)),
             *(() if answer is None else _stored_at(
                 writer, record.scope_id, answer.evidence, answer.asked)))
 
 
 def earlier_words(writer: Writer, scope: ScopeV1, record: ForgetRequestV1,
                   memory_ids: Set[str]) -> tuple[QuoteSpanV1, ...]:
-    """The own words of the earlier requests of the same conversation that were about one of
-    ``memory_ids``: a person who asks again until it is clear made one request, and what
-    finishes it takes the words of every turn."""
+    """Earlier requests by this person in this conversation, wholly resolved by this choice.
+
+    One matching memory in a longer list does not authorize the entire earlier turn.
+    A repeated question with the same choices can have several alternatives but just
+    one request. Match the entire stored message and its approved ranges in that case.
+    """
     if record.origin != PERSON or not memory_ids:
         return ()
-    return tuple(
-        span for other in requests_of(writer, scope)
-        if other.id != record.id and other.origin == PERSON and other.session == record.session
-        and other.created_at <= record.created_at and not memory_ids.isdisjoint(about(other))
-        for span in own_words(writer, other))
+    parts = _Parts(writer, scope)
+
+    def message(row: ForgetRequestV1) -> tuple[tuple[int, int, str], ...]:
+        if row.said.evidence is None:
+            return ()
+        session, add, ordinal = row.said.evidence
+        rows = parts.around([{"session_id": session, "request_id": add, "ordinal": ordinal}])
+        return tuple(sorted((part["byte_start"], part["byte_end"], part["text"])
+                            for part in rows if part["role"] == _USER))
+
+    earlier: list[QuoteSpanV1] = []
+    for other in requests_of(writer, scope):
+        if (other.id == record.id or other.origin != PERSON or other.session != record.session
+                or other.principal_id != record.principal_id or other.created_at > record.created_at
+                or memory_ids.isdisjoint(named := about(other))):
+            continue
+        if set(named) <= memory_ids or (
+                other.state == KEPT and other.answer is None and record.answer is not None
+                and other.said.speaker == record.said.speaker and set(named) == set(about(record))
+                and other.asked == record.asked and other.command_ranges == record.command_ranges
+                and other.command_offset == record.command_offset
+                and (original := message(other)) and original == message(record)):
+            earlier.extend(own_words(writer, other))
+    return tuple(earlier)
 
 
 def _stored_at(writer: Writer, scope_id: str, evidence: tuple[str, str, int] | None,
@@ -441,12 +526,25 @@ def _stored_at(writer: Writer, scope_id: str, evidence: tuple[str, str, int] | N
     session, add, ordinal = evidence
     query = EvidenceRows(scope_kind="user", scope_id=scope_id, session_id=session,
                          request_id=add)
-    return tuple(
-        QuoteSpanV1(evidence_id=part["object_id"], byte_start=low, byte_end=high)
-        for part in _evidence(writer, query)
-        if (part["ordinal"], part["role"], part["state"]) == (ordinal, _USER, _ACTIVE)
-        for start, stop in ranges
-        if (low := max(start, part["byte_start"])) < (high := min(stop, part["byte_end"])))
+    spans: list[QuoteSpanV1] = []
+    for part in _evidence(writer, query):
+        if (part["ordinal"], part["role"], part["state"]) != (ordinal, _USER, _ACTIVE):
+            continue
+        base = part["byte_start"]
+        original = original_row(writer, part)
+        if original is None:
+            continue
+        raw = original["text"].encode()
+        for start, stop in ranges:
+            low, high = max(start, base), min(stop, part["byte_end"])
+            if low >= high or high - base > len(raw):
+                continue
+            try:
+                raw[low - base:high - base].decode()
+            except UnicodeDecodeError:
+                continue
+            spans.append(QuoteSpanV1(evidence_id=part["object_id"], byte_start=low, byte_end=high))
+    return tuple(spans)
 
 
 # The question and its answer -----------------------------------------------------------------
@@ -649,6 +747,27 @@ def agreed_spans(writer: Writer, record: ForgetRequestV1, units: Sequence[UnitV1
     return tuple(found[key] for key in sorted(found))
 
 
+def still_shown(writer: Writer, unit: UnitV1, head: _Row) -> bool:
+    """A guarded revision can move only along an unbroken chain of privacy requotes."""
+    if unit.item is None:
+        return False
+    if head["object_id"] == unit.item.revision_id:
+        return True
+    if head["snapshot"]["statement_digest"] != unit.statement_digest:
+        return False
+    visited: set[str] = set()
+    while unit.exact_sources and head["object_id"] != unit.item.revision_id:
+        if (head["object_id"] in visited or not head["previous_revision_id"]
+                or head["memory_id"] != unit.item.memory_id):
+            return False
+        visited.add(head["object_id"])
+        previous = writer.get_row("revision", head["previous_revision_id"])
+        if previous is None or not requoted_from(head, previous):
+            return False
+        head = previous
+    return True
+
+
 def _list(writer: Writer, record: ForgetRequestV1, origin: ConsentOrigin,
           units: Sequence[UnitV1]) -> ConsentV1:
     """The list of ``units``, each at its present head, which still says what was judged. A
@@ -672,8 +791,7 @@ def _list(writer: Writer, record: ForgetRequestV1, origin: ConsentOrigin,
                 head["snapshot"]["statement_digest"] == unit.item.after_digest):
             items.setdefault(memory_id, unit.item)
             continue
-        if head is None or (head["object_id"] != unit.item.revision_id and
-                            head["snapshot"]["statement_digest"] != unit.statement_digest):
+        if head is None or not still_shown(writer, unit, head):
             raise ConsentRefused("A memory changed since it was judged or shown")
         ref = unit.item.model_copy(update={"revision_id": head["object_id"]})
         if items.setdefault(memory_id, ref) != ref:
@@ -721,11 +839,15 @@ def _drawn(writer: Writer, scope: ScopeV1, found: ForgetRequestV1, numbers: Set[
            now: int) -> ForgetRequestV1:
     """``found`` with the memories an Add drew from its agreed sentences since it was read.
 
-    The sentence was shown as one no memory tells. Its Add can finish between the votes, or
-    the question, and the list: a memory that rests on those bytes alone says that sentence
-    and nothing else, so it goes under the same number. Every other later memory stays."""
+    The sentence's Add can finish between the votes and the list. A citation inside it
+    locates a candidate. The assertion must also match that sentence in order, including
+    polarity. A synthetic list of message ranges alone supplies no such assertion."""
     said = [unit for unit in found.units if unit.item is None and unit.n in numbers]
     if not said or len(found.units) >= MAX_UNITS:
+        return found
+    said = [unit for unit in opened(writer, found).units
+            if unit.n in numbers and unit.item is None and unit.now]
+    if not said:
         return found
     named = {unit.row for unit in found.units}
     txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, now, "")
@@ -736,13 +858,14 @@ def _drawn(writer: Writer, scope: ScopeV1, found: ForgetRequestV1, numbers: Set[
         if head is None or item["object_id"] in named or item["lifecycle_state"] != _ACTIVE:
             continue
         quotes = MemorySnapshotV2.model_validate(head["snapshot"]).quote_spans
-        unit = next((unit for unit in said if quotes and all(any(
+        statement = str(head["snapshot"]["statement"])
+        unit = next((unit for unit in said if quotes and unit.now and all(any(
             quote.evidence_id == span.evidence_id and span.byte_start <= quote.byte_start
             and quote.byte_end <= span.byte_end for span in unit.sources)
-            for quote in quotes)), None)
+            for quote in quotes) and same_statement(statement, unit.now)), None)
         if unit is not None:
             fresh.append(_sealed_unit(writer, scope.scope_id, found.id, UnitV1(
-                n=unit.n, change=WHOLE, now=head["snapshot"]["statement"], votes=unit.votes,
+                n=unit.n, change=WHOLE, now=statement, votes=unit.votes, exact_sources=True,
                 statement_digest=head["snapshot"]["statement_digest"], item=ItemRef(
                     memory_id=item["object_id"], revision_id=head["object_id"], part=WHOLE))))
     if not fresh:
@@ -851,9 +974,10 @@ class _Parts:
 
     def _of(self, session: str, add: str) -> list[_Row]:
         if (session, add) not in self._adds:
-            self._adds[session, add] = list(_evidence(self._writer, EvidenceRows(
+            rows = _evidence(self._writer, EvidenceRows(
                 scope_kind=self._scope.scope_kind, scope_id=self._scope.scope_id,
-                session_id=session, request_id=add)))
+                session_id=session, request_id=add))
+            self._adds[session, add] = list(original_rows(self._writer, rows))
         return self._adds[session, add]
 
     def around(self, quoted: Sequence[_Row]) -> list[_Row]:
@@ -920,9 +1044,11 @@ def _conversation(writer: Writer, scope: ScopeV1, facts: AdminFacts, now: int) -
 
 def _since_asked(writer: Writer, scope: ScopeV1, facts: AdminFacts, *, at: str, seq: str,
                  ) -> Callable[[Sequence[_Row]], bool]:
-    """Whether every one of some rows was written after the person asked for one of the named
-    tombstones, or for the named request itself: ``at`` and ``seq`` name the rows' time and
-    commit. A tombstone whose request is gone counts from its own time."""
+    """Apply the cutoff of the original request, or its tombstone if the request is gone.
+
+    The caller normally binds one act per target. An act naming several may
+    not borrow an earlier cutoff from one target to act on another.
+    """
     stones = [stone for stone in (writer.get_row("tombstone", key) for key in facts.tombstone_ids)
               if stone is not None and stone["scope_id"] == scope.scope_id]
     read = {run: record.said.received_seq for record in requests_of(writer, scope)
@@ -935,15 +1061,40 @@ def _since_asked(writer: Writer, scope: ScopeV1, facts: AdminFacts, *, at: str, 
     named = None if facts.request is None else load(writer, scope, facts.request)
     own = 0 if named is None or named.origin != PERSON else named.said.received_seq
 
-    return lambda rows: bool(rows) and (own > 0 and all(int(row[seq]) > own for row in rows)
-                                        or any(all(later(stone, row) for row in rows)
-                                               for stone in stones))
+    return lambda rows: bool(rows) and bool(own or stones) and all(
+        (not own or int(row[seq]) > own) and all(later(stone, row) for stone in stones)
+        for row in rows)
 
 
 def _told_again(writer: Writer, scope: ScopeV1, facts: AdminFacts,
                 ) -> Callable[[Sequence[_Row]], bool]:
     """Whether every one of some Evidence parts was received after the person asked."""
     return _since_asked(writer, scope, facts, at="ingested_at", seq="ingested_commit_seq")
+
+
+def _assertions(writer: Writer, scope: ScopeV1, facts: AdminFacts) -> tuple[str, ...]:
+    """Open only the original target. A matching Add or a fresh timestamp proves no text."""
+    stones = opened_tombstones(writer, (
+        stone for key in facts.tombstone_ids
+        if (stone := writer.get_row("tombstone", key)) is not None
+        and stone["scope_id"] == scope.scope_id))
+    statements = [str(stone["statement"]) for stone in stones]
+    if facts.request is not None:
+        record = load(writer, scope, facts.request)
+        if record is not None and record.origin == PERSON:
+            statements.extend(unit.now for unit in opened(writer, record).units
+                              if unit.now and unit.change == WHOLE and unit.n in record.taken)
+    return tuple(statements)
+
+
+def assertion_sources(writer: Writer, scope: ScopeV1, span: QuoteSpanV1,
+                      statements: Sequence[str]) -> tuple[QuoteSpanV1, ...]:
+    """Map a nominated quote back to the original occurrence, never a redacted display."""
+    part = original_row(writer, writer.get_row("evidence", span.evidence_id))
+    if (part is None or part["scope_id"] != scope.scope_id or part["state"] != _ACTIVE
+            or (text := surface(part, span)) is None):
+        return ()
+    return tuple(piece for statement in statements for piece in bound_spans(statement, text, span))
 
 
 def _enforce(writer: Writer, scope: ScopeV1, facts: AdminFacts, now: int) -> _Proof:
@@ -955,6 +1106,8 @@ def _enforce(writer: Writer, scope: ScopeV1, facts: AdminFacts, now: int) -> _Pr
     adds = frozenset(facts.adds)
 
     def proved(item: _Row, head: _Row) -> bool:
+        # The restatement decision already selected this ID. Check its provenance,
+        # without requiring a paraphrase to be a literal copy of the tombstone.
         cited = list(_cited(writer, item["object_id"]))
         return again(cited) or bool(cited) and written(
             [version for version in _versions(writer, item["object_id"])
@@ -965,7 +1118,7 @@ def _enforce(writer: Writer, scope: ScopeV1, facts: AdminFacts, now: int) -> _Pr
 
 
 def _taken_back(writer: Writer, scope: ScopeV1, facts: AdminFacts, item: _Row,
-                head: _Row) -> UnitV1 | None:
+                head: _Row, approved: Sequence[QuoteSpanV1]) -> UnitV1 | None:
     """A memory that stood before the person asked, and that an Add received later changed into
     telling the fact again: it says once more what it said before that Add. Its last wording
     drawn only from what was received before the request is the one; the later Adds' quotes go.
@@ -979,26 +1132,67 @@ def _taken_back(writer: Writer, scope: ScopeV1, facts: AdminFacts, item: _Row,
                 if (part := writer.get_row("evidence", span.evidence_id)) is not None
                 and again([part])]
 
-    new = later(head)
+    recent = later(head)
+    adds = frozenset(facts.adds)
+    if not recent or adds and any(
+            (part := writer.get_row("evidence", span.evidence_id)) is None
+            or (part["session_id"], part["request_id"]) not in adds for span in recent):
+        return None
     before = [version for version in _versions(writer, item["object_id"])
               if version["version"] < head["version"] and not later(version)]
-    if not new or not before:
+    if not before:
         return None
     stood = MemorySnapshotV2.model_validate(
         max(before, key=lambda version: version["version"])["snapshot"])
     if stood.erased or not stood.statement or (
             statement_digest(stood.statement) == head["snapshot"]["statement_digest"]):
         return None
+    current = str(head["snapshot"]["statement"])
+    removed = lost_words(current, stood.statement)
+    matched = [text for text in _assertions(writer, scope, facts)
+               if same_statement(current, text) or token_contained(removed, text)]
+    new = [piece for span in recent
+           for piece in assertion_sources(writer, scope, span, matched)]
+    # A supplement can paraphrase the forgotten fact. The vote on the
+    # changed head is separate from the vote on its newly added citation.
+    if not new and adds and len(recent) == 1 and token_contained(stood.statement, current) and any(
+            span.evidence_id == recent[0].evidence_id
+            and span.byte_start <= recent[0].byte_start
+            and recent[0].byte_end <= span.byte_end for span in approved):
+        new = recent
+    if not new:
+        return None
+    if not grounded(
+            current, stood.statement,
+            (tuple(stood.quote_spans[i] for i in group) for group in stood.support_groups),
+            lambda key: original_row(writer, writer.get_row("evidence", key)),
+            named=False, tie=None):
+        # A translation already stored on this exact memory has an original
+        # correspondence. Only reuse it with a complete surviving support group.
+        for group in stood.support_groups:
+            texts: list[str] = []
+            for index in group:
+                quote = stood.quote_spans[index]
+                row = original_row(writer, writer.get_row("evidence", quote.evidence_id))
+                if (row is None or row["scope_id"] != scope.scope_id or row["state"] != _ACTIVE
+                        or row["withheld_spans"] or not (text := surface(row, quote))):
+                    break
+                texts.append(text)
+            if len(texts) == len(group) and valid_edit(
+                    current, stood.statement, texts, correspondence=stood.statement):
+                break
+        else:
+            return None
     return UnitV1(
         n=1, change="reword", now=None, after=stood.statement,
         item=ItemRef(memory_id=item["object_id"], revision_id=item["current_revision_id"],
                      part="reword", after_digest=statement_digest(stood.statement)),
-        statement_digest=head["snapshot"]["statement_digest"], sources=tuple(new))
+        statement_digest=head["snapshot"]["statement_digest"], sources=tuple(new),
+        exact_sources=True)
 
 
 def _replay(writer: Writer, scope: ScopeV1, facts: AdminFacts, now: int) -> _Proof:
-    """A rebuild repeats an old forget: its tombstone stands here, and the memory says the
-    forgotten statement or is drawn only from Adds the old store took before that forget."""
+    """Check a selected replay against the tombstone or the original named Adds."""
     digests = {stone["statement_digest"] for stone in (
         writer.get_row("tombstone", key) for key in facts.tombstone_ids)
         if stone is not None and stone["scope_id"] == scope.scope_id}
@@ -1015,29 +1209,30 @@ def _replay(writer: Writer, scope: ScopeV1, facts: AdminFacts, now: int) -> _Pro
 
 
 def _value(writer: Writer, scope: ScopeV1, facts: AdminFacts, now: int) -> _Proof:
-    """One of its versions, also an earlier one, quotes a place that holds the kept value, or
-    the store's own check of marked values (``core.forgotten_values``) finds one in it."""
+    """A shared citation is only a nomination. Recheck the marked value in the current head."""
     port = writer.forgotten_values
     parts = _Parts(writer, scope)
 
-    def holds(version: _Row) -> bool:
-        snapshot = MemorySnapshotV2.model_validate(version["snapshot"])
-        if port is None or not port.active(scope.scope_id) or not snapshot.statement:
-            return False
-        quotes = [(part, span.byte_start, span.byte_end) for span in snapshot.quote_spans
-                  if (part := writer.get_row("evidence", span.evidence_id)) is not None
-                  and part["state"] == _ACTIVE]
-        return port.fact(scope.scope_id, [
-            snapshot.statement, *snapshot.keywords, *(entry.name for entry in snapshot.naming)],
-            quotes, parts.around([part for part, _, _ in quotes]))[0]
-
     def proved(item: _Row, head: _Row) -> bool:
-        return holds(head) or any(
-            span.evidence_id == place.evidence_id and span.byte_start < place.byte_end
-            and place.byte_start < span.byte_end
-            for version in _versions(writer, item["object_id"])
-            for span in MemorySnapshotV2.model_validate(version["snapshot"]).quote_spans
-            for place in facts.spans)
+        snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+        if not snapshot.statement:
+            return False
+        if port is not None and port.active(scope.scope_id):
+            quotes = [(part, span.byte_start, span.byte_end) for span in snapshot.quote_spans
+                      if (part := writer.get_row("evidence", span.evidence_id)) is not None
+                      and part["state"] == _ACTIVE]
+            return port.fact(scope.scope_id, [
+                snapshot.statement, *snapshot.keywords, *(entry.name for entry in snapshot.naming)],
+                quotes, parts.around([part for part, _, _ in quotes]))[0]
+        # Without the port a supplied mark must document the entire assertion.
+        for mark in facts.spans:
+            if mark in snapshot.quote_spans:
+                part = original_row(writer, writer.get_row("evidence", mark.evidence_id))
+                if (part is not None and part["scope_id"] == scope.scope_id
+                        and part["state"] == _ACTIVE
+                        and same_statement(snapshot.statement, surface(part, mark) or "")):
+                    return True
+        return False
 
     return proved
 
@@ -1066,6 +1261,113 @@ def _asking(writer: Writer, scope: ScopeV1, facts: AdminFacts) -> tuple[QuoteSpa
                  for span in own_words(writer, record))
 
 
+def _same_command(writer: Writer, scope: ScopeV1, facts: AdminFacts, row: _Row,
+                  span: QuoteSpanV1, text: str) -> bool:
+    """Match a repeated request by its own approved bytes and the earlier actual cut.
+
+    A later assertion, a quoted request, and text beside either command are not repeats.
+    """
+    if row["role"] != _USER:
+        return False
+    records = [r for r in requests_of(writer, scope)
+               if r.origin == PERSON and r.said.route == "chat" and not r.said.imported
+               and r.said.speaker is None and not r.answer and not r.limits and not r.selects
+               and not r.told and r.said.evidence is not None]
+    message = (row["session_id"], row["request_id"], row["ordinal"])
+    principals = {r.principal_id for r in records if r.said.evidence == message
+                  and r.state in (KEPT, DONE) and own_words(writer, r) == (span,)}
+    if not principals:
+        return False
+    runs = {s["forget_run_id"] for key in facts.tombstone_ids
+            if (s := writer.get_row("tombstone", key)) is not None
+            and s["scope_id"] == scope.scope_id}
+    for old in records:
+        if (old.said.evidence == message or old.principal_id not in principals
+                or runs.isdisjoint(old.runs) or old.changed is None):
+            continue
+        for source in own_words(writer, old):
+            if source not in old.changed.withheld:
+                continue
+            original = original_row(writer, writer.get_row("evidence", source.evidence_id))
+            if original is not None and surface(original, source) == text:
+                return True
+    return False
+
+
+def _elliptical_echo(statement: str, text: str) -> int | None:
+    """The byte end of a coordinated echo omitting just its repeated verb.
+
+    The first clause, join, second negation and complement must all recur.
+    A following connective or consequence is outside the match.
+    """
+    claim, said = clause_pieces(statement), clause_pieces(text)
+    if len(claim) != 2 or len(said) < 2 or claim[0][0] or said[0][0]:
+        return None
+    (_, a), (b, c) = claim
+    (_, i), (j, k) = said[:2]
+    raw, source = statement.encode(), text.encode()
+    if c != len(raw) or raw[a:b] != source[i:j]:
+        return None
+    first, second = raw[:a].decode(), raw[b:c].decode()
+    verb = user_verb(first)
+    if not verb or not same_statement(first, source[:i].decode()) or negated(first):
+        return None
+    matches = [(lo, hi) for word, lo, hi in token_spans(second, original=True)
+               if verb_stem(word) == verb]
+    if len(matches) != 1:
+        return None
+    (low, high), = matches
+    if (negated(second[:low]) and any(c.isalpha() for c in second[high:])
+            and same_statement(second[:low] + second[high:], source[j:k].decode())):
+        return k
+    return None
+
+
+def echo_sources(
+    statement: str, text: str, span: QuoteSpanV1,
+) -> tuple[QuoteSpanV1, ...]:
+    """Recover only the original runs a voted mixed echo can give to one assertion."""
+    if len(text.encode()) != span.byte_end - span.byte_start:
+        return ()
+    if aligned := bound_spans(statement, text, span):
+        return aligned
+    if end := _elliptical_echo(statement, text):
+        return (span.model_copy(update={"byte_end": span.byte_start + end}),)
+    raw = text.encode()
+    runs = [(a, b) for a, b in own_stretches(text, statement)
+            if names_value(raw[a:b].decode(), [statement])]
+    if len(runs) != 1:
+        return ()
+    start, end = runs[0]
+    return (span.model_copy(update={"byte_start": span.byte_start + start,
+                                    "byte_end": span.byte_start + end}),)
+
+
+def _field_echo(statement: str, text: str, span: QuoteSpanV1,
+                matched: tuple[QuoteSpanV1, ...]) -> tuple[QuoteSpanV1, ...]:
+    """A discourse marker completing a repeated field belongs to that mention.
+    Leave the acknowledgment in the preceding clause and any other assertion alone."""
+    pieces = clause_pieces(text)
+    claim = token_spans(statement)
+    if len(matched) != 1 or len(pieces) != 2 or not claim:
+        return matched
+    hit, = matched
+    raw = text.encode()
+    a, b = hit.byte_start - span.byte_start, hit.byte_end - span.byte_start
+    start, end = pieces[1]
+    if not start <= a < b < end:
+        return matched
+    field = clause_words(raw[a:b].decode())
+    value = claim[-1][0]
+    suffix = raw[b:end].decode().rstrip(".")
+    if (len(field) < 2 or not assigns_only(statement, value)
+            or field | clause_words(value) != clause_words(statement)
+            or clause_words(raw[start:a].decode()) or not suffix[:1].isspace()
+            or not discourse_word(suffix.strip())):
+        return matched
+    return (hit.model_copy(update={"byte_end": span.byte_start + b + len(suffix.encode())}),)
+
+
 def _places(writer: Writer, scope: ScopeV1, kind: AdminKind,
             facts: AdminFacts) -> tuple[QuoteSpanV1, ...]:
     """The named ranges that lie in the scope's own Evidence: in the conversation named, or in
@@ -1075,6 +1377,9 @@ def _places(writer: Writer, scope: ScopeV1, kind: AdminKind,
     kept: list[QuoteSpanV1] = []
     again = _told_again(writer, scope, facts)
     asking = _asking(writer, scope, facts) if kind == _ENFORCE else ()
+    statements: tuple[str, ...] | None = None
+    port = writer.forgotten_values
+    parts = _Parts(writer, scope)
     for span in facts.spans:
         part = writer.get_row("evidence", span.evidence_id)
         if (part is None or (part["scope_kind"], part["scope_id"]) != (
@@ -1086,12 +1391,166 @@ def _places(writer: Writer, scope: ScopeV1, kind: AdminKind,
             continue
         if kind in _BOUND and (part["session_id"], part["request_id"]) not in facts.adds:
             continue
-        if kind == _ENFORCE and not again([part]) and not any(
+        if kind == "replay" and facts.seeded and not facts.memory_ids:
+            # A journal restores exported placeholders by their original Add and offset.
+            # The statement they replace no longer occurs in the imported message.
+            original = original_row(writer, part)
+            if (original is not None and original["state"] == _ACTIVE
+                    and surface(original, span) == WITHHELD_MARKER):
+                kept.append(span)
+            continue
+        if kind == "value":
+            if port is None or not port.active(scope.scope_id):
+                continue
+            # Use the same original character positions, stored times and existing
+            # masks as the value sweep, including a value spanning two parts.
+            _, marks = port.fact(scope.scope_id, (), [(part, span.byte_start, span.byte_end)],
+                                 parts.around([part]))
+            kept.extend(QuoteSpanV1(evidence_id=span.evidence_id, byte_start=low, byte_end=high)
+                        for start, end in marks.get(span.evidence_id, ())
+                        if (low := max(span.byte_start, start)) < (high := min(span.byte_end, end)))
+            continue
+        if kind == _ENFORCE and not any(
                 own.evidence_id == span.evidence_id and own.byte_start <= span.byte_start
                 and span.byte_end <= own.byte_end for own in asking):
-            continue
+            if not again([part]):
+                continue
+            row = original_row(writer, part)
+            if row is None or not (text := surface(row, span)):
+                continue
+            if len(clause_pieces(text)) > 1:
+                if asking and _same_command(writer, scope, facts, row, span, text):
+                    kept.append(span)
+                    continue
+                # An echo vote identifies the repeated assertion, not a
+                # recommendation or a separate remark in that same sentence.
+                if statements is None:
+                    statements = _assertions(writer, scope, facts)
+                for statement in statements:
+                    aligned = echo_sources(statement, text, span)
+                    kept.extend(_field_echo(statement, text, span, aligned)
+                                if row["role"] == "assistant" else aligned)
+                continue
         kept.append(span)
-    return tuple(kept)
+    return tuple(dict.fromkeys(kept))
+
+
+def _reviewed_translation(writer: Writer, snapshot: MemorySnapshotV2, quote: QuoteSpanV1) -> bool:
+    """A voted late Add may have one faithful translation offered back for review.
+
+    Bind the same sentence the Add will present for a decision. A review
+    binding on a different occurrence, or a mixed citation, cannot qualify.
+    """
+    from quotemem.store.add_review import late_reviews, review_binding
+
+    if (not late_reviews() or snapshot.anchors != (USER,) or not user_verb(snapshot.statement)
+            or len(clause_pieces(snapshot.statement)) != 1):
+        return False
+    row = writer.get_row("evidence", quote.evidence_id)
+    if row is None or not (text := surface(row, quote)):
+        return False
+    return (len(_FIRST_PERSON.findall(text)) == 1 and len(clause_pieces(text)) == 1
+            and negated(text) == negated(snapshot.statement)
+            and not any(c.isdigit() for c in text + snapshot.statement)
+            and letter_scripts(text).keys().isdisjoint(letter_scripts(snapshot.statement))
+            and review_binding(writer, row, quote.byte_start, quote.byte_end,
+                               text) in late_reviews()
+            and accepted_group(writer, snapshot))
+
+
+def _translated_premise(
+    writer: Writer, scope: ScopeV1, facts: AdminFacts, snapshot: MemorySnapshotV2,
+) -> tuple[QuoteSpanV1, ...]:
+    """Locate a voted assertion in a mixed translation using the Add's independent word check."""
+    from quotemem.ingestion.early_parts import known_early
+    from quotemem.store.add_review import late_reviews, review_binding
+    from quotemem.store.domain import EvidenceRowV1
+
+    parts = clause_pieces(snapshot.statement)
+    if (not late_reviews() or snapshot.anchors != (USER,) or len(parts) < 2
+            or len(facts.tombstone_ids) != 1 or len(facts.memory_ids) != 1):
+        return ()
+    early = known_early(writer)
+    key, = facts.tombstone_ids
+    stone = writer.get_row("tombstone", key)
+    quote, = snapshot.quote_spans
+    row = writer.get_row("evidence", quote.evidence_id)
+    if (not early or not stone or stone["scope_id"] != scope.scope_id
+            or stone["entity_id"] != USER or not row or row["scope_id"] != scope.scope_id
+            or not (text := surface(row, quote)) or not early.word_match(
+                EvidenceRowV1.model_validate(row), writer.bind_content(
+                    "early-check-forgotten", [stone["statement_digest"]]))
+            or review_binding(writer, row, quote.byte_start, quote.byte_end, text)
+            not in late_reviews() or not accepted_group(writer, snapshot)):
+        return ()
+    terms = marked_terms(row["text"])
+    said = clause_pieces(text)
+    if (len(terms) != 1 or len(said) != len(parts) or row["text"].count(terms[0]) != 1
+            or any(c.isdigit() for c in snapshot.statement + text)):
+        return ()
+    targets = _assertions(writer, scope, facts)
+    if len(targets) != 1:
+        return ()
+    matches = [(a, b) for (i, j), (a, b) in zip(parts, said, strict=True)
+               if terms[0] in text.encode()[a:b].decode()
+               and same_statement(targets[0], snapshot.statement.encode()[i:j].decode())]
+    return tuple(quote.model_copy(update={"byte_start": quote.byte_start + a,
+                                          "byte_end": quote.byte_start + b}) for a, b in matches)
+
+
+def _repeated_quote(
+    writer: Writer, scope: ScopeV1, facts: AdminFacts, snapshot: MemorySnapshotV2,
+) -> tuple[QuoteSpanV1, ...]:
+    """A translated quote can repeat the exact bytes an earlier vote already withheld."""
+    if len(snapshot.quote_spans) != 1:
+        return ()
+    if _reviewed_translation(writer, snapshot, snapshot.quote_spans[0]):
+        return (snapshot.quote_spans[0],)
+    runs = {stone["forget_run_id"] for key in facts.tombstone_ids
+            if (stone := writer.get_row("tombstone", key)) is not None
+            and stone["scope_id"] == scope.scope_id
+            and stone["entity_id"] == snapshot.entity_id
+            and stone["statement_digest"] == snapshot.statement_digest}
+    if not runs:
+        return _translated_premise(writer, scope, facts, snapshot)
+
+    def read(span: QuoteSpanV1) -> str | None:
+        row = original_row(writer, writer.get_row("evidence", span.evidence_id))
+        if row is None or row["scope_id"] != scope.scope_id or row["state"] != _ACTIVE:
+            return None
+        return surface(row, span)
+
+    quote, = snapshot.quote_spans
+    text = read(quote)
+    if text and any(
+            prior.evidence_id != quote.evidence_id and read(prior) == text
+            for record in requests_of(writer, scope)
+            if record.origin == PERSON and not runs.isdisjoint(record.runs)
+            and record.changed is not None and len(record.changed.taken) == 1
+            and len(record.changed.withheld) == 1
+            for prior in record.changed.withheld):
+        return (quote,)
+    return ()
+
+
+def _admin_sources(
+    writer: Writer, scope: ScopeV1, kind: AdminKind, facts: AdminFacts, head: _Row,
+) -> tuple[QuoteSpanV1, ...]:
+    """A maintenance act inherits the target's limits even on a proved whole memory."""
+    snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+    if kind == _CONVERSATION:
+        return tuple(q for q in snapshot.quote_spans
+                     if _in_conversation(writer, scope, q.evidence_id, facts.conversation))
+    if kind in _BOUND:
+        aligned = tuple(piece for quote in snapshot.quote_spans
+                        for piece in assertion_sources(writer, scope, quote,
+                                                       (snapshot.statement,)))
+        if not aligned and kind == _ENFORCE:
+            return _repeated_quote(writer, scope, facts, snapshot)
+        return aligned
+    if kind == "value":
+        return ()  # Only ranges independently attested by the marked value port.
+    return tuple(snapshot.quote_spans)
 
 
 def admin_consent(writer: Writer, scope: ScopeV1, kind: AdminKind, facts: AdminFacts, *,
@@ -1109,15 +1568,16 @@ def admin_consent(writer: Writer, scope: ScopeV1, kind: AdminKind, facts: AdminF
             UnitV1(n=1, item=ItemRef(memory_id=item["object_id"],
                                      revision_id=item["current_revision_id"], part=WHOLE),
                    statement_digest=head["snapshot"]["statement_digest"],
-                   sources=tuple(MemorySnapshotV2.model_validate(head["snapshot"]).quote_spans))
+                   exact_sources=kind != "user",
+                   sources=_admin_sources(writer, scope, kind, facts, head))
             for item, head in _heads(writer, scope, facts.memory_ids) if proved(item, head))
+        sources = _places(writer, scope, kind, facts)
         if kind == "enforce":
             whole = {unit.row for unit in units}
             units += tuple(
                 unit for item, head in _heads(writer, scope, facts.memory_ids)
                 if item["object_id"] not in whole
-                and (unit := _taken_back(writer, scope, facts, item, head)) is not None)
-        sources = _places(writer, scope, kind, facts)
+                and (unit := _taken_back(writer, scope, facts, item, head, sources)) is not None)
         if not units and not sources:
             raise ConsentRefused("No row of the store proves what was named")
         key = str(writer.bind_content("forget-request-admin", [

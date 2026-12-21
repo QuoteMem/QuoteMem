@@ -64,6 +64,7 @@ from quotemem.ingestion.reentry import ReentryTouchV1
 from quotemem.store.add_outcome import completed_result, request_key
 from quotemem.store.add_review import offer_review
 from quotemem.store.entity_ops import TxnRows, restore_support
+from quotemem.store.guard_add import valid_ranges, within_mask
 from quotemem.store.indexed import CandidateRows
 from quotemem.store.request_completion import require_owner_budget
 from quotemem.store.withheld_bytes import filled_row, place_seal, sealed_of
@@ -338,17 +339,9 @@ def _stronger(first: str, second: str) -> str:
     return first if _REASON_RANK.get(first, 0) >= _REASON_RANK.get(second, 0) else second
 
 
-def _strongest(reasons: Iterable[str]) -> str:
-    found = "restated_forgotten"
-    for reason in reasons:
-        found = _stronger(found, reason)
-    return found
-
-
-def _bounded(spans: list[Row], part: tuple[int, int]) -> list[Row]:
-    """Keep at most 256 withheld ranges: merge overlapping and adjacent ones,
-    else one range covering the part; ``forgotten`` and the smallest run id win."""
-    spans = sorted(spans, key=_span_key)
+def _bounded(current: list[Row], added: list[Row]) -> list[Row]:
+    """Merge only touching ranges. Preserve every prior mask and never bridge a gap."""
+    spans = sorted((*current, *added), key=_span_key)
     if len(spans) <= MAX_WITHHELD_SPANS:
         return spans
     merged: list[Row] = []
@@ -364,11 +357,12 @@ def _bounded(spans: list[Row], part: tuple[int, int]) -> list[Row]:
             merged.append(dict(span))
     if len(merged) <= MAX_WITHHELD_SPANS:
         return sorted(merged, key=_span_key)
-    return [{
-        "byte_start": part[0], "byte_end": part[1],
-        "reason": _strongest(span["reason"] for span in spans),
-        "run_id": min(span["run_id"] for span in spans),
-    }]
+    # A merged component containing any previous byte must survive. Allocate the
+    # remaining slots in original message order, independently of proposal order.
+    kept = [span for span in merged if any(
+        span["byte_start"] <= old["byte_start"] < span["byte_end"] for old in current)]
+    extra = [span for span in merged if span not in kept]
+    return sorted(kept + extra[:MAX_WITHHELD_SPANS - len(kept)], key=_span_key)
 
 
 def withhold_spans(
@@ -456,6 +450,9 @@ def withhold_spans(
                         for held in written["withheld_spans"]:
                             if held["reason"] == "forgotten_value":
                                 held["echoes"] = stones
+            if reason != "forgotten":
+                txn.add_masks[evidence_id] = (*txn.add_masks.get(evidence_id, ()),
+                                              *sorted(valid_ranges(row, ranges)))
             txn.put("evidence", written)
             changed.add(evidence_id)
     return changed
@@ -475,16 +472,18 @@ def withheld_row(
     current = [{key: value for key, value in span.items()
                 if key not in {"remainder", "sealed"}} for span in row["withheld_spans"]]
     held = {(span["byte_start"], span["byte_end"], span["reason"]) for span in current}
+    approved = valid_ranges(row, ranges)
     added = [{"byte_start": start, "byte_end": end, "reason": reason, "run_id": run_id}
-             for start, end in sorted(set(ranges)) if (start, end, reason) not in held]
+             for start, end in sorted(approved) if (start, end, reason) not in held]
     if not added:
         return None
-    written = {**row, "withheld_spans": place_seal(_bounded(
-        current + added, (row["byte_start"], row["byte_end"]),
-    ), sealed_of(row))}
+    bounded = _bounded(current, added)
+    if bounded == current:
+        return None
+    written = {**row, "withheld_spans": place_seal(bounded, sealed_of(row))}
     if reason in {"restated_forgotten", "forgotten_value"}:
         written = filled_row(seal(), written) or written
-    return written
+    return written if within_mask(row, written, approved) else None
 
 
 def expire_unusable(
@@ -731,13 +730,13 @@ def commit_chunked(
                                writer.get_counter("commit_seq") + 1, updated_at, ticket.run_id))
         withheld: set[str] = set()
         for entry in pending[:limit]:
-            saved = (dict(chunk.txn.written), dict(chunk.txn.deleted))
+            saved = (dict(chunk.txn.written), dict(chunk.txn.deleted), dict(chunk.txn.add_masks))
             grown = entry.build(chunk.txn)
             rows = len(chunk.txn.written) + len(chunk.txn.deleted) + _OVERHEAD
             if rows > MAX_TX_ROWS and not chunk.entries:
                 raise QuoteMemError("budget_exceeded", "One position exceeds a transaction")
             if rows > row_limit and chunk.entries:
-                chunk.txn.written, chunk.txn.deleted = saved
+                chunk.txn.written, chunk.txn.deleted, chunk.txn.add_masks = saved
                 break
             withheld |= grown
             chunk.entries.append(entry)

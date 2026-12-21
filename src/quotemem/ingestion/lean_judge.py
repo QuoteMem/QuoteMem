@@ -18,11 +18,13 @@ answers each judge-batch-v8 request locally and deterministically:
   ``identity_unresolved`` exactly as before;
 - a sensitive member's attribution is ``direct`` (resolution still requires a
   user-supported quote for it);
-- a current memory of the same kind and time whose statement is a near copy
+- a current memory of the same kind, time and ordered identifiers whose statement is a near copy
   of the member's (token Jaccard at least ``SAME_JACCARD``) is ``same``;
 - when the member states an explicit correction (``judge_structure.explicit_correction``:
-  the extraction wrote its ``corrects_text``, or its statement says "<new>, not <old>"), a
-  current memory that gives no proper name, named by its ``revises`` and said strictly
+  the extraction wrote its ``corrects_text``, its statement says "<new>, not <old>",
+  or a cited contrast identifies both numbers of a revised field), a
+  unique matching current memory that gives no proper name, nominated by its
+  ``revises`` or an exact correction cue and said strictly
   before the member's latest quote, is ``update``, with that quote as ``change_span``: the
   newer value ends the stale memory, which stays in its history, instead of standing beside
   it as a current fact. Its
@@ -48,9 +50,12 @@ model's (``providers/bindings.judge_binding_for_policy``).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Final
 
+from quotemem.core import forget_reword
+from quotemem.core.descriptor_repair import descriptor_change, kind_assertion, named_kinds
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.inference import ProviderUsage
 from quotemem.core.judge_output import (
@@ -71,8 +76,14 @@ from quotemem.core.judge_output import (
     JudgeV8,
     request_constraints,
 )
-from quotemem.core.judge_structure import NO_CONSTRAINTS, MemberConstraintsV1, explicit_correction
-from quotemem.core.statement import token_seq
+from quotemem.core.judge_structure import (
+    NO_CONSTRAINTS,
+    MemberConstraintsV1,
+    correction_parts,
+    explicit_correction,
+    same_field,
+)
+from quotemem.core.statement import folded, token_seq
 from quotemem.core.written_names import name_words
 from quotemem.providers.bindings import LEAN_JUDGE_MODEL
 from quotemem.providers.contracts import InferenceRequest, InferenceResult
@@ -92,7 +103,7 @@ a duplicate."""
 
 LEAN_REASON: Final = "Lean local review: no model call; no near-identical target."
 LEAN_SAME_REASON: Final = "Lean local review: a current memory states the same fact."
-LEAN_UPDATE_REASON: Final = "Lean local review: the member updates the memory its revises names."
+LEAN_UPDATE_REASON: Final = "Lean local review: the correction matches one earlier memory."
 
 
 def _tokens(text: str) -> frozenset[str]:
@@ -104,11 +115,33 @@ def _jaccard(left: frozenset[str], right: frozenset[str]) -> float:
     return len(left & right) / len(union) if union else 0.0
 
 
+def _identifier_runs(text: str) -> list[re.Match[str]]:
+    """Locate whole identifiers and their field boundaries in the same folded text."""
+    if not any(char.isdecimal() for char in text):
+        return []
+    return list(forget_reword.CODE_RUN.finditer(folded(text)))
+
+
+def _identifier_key(run: re.Match[str]) -> str:
+    """Ignore separators but keep leading zeros."""
+    return run.group().replace("-", "").replace(" ", "")
+
+
+def _identifiers(text: str) -> list[str]:
+    return [_identifier_key(run) for run in _identifier_runs(text)]
+
+
+def _field(run: re.Match[str]) -> tuple[str, str]:
+    """Return the label and suffix surrounding a single identifier."""
+    return run.string[:run.start()], run.string[run.end():]
+
+
 def _same(member: JudgeMemberV8, words: frozenset[str], entry: CatalogEntryV8) -> bool:
     """Whether a target is a current memory stating the member's fact again."""
     return (
         isinstance(entry, JudgeMemoryEntryV8) and entry.kind == member.kind
         and entry.time == member.time and _jaccard(words, _tokens(entry.statement)) >= SAME_JACCARD
+        and _identifiers(member.statement) == _identifiers(entry.statement)
     )
 
 
@@ -133,17 +166,87 @@ def _latest_quote(
     return handle, said_at
 
 
-def _revised(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8],
-             said_at: str) -> frozenset[str]:
-    """The issued current memories the member's ``revises`` names, said before ``said_at``.
+def _number_change(statement: str, prior: str, source: str, *, cue_matches: bool) -> bool:
+    """Match one complete value on each side of the same field in the cited direction."""
+    current, denied = correction_parts(statement)
+    proposed, previous = _identifier_runs(current), _identifier_runs(prior)
+    if len(proposed) != 1 or len(previous) != 1:
+        return False
+    new, old = _identifier_key(proposed[0]), _identifier_key(previous[0])
+    if new == old or (denied and _identifiers(denied) != [old]):
+        return False
+    if forget_reword.number_replacement(statement, prior, source):
+        return _identifiers(source) == [new, old]
+    label, suffix = _field(proposed[0])
+    prior_label, tail = _field(previous[0])
+    if (not same_field(token_seq(label), token_seq(prior_label))
+            or token_seq(suffix) != token_seq(tail)):
+        return False
+    stated, retired = correction_parts(source)
+    if not retired and denied and forget_reword.reports_retirement(source):
+        stated, retired = forget_reword.change_parts(source)
+    if retired:
+        return _identifiers(stated) == [new] and _identifiers(retired) == [old]
+    return cue_matches and not denied and _identifiers(source) == [new]
 
-    A memory that gives a proper name is left out (`_gives_name`): it changes only through a
-    naming fact of its entity, which the lean judge does not decide.
-    """
-    return frozenset(handle for handle in member.revises if handle in member.targets
-                     and isinstance(entry := catalog[handle], JudgeMemoryEntryV8)
-                     and not (entry.naming and _gives_name(member, catalog, entry))
-                     and entry.said_at < said_at)
+
+def _named_kind_change(statement: str, current: str, prior: str, source: str) -> bool:
+    """Match a quoted kind correction whose subject was named after the old kind."""
+    change = descriptor_change(statement)
+    assertion = kind_assertion(current)
+    if change is None or change.naming or assertion is None:
+        return False
+    subject, new = assertion
+    if new != change.new or token_seq(statement) != token_seq(source):
+        return False
+    # A name mentioned elsewhere in a longer fact cannot identify its changed field.
+    name = token_seq(subject)
+    return (tuple(subject.split()) == name_words(prior)
+            and token_seq(prior)[-len(name):] == name
+            and named_kinds(prior, (subject,)) == (change.old,))
+
+
+def _matches(member: JudgeMemberV8, entry: JudgeMemoryEntryV8, source: str) -> bool:
+    """Check the earlier assertion against the correction's field and displaced value."""
+    current, denied = correction_parts(member.statement)
+    prior, _ = correction_parts(entry.statement)
+    cue = token_seq(member.corrects_text or "")
+    held, stated = token_seq(prior), token_seq(current)
+    if not member.revises and cue != token_seq(entry.statement):
+        return False
+    if _identifiers(current) or _identifiers(prior) or _identifiers(denied):
+        return _number_change(member.statement, prior, source, cue_matches=cue == held)
+    if not explicit_correction(member.statement, member.corrects_text):
+        return False
+    # The contrast can repeat part of the predicate ("not in London"). Require
+    # it to cover the first difference, even with a qualifier after the old value.
+    pairs = zip(held, stated, strict=False)
+    prefix = next((i for i, (a, b) in enumerate(pairs) if a != b), min(len(held), len(stated)))
+    if prefix == 0 and denied:
+        return _named_kind_change(member.statement, current, prior, source)
+    if prefix < 2 or prefix == min(len(held), len(stated)):
+        return False
+    replaced = token_seq(denied)
+    if replaced:
+        return any(held[start:start + len(replaced)] == replaced
+                   for start in range(max(0, prefix - len(replaced) + 1), prefix + 1))
+    # A cue can end before an incidental qualifier in the issued memory.
+    return len(cue) == prefix + 1 and held[:len(cue)] == cue
+
+
+def _revised(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8],
+             latest: tuple[str, str]) -> str | None:
+    """Choose a unique earlier version for this bearer, leaving proper names to rename."""
+    quote = next(item for item in member.quotes if item.handle == latest[0])
+    bound = {anchor.entity for anchor in member.anchors if anchor.entity is not None}
+    candidates = [handle for handle in member.targets
+                  if (not member.revises or handle in member.revises)
+                  and isinstance(entry := catalog[handle], JudgeMemoryEntryV8)
+                  and entry.said_at < latest[1] and entry.kind == member.kind
+                  and entry.about and bound.issuperset(entry.about)
+                  and not (entry.naming and _gives_name(member, catalog, entry))
+                  and _matches(member, entry, quote.text)]
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _gives_name(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8],
@@ -184,13 +287,13 @@ def lean_verdict(
     """
     words = _tokens(member.statement)
     same_handles = {handle for handle in member.targets if _same(member, words, catalog[handle])}
-    latest = (_latest_quote(member, catalog)
-              if member.correction_requested
-              and explicit_correction(member.statement, member.corrects_text) else None)
-    updated = (_revised(member, catalog, latest[1]) - same_handles) if latest else frozenset[str]()
+    latest = _latest_quote(member, catalog) if member.correction_requested else None
+    updated = _revised(member, catalog, latest) if latest else None
+    if updated is not None:
+        same_handles.discard(updated)
     relations = [JudgeRelationV8(
         target=handle, relation="same" if handle in same_handles else (
-            "update" if handle in updated else "independent"),
+            "update" if handle == updated else "independent"),
     ) for handle in member.targets]
     tombstones = [JudgeTombstoneVerdictV8(
         tombstone=handle,

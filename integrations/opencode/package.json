@@ -1,6 +1,6 @@
 {
   "name": "quotemem-opencode",
-  "version": "0.6.2",
+  "version": "0.6.4",
   "private": true,
   "description": "QuoteMem automatic memory for OpenCode: silent capture, recall and forget.",
   "type": "module",

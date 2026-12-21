@@ -4,6 +4,73 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.6.4 - 2026-12-21
+
+**0.6.4 checks what a forget request would change before it acts.**
+
+If you use 0.6.1 or 0.6.2, keep your data folder. Stop the service, update
+QuoteMem and start it again. From 0.6.0 or earlier, start with an empty
+folder and import your conversations.
+
+### Forgetting
+
+- A forget now changes only what you named: anything else it would have removed or cut is kept, and the reply says what stays.
+- For a broad request, QuoteMem normally needs three of four readings to agree before it removes a whole memory. If only two agree, it removes just the detail it can match to your request and the original text. If it cannot find such a detail, it keeps the memory.
+- Before it acts, QuoteMem looks for other memories and passages that still contain what you asked it to forget. It checks those changes too.
+- If two memories quote the same passage, forgetting one used to delete a photo attached to the other. QuoteMem now keeps the photo when it can still match it to the memory you kept.
+- QuoteMem reads a forget request several times. If three readings agree
+  on what to forget and the fourth names nothing, QuoteMem now follows
+  the three that agree. Before, the empty reading could stop the request.
+- Suppose you ask QuoteMem to forget everything about one subject and
+  nobody is there to answer a follow-up question. If two readings point
+  to the whole subject and two to a single fact, QuoteMem now looks for
+  everything about the subject. If your words match a saved fact exactly,
+  the request still applies to that fact. Check **Memories** and
+  **Original text** for anything it missed.
+
+### Saving and correcting memories
+
+- When you correct a fact, QuoteMem checks which earlier memory you meant. This helps it keep a similar fact about someone else.
+- When you import older messages, QuoteMem can keep a separate event even if it shares words with something you forgot.
+
+### Known limits
+
+- QuoteMem can still mistake an unrelated fact for the one you named and remove it. It can also hide too much of a message, even when the reply says “forgotten”. Check **Memories** and **Original text** after a forget. If a fact is missing, tell QuoteMem again.
+- QuoteMem often asks back although your request seems clear. A question
+  shows at most four choices.
+- A memory you named can stay, more often than in 0.6.0. The reply then says
+  `incomplete` or that nothing matched. You can remove any memory yourself in
+  **Memories**.
+- The reply often says `incomplete` when all you asked for is gone.
+- Ask for one thing in each sentence. If one sentence names two things, such
+  as “Forget my locker number and my shoe size”, QuoteMem often forgets only
+  one of them, even when the reply says “forgotten”.
+- If you want only a detail gone, QuoteMem can still ask for the exact words
+  or offer only the whole memory, less often than in 0.6.1. This happens
+  more when the memory tells two details as one, such as a place and its
+  town.
+- If you say that something is no longer true and ask to forget it, a new
+  memory can stay that says it ended.
+- If no memory holds what you want to forget, nothing is forgotten. The words
+  stay readable in **Original text** and Search, and so does your request.
+- The fact can stay in an earlier message in other words or in another
+  language, and the reply may not name it.
+- Another memory may still contain the fact even if the reply says
+  “forgotten”. Check **Memories** and remove any copy that remains.
+- QuoteMem is made mainly for English. Most everyday requests in Chinese
+  work, but it asks back or leaves a memory in place more often.
+- When you resume or import a chat, an unfamiliar wording of a forgotten fact
+  can still reach a model. Tools connected only through MCP keep their own
+  history, so start a new chat to leave it behind.
+- A remark about your work can become a personal memory, and in a chat
+  without names QuoteMem can miss what the second person said.
+- With more than a thousand memories, saving a message that asks to forget
+  something can take two to four minutes. In measurements, 0.6.1 and 0.6.2 used
+  10 to 20 percent more memory than 0.6.0, about 2.4 GB with 18,000 memories.
+- A rebuild cannot bring back a memory whose original words were removed.
+  The plan lists such memories first. A rebuild reads only a journal that
+  the same release exported.
+
 ## 0.6.2 - 2026-12-19
 
 **0.6.2 makes forgetting one detail of a memory work far more often.**

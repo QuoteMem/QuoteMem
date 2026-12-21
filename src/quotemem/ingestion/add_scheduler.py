@@ -60,6 +60,7 @@ from quotemem.api.completion_recovery import (
     QuarantineSkipResponseV1,
 )
 from quotemem.core.add_outcome import AddOutcomeV1
+from quotemem.core.artifacts import SessionProviderFailureResultIndexV1
 from quotemem.core.bootstrap import InitializedWorkspace
 from quotemem.core.controls import (
     ControlRowV1,
@@ -106,6 +107,7 @@ from quotemem.service.bench_workers import (
     RetiredOwnerJoined,
     WorkCancellation,
 )
+from quotemem.service.forget_hooks import unattended_server
 from quotemem.service.request_measurement import (
     MeasurementCollector,
     observe_add_completion,
@@ -119,7 +121,7 @@ from quotemem.store.finalize_privacy import held_ticket, privacy_rebase_scope
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.indexed import IndexedReader
 from quotemem.store.owner_lease import bind_finalize_pool, pause_finalize, resume_finalize
-from quotemem.store.owner_pause import paused_index, provider_outage
+from quotemem.store.owner_pause import PauseKind, paused_index, provider_outage
 from quotemem.store.quarantine_skip import skip_quarantined_cycle
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.request_completion import (
@@ -242,6 +244,24 @@ The wait doubles from ``ACCESS_RESUME_FIRST_SECONDS`` up to this cap, so the
 32 automatic resumes span about 31 minutes, longer than a key proxy's
 30-minute pause of a refused key; a rotated key answers the first resume.
 """
+
+
+_EXTRACTION_KIND: PauseKind = "extract"
+"""Provider stage to which the shorter unattended recovery limit applies."""
+
+_EXTRACTION_RESUMES = 3
+"""Counted automatic retries for an unanswered extraction on an unattended server."""
+
+
+def _extraction_limit(pause: SessionProviderFailureResultIndexV1) -> int | None:
+    """Limit automatic extraction retries while preserving explicit repair and access waits."""
+    if (pause.provider_call_kind != _EXTRACTION_KIND
+            or provider_outage(pause) or not unattended_server()):
+        return None
+    failure = pause.provider_failure
+    if failure is not None and failure.error_class == "client_error":
+        return 0
+    return _EXTRACTION_RESUMES
 
 
 def access_resume_delay_ms(recovery_count: int) -> int:
@@ -1113,6 +1133,18 @@ class AddController:
                 paused_index(writer, owner_run_id) if provider_paused and not quarantined else None
             )
             outage = pause is not None and provider_outage(pause[1])
+            if not quarantined and not outage and unattended_server():
+                # A malformed output already used the adapter's regenerations. Allow
+                # one fresh window, then leave the original owner for explicit repair.
+                if isinstance(value, FinalizeBudgetRefusalV4) and value.recovery_count:
+                    return False
+                if pause is not None and (limit := _extraction_limit(pause[1])) is not None:
+                    if value.recovery_count >= limit:
+                        return False
+                    if self._clock() < owner["updated_at"] + access_resume_delay_ms(
+                        value.recovery_count,
+                    ):
+                        return True
             if value.recovery_count >= MAX_AUTOMATIC_RESUMES and not outage:
                 # The release that runs now may get past what stopped an earlier one: an
                 # owner this process has not resumed yet is tried once more.
@@ -1652,11 +1684,16 @@ class AddController:
         cause = observed.failure_cause if isinstance(
             observed, CompletionRecoveryResponseV3) else None
         quarantined, paused = cause == "integrity", cause == "provider"
+        limit = MAX_AUTOMATIC_RESUMES
+        if paused and unattended_server():
+            pause = paused_index(self._ready.writer, request.owner_run_id)
+            if pause is not None and (bound := _extraction_limit(pause[1])) is not None:
+                limit = bound
         if budget is None or (
             budget.owner_run_id, observed.budget_version, budget.recovery_count,
         ) != (request.owner_run_id, request.budget_version, request.recovery_count) or (
             not quarantined and budget.state == "active"
-            and not (paused and budget.recovery_count == MAX_AUTOMATIC_RESUMES)
+            and not (paused and budget.recovery_count >= limit)
         ):
             raise QuoteMemError("operation_conflict",
                                 "Observed completion budget is no longer current")

@@ -1,11 +1,12 @@
 # The desktop app
 
-**0.6.1 starts with an empty folder. Import your conversations.**
+**From 0.6.1 or 0.6.2, keep your folder.** Quit the app and open the new
+one: it opens the same data folder as it is.
 
-Before opening 0.6.1, quit connected tools and stop the old service. Move
-the old [data folder](#where-things-are) aside and keep it separate.
-Replacing the app leaves that folder in place. This applies to every earlier
-release, 0.6.0 included. After setup, use
+**From 0.6.0 or an earlier release, start with an empty folder. Import your
+conversations.** Before opening the new app, quit connected tools and stop
+the old service. Move the old [data folder](#where-things-are) aside and keep
+it separate. Replacing the app leaves that folder in place. After setup, use
 [the import command](service.md#import-past-conversations) to read saved Claude Code, Codex or Cursor chats.
 
 The desktop app is for people who use an AI app such as WorkBuddy, Claude
@@ -316,8 +317,8 @@ app that was closed no longer blocks the model calls.
 | Connected apps | `~/.quotemem/connected.json` |
 | Memories | `~/.local/share/quotemem` (on Windows `C:\Users\<you>\.local\share\quotemem`) |
 
-Uninstalling or replacing the app leaves these files in place. Keep the old
-data folder separate when starting 0.6.1. To delete the memories too, see
+Uninstalling or replacing the app leaves these files in place. Coming from
+0.6.0 or earlier, keep the old data folder separate. To delete the memories too, see
 [Run the memory service](service.md). The npm plugins of the terminal agents
 on the same computer use the same service: when the desktop app is set up,
 they start it with the desktop app's Python, so `uv` is not needed for them

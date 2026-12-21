@@ -452,16 +452,20 @@ def rearm(writer: Writer) -> int:
             port().disarm(scope, plan.plan_ref)
     armed = 0
     for row in writer.iter_rows("control"):
-        family, _, rest = str(row["key"]).partition(":")
-        if family != ARMED_FAMILY:
+        if str(row["key"]).partition(":")[0] != ARMED_FAMILY:
             continue
         try:
             record = ArmedValuesV1.model_validate(row["value"], strict=False)
+            scope = record.needles.scope
+            if (row["key"] != armed_key(scope, record.needles.plan_ref)
+                    or record.arm_seq != record.needles.read_seq):
+                _log.warning("An armed-values record did not match its scope, plan or sequence")
+                continue
             needles = open_needles(record.needles, writer.bind_content)
         except Exception:  # an unreadable record arms nothing and never blocks the start
             _log.warning("An armed-values record did not open and was skipped", exc_info=True)
             continue
-        port().arm(_armed_plan(rest.partition(":")[0], record,
+        port().arm(_armed_plan(scope, record,
                                ((needle.id, needle.text) for needle in needles)))
         armed += 1
     return armed
@@ -486,7 +490,13 @@ def _message_ranges(scope_id: str, message: FilterMessage,
     unit = TextUnit("", message.text, _role(message.role), message.received_at,
                     message.received_at if message.message_date is None
                     else message.message_date)
-    ranges = port().char_ranges(scope_id, unit, mode)
+    return _part_ranges(message, port().char_ranges(scope_id, unit, mode))
+
+
+def _part_ranges(
+    message: FilterMessage, ranges: Sequence[tuple[int, int]],
+) -> dict[str, list[tuple[int, int]]]:
+    """Map matched characters to exactly the bytes they occupy in each part."""
     if not ranges:
         return {}
     spans = [(message.byte_start + start, message.byte_start + end)
@@ -507,9 +517,10 @@ def tool_repetitions(
 
     A tool cannot reassert a fact on the user's behalf. Check the whole message
     before storing any part, using the same written forms as the forget verdict.
-    The matching result stays sealed through ordinary Evidence withholding, including
-    in exports and after restart. Other results in the Add stay independent.
+    A matching sentence is held across part boundaries. Independent sentences
+    of the same result stay available.
     """
+    from quotemem.core.recall_agent import request_sentences
     from quotemem.forget_kernel.api import NeedleClass, Surface
     from quotemem.forget_kernel.matcher import Matcher as ValueMatcher
     from quotemem.forget_kernel.needles import short_values, text_values
@@ -534,9 +545,21 @@ def tool_repetitions(
     found: dict[str, tuple[tuple[int, int], ...]] = {}
     for message in messages:
         row = Row(Surface.EVIDENCE, message.row_refs[0], 0, message.text)
-        if any(hit.needle_class is NeedleClass.S for hit in matcher.scan(row)):
-            for key, span in zip(message.row_refs, message.part_bytes, strict=True):
-                found[key] = (span,)
+        matches = _merged((hit.start, hit.end) for hit in matcher.scan(row)
+                          if hit.needle_class is NeedleClass.S)
+        if not matches:
+            continue
+        held = list(matches)
+        at = 0
+        for start, end in request_sentences(message.text):
+            while at < len(matches) and matches[at][1] <= start:
+                at += 1
+            if at == len(matches):
+                break
+            if matches[at][0] < end:
+                held.append((start, end))
+        for key, ranges in _part_ranges(message, _merged(held)).items():
+            found[key] = tuple(ranges)
     return found
 
 

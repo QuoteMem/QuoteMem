@@ -134,6 +134,7 @@ from quotemem.ingestion.extract import (
     ExtractionResult,
     PartRequestRanges,
     RequestRanges,
+    WriterReplies,
     extract,
     request_projection,
 )
@@ -165,9 +166,10 @@ from quotemem.ingestion.statement_settlement import (
     settle,
 )
 from quotemem.ingestion.units import StorageBudget, Unit, plan_units
+from quotemem.providers.adapters import ProviderError
 from quotemem.providers.bindings import inference_binding_for_policy
 from quotemem.providers.contracts import EmbeddingProvider, StructuredInferenceProvider
-from quotemem.service.forget_hooks import HookStore
+from quotemem.service.forget_hooks import HookStore, unattended_server
 from quotemem.store.erasure_gate import withheld_versions
 from quotemem.store.extraction_erasure import erased_extraction_records
 from quotemem.store.memory_commit import (
@@ -566,7 +568,17 @@ def extract_unit(
         try:
             result = extract(context, policy, provider, authorize=authorize,
                              allowance=accounting.allowance(unit_no, call), bind=bind,
-                             store=store)
+                             store=store, replies=replies if isinstance(replies, WriterReplies)
+                             else None, call=call)
+        except SendsSpent as error:
+            if not unattended_server():
+                raise
+            # A retry reservation can hit the cap inside the transport before
+            # it returns diagnostics. Never turn that lost call into evidence-only
+            # success. The scheduler paces and bounds counted provider resumes.
+            if isinstance(error.__cause__, ProviderError):
+                raise error.__cause__ from None
+            raise ProviderError("unavailable") from error
         except ExtractionRefused as refused:
             observe_refusal(refused.fault)
             # The refusal names the unit it ended, keeping its cause.

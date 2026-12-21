@@ -63,7 +63,6 @@ pages from before the erase. ``details`` reports whether a checkpoint is pending
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -138,6 +137,7 @@ from quotemem.core.query import ScopeV1
 from quotemem.core.readability import WITHHELD_MARKER
 from quotemem.core.statement import MAX_TOMBSTONE_SOURCES, canonical_statement
 from quotemem.forget.request_record import AdminFacts
+from quotemem.forget.units import subtract_spans
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.ingestion.early_parts import known_early
 from quotemem.ingestion.privacy_cleanup import PrivacyCleanup
@@ -148,7 +148,7 @@ from quotemem.service.lifecycle import ServiceLifetime, ServiceUnavailable
 from quotemem.service.runtime import BenchController, ControllerFactory, ForgetFactory
 from quotemem.store.add_outcome import read_admitted_add
 from quotemem.store.consent_withdrawal import withdraw_consent
-from quotemem.store.erasure_gate import known_gate, withheld_in
+from quotemem.store.erasure_gate import known_gate, unplaced_vector, withheld_in
 from quotemem.store.forget_ledger import counter, ledger_of
 from quotemem.store.forget_request import admin_consent, end, expire_all, request_key
 from quotemem.store.indexed import (
@@ -251,31 +251,18 @@ def _engine(ready: InitializedWorkspace) -> Any:
     return workspace.backends.get("main").db.engine
 
 
-def _unplaced(statement: str, dimension: int) -> tuple[float, ...]:
-    """A unit vector near no text, for a forgotten statement of whose vector a rebuild has
-    none in this store's space: each component is ±1/√dimension, its sign drawn from the
-    statement's digest, so its cosine to a text's vector lies within a few 1/√dimension of 0,
-    far under every dense floor, and what reads the tombstone reads it by words alone. The
-    statement is never embedded."""
-    stream = b""
-    while len(stream) * 8 < dimension:
-        stream += hashlib.sha256(f"{len(stream)}:{statement}".encode()).digest()
-    size = 1 / math.sqrt(dimension)
-    return tuple(size if stream[at // 8] >> at % 8 & 1 else -size for at in range(dimension))
-
-
 def _carried(writer: Writer, statement: str, vectors: ForgottenVectors | None) -> tuple[
         tuple[tuple[float, ...], str], tuple[str, tuple[tuple[float, ...], ...]] | None]:
     """The vector, in this store's space, and the value vectors a rebuild's tombstone of
     ``statement`` keeps: the old store's (``vectors``) when they are in this store's space;
-    else a vector near no text (`_unplaced`) and no values, so the relearn check reads the
+    else a vector near no text (`unplaced_vector`) and no values, so the relearn check reads the
     statement by words and the judge alone. Nothing is embedded."""
     stored = writer.get_control("policy:embedding_space")
     space = "" if stored is None else ActiveEmbeddingSpaceV1.model_validate(
         stored["value"]).embedding_space
     if vectors is None or vectors.space != space or len(vectors.vector) != writer.dimension \
             or not any(vectors.vector):
-        return (_unplaced(statement, writer.dimension), space), None
+        return (unplaced_vector(statement, writer.dimension), space), None
     values = vectors.values if vectors.values_space == space and all(
         len(value) == writer.dimension for value in vectors.values) else ()
     return (vectors.vector, space), (space, values) if values else None
@@ -1437,7 +1424,7 @@ class AgentStore:
 
     def retire(self, user_id: str, ranges: Sequence[QuotedRange],
                relation: SupersedeRelation, end_at: EndedV1 | None = None) -> int:
-        """End, as ``relation`` and at ``end_at``, the user's active memories that quote mostly
+        """End, as ``relation`` and at ``end_at``, the user's active memories that quote only
         ``ranges``.
 
         Each memory is ended by its own idempotent ``entity_update`` run (request id
@@ -1488,18 +1475,26 @@ class AgentStore:
         self, captured: _Captured, owner: ForgetOwner, scope: ScopeV1, session: str,
         kind: Literal["replay", "value"], facts: AdminFacts, seed: ForgetSeedV1,
         enforces: int | None = None,
-    ) -> None:
-        """Apply one complete page of store-proven spans under its tombstone."""
+    ) -> int:
+        """Apply store-proven spans. A journal page must replay in full."""
         writer = captured.ready.writer
         grant = self._grant(captured, scope)
         consent = admin_consent(writer, scope, kind, facts, now=self._clock_ms())
-        if consent.items or set(consent.sources) != set(facts.spans):
+        if consent.items or kind == "replay" and set(consent.sources) != set(facts.spans):
             raise QuoteMemError("consent_exceeded", "The store did not confirm every range")
         result = owner.carry_out(scope, grant, session_id=session, consent=consent, seed=seed,
                                  enforces=enforces)
-        if not result.complete or not result.receipts or result.withheld != consent.sources:
+        # A marker can already be withheld by a previous journal entry. Complete
+        # checks every nominated byte again. Only newly hidden bytes count here.
+        if kind == "replay" and (not result.complete or not result.receipts
+                                 or subtract_spans(result.withheld, consent.sources)):
             raise QuoteMemError("operation_conflict", "The page was not fully withheld")
-        self._admin_done(writer, scope, consent, result.receipts[-1])
+        if result.receipts:
+            self._admin_done(writer, scope, consent, result.receipts[-1])
+        else:
+            record_id = consent.request.removeprefix(request_key(scope.scope_id, ""))
+            end(writer, scope, record_id, "failed", now=self._clock_ms())
+        return len(result.withheld)
 
     def restore_conversation_cut(self, user_id: str, session: str, request: str) -> None:
         """Restore only this replayed Add's withheld markers, never later live messages."""
@@ -1692,7 +1687,8 @@ class AgentStore:
         parts' boundary cuts is read whole. None for a part not active."""
         writer = captured.ready.writer
         row = writer.get_row("evidence", evidence_id)
-        if row is None or row["state"] != "active":
+        if (row is None or row["state"] != "active" or row["scope_id"] != scope.scope_id
+                or row["scope_kind"] != scope.scope_kind):
             return None
         key = (cast(str, row["session_id"]), cast(str, row["request_id"]),
                cast(int, row["ordinal"]))
@@ -1747,7 +1743,8 @@ class AgentStore:
             message = read.messages[key]
             if key not in read.hits:
                 read.hits[key] = kept.hits(key, message)
-            found |= kept.located(key, message, chars, withheld=withheld, hits=read.hits[key])
+            found |= kept.located(key, message, chars, withheld=withheld, hits=read.hits[key],
+                                  require_coverage=withheld)
         return found
 
     def _memory_values(self, captured: _Captured, scope: ScopeV1, revision_id: str,
@@ -1812,7 +1809,8 @@ class AgentStore:
                      for naming in cast(list[dict[str, Any]], snapshot.get("naming", []))
                      if isinstance(naming.get("name"), str))
         quotes: list[tuple[dict[str, Any], int, int]] = []
-        cited: list[dict[str, Any]] = []
+        # Repeated citations must not duplicate parts and shift value offsets.
+        cited: dict[str, dict[str, Any]] = {}
         for raw in cast(list[dict[str, Any]], snapshot.get("quote_spans", [])):
             span = QuoteSpanV1.model_validate(raw)
             row = writer.get_row("evidence", span.evidence_id)
@@ -1823,8 +1821,9 @@ class AgentStore:
             if request not in parts:
                 parts[request] = list(original_rows(
                     writer, self._message_parts(captured, scope, *request)))
-            cited.extend(part for part in parts[request] if part["ordinal"] == row["ordinal"])
-        return check_fact(marks, key, texts, quotes, cited)
+            cited.update((part["object_id"], part) for part in parts[request]
+                         if part["ordinal"] == row["ordinal"])
+        return check_fact(marks, key, texts, quotes, list(cited.values()))
 
     def _history_holds(self, captured: _Captured, memory_id: str, current: str,
                        marks: ScopeMarks, key: ValueKey | None) -> bool:
@@ -1845,7 +1844,7 @@ class AgentStore:
         return False
 
     def _holders(self, captured: _Captured, scope: ScopeV1, marks: ScopeMarks,
-                 key: ValueKey | None) -> list[tuple[str, str, str]]:
+                 key: ValueKey | None, *, removing: bool = False) -> list[tuple[str, str, str]]:
         """Each current memory of ``scope`` that holds a marked value said before its mark
         (``value_port.check_fact``), or whose earlier version still stored unsealed holds
         one: (memory id, revision id, statement)."""
@@ -1864,7 +1863,8 @@ class AgentStore:
             checked = self._memory_check(captured, scope, revision, marks, key, parts)
             if checked is None:
                 continue
-            if checked.holds or self._history_holds(captured, memory_id, revision, marks, key):
+            if checked.holds or not removing and self._history_holds(
+                    captured, memory_id, revision, marks, key):
                 head = writer.get_row("revision", revision)
                 statement = "" if head is None else cast(
                     str, cast(dict[str, Any], head["snapshot"]).get("statement", ""))
@@ -1893,7 +1893,8 @@ class AgentStore:
         the look again both read it."""
         found = self._scope_messages(captured, scope)
         places = value_places(marks, key, found)
-        if removing and places.before:
+        admitted = places.before
+        if removing and admitted:
             # A sweep can cover a subset of the published marks. Check every proposed
             # range against the Writer's port, including values crossing a part boundary.
             port = captured.ready.writer.forgotten_values
@@ -1906,11 +1907,12 @@ class AgentStore:
             rows = {row["object_id"]: row for row in parts}
             quotes = [(rows[identity], low, high) for identity, low, high in places.before]
             _, proved = port.fact(scope.scope_id, (), quotes, parts)
-            if any((low, high) not in proved.get(identity, ())
-                   for identity, low, high in places.before):
-                raise QuoteMemError("consent_refused", "A value is outside the published marks")
+            # The port can have changed between nomination and this sweep.
+            # The final read still counts every proposed place outside it.
+            admitted = tuple((identity, low, high) for identity, low, high in admitted
+                             if (low, high) in proved.get(identity, ()))
         return ([QuoteSpanV1(evidence_id=evidence_id, byte_start=start, byte_end=end)
-                 for evidence_id, start, end in places.before],
+                 for evidence_id, start, end in admitted],
                 places.after, places.unlabeled)
 
     def _unlabeled_memories(self, captured: _Captured, scope: ScopeV1,
@@ -2054,7 +2056,10 @@ class AgentStore:
                          for span in scope_marks(writer, scope)
                          if (span.evidence_id, span.byte_start, span.byte_end) not in earlier)
             ranges = self._ranges(captured, scope, spans, done)
-            return self._located(ranges, done, kept, withheld=True)
+            found = self._located(ranges, done, kept, withheld=True)
+            for key, chars in ranges.items():
+                found |= kept.split_values(key, done.messages[key], chars)
+            return found
 
         return self._admitted(read)
 
@@ -2114,12 +2119,16 @@ class AgentStore:
     def memory_heads(self, user_id: str, memory_ids: Sequence[str],
                      ) -> dict[str, str | None]:
         """Each memory's current revision while it is active; None when it is ended,
-        erased or gone. Read only."""
+        erased or gone. Omit memories outside this user. Read only."""
         def read(captured: _Captured) -> dict[str, str | None]:
             writer = captured.ready.writer
+            scope = self._scope(captured, user_id)
             heads: dict[str, str | None] = {}
             for memory_id in memory_ids:
                 item = writer.get_row("item", memory_id)
+                if item is not None and (item["scope_id"] != scope.scope_id
+                                         or item["scope_kind"] != scope.scope_kind):
+                    continue
                 heads[memory_id] = (cast(str, item["current_revision_id"]) if item is not None
                                     and item.get("lifecycle_state") == "active" else None)
             return heads
@@ -2150,7 +2159,7 @@ class AgentStore:
             if captured.ready.writer.get_control(f"scope:{scope.scope_id}") is None:
                 return []
             return [(memory, statement) for memory, _, statement
-                    in self._holders(captured, scope, marks, key)]
+                    in self._holders(captured, scope, marks, key, removing=True)]
 
         return self._admitted(read)
 
@@ -2158,8 +2167,8 @@ class AgentStore:
                      statement: str, *, remove: bool = True) -> ValueSweepResult:
         """Remove what the user said of ``marks`` before each mark, then look again.
 
-        Every current memory that holds a marked value said before its mark (or an earlier
-        version still stored unsealed that holds one) is forgotten whole; every other place
+        A marked value in the current assertion or its own quotes may remove it. Other
+        mentions, including earlier versions, still count in the review. Each place
         of the user's active Evidence that holds one is withheld by a forget of sentences
         under one tombstone of ``statement`` (which holds no value: the caller hides them).
         The look again walks the same memories and Evidence with the same rules
@@ -2185,8 +2194,8 @@ class AgentStore:
             owner = self._admin_owner(captured)
             session = "quotemem-secrets"
             forgotten: list[tuple[str, str]] = []
-            for memory_id, revision, said in (self._holders(captured, scope, marks, key)
-                                              if remove else ()):
+            candidates = self._holders(captured, scope, marks, key, removing=True) if remove else []
+            for memory_id, revision, said in candidates:
                 current = writer.get_row("item", memory_id)
                 if current is None or current.get("lifecycle_state", "active") != "active" \
                         or current["current_revision_id"] != revision:
@@ -2207,11 +2216,16 @@ class AgentStore:
                     self._admin_done(writer, scope, consent, result.receipt_ref)
                     forgotten.append((memory_id, said))
                 except QuoteMemError as error:
+                    port = writer.forgotten_values
+                    if (error.code == "consent_refused" and port is not None
+                            and port.active(scope.scope_id)):
+                        continue
                     if error.code != "scope_denied" or writer.get_row("item", memory_id):
                         raise
                 self._wait_idle(captured, scope)
             spans = self._value_places(
                 captured, scope, marks, key, removing=True)[0] if remove else []
+            withheld = 0
             if spans:
                 space, vectors = workspace_embedding(
                     writer, captured.ready.providers.embedding, [statement])
@@ -2219,8 +2233,12 @@ class AgentStore:
                                     embedding=list(vectors[0]), embedding_space=space)
                 spans.sort(key=lambda span: (span.evidence_id, span.byte_start))
                 for part in _span_pages(spans):
-                    self._withhold_page(captured, owner, scope, session, "value",
-                                        AdminFacts(spans=part), seed)
+                    try:
+                        withheld += self._withhold_page(
+                            captured, owner, scope, session, "value", AdminFacts(spans=part), seed)
+                    except QuoteMemError as error:
+                        if error.code != "consent_refused":
+                            raise
                     self._wait_idle(captured, scope)
             if remove:
                 # The records that showed what was withheld leave in the background.
@@ -2231,7 +2249,7 @@ class AgentStore:
             places, after, unlabeled = self._value_places(captured, scope, marks, key)
             unlabeled += self._unlabeled_memories(captured, scope, marks)
             records, scrubbing = self._records_left(captured, scope, marks, after > 0)
-            return ValueSweepResult(tuple(forgotten), len(spans), len(left) + len(places),
+            return ValueSweepResult(tuple(forgotten), withheld, len(left) + len(places),
                                     after, unlabeled, scrubbing, records)
 
         return self._admitted(run)

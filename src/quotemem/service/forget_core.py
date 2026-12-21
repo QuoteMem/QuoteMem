@@ -49,16 +49,34 @@ from quotemem.core.entities import USER, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget import ForgetRemainV1
 from quotemem.core.forget_consent import PART_VERSIONS, ItemRef
+from quotemem.core.forget_left import user_verb
 from quotemem.core.forget_match import asks_name, command_body
 from quotemem.core.forget_parts import MAX_ROWS, TIME
 from quotemem.core.forget_pick import unsaid
+from quotemem.core.forget_receipts import sentence_count
 from quotemem.core.forget_reword import left_out, thing_named
 from quotemem.core.forget_state import ForgetSeedV1
-from quotemem.core.forgotten_names import asked_name, gives_name, naming_statement
+from quotemem.core.forgotten_names import (
+    USER_TIE_PREFIX,
+    asked_name,
+    gives_name,
+    naming_statement,
+    tie_of,
+    user_tie,
+)
 from quotemem.core.identity import new_ulid
 from quotemem.core.privacy import clause_pieces, naming_value, quote_pieces
 from quotemem.core.recall_agent import content_terms, request_sentences
 from quotemem.core.statement import statement_digest, token_contained, token_seq, token_spans
+from quotemem.forget.coverage import (
+    Readings,
+    carry_details,
+    classified_carriers,
+    elected_units,
+    project,
+    tie_carriers,
+)
+from quotemem.forget.coverage_detail import DetailReadings
 from quotemem.forget.decide import still_open
 from quotemem.forget.effect import Effect
 from quotemem.forget.last_offer import (
@@ -130,7 +148,19 @@ from quotemem.forget.units import (
     without_asking,
     without_names,
 )
-from quotemem.service.forget_after import NOTHING_AFTER, STILL_MENTIONS, CarriedOut, Followed
+from quotemem.forget.vote_policy import SMALLER
+from quotemem.ingestion.forget_requests import asked_part, bare_tie, whole_referent
+from quotemem.service.forget_after import NOTHING_AFTER, STILL_MENTIONS, CarriedOut, Followed, Found
+from quotemem.service.forget_complete import (
+    Answers,
+    Nearby,
+    ScopeReader,
+    Supplement,
+    complete,
+    preview_names,
+    quote_matches,
+    voted_citations,
+)
 from quotemem.service.forget_parts import (
     all_of,
     beside_corrections,
@@ -192,6 +222,8 @@ _READ: Final = "read"
 _OPEN: Final = "open"
 _DONE: Final = "done"
 _KEPT: Final = "kept"
+FORGOTTEN: Final = "forgotten"
+PARTLY: Final = "partly"
 _EXPIRED: Final = "expired"
 _FAILED: Final = "failed"
 _END_STATES: Final = frozenset({_DONE, _KEPT, _EXPIRED, _FAILED})
@@ -201,6 +233,7 @@ _CUT: Final = "cut"
 _NAMES: Final = "names"
 _PERSON: Final = "person"
 _USER: Final = "user"
+_DIRECT: Final = "direct"
 _SURFACES: Final = MappingProxyType({"message": "evidence"})
 """The surface of a row left that is a piece of a message (``forget_messages.MESSAGE``)."""
 _ACTIVE: Final = "active"
@@ -369,6 +402,8 @@ class At:
     is stored, and for a direct call."""
     protected: frozenset[str] = frozenset()
     """Memories whose detail the previous question asked the person to identify."""
+    refers: str = field(default="", repr=False)
+    """A previous assertion resolved by the planner, for the audit in the same turn."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -629,8 +664,11 @@ def _source_pieces(
 
 
 def _reason(unit: UnitV1) -> str:
-    """Why a unit was left, from its votes alone. Votes that say both asked and not asked
-    leave it unsure."""
+    """Why a unit was left, preserving the decision before a narrower rereading."""
+    if unit.basis and unit.basis.tied:
+        return "tied"
+    if (unit.basis and unit.basis.blocked) or (unit.protected and unit.asked):
+        return "protected"
     if not unit.votes:
         return "no_vote"
     for answer in (_VOTE_UNSURE, _PART):
@@ -1042,11 +1080,12 @@ def _nothing_before(act: CarriedOut) -> None:
 def remain_of(row: OutcomeRow) -> ForgetRemainV1:
     """What an outcome names as left, as the reply and the record spell it. A row that is no
     memory has its surface in ``change`` and its id in ``revision_id``."""
-    if row.message is not None:
-        return ForgetRemainV1(surface="evidence", row_ref=row.message, kind="readable")
-    surface = "memory" if row.memory_id else _SURFACES.get(row.change, row.change)
-    return ForgetRemainV1(surface=surface, row_ref=row.memory_id or row.revision_id,
-                          kind="readable")
+    surface = ("evidence" if row.message else "memory" if row.memory_id
+               else _SURFACES.get(row.change, row.change))
+    return ForgetRemainV1(
+        surface=surface, row_ref=row.message or row.memory_id or row.revision_id,
+        kind="tied" if row.reason == "tied" else
+        "protected" if row.reason == "protected" else "readable")
 
 
 def unread_left(record: ForgetRequestV1, said: Callable[
@@ -1103,7 +1142,10 @@ class ForgetCore:
         review: Callable[[ScopeV1, str], Sequence[QuoteSpanV1]] | None = None,
         before: Callable[[CarriedOut], object] = _nothing_before,
         messages: SaidWords = no_messages,
+        reader: ScopeReader | None = None, nearby: Nearby | None = None,
+        handled: Callable[[ScopeV1, str, ForgetRequestV1, Outcome], None] | None = None,
     ) -> None:
+        self._reader, self._nearby, self._handled = reader, nearby, handled
         self._embed = embed
         self._messages = messages
         self._about = about
@@ -1124,6 +1166,16 @@ class ForgetCore:
 
         core = copy(self)
         core._rows = ReachedRows(self._rows, reach)
+        if core._reader:
+            core._reader = replace(core._reader, reach=reach)
+        return core
+
+    def continuing(self, after: int | None, nearby: Nearby) -> ForgetCore:
+        """Bind retrieval and any prior receipt to this turn only."""
+        core = copy(self)
+        if core._reader:
+            core._reader = replace(core._reader, after=after)
+            core._nearby = nearby
         return core
 
     def read(self, scope: ScopeV1, said: SaidV1, words: str, parse: ParsedRequest, *,
@@ -1136,6 +1188,19 @@ class ForgetCore:
                 and len(parse.named) == 1
                 and (apart := _beside_target(words, parse.named[0], parse.siblings))):
             parse = parse.model_copy(update={"limits": apart[:MAX_RANGES]})
+        if (parse and said.route == "chat" and not parse.named and not parse.told
+                and not parse.siblings and len(parse.asked) == 1):
+            # An unsplit chat object can include a new assertion after the
+            # requested words. Exclude that sibling only from the source mask.
+            # The full request still binds the record and goes to the voters.
+            start, stop = parse.asked[0]
+            raw = words.encode()[start:stop]
+            text = raw.decode(errors="ignore")
+            target = asked_part(text)
+            if (target and target != text.strip() and raw.startswith(target.encode())
+                    and len(raw) == stop - start and text.encode() == raw):
+                parse = parse.model_copy(update={
+                    "siblings": ((start + len(target.encode()), stop),)})
         return self._records.open_request(scope, said, words, parse, principal=principal,
                                           session=session, turn=turn)
 
@@ -1162,6 +1227,8 @@ class ForgetCore:
             record = self._close(scope, record, proposal, send=send, bind=bind,
                                  alone=not answerable, protected=at.protected,
                                  choosing=preview and answerable)
+        if proposal.refers:
+            at = replace(at, refers=proposal.refers)
         several = bool(proposal.all_of or proposal.selects or record.selects)
         if preview:
             return self._preview(scope, record, at, bind=bind,
@@ -1189,10 +1256,11 @@ class ForgetCore:
                 scope, record, self._phrases(record), list(pool.values()), (),
                 nominated=tuple(pool[mid] for mid in offered if mid in pool))
             prior = {key: pool[key].quotes if key in pool else () for key in at.protected}
-            self._records.close_units(
-                scope, record.id, self._bounded_by(record, units, prior=prior, rows=pool), ())
-            self._records.record_votes(scope, record.id, {
-                (unit.n, unit.row): unit.votes for unit in units})
+            choices = self._bounded_by(record, units, prior=prior, rows=pool)
+            projected, ballots = self._choices(
+                record, pool, choices, {(unit.n, unit.row): unit.votes for unit in units})
+            self._records.close_units(scope, record.id, projected, ())
+            self._records.record_votes(scope, record.id, ballots)
             record = self._record(scope, record.id)
         decision = self._settled_for(record, at)
         question = self._question(scope, record, decision, at, bind) if (
@@ -1281,13 +1349,14 @@ class ForgetCore:
         followed = self._followed(scope, grant, record_id, session_id, (1,) if done else (),
                                   carried.receipts)
         state: ReplyState = "failed" if left and not done and not carried.withheld else (
-            "forgotten" if carried.complete and not left and followed.clean else "partly")
+            FORGOTTEN if carried.complete and not left and followed.clean else PARTLY)
         # The act is over: its record keeps the receipt and no list.
         self._records.end(
             scope, record_id, _FAILED if state == _FAILED else _DONE,
             (1,) if done else (), carried.receipts[-1] if carried.receipts else None)
         return Outcome(record_id=consent.request, state=state, done=done, left=left,
-                       mentions=followed.left, receipts=carried.receipts, followed=followed)
+                       mentions=followed.left, receipts=carried.receipts, followed=followed,
+                       changed=carried.changed)
 
     # Units and votes --------------------------------------------------------------------
     def _record(self, scope: ScopeV1, record_id: str) -> ForgetRequestV1:
@@ -1312,14 +1381,26 @@ class ForgetCore:
         unresolved = proposal.keeps and not record.limits
         pool = {row.memory_id: row for row in self._rows.pool(scope)}
         prior = {key: pool[key].quotes if key in pool else () for key in protected}
+        if (not proposal.offered and len(proposal.people) < 2 and not proposal.naming
+                and not (record.limits or record.selects or proposal.selects or proposal.refers)):
+            proposal = self._referents(proposal, self._phrases(record), pool)
+        if self._reader and not (proposal.people or proposal.offered or proposal.naming
+                                 or record.limits or record.selects or proposal.keeps):
+            people = self._matching_people(record, pool.values())
+            if len(people) > 1:
+                proposal = replace(proposal, people=people)
         if apart := self._apart(scope, proposal, pool):
             # Nobody votes on who or which was meant: without an answer nothing goes.
-            shown = self._bounded(apart)
+            alternatives = self._bounded(apart)
+            choices = self._bounded_by(record, alternatives, prior=prior, unresolved=unresolved,
+                                       rows=pool, choosing=choosing)
+            projected, _ = self._choices(record, pool, choices, {})
+            if alone:
+                projected = tuple(u.model_copy(update={
+                    "basis": u.basis.model_copy(update={"blocked": True})})
+                    if u.basis else u for u in projected)
             self._records.close_units(
-                scope, record.id, self._bounded_by(
-                    record, shown, prior=prior, unresolved=unresolved, rows=pool,
-                    choosing=choosing), (),
-                proposal.unread + len(apart) - len(shown),
+                scope, record.id, projected, (), proposal.unread + len(apart) - len(alternatives),
                 proposal.unseen)
             self._records.record_votes(scope, record.id, {})
             return self._record(scope, record.id)
@@ -1474,11 +1555,13 @@ class ForgetCore:
         matched = self._review(scope, target) if self._review and target else ()
         # No number without a match: it would be another unit's, which then went without votes.
         review = 1 + max((unit.n for unit in every), default=0) if matched else 0
+        reviewed = None
         if 0 < review <= MAX_UNITS:
-            every = (*every, UnitV1(
+            reviewed = UnitV1(
                 n=review, item=None, change=SENTENCE_ONLY, now=None,
                 statement_digest=statement_digest(record.words or ""),
-                sources=tuple(dict.fromkeys(matched))))
+                sources=tuple(dict.fromkeys(matched)))
+            every = (*every, reviewed)
         units = self._bounded(every)
         selecting = _selecting(record)
         by = selected_by(offers, rows, selecting)
@@ -1573,11 +1656,12 @@ class ForgetCore:
             eligible = (*eligible, *quoted)
             units = (*units, *quoted)
             answers = {**answers, **self._answers(asking, effects(quoted), send=send, bind=bind)}
+            shown = (*shown, *effects(quoted))
             votes.update(votes_of(quoted, answers))
         votes.update(nameless_beside(units, votes, rows) if proposal.naming else {})
         made = any(set(mine) == {_VOTE_ASKED} for mine in votes.values())
         for unit in units:
-            mine = votes.get((unit.n, unit.row), ())
+            mine = votes.get((unit.n, unit.row)) or ()
             if unit.n == review:
                 votes[unit.n, unit.row] = (_VOTE_ASKED,)
             elif unit.row in unread & only_named and _whole(unit) and mine and set(mine) <= {
@@ -1596,7 +1680,7 @@ class ForgetCore:
         # remainder was shown. An answer about a different wording cannot
         # authorize taking more. A selector is evidence, never a change.
         asked_whole = {unit.row for unit in units if _whole(unit) and set(
-            votes.get((unit.n, unit.row), ())) == {_VOTE_ASKED}}
+            votes.get((unit.n, unit.row)) or ()) == {_VOTE_ASKED}}
         # A stated limit can identify a memory without asking for any
         # one detail of it. Confirm its whole before allowing that reading.
         # So can votes for all it tells: then what is left is confirmed by itself as well.
@@ -1608,15 +1692,16 @@ class ForgetCore:
                  and unit.row in by and unit.details[0] not in by[unit.row]}
         showing = {unit.row for unit in eligible if limited and _whole(unit)
                    and unit.row in apart - unread
-                   and _VOTE_ASKED in answers.get(effect_key(unit), ())}
+                   and _VOTE_ASKED in (answers.get(effect_key(unit)) or ())}
         picks = selected_rows(units, answers, by) | showing
         # Asked for piece by piece and without them, all of it is read by itself below.
         entire = set[str]() if keeps else (
             asked_entirely(units, answers) & asked_whole & by.keys()) - showing
+        detail_readings = DetailReadings()
         weighed = self._weighed(
             asking, units, eligible, shown, answers, by, (picks & apart) - entire,
             showing, votes, topics=apart if proposal.mostly_whole else frozenset(),
-            send=send, bind=bind)
+            send=send, bind=bind, detail_readings=detail_readings)
         pieced: dict[str, _Meant] = weighed[0]
         if many and not limited:
             # Somebody the request names may be all of a memory's point, whatever else it says.
@@ -1645,7 +1730,7 @@ class ForgetCore:
                    if u.row in asked_whole and u.row not in told_whole - in_forms and u.after
                    and u.row not in chosen
                    and (u.details or u.change == _REWORD)
-                   and set(votes.get((u.n, u.row), ())) == {_VOTE_ASKED}}
+                   and set(votes.get((u.n, u.row)) or ()) == {_VOTE_ASKED}}
         separate = [e for e in shown if (e.memory_id, e.now) in smaller]
         missing = set[str]()
         tallies: dict[str, tuple[EffectAnswer, ...]] = {}
@@ -1666,7 +1751,7 @@ class ForgetCore:
                      and unit.row not in told_whole | chosen | listed
                      and any(_whole(big) and big.row == unit.row and big.n in going
                              for big in eligible)
-                     and set(votes.get((unit.n, unit.row), ())) == {_VOTE_ASKED}}
+                     and set(votes.get((unit.n, unit.row)) or ()) == {_VOTE_ASKED}}
         if scattered:
             left = [Effect(remainder_key(row), after) for row, after in scattered.items()]
             smaller |= {(effect.memory_id, effect.now) for effect in left}
@@ -1754,8 +1839,11 @@ class ForgetCore:
                 protected=protected))
             return bound_votes(voted, given, found, keeps=keeps), found
 
+        original_units = tuple(units)
+        reread: Mapping[str, tuple[EffectAnswer, ...]] = {}
         ballots: Mapping[str, tuple[EffectAnswer, ...]] = answers
         bound, verdicts = ruled(votes)
+        first_bound = bound
         if alone and (doubt := self._in_doubt(eligible, bound, verdicts) - unread - _namesakes(
                 rows.values())):
             # Nobody can be asked: the rows in doubt are read once more and most votes decide.
@@ -1767,6 +1855,7 @@ class ForgetCore:
             # A row in doubt may be one of several: the votes on the others count as they are.
             every = {**answers, **{
                 key: answers.get(key, ()) + more.get(key, ()) for key in keys}}
+            reread = more
             ballots = every
             told_whole -= {row for row in in_forms
                            if _NOT_ASKED in every.get(remainder_key(row), ())}
@@ -1816,107 +1905,292 @@ class ForgetCore:
                 for answers in news) and not any(v.rule == TOLD_BESIDE for v in verdicts):
             # The parse took a part of what was asked for something new the person tells.
             self._records.ask_told(scope, record.id)
-        bound = tuple(unit.model_copy(update={"votes": votes.get((unit.n, unit.row), ())})
-                      for unit in units)
-        decision = self._table(bound, answerable=True)
-        # A sentence that only says the command again tells nothing that could be forgotten.
-        phrases = (proposal.refers,) if proposal.refers else self._phrases(record)
-        said = _own_commands(record, phrases)
-        again_said = {unit.n for unit in bound if unit.item is None
-                      and tuple(token_seq(unit.now or "")) in said}
-        doubt = {number for line in decision.ask for number in line} - again_said
-        # A sentence in doubt is no answer to which words of it were meant.
-        final = bound
-        if not set(decision.take) - again_said and not any(
-                unit.item is not None for unit in bound if unit.n in doubt):
-            told_rest = tuple(unit for unit in bound if unit.n not in again_said)
-            last = self._last_offer(
-                scope, record, phrases,
-                [row for row in pool.values() if _told_before(row, told_by)], told_rest,
-                words_only=bool(doubt)) or told_rest
-            if last != bound:
-                # Nothing matched. Close over what is left to ask about.
-                numbered = {unit.row for unit in last}
-                final = last
-                mentions = () if last is not told_rest else tuple(
-                    item for item in mentions if item.memory_id in numbered)
-                votes = {(unit.n, unit.row): unit.votes for unit in last}
-        # A part can include two different values. When an end alone answers the
-        # request, its neighbour needs votes of its own, or that end goes alone.
-        if final is bound:
-            bound = final = self._one_end_each(
-                asking, offers, final, decision.take, rows, statements, rest, send=send, bind=bind)
-        # The votes and the rules weighed a memory and its pieces against each other. Where the
-        # whole goes, a piece that was refused by itself is no reason to keep the memory it is
-        # a piece of. A request that only selects memories has to say every value they show.
-        going = set(self._table(bound, answerable=not alone).take)
-        picked = {unit.row for unit in bound if _whole(unit) and unit.asked and (
-            topic or unit.row in chosen
-            or not (keeps or proposal.selects or limited) and unit.n in going
-            or (proposal.selects and not keeps or limited) and unit.row in rows
-            and _shows_all(rows[unit.row], selecting))}
-        closed = self._bounded_by(
-            record, [unit.model_copy(update={"votes": ()}) if unit.details and unit.row in picked
-                     else unit for unit in final],
-            rest, agreed, prior=prior, unresolved=unresolved, rows=rows, choosing=choosing)
-        # What stays although three of four votes asked for it is named too.
-        if unsettled := missing | {key for key, given in tallies.items() if len(given) > 2
-                                   and 2 * given.count(_VOTE_ASKED) > len(given)}:
+
+        def finish(
+            votes: dict[tuple[int, str], tuple[EffectAnswer, ...]], mentions: tuple[ItemRef, ...],
+            unread_count: int, missing: set[str],
+        ) -> ForgetRequestV1:
+            """Freeze the final actions and source bounds against the original readings."""
+            bound = tuple(unit.model_copy(update={"votes": votes.get((unit.n, unit.row), ())})
+                          for unit in units)
+            primary = None
+            held: set[str] = set()
+            fixed = {v.row for v in verdicts}
+            resolved_rows: set[str] = set()
+            if ((proposal.all_of or proposal.split) and not keeps and not record.told
+                    and not record.selects and not proposal.selects and not unresolved):
+                # A role links a row to a subject. It cannot overrule a
+                # stored limit or settle which detail of the row was meant.
+                held = set(protected) | unread | _namesakes(rows.values()) | set(pieced)
+                primary = Readings.capture(proposal, original_units, shown, answers, reread)
+                bound = classified_carriers(record, bound, primary, held | fixed, rows)
+                votes.update({(u.n, u.row): u.votes for u in bound if u.basis and u.basis.majority})
+            decision = self._table(bound, answerable=True)
+            # A sentence that only says the command again tells nothing that could be forgotten.
+            phrases = (proposal.refers,) if proposal.refers else self._phrases(record)
+            said = _own_commands(record, phrases)
+            again_said = {unit.n for unit in bound if unit.item is None
+                          and tuple(token_seq(unit.now or "")) in said}
+            doubt = {number for line in decision.ask for number in line} - again_said
+            # A sentence in doubt is no answer to which words of it were meant.
+            final = bound
+            if not set(decision.take) - again_said and not any(
+                    unit.item is not None for unit in bound if unit.n in doubt):
+                told_rest = tuple(unit for unit in bound if unit.n not in again_said)
+                last = self._last_offer(
+                    scope, record, phrases,
+                    [row for row in pool.values() if _told_before(row, told_by)], told_rest,
+                    words_only=bool(doubt), completing=True) or told_rest
+                if last != bound:
+                    # Nothing matched. Close over what is left to ask about.
+                    numbered = {unit.row for unit in last}
+                    # The last offer can reach a citation the pick did not return.
+                    # Bind it to the very same stored head as any other choice.
+                    extra = [u.row for u in last if u.item and u.row not in rows]
+                    if extra:
+                        rows.update(self._rows.heads(scope, extra))
+                    final = last
+                    mentions = () if last is not told_rest else tuple(
+                        item for item in mentions if item.memory_id in numbered)
+                    votes = {(unit.n, unit.row): unit.votes for unit in last}
+            # A part can include two different values. When an end alone answers the
+            # request, its neighbour needs votes of its own, or that end goes alone.
+            if final is bound:
+                bound = final = self._one_end_each(
+                    asking, offers, final, decision.take, rows, statements, rest,
+                    send=send, bind=bind, detail_readings=detail_readings)
+            # The votes and the rules weighed a memory and its pieces against each other. Where the
+            # whole goes, a piece that was refused by itself is no reason to keep the memory it is
+            # a piece of. A request that only selects memories has to say every value they show.
+            going = set(self._table(bound, answerable=not alone).take)
+            picked = {unit.row for unit in bound if _whole(unit) and unit.asked and (
+                topic or unit.row in chosen
+                or not (keeps or proposal.selects or limited) and unit.n in going
+                or (proposal.selects and not keeps or limited) and unit.row in rows
+                and _shows_all(rows[unit.row], selecting))}
+            choices = (preview_names(final, doubt, phrases, shown, answers)
+                       if choosing and proposal.naming and record.whole and not (
+                           decision.take or keeps or record.selects or record.told
+                           or proposal.selects or proposal.refers) else final)
+            checked = [unit.model_copy(update={"votes": ()})
+                       if unit.details and unit.row in picked else unit for unit in choices]
+            closed = self._bounded_by(
+                record, checked,
+                rest, agreed, prior=prior, unresolved=unresolved, rows=rows, choosing=choosing)
+            # What stays although three of four votes asked for it is named too.
+            if unsettled := missing | {key for key, given in tallies.items() if len(given) > 2
+                                       and 2 * given.count(_VOTE_ASKED) > len(given)}:
+                closed = tuple(u.model_copy(update={"remainder_unchecked": True})
+                               if (remainder_key(u.row), u.after) in smaller
+                               and remainder_key(u.row) in unsettled else u for u in closed)
+            standing = _standing(units, final, going, {**ballots, **tallies}, {
+                row for row, found in pieced.items() if found.settled}, {
+                row for row, found in pieced.items() if not found.settled})
             closed = tuple(u.model_copy(update={"remainder_unchecked": True})
-                           if (remainder_key(u.row), u.after) in smaller
-                           and remainder_key(u.row) in unsettled else u for u in closed)
-        standing = _standing(units, final, going, {**ballots, **tallies}, {
-            row for row, found in pieced.items() if found.settled}, {
-            row for row, found in pieced.items() if not found.settled})
-        closed = tuple(u.model_copy(update={"remainder_unchecked": True})
-                       if (u.n, u.row) in standing else u for u in closed)
-        pieces = _source_pieces(
-            asking, closed, rows, set(decision.take), proposal.words, votes,
-            self._phrases(record) if record.named else (),
-        ) if final is bound else closed
-        numbers = set(decision.take) | {n for line in decision.ask for n in line}
-        unchecked: set[str] = set()
-        refused_rows = frozenset(
-            u.row for u in pieces if _whole(u) and u.row in rows
-            and set(votes.get((u.n, u.row), ())) == {_NOT_ASKED})
-        pieces = source_clauses(
-            pieces, numbers if final is bound else {u.n for u in pieces}, rows,
-            request=asking, phrases=phrases, selected=chosen, read=self._rows.said,
-            refused_rows=refused_rows, unchecked=unchecked, agreed_rows=frozenset(
-                u.row for u in pieces if _whole(u)
-                and set(votes.get((u.n, u.row), ())) == {_VOTE_ASKED}),
-            names_asked=proposal.naming, asked=lambda shown: self._asked_alone(
-                asking, shown, send=send, bind=bind, missing=unchecked, disputed=unchecked))
-        unread_count += len(unchecked)
-        # What a cut takes out of a statement goes out of the quotes it rests on as well.
-        pieces, in_doubt = settle_lost(pieces, numbers, rows, lambda shown: self._answers(
-            asking, shown, send=send, bind=bind), retold, decision.take)
-        unread_count += in_doubt
-        # A sentence attached to a memory has no independent number. Its
-        # refusal keeps its words and drops its vote, not the memory's vote.
-        grouped = {u.n for u in pieces if u.item is not None and not u.protected}
-        pairs = [(old, new) for old, new in zip(closed, pieces, strict=True)
-                 if not (new.n in grouped and new.item is None and new.protected)]
-        # If no source of one change survived its separate reading, leave
-        # that number out. It cannot veto other agreed numbers. An earlier
-        # protection on the request itself continues to bind the whole plan.
-        refused_numbers = {new.n for old, new in pairs if new.protected and not old.protected
-                           and new.n in decision.take}
-        if refused_numbers and set(decision.take) - refused_numbers:
-            pairs = [(old, new) for old, new in pairs if new.n not in refused_numbers]
-            unread_count += len(refused_numbers)
-        # A sentence's row key includes its first byte. Keep its votes with its number.
-        votes = {(new.n, new.row): votes[old.n, old.row]
-                 for old, new in pairs if (old.n, old.row) in votes}
-        pieces = tuple(new for _, new in pairs)
-        self._records.close_units(
-            scope, record.id, pieces, mentions, unread_count, proposal.unseen)
-        # An unanswered check cannot show whether the other words in the same
-        # message are new information. Keep them, and count one unchecked place.
-        unread_told = (record.said.route == "chat" and bool(news) and not any(news)
-                       and not any(v.rule == TOLD_BESIDE for v in verdicts))
-        self._records.record_votes(scope, record.id, votes, unread_told=unread_told)
-        return self._record(scope, record.id)
+                           if (u.n, u.row) in standing else u for u in closed)
+            pieces = _source_pieces(
+                asking, closed, rows, set(decision.take), proposal.words, votes,
+                self._phrases(record) if record.named else (),
+            ) if final is bound else closed
+            numbers = set(decision.take) | {n for line in decision.ask for n in line}
+            unchecked: set[str] = set()
+            refused_rows = frozenset(
+                u.row for u in pieces if _whole(u) and u.row in rows
+                and set(votes.get((u.n, u.row), ())) == {_NOT_ASKED})
+            positive = {(u.n, u.row): [s for s, _ in retold[u.row] if s in u.sources]
+                        for u in pieces if _whole(u) and u.row in retold}
+            questions: dict[QuoteSpanV1, Effect] = {}
+            clauses: dict[str, tuple[EffectAnswer, ...]] = {}
+            # The row's source filter may require unanimity. Keep the original
+            # bounds for a separate vote on a single citation of a retained row.
+            before_clauses = pieces
+            pieces = source_clauses(
+                pieces, numbers if final is bound else {u.n for u in pieces}, rows,
+                request=asking, phrases=phrases, selected=chosen, read=self._rows.said,
+                positive=positive, questions=questions,
+                refused_rows=refused_rows, unchecked=unchecked, agreed_rows=frozenset(
+                    u.row for u in pieces if _whole(u)
+                    and set(votes.get((u.n, u.row), ())) == {_VOTE_ASKED}),
+                names_asked=proposal.naming, asked=lambda shown: self._asked_alone(
+                    asking, shown, send=send, bind=bind, missing=unchecked, disputed=unchecked,
+                    read=clauses))
+            unread_count += len(unchecked)
+            # What a cut takes out of a statement goes out of the quotes it rests on as well.
+            pieces, in_doubt = settle_lost(pieces, numbers, rows, lambda shown: self._answers(
+                asking, shown, send=send, bind=bind), retold, decision.take)
+            unread_count += in_doubt
+            # A sentence attached to a memory has no independent number. Its
+            # refusal keeps its words and drops its vote, not the memory's vote.
+            grouped = {u.n for u in pieces if u.item is not None and not u.protected}
+            pairs = [(old, new) for old, new in zip(closed, pieces, strict=True)
+                     if not (new.n in grouped and new.item is None and new.protected)]
+            # If no source of one change survived its separate reading, leave
+            # that number out. It cannot veto other agreed numbers. An earlier
+            # protection on the request itself continues to bind the whole plan.
+            refused_numbers = {new.n for old, new in pairs if new.protected and not old.protected
+                               and new.n in decision.take}
+            if refused_numbers and set(decision.take) - refused_numbers:
+                pairs = [(old, new) for old, new in pairs if new.n not in refused_numbers]
+                unread_count += len(refused_numbers)
+            extra = self._supplement(
+                scope, record, () if unresolved else self._targets(record, proposal.refers),
+                pool, rows, offers, pieces, decision.take, answers, asking, protected,
+                send=send, bind=bind, naming=proposal.naming)
+            proposed = set(decision.take)
+            if primary and final is bound:
+                # Resolve inferred extents and ties after the normal readings.
+                # A fallback must not generate another round of fragment votes
+                # or alter which clauses the other candidates were judged on.
+                # A proposed edit is still subject to projection. It cannot
+                # settle a separately voted whole on the same revision.
+                counts = Counter(old.n for old, _ in pairs)
+                shared = {old.row for old, _ in pairs if counts[old.n] > 1}
+                alternatives = {old.row for old, _ in pairs if old.after} - shared
+                settled = {old.row for old, _ in pairs if old.n in proposed
+                           and (not old.after or old.row not in alternatives)}
+                independent = {v.row for v in verdicts if not v.inferred}
+                negative = rows_refused(checked, set()) if reread else frozenset[str]()
+                review = (fixed | negative | alternatives) - held - settled - independent
+                actions = {row: primary.decision(row, rows, reopen=True) for row in review
+                           if row in primary.linked and row in rows
+                           and (row, rows[row].revision_id) in primary.presented}
+                elected = {row for row, action in actions.items() if action == WHOLE}
+                restore = {row for row in negative if actions.get(row) in (WHOLE, SMALLER)}
+                if restore:
+                    # Rereads can map a split to two negatives. Recheck source
+                    # overlap using the first bounds, keeping every other limit.
+                    initial = [u.model_copy(update={"votes": first_bound.get((u.n, u.row), ())})
+                               if u.row in restore else u for u in checked]
+                    available = {(u.n, u.row) for u in self._bounded_by(
+                        record, initial, rest, agreed, prior=prior, rows=rows, choosing=choosing)
+                        if u.row in restore and not u.protected and not u.choosable}
+                    for index, (old, new) in enumerate(pairs):
+                        if old.protected and (old.n, old.row) in available and old == new:
+                            free = old.model_copy(update={"protected": False})
+                            pairs[index] = free, free
+                candidates = tuple(old for old, _ in pairs)
+                if elected:
+                    candidates = classified_carriers(
+                        record, candidates, primary, {u.row for u in candidates} - elected, rows,
+                        final=True)
+                # A whole-only verdict still permits a grounded smaller edit.
+                limited_rows = {v.row for v in verdicts if not v.whole or v.keep}
+                resolved = tie_carriers(
+                    record, candidates, primary, held | settled | limited_rows, rows)
+                for index, unit in enumerate(resolved):
+                    if unit.basis and (unit.basis.resolution or (
+                            unit.basis.majority and unit.row in elected)):
+                        if (unit.basis.resolution != SMALLER and unit.row in fixed
+                                and unit.row not in elected):
+                            continue
+                        resolved_rows.add(unit.row)
+                        _, reviewed_unit = pairs[index]
+                        pairs[index] = unit, reviewed_unit.model_copy(update={"basis": unit.basis})
+                        votes[unit.n, unit.row] = unit.votes
+                        proposed.add(unit.n)
+                superseded = resolved_rows & elected & alternatives
+                proposed.difference_update(old.n for old, _ in pairs
+                                           if old.row in superseded and old.after)
+                extra = voted_citations(extra, record, before_clauses, rows, primary, proposed,
+                                        held | fixed, questions, clauses)
+            unread_count += extra.unread
+            additions = self._bounded_by(
+                record, extra.units, rest, agreed, prior=prior, rows=rows, choosing=choosing)
+            additions = (*additions, *(unit.model_copy(update={"protected": True})
+                                       for unit in extra.disputed))
+            # With an empty draft the only evidence of a completed negative
+            # decision can be the source ballots from the scope search.
+            chat = record.said.route == "chat"
+            if (chat and len(record.named) == 1 and not proposal.refers and not pairs
+                    and not additions and not unread_count):
+                additions = tuple(u.model_copy(update={"protected": True})
+                                  for u in extra.reviewed if u.item is None
+                                  and set(extra.answers.get(effect_key(u), ())) == {_NOT_ASKED})
+            pairs.extend((u, u) for u in additions)
+            votes.update({(u.n, u.row): extra.answers[effect_key(u)] for u in additions})
+            readings = Readings.capture(
+                proposal, (*original_units, *extra.reviewed), (*shown, *extra.shown),
+                {**answers, **extra.answers}, reread, positive=positive)
+            pairs = carry_details(record, pairs, readings, votes, rows, proposed,
+                                  questions, clauses)
+            pieces, votes = project(
+                record, pairs, readings, votes, detail_readings=detail_readings,
+                reviewed=reviewed,
+                phrases=self._anchors(phrases, proposal.all_of, record),
+                rows=rows, offers=offers, contexts=extra.context, read=self._rows.said,
+                proposed=proposed | {u.n for u in extra.units},
+                constrained=(fixed - resolved_rows) | _namesakes(rows.values()),
+                identified=set(whose) - _namesakes(rows.values()))
+            pieces, votes = elected_units(pieces, votes)
+            self._records.close_units(
+                scope, record.id, pieces, mentions, unread_count, proposal.unseen)
+            # An unanswered check cannot show whether the other words in the same
+            # message are new information. Keep them, and count one unchecked place.
+            unread_told = (chat and bool(news) and not any(news)
+                           and not any(v.rule == TOLD_BESIDE for v in verdicts))
+            self._records.record_votes(scope, record.id, votes, unread_told=unread_told)
+            return self._record(scope, record.id)
+
+        return finish(votes, mentions, unread_count, missing)
+
+    @staticmethod
+    def _anchors(phrases: Sequence[str], broad: bool,
+                 record: ForgetRequestV1) -> tuple[str, ...]:
+        from quotemem.service.forget_person import spelling_target
+
+        if not phrases and record.whole and not (record.limits or record.told):
+            # An older parse can carry the target itself as a proper subrange.
+            # The entire command is never its own subject.
+            raw = (record.words or "").encode()
+            try:
+                phrases = tuple(raw[a:b].decode().strip() for a, b in record.asked
+                                if 0 <= a < b <= len(raw) and b - a < len(raw))
+            except UnicodeDecodeError:
+                return ()
+        if not phrases and record.said.role == _DIRECT and not record.told:
+            # A direct statement can be its own target, never a fallback chat message.
+            phrases = tuple(text for text in asked_words(record)
+                            if len(request_sentences(text)) == 1)
+        names = [ref[1] for phrase in phrases if broad and (ref := whole_referent(phrase))]
+        forms = [form for phrase in phrases if (form := spelling_target(phrase))]
+        return (*phrases, *names, *forms)
+
+    def _choices(
+        self, record: ForgetRequestV1, rows: Mapping[str, CandidateRow],
+        units: Sequence[UnitV1], votes: Mapping[tuple[int, str], tuple[EffectAnswer, ...]],
+    ) -> tuple[tuple[UnitV1, ...], dict[tuple[int, str], tuple[EffectAnswer, ...]]]:
+        """Apply the same source and edit tests to lines only an answer can select."""
+        return project(
+            record, [(u, u) for u in units], Readings.capture(Proposal(), units, (), {}, {}),
+            votes, phrases=self._anchors(self._phrases(record), record.whole, record),
+            rows=rows, offers=(), read=self._rows.said, proposed=set(), constrained=set(),
+            identified=set())
+
+    def _supplement(
+        self, scope: ScopeV1, record: ForgetRequestV1, phrases: Sequence[str],
+        pool: Mapping[str, CandidateRow], rows: dict[str, CandidateRow], offers: list[Offer],
+        pieces: Sequence[UnitV1], going: Collection[int], ballots: Answers, asking: str,
+        protected: frozenset[str], *, send: Send, bind: Bind, naming: bool,
+    ) -> Supplement:
+        """Use the store's regular builder on newly discovered carriers only."""
+        if not self._reader or not phrases:
+            return Supplement()
+
+        def build(ids: Sequence[str], values: Sequence[str]) -> Sequence[UnitV1]:
+            heads = {key: row for key, row in self._rows.heads(scope, ids).items()
+                     if _told_before(row, _reach_bound(record))
+                     and key not in protected and not row.sensitive}
+            plans = self._footprints(scope, heads, {})
+            rows.update(heads)
+            current = tuple(heads.values())
+            cuts = word_cuts(current, (), quote_matches(current, values))
+            offers.extend(cuts.offers)
+            return self._build(current, plans, cuts.offers)
+
+        return complete(
+            self._reader, scope, record, phrases, pool, pieces, going, ballots,
+            judge=lambda page: self._answers(asking, page, send=send, bind=bind),
+            nearby=None if naming else self._nearby, build=build)
 
     def _bounded_by(
         self, record: ForgetRequestV1, units: Sequence[UnitV1],
@@ -2077,9 +2351,21 @@ class ForgetCore:
         return tuple(text for text in named if text) or tuple(
             phrase for words in asked_words(record) for phrase in command_objects(words))
 
+    def _targets(self, record: ForgetRequestV1, refers: str = "") -> tuple[str, ...]:
+        """Use attested quotes, an earlier referent or a directly supplied statement."""
+        if refers:
+            return (refers,)
+        if record.named:
+            return self._phrases(record)
+        if record.said.role == _DIRECT and record.words and not record.told and (
+                not record.asked and not self._phrases(record)
+                and len(request_sentences(record.words)) == 1):
+            return (record.words,)
+        return ()
+
     def _last_offer(self, scope: ScopeV1, record: ForgetRequestV1, phrases: Sequence[str],
                     pool: Sequence[CandidateRow], refused: Sequence[UnitV1], *,
-                    words_only: bool = False,
+                    words_only: bool = False, completing: bool = False,
                     nominated: Sequence[CandidateRow] = ()) -> tuple[UnitV1, ...]:
         """Offer the reader's candidates, or look for one match (``forget.last_offer``).
 
@@ -2100,6 +2386,14 @@ class ForgetCore:
                 meant = None if words_only else one_meant(phrases, pool)
                 if meant is None or any(unit.row == meant.memory_id for unit in refused):
                     return ()
+                # An exact assertion or a cut grounded in its quote still needs a
+                # contextual vote. A provisional question has no ballot to reuse.
+                if completing and self._reader and record.named and not refused:
+                    exact = any(token_seq(meant.statement) == token_seq(phrase)
+                                for phrase in phrases)
+                    quotes = quote_matches((meant,), phrases)
+                    if exact or word_cuts((meant,), (), quotes).offers:
+                        return ()
                 rows = (meant,)
         first = () if words is None else words_units(*words, pool)
         heads = dict(self._rows.heads(scope, [row.memory_id for row in rows]))
@@ -2201,6 +2495,66 @@ class ForgetCore:
             for number in line}
         return frozenset(unit.row for unit in units if unit.n in ask) - {
             verdict.row for verdict in verdicts if not verdict.whole}
+
+    @staticmethod
+    def _referents(
+        proposal: Proposal, phrases: Sequence[str], pool: Mapping[str, CandidateRow],
+    ) -> Proposal:
+        """A single possessive description can fit several people or qualified objects."""
+        from quotemem.core.judge_structure import (
+            _singular_noun,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        if len(phrases) != 1 or not (noun := bare_tie(phrases[0])):
+            return proposal
+        words = token_seq(noun)
+        if not words or _singular_noun(words[-1]) != words[-1]:
+            return proposal
+        people: set[str] = set()
+        qualifiers: dict[str, dict[tuple[str, ...], list[str]]] = {}
+        for mid, row in pool.items():
+            if not row.readable or row.lifecycle != _ACTIVE:
+                continue
+            role = user_tie(row.called or tie_of(row.statement))
+            ids = {row.entity_id, *row.about} - {_USER, ""}
+            _, owned, description = row.statement.casefold().partition(USER_TIE_PREFIX)
+            if len(ids) == 1 and (role and token_contained(noun, role)
+                                  or owned and token_contained(noun, description)):
+                people.update(ids)
+            # Two different modifiers of the very same noun are not evidence
+            # that the user's single description named both objects.
+            verb = user_verb(row.statement)
+            if not verb or not token_contained(noun, row.statement):
+                continue
+            for text in row.quote_texts:
+                if user_verb(text) != verb:
+                    continue
+                tokens = token_seq(text)
+                ends = [i for i in range(3, len(tokens)) if tokens[i:i + len(words)] == words]
+                if len(ends) == 1:
+                    key = tuple(tokens[2:ends[0]])
+                    qualifiers.setdefault(verb, {}).setdefault(key, []).append(mid)
+        if len(people) > 1:
+            return replace(proposal, people=tuple(sorted(people)))
+        ids_found = tuple(dict.fromkeys(mid for groups in qualifiers.values() if len(groups) > 1
+                                        for group in groups.values() for mid in group))
+        if len(ids_found) > 1:
+            return replace(proposal, offered=ids_found)
+        return proposal
+
+    def _matching_people(
+        self, record: ForgetRequestV1, rows: Iterable[CandidateRow],
+    ) -> tuple[str, ...]:
+        """A planner's single pick cannot resolve a name shared by two people."""
+        targets = self._targets(record)
+        if len(targets) != 1:
+            return ()
+        words = token_seq(targets[0])
+        return tuple(sorted({person for row in rows
+                             if words and row.readable and not row.sensitive
+                             and len(_bearers(row)) == 1
+                             and any(token_seq(name) == words for name in row.names)
+                             for person in _bearers(row)}))
 
     def _apart(self, scope: ScopeV1, proposal: Proposal,
                pool: Mapping[str, CandidateRow]) -> tuple[UnitV1, ...]:
@@ -2440,7 +2794,7 @@ class ForgetCore:
     def _one_end_each(
         self, message: str, offers: Sequence[Offer], final: tuple[UnitV1, ...],
         numbers: Iterable[int], rows: Mapping[str, CandidateRow], statements: Sequence[str],
-        held: set[str], *, send: Send, bind: Bind,
+        held: set[str], *, send: Send, bind: Bind, detail_readings: DetailReadings,
     ) -> tuple[UnitV1, ...]:
         """The units, where a cut takes two values in one detail ("on Monday afternoons") and
         only one of them is asked, with that one alone in it. A memory that can't lose it alone,
@@ -2504,6 +2858,10 @@ class ForgetCore:
                 "after": cut.after, "details": cut.details, "sources": cut.sources,
                 "item": unit.item and unit.item.model_copy(update={
                     "after_digest": statement_digest(cut.after or "")})})
+            detail_readings.narrow(
+                unit, changed[id(unit)], rows[key[0]],
+                [(a, b) for at, a, b in ends if at == key],
+                {text: tallies.get(i, first.get(i, ())) for text, i in ids.items()})
         return tuple(changed.get(id(unit), unit) for unit in final)
 
     def _weighed(
@@ -2511,14 +2869,15 @@ class ForgetCore:
         shown: Sequence[Effect], answers: Mapping[str, tuple[EffectAnswer, ...]],
         by: Mapping[str, Set[tuple[int, int]]], rows: Set[str], showing: Set[str],
         votes: dict[tuple[int, str], tuple[EffectAnswer, ...]], *, topics: Set[str],
-        send: Send, bind: Bind,
+        send: Send, bind: Bind, detail_readings: DetailReadings,
     ) -> tuple[dict[str, _Meant], set[str]]:
         """Of ``rows`` those of which a piece was meant, with the votes for that piece written
         into ``votes``, and of ``showing`` the others that go whole. There three votes of four
         are enough for one of ``topics``: the comparison has shown that no piece was
         meant. Otherwise every vote is needed."""
         pieced = self._detail_meant(
-            message, units, answers, by, rows, topics=topics, send=send, bind=bind)
+            message, units, answers, by, rows, topics=topics, send=send, bind=bind,
+            detail_readings=detail_readings)
         for unit in units:
             found = pieced.get(unit.row)
             if found is None:
@@ -2585,7 +2944,7 @@ class ForgetCore:
         self, message: str, units: Sequence[UnitV1],
         answers: Mapping[str, tuple[EffectAnswer, ...]],
         by: Mapping[str, Set[tuple[int, int]]], rows: Set[str], *, topics: Set[str],
-        send: Send, bind: Bind,
+        send: Send, bind: Bind, detail_readings: DetailReadings,
     ) -> dict[str, _Meant]:
         """Of ``rows`` those of which a piece was meant, other than the value the request selects
         by (``by``): votes ask for the piece, and no fewer than for what the memory says
@@ -2631,6 +2990,7 @@ class ForgetCore:
                 if not rest or not all(given.get(key) for key in mine):
                     unread.add(row)
                     continue
+                detail_readings.weigh(pieces[row], left[row], given, rest)
                 told, kept = asked[row]
                 told.update({key: given[key].count(_VOTE_ASKED) for key in mine})
                 times[row] += len(rest)
@@ -2745,6 +3105,15 @@ class ForgetCore:
             decision = replace(decision, take=tuple(n for n in decision.take if n not in picks),
                                ask=(*decision.ask, *((n,) for n in picks)) if answerable
                                else decision.ask)
+        # An unsafe edit is never a choice. The row can still be offered on its own,
+        # with the scope of the whole memory made explicit.
+        blocked = {u.row for u in record.units if u.basis and u.basis.blocked}
+        if blocked and answerable:
+            shown = {n for line in decision.ask for n in line}
+            extra = tuple((u.n,) for u in record.units if u.row in blocked and _whole(u)
+                          and not u.protected and u.n not in shown and u.n not in decision.take
+                          and len(record.of(u.n)) == 1)
+            decision = replace(decision, ask=(*decision.ask, *extra))
         held = {unit.n for unit in record.units if unit.protected}
         if not held:
             return decision
@@ -2798,10 +3167,23 @@ class ForgetCore:
             preview=True, turn=at.turn)
         return self._close_out(scope, record, _Ran(), at, question=question)
 
-    def shown_sources(self, scope: ScopeV1, record_id: str) -> tuple[QuoteSpanV1, ...]:
-        """The bytes the shown lines of a record's standing question may withhold."""
+    def shown_sources(self, scope: ScopeV1, record_id: str, *,
+                      beside: Sequence[QuoteSpanV1] = ()) -> tuple[QuoteSpanV1, ...]:
+        """The displayed sources not already covered by a displayed memory change.
+
+        A citation is an upper bound. A separate source unit inside that citation
+        still needs its own consent when the memory's permitted loss is smaller.
+        """
+        units = self._shown_units(scope, record_id)
+        covered = tuple(span for unit in units if unit.item is not None for span in unit.sources
+                        if any(place.evidence_id == span.evidence_id
+                               and place.byte_start <= span.byte_start
+                               and span.byte_end <= place.byte_end for place in beside))
         return tuple(dict.fromkeys(
-            span for unit in self._shown_units(scope, record_id) for span in unit.sources))
+            span for unit in units for span in unit.sources
+            if not any(place.evidence_id == span.evidence_id
+                       and place.byte_start <= span.byte_start
+                       and span.byte_end <= place.byte_end for place in covered)))
 
     def _shown_units(self, scope: ScopeV1, record_id: str) -> tuple[UnitV1, ...]:
         record = self._record(scope, record_id)
@@ -2871,6 +3253,7 @@ class ForgetCore:
         heads = self._rows.heads(scope, list(shown))
         return self._clock() < record.question.expires_at and all(
             memory_id in heads and heads[memory_id].statement_digest == unit.statement_digest
+            and unit.item is not None and heads[memory_id].revision_id == unit.item.revision_id
             for memory_id, unit in shown.items())
 
     def asked(self, scope: ScopeV1, record_id: str) -> tuple[str, ...]:
@@ -3137,6 +3520,13 @@ class ForgetCore:
         votes = votes_of(shown, self._answers(
             text, effects(shown), send=send, bind=bind, question=question,
             original=record.words, needed=True), own=asked)
+        # A clarification answers the open rows. A single number can also
+        # include collateral rows from the dry plan. Keep their own ballots
+        # in the table instead of attributing the answer to them.
+        open_rows = rows_in_doubt(record.units, set())
+        members = Counter(u.n for u in shown)
+        votes.update({(u.n, u.row): u.votes for u in shown
+                      if members[u.n] > 1 and u.row not in open_rows})
         # The person answers what was in doubt; what the rows say stays is not theirs to vote.
         voted = tuple(unit.model_copy(update={"votes": votes.get((unit.n, unit.row), ())})
                       for unit in shown)
@@ -3161,6 +3551,19 @@ class ForgetCore:
              taken: Sequence[int], receipt: str | None) -> None:
         self._records.end(scope, record.id, state, tuple(dict.fromkeys(taken)), receipt)
 
+    def remaining(self, scope: ScopeV1, record: ForgetRequestV1, taken: Collection[int],
+                  refers: str = "") -> Found:
+        """Check all readable carriers of the original targets, even if nothing went."""
+        if not self._reader or record.admin_kind is not None or not (
+                targets := self._targets(record, refers)):
+            return Found()
+        try:
+            with self._reader.writer.write_scope():
+                return self._reader.remaining(
+                    scope, record, targets, taken, self._rows.pool(scope))
+        except QuoteMemError:
+            return Found(unread=1)
+
     def _close_out(self, scope: ScopeV1, record: ForgetRequestV1, ran: _Ran, at: At, *,
                    question: QuestionV1 | None) -> Outcome:
         """Write the record's move and say what the request did."""
@@ -3170,9 +3573,9 @@ class ForgetCore:
             self._records.ask(scope, record.id, question)
             state: RecordState = "open"
         elif ran.done or taken:
-            state = "done"
+            state = _DONE
         else:
-            state = "failed" if ran.refused else "kept"
+            state = _FAILED if ran.refused else _KEPT
         offered = set[int]() if question is None else {
             number for line in question.shown for number in line}
         units = record.units
@@ -3201,42 +3604,75 @@ class ForgetCore:
             if unit.row not in declined}
         named.update(self._named_after(scope, record, goes, declined))
         named.update(self._picked_again(scope, record, goes, ran.before_cut))
+        resolved = declined | {u.row for u in units if u.n in goes and (
+            u.item is None or u.item.part == _WHOLE_ITEM or u.n in shown)}
+        blocked = {u.row: u for u in units if u.basis and u.basis.blocked
+                   and u.n not in goes and u.row not in resolved}
+        # A smaller accepted edit can leave the disputed part of that same memory.
+        # Report its id once. A person who chose an offered effect settled that tie.
+        tied = {u.row: u for u in units if u.basis and u.basis.tied
+                and u.row not in resolved}
+        for key, unit in (blocked | tied).items():
+            named.setdefault(key, unit)
+        retained = {u.row: u.after for u in units if u.n in taken and u.after}
+
+        def mention(key: str, unit: UnitV1) -> OutcomeRow:
+            if key in tied or key in blocked or unit.protected and unit.asked:
+                row = _row(unit, "tied" if key in tied else "protected")
+                return replace(row, statement=retained[key]) if key in retained else row
+            return _row(unit, STILL_MENTIONS)
+
         numbered = {unit.row for unit in units}
         unread = unread_left(record, self._rows.said)
-        mentions = (*(_row(unit, STILL_MENTIONS) for unit in named.values()), *(
+        mentions = (*(mention(key, unit) for key, unit in named.items()), *(
             row for row in self._said_in_memories(scope, record, taken, ran.before_cut)
             if row.memory_id not in named), *(
             OutcomeRow(0, item.memory_id, item.revision_id, item.part, reason=STILL_MENTIONS)
             for item in record.mentions if item.memory_id not in numbered), *(
             row for row in followed if not row.memory_id or row.memory_id not in named))
+        found = Found()
+        if question is None:
+            found = self.remaining(scope, record, taken, at.refers)
+            unread += found.unread
+            known = {(row.memory_id, row.message) for row in mentions}
+            mentions = (*mentions, *(row for row in found.left
+                                     if (row.memory_id, row.message) not in known))
         lines = self._lines(scope, record, question)
+        current = self._records.load(scope, record.id) if ran.done else record
+        changed = None if current is None else current.changed
         reply: ReplyState
         if question is not None and (question.waits_in_chat or question.preview):
             reply = "asked"
-        elif ran.done:
-            clean = (ran.complete and not ran.followed.unfinished and not ran.followed.unread
+        elif ran.done or blocked or tied or (
+                question is None and state == _KEPT and (found.unread or any(
+                    row.reason != _NOT_ASKED for row in found.left))
+                and record.answer is None):
+            clean = (bool(ran.done) and ran.complete and not ran.followed.unfinished
+                     and not ran.followed.unread
                      and not ran.refused and not mentions and not unread
                      and question is None)
-            reply = "forgotten" if clean else "partly"
-            # The receipt of an answer is read from the record alone, also after a restart.
-            self._records.keep_reply(scope, record.id, reply, [
-                LeftV1(evidence_id=row.message) if row.message else LeftV1(memory_id=row.memory_id)
-                for row in mentions if row.message or row.memory_id],
-                sentences=sum(not row.memory_id for row in done))
+            reply = FORGOTTEN if clean else PARTLY
         elif state == _FAILED:
             reply = "failed"
         else:
             reply = "left" if units else "nothing"
+        outcome = Outcome(
+            record_id=record.id, state=reply, done=done, left=left, changed=changed,
+            words_only=changed is not None and changed.words_only, mentions=mentions,
+            question=None if question and question.protected else question, lines=lines,
+            receipts=ran.receipts, followed=ran.followed, unread=unread + ran.followed.unread)
+        if reply == FORGOTTEN and self._handled:
+            self._handled(scope, at.session_id, current or record, outcome)
+        if reply in (FORGOTTEN, PARTLY):
+            # The receipt of an answer is read from the record alone, also after a restart.
+            self._records.keep_reply(scope, record.id, reply, [
+                LeftV1(evidence_id=row.message, memory_id=None if row.message else row.memory_id,
+                       tied=row.reason == "tied", protected=row.reason == "protected")
+                for row in mentions if row.message or row.memory_id],
+                sentences=sentence_count(changed.withheld) if changed is not None
+                and record.answer is not None else outcome.withheld)
         self._end(scope, record, state, taken, receipt)
-        kept = self._records.load(scope, record.id) if ran.done else None
-        return Outcome(record_id=record.id, state=reply, done=done, left=left,
-                       words_only=kept is not None and kept.changed is not None
-                       and kept.changed.words_only,
-                       mentions=mentions,
-                       question=None if question and question.protected else question,
-                       lines=lines,
-                       receipts=ran.receipts, followed=ran.followed,
-                       unread=unread + ran.followed.unread)
+        return outcome
 
     def _picked_again(self, scope: ScopeV1, record: ForgetRequestV1, taken: Sequence[int],
                       before_cut: Mapping[str, CandidateRow]) -> dict[str, UnitV1]:
@@ -3578,16 +4014,24 @@ class ForgetCore:
         the same; one that kept no reply says ``partly``, never more than is known.
         """
         state: ReplyState
-        if record.state == _FAILED:
+        if record.state == _FAILED and not any(row.tied or row.protected for row in record.left):
             state = "failed"
+        elif record.reply is not None:
+            state = record.reply
         elif record.state == _DONE and record.taken:
-            state = record.reply or "partly"
+            state = record.reply or PARTLY
         else:
             state = "left" if record.taken or record.question is not None else "nothing"
         went = () if record.changed is None or state in ("failed", "nothing") else tuple(
             OutcomeRow(0, memory_id, "", _WHOLE_ITEM) for memory_id in record.changed.taken)
         return Outcome(record_id=record.id, state=state, done=went,
-                       replayed_sentences=record.reply_sentences,
+                       unread=record.unread if state == PARTLY else 0,
+                       mentions=tuple(OutcomeRow(0, left.memory_id or "", "", _WHOLE_ITEM,
+                                                 message=left.evidence_id,
+                                                 reason=STILL_MENTIONS if left.kind == "readable"
+                                                 else left.kind)
+                                      for left in record.left),
+                       replayed_sentences=record.reply_sentences, changed=record.changed,
                        words_only=record.changed is not None and record.changed.words_only,
                        receipts=() if record.receipt is None else (record.receipt,))
 
@@ -3599,6 +4043,8 @@ def store_core(
     about: About | None = None, parts: Parts = no_parts,
     embed: Embed | None = None,
     answer_parts: AnswerParts = whole_answer, stored: StoredReader = no_stored,
+    nearby: Nearby | None = None,
+    handled: Callable[[ScopeV1, str, ForgetRequestV1, Outcome], None] | None = None,
 ) -> ForgetCore:
     """The core of one workspace over its store: the real unit builder, the real decision
     table and the store's rows as candidates (``service.forget_rows.StoreRows``).
@@ -3613,6 +4059,7 @@ def store_core(
     rows = StoreRows(writer, clock)
     return ForgetCore(records=records, owner=owner, judge=judge, reach=reach,
                       rows=rows, messages=rows.standing, review=rows.review,
+                      reader=ScopeReader(writer, clock), nearby=nearby, handled=handled,
                       build=build_units, table=decide,
                       clock=clock, sentences=sentences, answer_parts=answer_parts,
                       after=after, before=before, clauses=clauses, about=about,

@@ -45,6 +45,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
+from quotemem.agent.pii import pii_spans
+from quotemem.agent.secrets import merge, secret_spans
 from quotemem.core.add_read_view import (
     AddReadView,
     EndedBy,
@@ -81,6 +83,7 @@ from quotemem.core.judge_output import (
     judge_request_schema,
     render_said_at,
 )
+from quotemem.core.neighbor_snapshot import RevisesRouteV1
 from quotemem.core.readability import Readability
 from quotemem.core.request_order import entity_order, name_order
 from quotemem.ingestion.nomination import (
@@ -91,7 +94,6 @@ from quotemem.ingestion.nomination import (
     NominatedTargetV1,
     NominatedTombstoneV1,
     NominationV1,
-    RevisesRouteV1,
     SourceMessageV1,
     assign_handles,
     make_handle_key,
@@ -352,6 +354,18 @@ def _unattributed(
     return frozenset(found)
 
 
+def _context_tail(text: str, limit: int) -> str:
+    """Clip only between values, while the detectors can still see the full message."""
+    cut = len(text) - limit
+    protected = merge([*secret_spans(text), *(("contact", low, high)
+                                              for low, high in pii_spans(text))])
+    for _, low, high in protected:
+        if low < cut < high:
+            # A message entry must be nonempty even when the value ends the message.
+            return text[high:] or "…"
+    return text[cut:]
+
+
 class _Builder:
     """One member input while it is rendered."""
 
@@ -510,7 +524,7 @@ class _Builder:
         if run is None:
             text = self.read.render_masked(message.parts, placeholders=self.placeholders).text
             excerpt = not source.cited and len(text) > limit
-            shown = text[-limit:] if excerpt else text
+            shown = _context_tail(text, limit) if excerpt else text
         else:
             shown = self.read.render_masked(message.parts, start=run[0], end=run[1],
                                             placeholders=self.placeholders).text

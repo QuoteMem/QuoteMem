@@ -135,6 +135,20 @@ def _tie(memory: str, moment: Moment) -> str:
     return moment.fact_key or hashlib.sha256(memory.encode()).hexdigest()
 
 
+def _kept_share(old: Passages, found: Moment) -> bool:
+    """A tied passage still identifies its selected fact after a sibling loses words."""
+    if old.unique or not old.tie or old.tie != found.fact_key:
+        return False
+    covered: set[Locator] = set()
+    for part in found.locators:
+        owners = [span for span in old.locators if span.message_key == part.message_key
+                  and span.byte_start <= part.byte_start and part.byte_end <= span.byte_end]
+        if not owners:
+            return False
+        covered.update(owners)
+    return covered == set(old.locators)
+
+
 def _passages(memory: str, moment: Moment, index: PassageIndex) -> str:
     unique = index[moment.locators] is not None
     return Passages(locators=moment.locators, unique=unique,
@@ -267,9 +281,13 @@ def changes(db: sqlite3.Connection, user: str, view: LiveMoments, index: Passage
             # Another memory may stop quoting these exact bytes. Refresh the rebuild
             # hint without treating a change in uniqueness as a change of support.
             changed |= old.unique != (index[found.locators] is not None)
-            if target != memory or revision != found.revision_id or old.locators != found.locators:
+            if target != memory or revision != found.revision_id:
                 changed = True
                 if forgot:
+                    ask = True
+            elif old.locators != found.locators:
+                changed = True
+                if forgot and not _kept_share(old, found):
                     ask = True
         if not surviving:
             yield PhotoChange(item, Fate.DELETED)

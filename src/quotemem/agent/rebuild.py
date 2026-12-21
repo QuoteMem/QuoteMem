@@ -126,6 +126,7 @@ from quotemem.agent.secrets import (
     KEEP,
     OFF,
     PRIVACY_DATA_ENV,
+    REDACTION,
     SecretMatcher,
     ValueKey,
     is_short,
@@ -335,6 +336,30 @@ def late_markers(entries: tuple[ReplayEntry, ...]) -> dict[int, Forget]:
     return found
 
 
+def _replay_contents(entry: JournalAddV1, hide: SecretMatcher | None) -> list[str]:
+    """Use the same credential projection for replay and its source coordinates."""
+    contents = [message.content for message in entry.messages]
+    if hide is None:
+        return contents
+    masked = mask_across(contents, hide)
+    for ordinal, message in enumerate(entry.messages):
+        if not message.markers or masked[ordinal] == message.content:
+            continue
+        # A retained credential label can cause the detector to redact the
+        # journal's placeholder. Keep its redaction and restore the marker
+        # only if that substitution accounts for the entire difference.
+        pieces = message.content.split(WITHHELD_MARKER)
+        inserted = set(message.markers)
+        spans = [REDACTION if n in inserted else WITHHELD_MARKER
+                 for n in range(len(pieces) - 1)]
+        if masked[ordinal] == pieces[0] + "".join(
+                mark + piece for mark, piece in zip(spans, pieces[1:], strict=True)):
+            masked[ordinal] = pieces[0] + "".join(
+                (REDACTION if n in inserted else "") + WITHHELD_MARKER + piece
+                for n, piece in enumerate(pieces[1:]))
+    return masked
+
+
 def marker_ranges(
     entries: tuple[ReplayEntry, ...], hide: SecretMatcher | None,
 ) -> dict[str, frozenset[QuotedRange]]:
@@ -344,9 +369,7 @@ def marker_ranges(
     for entry in entries:
         if isinstance(entry, Forget) or not any(message.markers for message in entry.messages):
             continue
-        contents = [message.content for message in entry.messages]
-        if hide is not None:
-            contents = mask_across(contents, hide)
+        contents = _replay_contents(entry, hide)
         for ordinal, message in enumerate(entry.messages):
             if not message.markers:
                 continue
@@ -614,9 +637,7 @@ def add_body(entry: JournalAddV1, *, hide: SecretMatcher | None = None) -> dict[
     every secret it finds, across the messages, is ``[redacted credential]``."""
     messages: list[dict[str, object]] = []
     versioned = False
-    contents = [message.content for message in entry.messages]
-    if hide is not None:
-        contents = mask_across(contents, hide)
+    contents = _replay_contents(entry, hide)
     for message, content in zip(entry.messages, contents, strict=True):
         fields: dict[str, object] = {"role": message.role, "content": content}
         if message.timestamp is not None:

@@ -54,6 +54,7 @@ from quotemem.core.forget_pick import (
     pick_targets,
     tells,
 )
+from quotemem.core.forget_receipts import sentence_count
 from quotemem.core.forget_remainder import readable_text
 from quotemem.core.forget_reword import (
     MAX_REWORDINGS,
@@ -86,8 +87,8 @@ from quotemem.decide.transport import provider_sender
 from quotemem.decide.typed_call import Send as DecisionSend
 from quotemem.forget.effect import Effect, named_words, unasked
 from quotemem.forget.past import PastSupport
-from quotemem.forget.seams import Outcome, Proposal
-from quotemem.forget.units import Offer, name_group, rested_no_more
+from quotemem.forget.seams import Classification, Outcome, Proposal
+from quotemem.forget.units import CandidateRow, Offer, name_group, rested_no_more
 from quotemem.identity.records import IdentityFieldsV1
 from quotemem.ingestion.boundary import AddRequestV1
 from quotemem.ingestion.early_parts import known_early
@@ -742,10 +743,13 @@ class StatementChat(StatementForgetBase):
                 if old is not None and old.status in ("forgotten", "incomplete"):
                     status = row.status if row.status in ("forgotten", "incomplete") else old.status
                     lost = tuple(sorted(set(old.lost) | set(row.lost)))
+                    extra = max(old.withheld, row.withheld)
+                    total = max(old.withheld if old.withheld_spans is None else old.withheld_spans,
+                                row.withheld if row.withheld_spans is None else row.withheld_spans)
                     row = ChatForgetRequest(
                         statement=row.statement, status=with_losses(status, lost), lost=lost,
                         forgotten=max(old.forgotten, row.forgotten),
-                        withheld=max(old.withheld, row.withheld),
+                        withheld=extra, withheld_spans=total if total != extra else None,
                         bundled=max(old.bundled, row.bundled),
                         earlier=old.earlier or row.earlier,
                         remains=row.remains if row.status == status else tuple(old.remains),
@@ -757,7 +761,7 @@ class StatementChat(StatementForgetBase):
             entry = ForgetAddEntryV1(add=add_key, at=self._clock(), taken=taken, parts=list(
                 parts or (() if found is None else found.parts)), requests=[
                 ForgetAddRequestV1(request=key, status=row.status, detail=row.detail,
-                                   forgotten=row.forgotten,
+                                   forgotten=row.forgotten, withheld_spans=row.withheld_spans,
                                    withheld=row.withheld, bundled=row.bundled,
                                    earlier=row.earlier, lost=list(row.lost),
                                    remains=list(row.remains),
@@ -887,6 +891,7 @@ class StatementChat(StatementForgetBase):
             result.append(ChatForgetRequest(
                 statement=statement, status=row.status, forgotten=row.forgotten,
                 withheld=row.withheld, bundled=row.bundled, earlier=row.earlier,
+                withheld_spans=row.withheld_spans,
                 lost=tuple(row.lost), remains=tuple(row.remains),
                 possible_matches=tuple(self.readable_spellings(scope, statement))
                 if row.status == _INCOMPLETE else (
@@ -912,6 +917,7 @@ class StatementChat(StatementForgetBase):
                 earlier=False) if row is None else ChatForgetRequest(
                 statement=statement, status=row.status, forgotten=row.forgotten,
                 withheld=row.withheld, bundled=row.bundled, earlier=row.earlier,
+                withheld_spans=row.withheld_spans,
                 lost=tuple(row.lost), remains=tuple(row.remains),
                 possible_matches=tuple(self.readable_spellings(scope, statement))
                 if row.status == _INCOMPLETE else (
@@ -1494,6 +1500,7 @@ class StatementChat(StatementForgetBase):
             and window.topic and not window.separate}
         further: list[tuple[int, list[_Candidate]]] = []
         named: dict[str, _Candidate] = {}
+        evidence: dict[int, list[Classification]] = {}
         doubted: dict[int, set[str]] = {}
         itself: dict[int, set[str]] = {}
         for position, statement in enumerate(statements):
@@ -1598,6 +1605,7 @@ class StatementChat(StatementForgetBase):
         participants: set[str] = set()
         for (index, page), pick in zip(further, read_on, strict=True):
             calls += pick.calls
+            evidence.setdefault(index, []).extend(classifications(pick, page))
             name(index, topic_rows([(pick, page)]))
             doubted.setdefault(index, set()).update(not_the_fact(pick, page))
             itself.setdefault(index, set()).update(the_fact_itself(pick, page))
@@ -1605,6 +1613,7 @@ class StatementChat(StatementForgetBase):
             calls += pick.calls
             if kind in ("memory", "offered"):
                 judged_rows = picks[index][1] if kind == "memory" else offered[index]
+                evidence.setdefault(index, []).extend(classifications(pick, judged_rows))
                 if plain(complete) and said[index] in name_asks:
                     pick, whose = self._with_whose_name(
                         scope, statements[index], pick, judged_rows)
@@ -1771,6 +1780,7 @@ class StatementChat(StatementForgetBase):
         takers: dict[tuple[str, int, int], set[int]] = {}
         left: list[_Judged] = []
         taken_judged: list[_Judged] = []
+        reviewed: dict[int, tuple[QuoteSpanV1, ...]] = {}
         record_ids: set[str] = set()
         more_ids: set[str] = set()
         unchecked_requests: dict[int, int] = {}
@@ -1814,6 +1824,9 @@ class StatementChat(StatementForgetBase):
                     unchecked_requests.update(dict.fromkeys(group, len(unchecked)))
                     unseen.update(dict.fromkeys(group, tuple(unchecked)))
                 calls += more_calls
+                # The same sentence cannot get a second whole vote by returning
+                # as a semantic neighbour. Keep the original group boundaries.
+                reviewed.update(dict.fromkeys(group, tuple(e.span for e in judged_now)))
                 found_spans, judged_now, kept_effects, used = self._chat_effect_wordings(
                     scope, asked_now[0], picks[group[0]][1], found_spans, judged_now,
                     retained, old_spans,
@@ -1834,6 +1847,8 @@ class StatementChat(StatementForgetBase):
                 forgotten = self._target_texts(
                     {**targets, **{row.memory_id: row for row in more}}) if replacing else []
                 for topic in sorted(topics.intersection(group)):
+                    evidence.setdefault(topic, []).extend(
+                        sentence_classifications(judged_now, current, group.index(topic)))
                     name(topic, topic_rows((), judged_now, current, known=[
                         row for key, row in named.items() if topic in serves[key]]))
                 for entry in judged_now:
@@ -1963,7 +1978,7 @@ class StatementChat(StatementForgetBase):
                                             bundled=set(seeds), allowed=allowed))
         before_rows: list[_Candidate] = self._memories(scope, past=True) if plain(complete) else []
         before = {row.memory_id for row in before_rows}
-        own: set[str] = (self._created_by(scope, cast(str, request_id)) & before
+        created: set[str] = (self._created_by(scope, cast(str, request_id)) & before
                if plain(complete) and plain(request_id) is not None else set[str]())
         # The names a request's targets give, but a bundle's (tombstoned by the request's
         # words): no memory may show them after the forget (`_leftovers`' fourth kind).
@@ -2298,7 +2313,7 @@ class StatementChat(StatementForgetBase):
                 to_forget, reworded, [*carry, *(span for span in inside if span not in carry)],
                 requested, [*holders, *(row.memory_id for row in residue)], serves, takers,
                 bool(asks),
-                own, calls, request_parts or (), reported, answered,
+                created, calls, request_parts or (), reported, answered,
                 [cut or statement for statement in statements], tags, seeds, namesakes,
                 all_of.keys(),
                 unchecked_requests, unseen,
@@ -2306,12 +2321,14 @@ class StatementChat(StatementForgetBase):
                 {words for statement, words in zip(statements, said, strict=True)
                  if words in name_asks or asks_name(statement)},
                 tuple(named), [doubted.get(i, set[str]()) for i in range(len(said))],
-                [itself.get(i, set[str]()) for i in range(len(said))],
+                [itself.get(i, set[str]()) for i in range(len(said))], evidence,
+                {i for i, text in enumerate(said) if text in windows and windows[text].split},
                 [(None if window is None else window.kind,
                   words in whole_asks and self._selects(window),
                   window is not None and window.separate,
                   window is not None and window.mostly_whole)
-                 for words, window in ((words, windows.get(words)) for words in said)])
+                 for words, window in ((words, windows.get(words)) for words in said)],
+                covered, dict(zip(map(probe, statements), phrases, strict=False)), reviewed)
         # The planner has no authority of its own. A prior confirmation can be
         # reported, but this Add cannot claim a new removal without a core decision.
         requests: list[ChatForgetRequest] = []
@@ -2367,8 +2384,11 @@ class StatementChat(StatementForgetBase):
         judged: Set[tuple[str, int, int]], commands: Set[tuple[str, int, int]],
         names_asked: Set[str],
         named: Sequence[str], doubted: Sequence[Set[str]],
-        itself: Sequence[Set[str]],
+        itself: Sequence[Set[str]], evidence: Mapping[int, Sequence[Classification]],
+        split: Set[int],
         kinds: Sequence[tuple[ReadKind | None, bool, bool, bool]],
+        covered: Mapping[int, int], known: Mapping[str, _Phrase],
+        reviewed: Mapping[int, Sequence[QuoteSpanV1]],
     ) -> ChatForgetOutcome:
         """Hand an Add's chat plan to the core, one proposal per request, and report.
 
@@ -2423,6 +2443,7 @@ class StatementChat(StatementForgetBase):
         asked_before = {_key(span) for span in unnamed if span.evidence_id not in own_parts}
         limits: dict[str, frozenset[str]] = {}
         outcomes: list[Outcome] = []
+        owner = cast("StatementForget", self)
         for position, words in enumerate(said):
             mine = [memory_id for memory_id in rows
                     if position in serves.get(memory_id, everyone)]
@@ -2454,6 +2475,7 @@ class StatementChat(StatementForgetBase):
                 and not token_contained(seeds[position], words) else "",
                 naming=words in names_asked,
                 part=tuple(sorted(doubted[position])),
+                classifications=tuple(evidence.get(position, ())), split=position in split,
                 itself=tuple(sorted(itself[position] - doubted[position])),
                 kind=kinds[position][0], selects=kinds[position][1], keeps=kinds[position][2],
                 mostly_whole=kinds[position][3])
@@ -2462,7 +2484,12 @@ class StatementChat(StatementForgetBase):
                 limits[grant.principal_id] = frozenset(protected_reply(
                     self._writer, scope, session_id, answer_turn, grant.principal_id,
                     now=self._clock()))
-            outcomes.append(core.settle(
+            after = covered.get(position)
+            seen = reviewed.get(position, ())
+            turn_core = core.continuing(
+                after, lambda scope, targets, after=after, seen=seen: owner.nearby(
+                    scope, targets, known=known, after=after, reviewed=seen))
+            outcomes.append(turn_core.settle(
                 scope, grant, records[words], proposal, send=send, bind=bind,
                 at=At(session_id, answer_turn or request_id or records[words],
                       answer_turn is not None,
@@ -2474,16 +2501,18 @@ class StatementChat(StatementForgetBase):
                     bundles={mid: seed for mid, seed in bundles.items()
                              if mid in mine and mid not in listed},
                     requests=tags[position] if position < len(tags) else ())))
-        gone = sum(bool(row.memory_id) and row.after is None
-                   for outcome in outcomes for row in outcome.done)
-        withheld = sum(not row.memory_id for outcome in outcomes for row in outcome.done)
-        changed = sum(row.after is not None for outcome in outcomes for row in outcome.done)
+        gone = sum(outcome.removed for outcome in outcomes)
+        # An ended request repeats its per-request receipt but applies
+        # no additional masks to this Add.
+        withheld = sum(outcome.withheld for outcome in outcomes if not outcome.replayed_sentences)
+        changed = sum(len(outcome.changed.reworded) if outcome.changed is not None else
+                      sum(row.after is not None for row in outcome.done) for outcome in outcomes)
         if (gone or changed) and (early := known_early(self._writer)) is not None:
             early.purge(scope.scope_id)
         taken = len(own - {row.memory_id for row in self._memories(scope)}) if gone else 0
         merged, taken = self._record_add(
             scope, request_id, reported([
-                self._chat_settled(words, outcome)
+                self._chat_settled(words, outcome, spans=add_spans(outcome, own, rows, commands))
                 for words, outcome in zip(said, outcomes, strict=True)]),
             taken, parts, answered=answered)
         return ChatForgetOutcome(forgotten=gone, changed=0, marked=0, withdrawn=0, calls=calls,
@@ -2491,7 +2520,8 @@ class StatementChat(StatementForgetBase):
                                  taken=taken)
 
     @staticmethod
-    def _chat_settled(words: str, outcome: Outcome) -> ChatForgetRequest:
+    def _chat_settled(words: str, outcome: Outcome, *,
+                      spans: int | None = None) -> ChatForgetRequest:
         """One request's line of the Add's report, from what the core did for it.
 
         "forgotten" is the core's own word and never said here by another rule. Rows that
@@ -2515,9 +2545,12 @@ class StatementChat(StatementForgetBase):
         if status == "forgotten" and outcome.words_only:
             # "Forgotten" is said of memories. Here none matched and only words are withheld.
             status = NOTHING_MATCHED
+        total = outcome.withheld if spans is None else spans
+        extra = total if outcome.changed is None or outcome.words_only else min(
+            total, sum(not row.memory_id for row in outcome.done))
         return ChatForgetRequest(
-            words, status, sum(bool(row.memory_id) and row.after is None for row in outcome.done),
-            outcome.replayed_sentences + sum(not row.memory_id for row in outcome.done), 0, False,
+            words, status, outcome.removed, extra, 0, False,
+            withheld_spans=total if total != extra else None,
             unchecked_evidence=outcome.unread,
             possible_matches=() if outcome.followed is None else outcome.followed.matches,
             remains=tuple(remain_of(row) for row in outcome.mentions))
@@ -2805,12 +2838,39 @@ from quotemem.service.forget_statement import (
     _with_names,
     _within,
     _words,
+    classifications,
     not_the_fact,
     said_neutrally,
+    sentence_classifications,
     the_fact_itself,
     topic_pages,
     topic_rows,
 )
+
+
+def add_spans(
+    outcome: Outcome, own: Set[str], rows: Mapping[str, CandidateRow],
+    commands: Set[tuple[str, int, int]],
+) -> int:
+    """A fact introduced and withdrawn in the same turn counts once on Add.
+
+    The physical receipt still counts every mask. Only the new memory's
+    citation and the command beside it are already represented by its removal.
+    """
+    changed = outcome.changed
+    if not changed or not commands or not own:
+        return outcome.withheld
+    requests = {key for key, _, _ in commands}
+    citations = {_key(s) for key in changed.taken if key in own and key in rows
+                 for s in rows[key].quotes if s.evidence_id in requests}
+    if not citations:
+        return outcome.withheld
+    inline = {key for key, _, _ in citations}
+    included = citations | {span for span in commands if span[0] in inline}
+    return sentence_count(s for s in changed.withheld if not any(
+        key == s.evidence_id and low <= s.byte_start and s.byte_end <= high
+        for key, low, high in included))
+
 
 # What the core's reply state is called in an Add's report of a request.
 _SETTLED_STATUS: Final[Mapping[str, ChatStatus]] = {

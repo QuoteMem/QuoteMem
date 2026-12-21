@@ -25,6 +25,7 @@ from dataclasses import dataclass, replace
 from quotemem.core.forget_consent import VOTE_ASKED, VOTE_NOT_ASKED, VOTE_UNSURE
 from quotemem.forget.request_record import CUT, REWORD, SENTENCE_ONLY, WHOLE, UnitV1
 from quotemem.forget.told_beside import loses_only_its_words
+from quotemem.forget.vote_policy import SMALLER
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,8 @@ class Decision:
 
 
 def _all(units: Iterable[UnitV1], answer: str) -> bool:
+    if answer == VOTE_ASKED:
+        return all(unit.asked for unit in units)
     return all(unit.votes and all(vote == answer for vote in unit.votes) for unit in units)
 
 
@@ -53,7 +56,12 @@ def _details(cuts: Sequence[UnitV1], big: UnitV1 | None) -> UnitV1 | None:
     when the votes want part of the whole row kept and do not say which."""
     asked = [unit for unit in cuts if _all([unit], VOTE_ASKED)]
     best = max(asked, key=lambda unit: len(unit.details), default=None)
-    if best is None or big is not None and VOTE_UNSURE in big.votes:
+    if best is None:
+        return None
+    # A grouped unsure answer may stand for a split whole vote. Only a
+    # separately bound resolution can select its smaller effect.
+    if (big is not None and VOTE_UNSURE in big.votes
+            and not (best.basis and best.basis.resolution == SMALLER)):
         return None
     return best if {d for unit in asked for d in unit.details} <= set(best.details) else None
 
@@ -187,7 +195,9 @@ def still_open(units: Sequence[UnitV1], decision: Decision) -> tuple[Decision, b
     votes = {n: [set(unit.votes) for unit in units if unit.n == n]
              for line in decision.ask for n in line}
     whole = {unit.n for unit in units if _whole(unit)}
-    ask = tuple(line for line in decision.ask if any(
+    clarify = {unit.row for unit in units if unit.basis and unit.basis.blocked}
+    choices = {unit.n for unit in units if unit.row in clarify and _whole(unit)}
+    ask = tuple(line for line in decision.ask if choices.intersection(line) or any(
         VOTE_ASKED in said or VOTE_NOT_ASKED not in said for n in line for said in votes[n]))
     return replace(decision, ask=ask), any(
         said & {VOTE_ASKED, VOTE_UNSURE} for line in ask for n in line if n in whole

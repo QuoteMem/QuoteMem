@@ -11,6 +11,7 @@ Payloads hold ids and coordinates, never stored text, unless a field says so.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -451,6 +452,8 @@ class SentenceParse:
     decision_id: str | None = None
     asked: tuple[tuple[int, int], ...] = ()
     """The characters of other sentences in which the source gives what a request asks about."""
+    unanswered: bool = False
+    """No reader answered this sentence. Admission must wait for a reading."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -732,6 +735,7 @@ class RequestRange:
     topic: bool = False
     kind: ReadKind | None = None
     mostly_whole: bool = False
+    split: bool = False
 
 
 type RequestRanges = Callable[
@@ -878,6 +882,13 @@ def parsed[T](request: str, old: T, *, store: HookStore | None = None,
         if value is not None:
             return cast(T, value)  # an override returns the old reader's own type
     return old
+
+
+def unattended_server() -> bool:
+    """Whether the service requires every Add to finish without a person present."""
+    from quotemem.service.forget_answers import UNATTENDED_ENV
+
+    return os.environ.get(UNATTENDED_ENV, "0").strip() not in {"", "0"}
 
 
 def add_parsed(request: AddParseInput) -> dict[str, tuple[SentenceParse, ...]]:

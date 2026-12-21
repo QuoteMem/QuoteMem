@@ -14,16 +14,19 @@ from anyascii import anyascii
 from quotemem.core.early_check import letter_scripts
 from quotemem.core.entities import USER
 from quotemem.core.extraction_policy import learns_again
+from quotemem.core.forget_forms import form_digest
 from quotemem.core.forget_left import user_verb, value_candidates
 from quotemem.core.forget_match import clauses, negated, ties
-from quotemem.core.forgotten_names import gives_name, kind_of, occurrences, tie_of
+from quotemem.core.forget_reword import is_code, year_at
+from quotemem.core.forgotten_names import gives_name, kind_of, names_of, occurrences, tie_of
 from quotemem.core.judge_structure import distinctive_words
 from quotemem.core.privacy import clause_words, fact_terms, shown_terms
 from quotemem.core.readmission import is_readmission
 from quotemem.core.recall_agent import content_terms, request_sentences, sentences
-from quotemem.core.relearn import other_person
+from quotemem.core.relearn import RESTATE_TERMS, other_person
 from quotemem.core.retained_policy import read_released_extraction_config
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
+from quotemem.core.session_rollup import RESTATED_SHARE
 from quotemem.core.statement import folded, own_token, statement_digest, token_seq, token_spans
 from quotemem.core.written_names import name_words, near_spelling, unaccented
 from quotemem.forget_kernel.api import Surface
@@ -31,7 +34,8 @@ from quotemem.forget_kernel.matcher import Matcher
 from quotemem.forget_kernel.needles import NeedleBuilder, text_values
 from quotemem.forget_kernel.surfaces import Row
 from quotemem.forget_kernel.views import SEPARATOR, View, apply, numeric_written
-from quotemem.ingestion.part_gate import different_action, gate_ranges, uncovered
+from quotemem.ingestion.forget_requests import points_back
+from quotemem.ingestion.part_gate import different_action, gate_ranges, mapped_tokens, uncovered
 from quotemem.ingestion.relearn import asserts
 from quotemem.ingestion.resend_lexicon import asserts_personal_fact
 from quotemem.store.entity_ops import TxnRows
@@ -275,18 +279,33 @@ def translated_ranges(
     for low, high in sentences(text):
         sentence = text[low:high]
         tokens = token_spans(sentence, original=True)
+        mapped = mapped_tokens(tokens) if not sentence.isascii() else tokens
         for index, statement in indexes:
             if history_deadline is not None and time.monotonic() >= history_deadline:
                 return
             matches = list(index.match_tokens(tokens))
-            if not matches and index.bound_values:
+            if not matches and mapped != tokens:
+                matches = list(index.match_tokens(mapped))
+            if not matches and (index.values or index.bound_values):
                 # Even without a grounded split a complete leading name
                 # can bind a short spelling to its own relation.
                 named = name_words(statement)
                 head = " ".join(named[:2])
                 if (len(named) >= 2 and statement.startswith(head + " ")
                         and sentence.startswith(head + " ")):
-                    matches = list(index.match_tokens(tokens, bound=True))
+                    if index.bound_values:
+                        matches = list(index.match_tokens(tokens, bound=True))
+                        if not matches and mapped != tokens:
+                            matches = list(index.match_tokens(mapped, bound=True))
+                    # Only the object was translated. The full original
+                    # subject and relation must still precede that object.
+                    original = token_seq(statement)
+                    if (not matches and len(original) >= 4 and len(clauses(sentence)) <= 1
+                            and [word for word, _, _ in tokens[:len(original) - 1]]
+                            == original[:-1]):
+                        matches = [(tokens[a][1], tokens[b - 1][2])
+                                   for a, b in index.objects(mapped)
+                                   if a == len(original) - 1 and b == len(tokens)]
             if not matches:
                 continue
             names = name_words(statement)
@@ -306,7 +325,15 @@ def translated_ranges(
                 if user_verb(statement) and not ties(statement):
                     head = sentence[:min(matches)[0]]
                     words = (word for word, _, end in tokens if end <= len(head))
-                    if other_person(head, words) or name_words(head):
+                    if other_person(head, words):
+                        continue
+                    # In a language with implicit subjects the initial
+                    # verb can look like a name. Require that precise
+                    # token in the sealed relation, with no other name.
+                    leaders = name_words(head)
+                    if leaders and (leaders != (sentence[tokens[0][1]:tokens[0][2]],)
+                                    or form_digest(bytes.fromhex(index.key), [tokens[0][0]])
+                                    not in index.relations.get("1", ())):
                         continue
             for start, end in matches:
                 yield low + start, low + end
@@ -321,6 +348,46 @@ class LateProjection:
     reviews: dict[tuple[int, int, int], str]
 
 
+def _claims(statement: str) -> tuple[str, ...]:
+    """Keep coordinated objects with their predicate and its date.
+
+    The clause splitter also splits a list of places at a conjunction.
+    An object starting with a name and no separate subject can carry
+    the date of the entire list.
+    """
+    parts = tuple(p for p in clauses(statement, min_terms=0) if p)
+    if len(parts) < 2:
+        return (statement,)
+    result = [parts[0]]
+    offset = statement.index(parts[0]) + len(parts[0])
+    for part in parts[1:]:
+        start = statement.index(part, offset)
+        # A denied alternative after a comma shares the preceding
+        # subject. Both values of that correction are forgotten.
+        separator = statement[offset:start].strip()
+        offset = start + len(part)
+        tokens = token_seq(part)
+        if separator in (",", "，") and tokens and negated(tokens[0]):
+            result[-1] += separator + part
+            continue
+        terms = fact_terms(part)
+        # A name followed by another action introduces a new subject.
+        labels = " ".join(word for word in part.split() if word[0].isupper() or word[0].isdigit())
+        if len(terms) < RESTATE_TERMS or (
+                terms <= fact_terms(labels) and not ties(part) and not user_verb(part)):
+            result[-1] += " " + part
+        else:
+            result.append(part)
+    return tuple(result)
+
+
+def _same_claims(claims: tuple[str, ...], sentence: str) -> bool:
+    """Reordering claims preserves their bindings only within each claim."""
+    if len(claims) == 1:
+        return True
+    return {fact_terms(p) for p in claims} == {fact_terms(p) for p in _claims(sentence)}
+
+
 def _assertions(statement: str, text: str, hits: list[tuple[int, int]],
                 translated: list[tuple[int, int]]) -> Iterator[tuple[int, int]]:
     """Widen a value hit only where its own sentence also states the fact.
@@ -333,6 +400,8 @@ def _assertions(statement: str, text: str, hits: list[tuple[int, int]],
     terms = fact_terms(statement)
     words = clause_words(statement)
     subjects = ties(statement)
+    claims = _claims(statement)
+    separate = {fact_terms(claim) for claim in claims if len(claims) > 1}
     ordered = sorted(hits)
     translations = sorted(translated)
 
@@ -350,12 +419,14 @@ def _assertions(statement: str, text: str, hits: list[tuple[int, int]],
         if named and named.isdisjoint(subjects):
             return False
         shown = shown_terms(piece)
+        if separate:
+            return shown in separate or (terms == shown and _same_claims(claims, piece))
         return terms <= shown or (len(terms & shown) >= 2 and words <= shown)
 
     for low, high in request_sentences(text):
         sentence = text[low:high]
         pieces = clauses(sentence)
-        if len(pieces) < 2:
+        if len(pieces) < 2 or (words == clause_words(sentence) and _same_claims(claims, sentence)):
             if matches(sentence, low):
                 yield low, high
             continue
@@ -374,17 +445,145 @@ def _ordinary(text: str) -> bool:
             and not any(character.isdigit() for character in text))
 
 
+def _inside_sentence(prefix: str) -> bool:
+    """Whether a capital after the prefix is internal to a sentence."""
+    before = prefix.rstrip()
+    return bool(before) and (before[-1].isalnum() or before[-1] in ",，、")
+
+
 def _opens(piece: str, hit: str, statement: str) -> bool:
     """Whether ``hit`` is written in capitals in ``piece`` only because a sentence opens with
     it: it names nothing, and the forgotten statement says none of its words ("Since I" of
     "Since I like tea", "Would" of "Would you forget my rent"). Such words tell nothing of the
     fact wherever they recur."""
-    places = [(piece[:start].rstrip(), piece[start:end])
+    places = [(piece[:start], piece[start:end])
               for start, end in occurrences(folded(hit), piece) if piece[start].isupper()]
     return bool(places) and not any(
-        name_words(run) or any(map(str.isdigit, run))
-        or before and (before[-1].isalnum() or before[-1] in ",，、")
+        name_words(run) or any(map(str.isdigit, run)) or _inside_sentence(before)
         for before, run in places) and not clause_words(hit) & clause_words(statement)
+
+
+def _scope_hit(source: str, text: str, start: int, end: int, *, complete: bool) -> bool:
+    """Match a request without a supporting assertion, or its precise name or number."""
+    hit = text[start:end]
+    # The kernel can already have matched an identifier across a
+    # change of separators, without a literal occurrence in the source.
+    if next(text_values(hit), None) is not None:
+        return True
+    words = clause_words(source)
+    if complete and (token_seq(hit) == token_seq(source) or words and words <= clause_words(hit)):
+        return True
+    for left, right in occurrences(folded(hit), source):
+        before, after = source[:left], source[right:]
+        if any(map(str.isdigit, hit)):
+            # A fractional part of a price or time is not a separate number.
+            if not (before.endswith((".", ",", ":")) and before[-2:-1].isdigit()
+                    or after.startswith((".", ",", ":")) and after[1:2].isdigit()):
+                return True
+        elif name_words(source[left:right]) and (
+                _inside_sentence(before) or name_words(hit) and _inside_sentence(text[:start])):
+            return True
+    return False
+
+
+def _bound_hits(statement: str, text: str, hits: list[tuple[int, int]],
+                *, loose: bool, sources: set[str], told: set[str]) -> Iterator[tuple[int, int]]:
+    """Require evidence from the hit's own clause for a detail of a larger fact.
+
+    The old quote can provide a spelling, but a fragment of that quote
+    cannot define a new fact. Count the forgotten statement's terms, even
+    when the candidate came from a much shorter piece of evidence.
+    """
+    terms = fact_terms(statement)
+    # A clipped answer replaces its question in sources. The whole
+    # answer can recur verbatim without any words of that question.
+    exact = {tuple(token_seq(source)) for source in sources}
+    values = value_phrases(statement)
+    names = names_of(statement)
+    years = {word for word, a, b in token_spans(statement) if word.isdecimal()
+             and year_at(statement, a, b)}
+    threshold = max(RESTATE_TERMS, RESTATED_SHARE * len(terms))
+    single = fact_terms(values[0]) if len(values) == 1 else frozenset[str]()
+    listed = clauses(statement, min_terms=0) if loose else ()
+    spelling = name_words(statement)
+    # Only a quote that states the fact can supply an alternative name
+    # for its value. A category may link many unrelated quote fragments.
+    alternatives = {folded(word) for piece in told for word in name_words(piece)}
+    claims = _claims(statement)
+    pending: list[tuple[int, int]] = []
+    for start, end in sorted(set(hits)):
+        hit = text[start:end]
+        shown = shown_terms(hit)
+        # An explicit name (including a nickname), an identifier and the
+        # sole value of a simple assertion are targets in their own right.
+        if (tuple(token_seq(hit)) in exact or folded(hit) in names
+                or next(text_values(hit), None) is not None
+                or (is_code(hit) and not years & shown)):
+            yield start, end
+        elif len(spelling) >= 3 and _translated_place(spelling, hit):
+            # The subject and object have already matched across scripts.
+            # Their transliterations need not share any literal stems.
+            yield start, end
+        elif not years and (
+                (len(single) == 1 and (single <= shown or not terms & shown
+                 and any(folded(word) in alternatives for word in name_words(hit))))
+                or (len(terms) <= 2 and (not terms & shown or loose or terms <= shown))
+                or (hit in listed and name_words(hit))
+                or any(near_spelling(hit, word) for word in spelling)):
+            yield start, end
+        elif len(claims) == 1 and len(terms & shown) >= threshold and years <= shown:
+            yield start, end
+        else:
+            pending.append((start, end))
+    if not pending:
+        return
+    bindings = [(fact_terms(claim), ties(claim)) for claim in claims]
+    for low, high in request_sentences(text):
+        offset = low
+        sentence = text[low:high]
+        # A pointing answer can identify one word of a multiword value.
+        # Require the matcher to have found it as the sole topic of the
+        # reply, with no new action or other named subject.
+        index = bisect_left(pending, (low, 0))
+        if index == len(pending) or pending[index][0] >= high:
+            continue
+        if not user_verb(sentence) and not name_words(sentence) and any(
+                points_back(word) for word in token_seq(sentence)):
+            topic = distinctive_words(sentence)
+            if topic and any(topic <= distinctive_words(value) and not years & fact_terms(value)
+                             for value in values):
+                while index < len(pending) and pending[index][0] < high:
+                    left, right = pending[index]
+                    if right <= high and topic == distinctive_words(text[left:right]):
+                        yield left, right
+                    index += 1
+        complete = terms == shown_terms(sentence) and _same_claims(claims, sentence)
+        parts = (sentence,) if complete else clauses(sentence, min_terms=0)
+        for part in parts:
+            start = text.index(part, offset)
+            offset = start + len(part)
+            index = bisect_left(pending, (start, 0))
+            if index == len(pending) or pending[index][0] >= offset:
+                continue
+            shown = shown_terms(part)
+            shared = terms & shown
+            if len(shared) < RESTATE_TERMS:
+                continue
+            # A terse reply can repeat just one of several claims, with
+            # its verb left implicit. All its terms must occur together
+            # in that claim, never gathered across separate clauses.
+            if len(claims) == 1:
+                if len(shared) < threshold or not years <= shared:
+                    continue
+            elif not complete and not any(
+                    shown <= claim and years & claim <= shown and ties(part) == subjects
+                    and len(shared) >= RESTATED_SHARE * len(claim)
+                    for claim, subjects in bindings):
+                continue
+            while index < len(pending) and pending[index][0] < offset:
+                if pending[index][1] <= offset:
+                    yield pending[index]
+                index += 1
 
 
 def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
@@ -420,9 +619,9 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
         run = writer.get_row("run", stone["forget_run_id"])
         ran = at if run is None else max(at, run["created_at"])
         old = [(i, msg.content) for i, msg in enumerate(request.messages)
-               if received <= at or msg.undated_import or (queued and msg.timestamp is None)
+               if received <= at or msg.undated_import or queued
                or (msg.timestamp is not None and msg.timestamp - ahead <= (
-                   at if msg.role == MESSAGE_ROLE_USER and not queued else ran))]
+                   at if msg.role == MESSAGE_ROLE_USER else ran))]
         forms = stored_forms(writer, scope, stone["object_id"])
         if forms is not None and forms.gate is not None:
             if teaching is None:
@@ -457,6 +656,12 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
         assert opened is not None
         statement = opened["statement"]
         sources = {statement}
+        # A scope-only seed can consist solely of the request and
+        # acknowledgements. A user's own withheld assertion is stronger
+        # evidence even when extraction made no memory of it.
+        loose = run is not None and run.get("target_kind") == "scope"
+        asked = statement.partition(" — ")[0]
+        own: set[tuple[int, int]] = set()
         named = tie_of(statement)
         pieces: set[str] = set()
         # Pieces of a quote that says every word of the statement, or of what was asked where the
@@ -478,6 +683,15 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
                     raw = original_text(writer, row).encode()
                     base = row["byte_start"]
                     quote = raw[span["byte_start"] - base:span["byte_end"] - base].decode()
+                    if loose and row.get("role") == MESSAGE_ROLE_USER and asserts(quote):
+                        # The parser can leave an indirect instruction in
+                        # the cut. Only one message containing the request
+                        # as a complement can be the instruction itself.
+                        own.add((row["ingested_commit_seq"], row["ordinal"]))
+                        loose = len(own) == 1 and not (
+                            user_verb(quote) or asserts_personal_fact(quote)) and any(
+                            token_seq(quote[:start])
+                            for start, _ in occurrences(folded(asked), quote))
                     if len(quote.encode()) < len(raw):
                         start = len(raw[:span["byte_start"] - base].decode())
                         copies.setdefault(raw.decode(), []).append((start, start + len(quote)))
@@ -487,8 +701,21 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
                         sources.discard(statement)
                         sources.add(quote)
                         continue
-                    whole |= bool(words) and words <= clause_words(quote)
-                    complete = bool(stated) and stated <= clause_words(quote)
+                    quoted = clause_words(quote)
+                    whole |= bool(words) and words <= quoted
+                    complete = bool(stated) and stated <= quoted
+                    if complete and words <= quoted and len(clauses(quote, min_terms=0)) > 1:
+                        # A conjunction may join two objects of one verb.
+                        # Keep the original cut on a literal repeat, but
+                        # never carry a separate assertion along with it.
+                        for i, text in old:
+                            for a, b in occurrences(folded(quote), text):
+                                if words == quoted:
+                                    found.setdefault(i, []).append((a, b))
+                                else:
+                                    found.setdefault(i, []).extend(
+                                        (a + left, a + right)
+                                        for left, right in sentence_ranges(statement, text[a:b]))
                     for piece in related_quote(statement, quote):
                         if named and occurrences(named[0], piece):
                             for i, text in old:
@@ -506,13 +733,20 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
             if forms and different_action(forms, statement, text):
                 continue
             translated = list(translated_ranges([(forms, statement)], text)) if forms else []
-            hits = [hit for source in sources for hit in sentence_ranges(source, text)]
+            hits = [(start, end) for source in sources
+                    for start, end in sentence_ranges(source, text)
+                    if not loose or _scope_hit(source, text, start, end, complete=True)]
             # A cut can also hold an ordinary word of its sentence ("Please"), which
             # tells nothing of the fact wherever it recurs.
             hits.extend((start, end) for piece in pieces
                         for start, end in sentence_ranges(piece, text)
                         if not _ordinary(text[start:end]) and not (
-                            piece in told and _opens(piece, text[start:end], statement)))
+                            piece in told and _opens(piece, text[start:end], statement))
+                        and (not loose or _scope_hit(piece, text, start, end, complete=(
+                            piece in told or not clause_words(piece) <= words))))
+            if hits:
+                hits = list(_bound_hits(statement, text, hits, loose=loose, sources=sources,
+                                        told=told))
             if not hits and not translated:
                 continue
             ranges = found.setdefault(i, [])

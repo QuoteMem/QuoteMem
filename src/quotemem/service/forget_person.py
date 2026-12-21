@@ -39,6 +39,7 @@ from quotemem.core.recall_agent import request_sentences
 from quotemem.core.relearn import _names
 from quotemem.core.statement import name_norm, own_token, token_seq
 from quotemem.core.written_names import writes_near, written_name
+from quotemem.forget.parse import command_objects
 from quotemem.ingestion.forget_requests import (
     _WHOLE_ZH,
     _named_alone,
@@ -493,6 +494,12 @@ class StatementPerson(StatementForgetBase):
                 span = _part(sentence.evidence_id, sentence.byte_start, said, start, end)
                 hits = [(low, high) for name in mine for low, high in occurrences(name, text)
                         if not _han(name) or _whole(name, text, low, high, words)]
+                # A direct command before a replacement tells no further fact
+                # about the named person once the name itself is withheld.
+                if hits and turn[2] == "user" and len(hits) == 1 and (
+                        command_objects(text) == (text[slice(*hits[0])],)):
+                    prior.clear()
+                    continue
                 beside = _beside(text, hits, mine, others)
                 if start and beside and _member_lists(text):
                     beside = False  # The lead before the list may still describe them.

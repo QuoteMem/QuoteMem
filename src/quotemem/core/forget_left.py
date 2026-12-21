@@ -367,11 +367,20 @@ def _is_code(value: str) -> bool:
     return is_code(value) or (found is not None and is_code(value[found.end():]))
 
 
+def _addresses(text: str) -> Iterator[re.Match[str]]:
+    return _EMAIL.finditer(text)
+
+
+def mail_domains(text: str) -> list[tuple[int, int]]:
+    """Character intervals from the address separator through the domain."""
+    return [(mail.start() + mail.group().index("@"), mail.end()) for mail in _addresses(text)]
+
+
 def _codes(text: str) -> list[str]:
     """The codes of a text (`_is_code`), each with the capital letters its number opens with,
     and its e-mail addresses."""
     found = [code.strip() for code in _CODE.findall(text) if _is_code(code.strip())]
-    return [*found, *(mail.rstrip(".") for mail in _EMAIL.findall(text))]
+    return [*found, *(mail.group().rstrip(".") for mail in _addresses(text))]
 
 
 def _heads(text: str, codes: Sequence[str]) -> dict[str, str]:

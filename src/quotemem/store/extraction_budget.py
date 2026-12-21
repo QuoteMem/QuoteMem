@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from quotemem.core.controls import ControlRowV1, FinalizeBudgetV2
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_context import ExtractContextV2
-from quotemem.core.identity import integrity_digest
+from quotemem.core.identity import IntegrityDigest, integrity_digest
 from quotemem.core.inference import InferenceBindingV1, StoredInferenceOutput
 from quotemem.core.name_check import MAX_UNIT_CALLS, NAME_CHECK_ATTEMPTS, NAME_CHECK_TIMEOUT_MS
 from quotemem.core.provider_budget import (
@@ -611,6 +611,13 @@ def settled(writer: Writer, owner_run_id: str) -> bool:
                for _, body in writer.find_logical_candidates(owner_run_id, "decision_set"))
 
 
+def pending_binding(
+    policy: str, scope: str | None, erase_epoch: int | None, consent_epoch: int | None,
+) -> IntegrityDigest:
+    """Bind the pre-admission phase to the extraction policy and its original privacy epochs."""
+    return integrity_digest(["extract-before-admission", policy, scope, erase_epoch, consent_epoch])
+
+
 def resumed_outage_allowances(
     writer: Writer, owner: Mapping[str, Any], *, now: int, deadline_at: int,
 ) -> tuple[RowWrite, ...]:
@@ -635,7 +642,7 @@ def resumed_outage_allowances(
     if settled(writer, owner["object_id"]):
         return ()
     accepted = {
-        (body.input_digest, body.inference_binding_digest, body.call_no)
+        (body.input_digest, body.context_digest, body.inference_binding_digest, body.call_no)
         for _, body in writer.find_logical_candidates(owner["object_id"], "llm_output")
         if isinstance(body, StoredInferenceOutput) and body.purpose == "extract"
     }
@@ -653,7 +660,14 @@ def resumed_outage_allowances(
         call = int(control.key.rsplit(":", 1)[1])
         value = control.value
         assert isinstance(value, ExtractionOwnerBudgetV1)
-        if (context.input_digest, value.policy_digest, call) not in accepted:
+        # A pending request check never grants another extraction send. Repeated
+        # text in distinct frozen contexts is still charged independently.
+        pending = pending_binding(
+            value.policy_digest, owner["scope_id"], owner["admitted_erase_epoch"],
+            owner["admitted_consent_epoch"],
+        )
+        if not any((context.input_digest, context.context_digest, digest, call) in accepted
+                   for digest in (value.policy_digest, pending)):
             grants.append(renewed)
     return tuple(grants)
 

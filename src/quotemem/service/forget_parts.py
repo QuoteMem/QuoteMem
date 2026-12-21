@@ -17,6 +17,7 @@ from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
+from quotemem.core import forget_thinking
 from quotemem.core.controls import MAX_STATEMENT_RESUME_CHARS, ForgetKeptPlanV1
 from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
@@ -34,7 +35,7 @@ from quotemem.core.forget_cut import (
     statement_without,
     witnessed_remainder,
 )
-from quotemem.core.forget_left import has_separate_clause, without_ask
+from quotemem.core.forget_left import has_separate_clause, restates_fact, user_verb, without_ask
 from quotemem.core.forget_parts import (
     BEARER,
     COMPANION,
@@ -225,7 +226,8 @@ def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Spl
     )
     calls = 0
     reading = None
-    timeout = _TIMEOUT_MS - int(1000 * (monotonic() - started))
+    budget = forget_thinking.budget_ms(_TIMEOUT_MS)
+    timeout = budget - int(1000 * (monotonic() - started))
     if len(message.encode()) <= _MAX_INPUT_BYTES and timeout > 0:
         calls = 1
         response = send(
@@ -245,8 +247,8 @@ def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Spl
         if response is not None and isinstance(response.output, ForgetPartsReplyV1):
             reading = response.output
     elapsed = int(1000 * (monotonic() - started))
-    rows = ground(offered, reading if elapsed <= _TIMEOUT_MS else None)
-    if (reading and elapsed <= _TIMEOUT_MS
+    rows = ground(offered, reading if elapsed <= budget else None)
+    if (reading and elapsed <= budget
             and [r.id for r in reading.rows] == [h for h, _ in offered]):
         rows = tuple(
             (parallel_parts(source, proposal) or retiled(source, proposal) or row)
@@ -259,7 +261,7 @@ def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Spl
     loose: dict[str, Parts] = {}
     alone: dict[str, Parts] = {}
     valued: set[str] = set()
-    if (reading and elapsed <= _TIMEOUT_MS
+    if (reading and elapsed <= budget
             and [r.id for r in reading.rows] == [h for h, _ in offered]):
         for (handle, source), proposal, row in zip(offered, reading.rows, rows, strict=True):
             if row.parts[0].kind == WHOLE and (offer := unplaced(source, handle, proposal)):
@@ -316,8 +318,12 @@ def retiled(source: Source, reading: ReadingV1) -> Parts | None:
         cursor = end
     if fixed == list(reading.parts):
         return None
-    row, = ground(((reading.id, source),),
-                  ForgetPartsReplyV1(rows=[reading.model_copy(update={"parts": fixed})]))
+    return _grounded(source, reading.model_copy(update={"parts": fixed}))
+
+
+def _grounded(source: Source, reading: ReadingV1) -> Parts | None:
+    """Rebind every phrase after repairing a boundary."""
+    row, = ground(((reading.id, source),), ForgetPartsReplyV1(rows=[reading]))
     return None if row.parts[0].kind == WHOLE else row
 
 
@@ -557,18 +563,144 @@ def _rendered(
     return made
 
 
+def _last_name(text: str) -> tuple[str, str, str] | None:
+    """A final run of capitalized words led by a detachable connector."""
+    words = text.split(" ")
+    at = len(words)
+    while at and words[at - 1].isalpha() and words[at - 1][0].isupper():
+        at -= 1
+    if at < 2 or at == len(words) or words[at - 1] not in _CARRIED:
+        return None
+    name = " ".join(words[at:])
+    return " ".join(words[:at - 1]), words[at - 1], name
+
+
+def _paired_details(source: Source, read: Parts) -> Parts | None:
+    """Two named complements with distinct connectors on both surfaces.
+
+    A single phrase can include both names. Recover the intervening boundary
+    only for a unique parallel suffix and an independently identifiable
+    subject and predicate. Never infer an optional argument from a required one.
+    """
+    if len(source.quotes) != 1:
+        return None
+    head = source.statement.rstrip(".")
+    last = _last_name(head)
+    if not last or not (earlier := _last_name(last[0])):
+        return None
+    prefix, left, first = earlier
+    _, right, second = last
+    quote = source.quotes[0][1].rstrip(".")
+    if any(text.count(name) != 1 for text in (head, quote) for name in (first, second)):
+        return None
+    if left == right or len(first) < 2 or len(second) < 2:
+        return None
+    one, two = left + " " + first, right + " " + second
+    tail = " " + one + " " + two
+    if not head.endswith(tail) or not quote.endswith(tail):
+        return None
+    told = quote[:-len(tail)]
+    if source.bearer == USER:
+        stem = user_verb(prefix)
+        if not stem or not all(restates_fact(quote, {stem}, (s,)) for s in (first, second)):
+            return None
+    elif len(clause_pieces(quote)) != 1:
+        return None
+    if read.parts[0].kind == WHOLE:
+        bearer, _, action = prefix.rpartition(" ")
+        if not action.isalpha() or not content_terms(action):
+            return None
+        if prefix == told and bearer.istitle() and bearer.isalpha():
+            subject, verb = bearer, action
+        elif source.bearer == USER and not user_verb(bearer):
+            subject, _, words = told.partition(" ")
+            verb = words.partition(" ")[0]
+            if user_verb(subject + " " + verb) != user_verb(prefix):
+                return None
+        else:
+            return None
+    else:
+        if ([p.kind for p in read.parts[:2]] != [BEARER, RELATION]
+                or any(p.kind not in (PLACE, NAME, VALUE) or p.id in read.required
+                       for p in read.parts[2:])):
+            return None
+        actor, relation = read.parts[:2]
+        bearer, subject = actor.text, actor.quoted
+        action = relation.text.removesuffix(" " + left)
+        verb = relation.quoted.removesuffix(" " + left)
+        spoken = subject + " " + verb
+        if (prefix != bearer + " " + action or not content_terms(action)
+                or not (told == spoken or told.startswith(spoken + " "))):
+            return None
+    if denied(head, prefix) or denied(quote, told):
+        return None
+    reading = ReadingV1.model_validate(dict(id=read.parts[0].id.rsplit("p", 1)[0], parts=[
+        dict(kind=k, text=t, quoted=q, value=v, quoted_value=v, q=0, required=not v)
+        for k, t, q, v in ((BEARER, bearer, subject, ""), (RELATION, action, verb, ""),
+                           (VALUE, one, one, first), (VALUE, two, two, second))]))
+    return _grounded(source, reading)
+
+
+def _joined_details(
+    read: Parts, row: CandidateRow, statements: Sequence[str],
+) -> Parts:
+    """Reassemble an attested name or measure on both original byte tracks."""
+    parts: list[Part] = []
+    raw = read.statement.encode()
+    for part in read.parts:
+        prev = parts[-1] if parts else None
+        if (prev is None or prev.kind not in _DETAILS or part.kind not in _DETAILS
+                or prev.id in read.required or part.id in read.required
+                or prev.quote is None or part.quote is None
+                or prev.quote.evidence_id != part.quote.evidence_id
+                or prev.quoted != prev.text or part.quoted != part.text
+                or prev.quote.byte_end > part.quote.byte_start
+                or raw[prev.end:part.start].strip()):
+            parts.append(part)
+            continue
+        full = raw[prev.start:part.end].decode()
+        lead, space, inner = full.partition(" ")
+        value = inner if space and lead.casefold() in _CARRIED else full
+        named = any(token_contained(value, name) for name in row.names)
+        measure = (prev.kind == NUMBER and part.kind == VALUE and part.text.isalpha()
+                   and prev.text[-1].isdecimal() and any(
+                       token_contained(value, words) for words in statements))
+        if (not (named or measure) or not any(
+            q.evidence_id == prev.quote.evidence_id
+            and q.byte_start <= prev.quote.byte_start < part.quote.byte_end <= q.byte_end
+            and body.encode()[prev.quote.byte_start - q.byte_start:
+                              part.quote.byte_end - q.byte_start] == full.encode()
+            for q, body in read.sources
+        )):
+            parts.append(part)
+            continue
+        parts[-1] = replace(
+            prev, text=full, quoted=full, value=value, quoted_value=value, end=part.end,
+            quote=prev.quote.model_copy(update={"byte_end": part.quote.byte_end}))
+    return replace(read, parts=tuple(parts))
+
+
 def _smaller(
     row: CandidateRow, source: Source, read: Parts | None, statements: Sequence[str],
 ) -> list[Offer]:
     """The smaller changes of one row: the companion a request leaves out of the person's own
     sentence when the reading missed it, else the details read, else what the statement names."""
+    if read and (row.names or any(p.kind == NUMBER for p in read.parts)):
+        read = _joined_details(read, row, statements)
     found = [] if read is None else _cuts(read, source.quotes)
+    if read and (paired := _paired_details(source, read)) is not None:
+        precise = [offer for offer in _cuts(paired, source.quotes) if len(offer.details) == 1]
+        if len(precise) == 2 and not all(
+                any(o.after == p.after and o.sources == p.sources for o in found) for p in precise):
+            found = precise
     for words in statements:
         if (told := quoted_companion(source, words)) is not None:
             proven = _cuts(told, source.quotes)
             return found if {offer.after for offer in proven} <= {
                 offer.after for offer in found} else proven
     found = found or _named_places(row)
+    if row.names:
+        found = [item for offer in found for item in undivided(offer, row, statements)]
     if not found and read is not None and (value := _sole_value(row, read)):
         return [Offer(row.memory_id, "whole", sources=(value,), assignment=read)]
     return found
@@ -661,18 +793,23 @@ def selected_by(
     meant = [terms for text in words if (terms := content_terms(text))]
     found: dict[str, set[tuple[int, int]]] = {}
     for offer in offers:
-        if len(offer.details) != 1:
+        if not offer.details or not meant:
             continue
-        row, (low, high) = rows[offer.memory_id], offer.details[0]
-        told = [row.statement.encode()[low:high].decode(), *(
+        row = rows[offer.memory_id]
+        # A combined offer can have more than one detail but only one list
+        # of source spans. Never attribute a sibling's quote to this one.
+        quoted = [
             text.encode()[span.byte_start - quote.byte_start:span.byte_end - quote.byte_start]
             .decode(errors="ignore")
             for quote, text in zip(row.quotes, row.quote_texts, strict=False)
-            for span in offer.sources if span.evidence_id == quote.evidence_id
-            and quote.byte_start <= span.byte_start and span.byte_end <= quote.byte_end)]
-        if any(shown and (shown <= terms or terms <= shown)
-               for terms in meant for shown in map(content_terms, told)):
-            found.setdefault(offer.memory_id, set()).add((low, high))
+            for span in offer.sources if len(offer.details) == 1
+            and span.evidence_id == quote.evidence_id
+            and quote.byte_start <= span.byte_start and span.byte_end <= quote.byte_end]
+        for low, high in offer.details:
+            told = [row.statement.encode()[low:high].decode(), *quoted]
+            if any(shown and (shown <= terms or terms <= shown)
+                   for terms in meant for shown in map(content_terms, told)):
+                found.setdefault(offer.memory_id, set()).add((low, high))
     return {memory_id: frozenset(places) for memory_id, places in found.items()}
 
 
@@ -1298,6 +1435,26 @@ def _literal_part(rows: tuple[Parts, ...], reading: ReadRequest) -> BoundWish | 
     return wish.protecting((row,), set(keep)), (row,)
 
 
+def _scope_conflict(row: Parts, chosen: set[str], reading: ReadRequest | None) -> bool:
+    """A literal restriction locates the assertion and cannot replace its object."""
+    details = [p for p in row.parts if p.kind in _DETAILS]
+    taken = {p.id for p in details if p.id in chosen}
+    if not taken or all(p.id in chosen for p in row.parts):
+        return False
+    for vote in readings_for_wish(reading):
+        if not vote.scope:
+            continue
+        limited = {p.id for p in details for q in vote.scope
+                   if any(token_contained(value, q.text) for value in (p.value, p.quoted_value))}
+        named = {p.id for p in details for q in vote.asked
+                 if any(token_contained(value, q.text) for value in (p.value, p.quoted_value))}
+        if (taken & limited or taken != named - limited
+                or statement_without(row, taken) is None
+                or not any(p.id not in taken and p.quote for p in details)):
+            return True
+    return False
+
+
 def selected(
     writer: Writer, scope: ScopeV1, expected: Mapping[str, str], *, now: int,
     send: Send | None, request: str | None = None, reading: ReadRequest | None = None,
@@ -1333,11 +1490,12 @@ def selected(
     if request is not None and not all(map(_offered, sources)):
         return None, 0
     started = monotonic()
+    budget = forget_thinking.budget_ms(_TIMEOUT_MS)
     calls = 0
 
     def timed(message: SendRequest) -> SendReply | None:
         nonlocal calls
-        left = _TIMEOUT_MS - int(1000 * (monotonic() - started))
+        left = budget - int(1000 * (monotonic() - started))
         if left <= 0:
             return None
         calls += 1
@@ -1496,13 +1654,17 @@ def selected(
         if exc.code != "provider_unavailable":
             raise
         return fallback()
-    if wish.unclear or not wish.targets or monotonic() - started > _TIMEOUT_MS / 1000:
+    if wish.unclear or not wish.targets or monotonic() - started > budget / 1000:
         return fallback()
     if listed and len(wish.targets) == 1 and wish.targets[0].whole and not wish.keep:
         if frozenset(map(str.casefold, wish.targets[0].values)) == listed:
             return (wish, rows), calls
         return fallback()
     selected_ids = {pid for target in wish.targets for pid in target.part_ids}
+    if any(_scope_conflict(row, selected_ids, reading) for row in rows):
+        if declined is not None:
+            declined.update(row.memory_id for row in rows)
+        return None, calls
     if (len(rows) == len(wish.targets) == 1 and not wish.obligations
             and complete_assignment(rows[0], wish.targets[0])
             and (len(selected_ids) > 1 or reading and reading.replacement

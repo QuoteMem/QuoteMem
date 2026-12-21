@@ -30,8 +30,10 @@ from quotemem.core.identity import ContentBindingDigest, IntegrityDigest, integr
 from quotemem.core.own_name import own_statement, states_naming
 from quotemem.core.query import ScopeV1
 from quotemem.core.statement import name_norm
+from quotemem.forget.written_amount import written_amount, written_amount_spans
 from quotemem.forget_kernel.protect import kept_name_guard
 from quotemem.providers.auth import PrincipalGrant
+from quotemem.service.forget_evidence import quote_texts
 from quotemem.service.forget_hooks import (
     CONTROL_FAMILIES,
     HOOKS,
@@ -55,6 +57,7 @@ from quotemem.service.forget_hooks import (
     parsed,
     run_of,
 )
+from quotemem.service.forget_preview import row_sources
 from quotemem.store.forget_run import ForgetOwner
 from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows, EvidenceRows, IndexedReader
 from quotemem.store.metadata import StrictModel
@@ -272,6 +275,32 @@ def told_before(store: HookStore, scope: ScopeV1, session_id: str,
     return "".join(str(row["text"]) for row in parts)
 
 
+def _value_sources(writer: Writer, head: MemorySnapshotV2) -> tuple[SpanRef, ...]:
+    """Arm only a whole, unambiguous amount repeated in the selected assertion's quote.
+
+    These references feed the residual check. They confer no permission to mask a quote.
+    """
+    original = [SpanRef(s.evidence_id, s.byte_start, s.byte_end)
+                for s in row_sources(writer, head.statement, head.quote_spans)]
+    forms = [written_amount(head.statement[a:b], canonical_grouping=True)
+             for a, b in written_amount_spans(head.statement)]
+    if len(forms) != 1 or forms[0] is None:
+        return tuple(original)
+    matches: list[SpanRef] = []
+    for q, text in zip(head.quote_spans, quote_texts(writer, head.quote_spans), strict=True):
+        if len(text.encode()) != q.byte_end - q.byte_start:
+            continue
+        for a, b in written_amount_spans(text):
+            if written_amount(text[a:b], canonical_grouping=True) == forms[0]:
+                matches.append(SpanRef(q.evidence_id, q.byte_start + len(text[:a].encode()),
+                                       q.byte_start + len(text[:b].encode())))
+    if len(matches) == 1 and not any(r.evidence_id == matches[0].evidence_id
+                                     and r.byte_start <= matches[0].byte_start
+                                     and r.byte_end >= matches[0].byte_end for r in original):
+        original.extend(matches)
+    return tuple(original)
+
+
 def prepare_facts(
     writer: Writer, scope: ScopeV1, *, route: Route, plan_ref: str, read_seq: int,
     take: Sequence[tuple[str, str | None]], clock: Callable[[], int],
@@ -299,7 +328,15 @@ def prepare_facts(
                 statements.append(snapshot.statement)
             anchor = None if snapshot is None else snapshot.entity_id or None
             about = () if snapshot is None else tuple(snapshot.about_entity_ids)
-            takes.append(Take(memory_id, revision_id, True, anchor_entity_id=anchor,
+            # A whole selection can have no separate repeats. Retain the original
+            # wording of its own assertion without arming the rest of a shared quote.
+            original = ()
+            if (snapshot is not None and head is not None and item is not None
+                    and revision_id == head["object_id"]
+                    and (item["scope_kind"], item["scope_id"]) == (
+                        scope.scope_kind, scope.scope_id)):
+                original = _value_sources(writer, snapshot)
+            takes.append(Take(memory_id, revision_id, True, original, anchor_entity_id=anchor,
                               about_entity_ids=about))
             referents.update(dict.fromkeys(entity for entity in (anchor, *about)
                                            if entity is not None and entity != USER))

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
 from pydantic import Field
 
+from quotemem.core import forget_thinking
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import AdvertisedRequest
 from quotemem.core.forget_parts import BEARER, RELATION, VALUE, Parts, Wish
@@ -220,7 +221,9 @@ def choose_wish(request: str, rows: tuple[Parts, ...], *, send: Send, bind: Bind
     complete = (len(rows) == 1 and len(sources) == 1 and bool(sources[0][1].strip())
                 and sources[0][1] in inputs.texts["request"]
                 and all(r.whole and not r.replacement for r in readings))
-    spec = replace(_SPEC, read=partial(_read, complete=complete, listed=listed))
+    timeout = forget_thinking.CALL_MS if forget_thinking.paper() else _SPEC.timeout_ms
+    spec = replace(_SPEC, read=partial(_read, complete=complete, listed=listed),
+                   timeout_ms=timeout)
     decision = call(spec, inputs, send=send, bind=bind, store_version=0,
                     operation=bind("decide-operation", [r.revision_id for r in rows]))
     ballots: list[Ballot] = []

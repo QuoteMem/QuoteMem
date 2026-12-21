@@ -26,6 +26,7 @@ from quotemem.api.memory_forget import (
 from quotemem.core.controls import ForgetSeriesV1
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget_consent import PART_WHOLE
 from quotemem.core.forget_match import exclusion
 from quotemem.core.forget_pick import MAX_FORGET_CANDIDATES, pick_targets
 from quotemem.core.forget_reword import shows
@@ -42,7 +43,13 @@ from quotemem.core.request_budget import (
 )
 from quotemem.providers.auth import PrincipalGrant
 from quotemem.service import forget_hooks
-from quotemem.service.forget_preview import PAGE_ROWS, Previews, ShownRow
+from quotemem.service.forget_preview import (
+    PAGE_ROWS,
+    Previews,
+    ShownRow,
+    row_sources,
+    within_sources,
+)
 from quotemem.service.forget_sequence import WriterStore, armed_run
 from quotemem.service.lifecycle import ServiceLifetime, ServiceUnavailable
 from quotemem.store.consent import REFUSALS
@@ -93,6 +100,24 @@ class Selection:
     series: ForgetSeries
     rows: list[_Candidate]
     calls: int
+    record: str | None = None
+
+    def _sources(self, scope: ScopeV1) -> dict[str, tuple[QuoteSpanV1, ...]]:
+        """Carry each shown whole item's exact bounds into its page of the series."""
+        if self.record is None:
+            return {row.memory_id: row_sources(self.series.writer, row.statement, row.quotes)
+                    for row in self.rows}
+        found = self.series.previews.voted(scope, self.record)
+        if found is None or found.question is None:
+            raise QuoteMemError("operation_conflict", "Prepare the statement again")
+        chosen = set(found.answer.numbers) if found.answer is not None else {
+            number for line in found.question.shown for number in line}
+        bounds = {(unit.row, unit.item.revision_id): unit.sources for unit in found.units
+                  if unit.n in chosen and unit.change == PART_WHOLE and unit.item is not None
+                  and not unit.protected}
+        if any((row.memory_id, row.revision_id) not in bounds for row in self.rows):
+            raise QuoteMemError("operation_conflict", "The selected statement changed")
+        return {row.memory_id: bounds[row.memory_id, row.revision_id] for row in self.rows}
 
     def offer(self, scope: ScopeV1, grant: PrincipalGrant,
               prepared: MemoryForgetStatementPreparedV1) -> MemoryForgetStatementPreparedV1:
@@ -107,9 +132,20 @@ class Selection:
         targets = [ForgetStatementTargetV1(
             memory_id=r.memory_id, expected_revision_id=r.revision_id,
             expected_content_hash=IntegrityDigest(r.content_hash)) for r in self.rows]
-        work = _Work(plan=plan, targets=targets, spans=[q for r in self.rows for q in r.quotes])
-        self.series.register(scope, grant, work, [
-            ShownRow(r.memory_id, r.revision_id, r.statement) for r in self.rows])
+        # Project the entire selection before splitting it into records or arming a hold.
+        # Each page gets only its own proven subset, with the same protected gaps.
+        sources = self._sources(scope)
+        bounded = self.series.service._owner.surviving_sources(
+            scope, [q for quotes in sources.values() for q in quotes], selected, set())
+        places: dict[str, list[QuoteSpanV1]] = {}
+        for span in bounded:
+            places.setdefault(span.evidence_id, []).append(span)
+        shown = [ShownRow(row.memory_id, row.revision_id, row.statement, sources=within_sources(
+            sources[row.memory_id],
+            (part for q in sources[row.memory_id] for part in places.get(q.evidence_id, ()))))
+            for row in self.rows]
+        work = _Work(plan=plan, targets=targets, spans=list(bounded))
+        self.series.register(scope, grant, work, shown)
         return prepared.model_copy(update={"continuing": len(targets),
                                            "affected": affected})
 

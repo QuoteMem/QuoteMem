@@ -22,7 +22,7 @@ from quotemem.core.controls import ForgetAddPartV1, ForgetAddV1
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.forget import ForgetReceiptV3
 from quotemem.core.forget_left import asked_fact
-from quotemem.core.forget_match import exclusion, probe
+from quotemem.core.forget_match import exclusion, negated, probe
 from quotemem.core.forget_match import ties as subject_ties
 from quotemem.core.forget_pick import (
     MAX_FORGET_CANDIDATES,
@@ -36,7 +36,7 @@ from quotemem.core.forget_reword import code_forms, shows
 from quotemem.core.forget_state import ReplyEchoV1
 from quotemem.core.identity import ContentBindingDigest
 from quotemem.core.inference import MAX_JUDGE_CONCURRENCY
-from quotemem.core.privacy import clause_words, fact_terms, support_words
+from quotemem.core.privacy import clause_pieces, clause_words, fact_terms, support_words
 from quotemem.core.query import ScopeV1
 from quotemem.core.recall_agent import (
     ForgetShadow,
@@ -52,7 +52,7 @@ from quotemem.core.relearn import relearned as relearns
 from quotemem.core.relearn import told as told_quote
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 from quotemem.core.session_rollup import RESTATED_SHARE
-from quotemem.core.statement import own_token, token_contained, token_seq
+from quotemem.core.statement import own_token, statement_digest, token_contained, token_seq
 from quotemem.core.vector_score import cosine, unit_vector
 from quotemem.forget.request_record import (
     DONE,
@@ -62,6 +62,7 @@ from quotemem.forget.request_record import (
     AdminFacts,
     ForgetRequestV1,
 )
+from quotemem.forget.seams import Outcome
 from quotemem.ingestion.extraction_admission import is_question
 from quotemem.ingestion.forget_requests import (
     CONVERSING,
@@ -120,7 +121,7 @@ from quotemem.store.forget_admission import (
     value_phrases,
 )
 from quotemem.store.forget_ledger import ForgetPlanV2, ledger_of
-from quotemem.store.forget_request import own_words, requests_of
+from quotemem.store.forget_request import echo_sources, own_words, requests_of
 from quotemem.store.forget_values import stored_forms
 from quotemem.store.forget_wording import add_report_digest
 from quotemem.store.indexed import EvidenceRows
@@ -253,7 +254,8 @@ class StatementRescan(StatementForgetBase):
             self._acts, scope, authorize(), session_id=session_id, kind=REPLAY,
             facts=AdminFacts(
                 memory_ids=tuple(targets), adds=tuple(sorted(sources)),
-                tombstone_ids=() if stone is None else (stone.object_id,), seeded=stone is None),
+                tombstone_ids=() if stone is None else (stone.object_id,), seeded=stone is None,
+                seeded_digest=statement_digest(statement) if stone is None else None),
             seed=None, enforces=enforces)
         return 0 if outcome is None else len(outcome.done)
 
@@ -637,10 +639,11 @@ class StatementRescan(StatementForgetBase):
         """Without a turn tag the Add reads a separate chat request. Only its exact asked
         range can join a previous confirmation in this session."""
         descriptor = cast(Mapping[str, str | None], part["source_descriptor"] or {})
+        command = record.asked if record.command_ranges is None else record.command_ranges
         if (record.state != READ or record.said.route != "chat" or record.said.imported
                 or record.said.speaker is not None or record.answer is not None
                 or record.limits or record.selects or record.told
-                or record.asked != ((span.byte_start, span.byte_end),)
+                or record.in_message(command) != ((span.byte_start, span.byte_end),)
                 or descriptor.get("forget_turn_binding")
                 or self._forget_withheld(span) or not self._complete()):
             return None
@@ -650,9 +653,20 @@ class StatementRescan(StatementForgetBase):
         raw, base = cast(str, part["text"]).encode("utf-8"), int(part["byte_start"])
         # The plugin sends the words its reading named, the turn says them in a sentence.
         named = [raw[start - base:end - base].decode("utf-8", "ignore")
-                 for start, end in record.named]
+                 for start, end in record.in_message(record.named)]
         session = part["session_id"]
         own = self._confirmed_stones(scope, self._handled_key(scope, session, text))
+        # The plugin can key its confirmation on the full parsed request,
+        # including a replacement. Only the shorter command is maskable.
+        full = record.in_message(record.asked)
+        if not own and command != record.asked and len(full) == 1:
+            (low, high), = full
+            if base <= low <= span.byte_start < span.byte_end <= high <= base + len(raw):
+                try:
+                    words = raw[low - base:high - base].decode("utf-8")
+                except UnicodeDecodeError:
+                    return None
+                own = self._confirmed_stones(scope, self._handled_key(scope, session, words))
         if not own and named:
             each = [self._confirmed_stones(scope, self._handled_key(scope, session, words))
                     for words in named]
@@ -672,7 +686,7 @@ class StatementRescan(StatementForgetBase):
         def said(start: int, end: int) -> str:
             return raw[start - base:end - base].decode("utf-8", "ignore")
 
-        ranges = [place for place in record.named
+        ranges = [place for place in record.in_message(record.named)
                   if span.byte_start <= place[0] < place[1] <= span.byte_end]
         if not ranges:
             text = said(span.byte_start, span.byte_end)
@@ -799,7 +813,8 @@ class StatementRescan(StatementForgetBase):
                             scope, record, late[0], asked, stones)
                             if settled or record.state != READ else None)
                     if prior is not None:
-                        found += [(place, prior) for place in places]
+                        found += [(place, prior) for place in places
+                                  if not self._forget_withheld(place)]
                     continue
                 receipt = None if record.receipt is None else writer.read_logical(
                     record.receipt, "receipt")
@@ -879,7 +894,8 @@ class StatementRescan(StatementForgetBase):
             return _Back(), frozenset()
         written = self._memories(scope, after=max(
             0, min(row["ingested_commit_seq"] for row in parts) - 1))
-        words, spared = self._carried_requests(scope, request_id, parts, stones, written)
+        words, spared = self._carried_requests(
+            scope, request_id, parts, stones, written, [record for record, _ in linked])
         words += self._late_words(scope, linked, parts, stones, written)
         # A masked comparison cannot distinguish one code from another.
         # Protect only this confirmation's new code, on its own fresh
@@ -946,6 +962,11 @@ class StatementRescan(StatementForgetBase):
                     span = QuoteSpanV1(evidence_id=part["object_id"], byte_start=low, byte_end=high)
                     if ((shared == fact or echo)
                             and not any(_overlaps(span, row.quotes) for row in written)):
+                        if echo and (premise := _reply_preface(
+                                stone.statement, source[start:end], span, anchored=True)):
+                            if all(low <= c["byte_start"] < c["byte_end"] <= premise[0].byte_end
+                                   for c in cuts):
+                                span = premise[0]
                         words.append((span, stone))
                         if echo and stone.object_id:
                             local_echoes.append(ReplyEchoV1(span=span, tombstone=stone.object_id))
@@ -973,7 +994,7 @@ class StatementRescan(StatementForgetBase):
                 span.evidence_id == entry[0][0].evidence_id
                 and span.byte_start < entry[0][0].byte_end
                 and entry[0][0].byte_start < span.byte_end for span in held)],
-            sender, asked=_asking(parts), spared=spared, cleared=cleared,
+            sender, asked=_asking(parts), spared=spared, cleared=cleared, reply_scope=scope,
             replies=frozenset(row["object_id"] for row in parts if _reply_evidence(row)))
         return (replace(back, memories=tuple(
                             (row, stone) for row, stone in back.memories
@@ -983,7 +1004,7 @@ class StatementRescan(StatementForgetBase):
 
     def _carried_requests(
         self, scope: ScopeV1, request_id: str, parts: Iterable[Mapping[str, object]],
-        stones: Sequence[_Stone], written: Sequence[_Candidate],
+        stones: Sequence[_Stone], written: Sequence[_Candidate], linked: Sequence[ForgetRequestV1],
     ) -> tuple[list[tuple[QuoteSpanV1, _Stone]], dict[int, set[str]]]:
         """The readable words an Add's tagged requests asked to forget (``forget_add:{s}``),
         of each request whose plan took something (`ForgetLedger.turn`), with the tombstone
@@ -1052,14 +1073,23 @@ class StatementRescan(StatementForgetBase):
                                 if stone.tombstone_seq == sequence:
                                     safe.update(_changed_codes(
                                         written, part, ranges, stone.statement))
-                low, high = max(start, base), min(end, base + len(raw))
-                if low >= high or _covered(low, high, held):
+                # _late_words has the stored command ranges for a linked request.
+                # Replaying the whole parse window would erase the surrounding prose
+                # and issue a second receipt even when all named words already went.
+                if any(record.said.evidence == (part["session_id"], request_id, part["ordinal"])
+                       and (record.command_offset is None or any(
+                           a < end and start < b for a, b in record.in_message(record.asked)))
+                       for record in linked):
                     continue
-                terms = content_terms(raw[low - base:high - base].decode("utf-8", "ignore"))
-                found.append((QuoteSpanV1(
-                    evidence_id=cast(str, part["object_id"]), byte_start=low, byte_end=high),
-                    max(stones, key=lambda stone: (
-                        len(terms & content_terms(stone.statement)), stone.created_at))))
+                for first, last in quoted:
+                    low, high = max(first, start, base), min(last, end, base + len(raw))
+                    if low >= high or _covered(low, high, held):
+                        continue
+                    terms = content_terms(raw[low - base:high - base].decode("utf-8", "ignore"))
+                    found.append((QuoteSpanV1(
+                        evidence_id=cast(str, part["object_id"]), byte_start=low, byte_end=high),
+                        max(stones, key=lambda stone: (
+                            len(terms & content_terms(stone.statement)), stone.created_at))))
         return found, spared
 
     def _restated(
@@ -1067,6 +1097,7 @@ class StatementRescan(StatementForgetBase):
         asked: Callable[[Sequence[str], _Stone], bool], picks: int | None = RELEARN_PICKS,
         spared: Mapping[int, set[str]] = MappingProxyType({}),
         replies: frozenset[str] = frozenset(),
+        reply_scope: ScopeV1 | None = None,
         cleared: set[tuple[str, int, int]] | None = None, by_date: bool = False,
     ) -> _Back:
         """What of ``rest`` restates one of ``stones``, as a relearn check judges it
@@ -1122,6 +1153,12 @@ class StatementRescan(StatementForgetBase):
                     if any(key == span.evidence_id and start <= span.byte_start < end <= stop
                            for key, start, stop in quotes):
                         continue
+                # A different command is not a retelling. It gets its
+                # own decision even if a prior tombstone scored it highly.
+                if (not isinstance(entry, _Candidate) and entry[0].evidence_id not in replies
+                        and requested(text, complete=True)
+                        and not asked([entry[0].evidence_id], stone)):
+                    continue
                 # A memory the user's later words state in full is relearned for the part
                 # of the tombstone it tells; a sentence only when its words restate it.
                 if (relearns(when, forgotten, text if isinstance(entry, _Candidate) else None)
@@ -1182,7 +1219,7 @@ class StatementRescan(StatementForgetBase):
                     if role == UNRELATED and not isinstance(item, _Candidate):
                         cleared.add(_key(item[0]))
             selected = {*pick.targets, *(i for i, role in enumerate(pick.roles) if role in _PARTS)}
-            if counts and stone.object_id and masked_forgotten(
+            if counts and not by_date and stone.object_id and masked_forgotten(
                     stone.statement, shown, others) != stone.statement:
                 for i, position in enumerate(positions):
                     item, text, unit, space, _ = rest[position]
@@ -1195,17 +1232,73 @@ class StatementRescan(StatementForgetBase):
                 close = _close(stone, unit, space)
                 reply = not isinstance(entry, _Candidate) and entry[0].evidence_id in replies
                 if exclusion(stone.statement, text) is not None or not (
-                        reply and close or carries_forgotten(
+                        reply and close and (not by_date or _voted_repeat(pick, i))
+                        or carries_forgotten(
                             stone.statement, shown, text, close=close, near=self._near(stone))):
                     continue
                 if isinstance(entry, _Candidate):
                     found.setdefault(entry.memory_id, (entry, stone))
                 else:
-                    spans.setdefault(_key(entry[0]), (entry[0], stone))
-                    if stone.object_id and entry[0].evidence_id in replies:
-                        echoes.append(ReplyEchoV1(span=entry[0], tombstone=stone.object_id))
+                    # Issue a nomination for the repeated assertion itself.
+                    # Other clauses in this sentence do not belong on the
+                    # receipt when the repeat has its own exact location.
+                    parts = (echo_sources(stone.statement, text, entry[0])
+                             if _voted_repeat(pick, i) and len(clause_pieces(text)) > 1 else ())
+                    if reply and close and _voted_repeat(pick, i) and pick.roles[i] == "same_fact":
+                        if not parts:
+                            parts = _addressed_reply(stone.statement, text, entry[0])
+                        elif len(parts) == 1 and reply_scope is not None and stone.object_id:
+                            parts = (self._repeated_phrase(
+                                reply_scope, stone, text, entry[0], parts[0]),)
+                    if reply and close and not parts:
+                        parts = _reply_preface(stone.statement, text, entry[0],
+                                               anchored=_voted_repeat(pick, i))
+                    for part in parts or (entry[0],):
+                        spans.setdefault(_key(part), (part, stone))
+                        if stone.object_id and part.evidence_id in replies:
+                            echoes.append(ReplyEchoV1(span=part, tombstone=stone.object_id))
         return _Back(tuple(found.values()), tuple(spans[key] for key in sorted(spans)),
                      tuple(echoes), sum(pick.calls for pick in decided))
+
+    def _repeated_phrase(self, scope: ScopeV1, stone: _Stone, text: str, span: QuoteSpanV1,
+                         matched: QuoteSpanV1) -> QuoteSpanV1:
+        """A translated reply may align only the name. Recover an adjacent predicate
+        only if the same phrase, name included, was already withheld in this request."""
+        pieces = clause_pieces(text)
+        if (len(pieces) != 2 or stone.scope_id != scope.scope_id
+                or len(text.encode()) != span.byte_end - span.byte_start):
+            return matched
+        (a, b), (low, high) = pieces
+        raw = text.encode()
+        start = matched.byte_start - span.byte_start
+        if (matched.byte_end != span.byte_start + high or start <= low
+                or len(clause_words(raw[a:b].decode())) != 1):
+            return matched
+        before, anchor = raw[low:start].decode(), raw[start:high].decode()
+        if not anchor or not all(own_token(c) for c in before + anchor):
+            return matched
+        prior: list[ForgetRequestV1] = []
+        with self._writer.write_scope():
+            row = self._writer.get_row("tombstone", stone.object_id)
+            if row is None or row["scope_id"] != scope.scope_id:
+                return matched
+            for record in requests_of(self._writer, scope):
+                change = record.changed
+                if (record.origin == PERSON and change is not None
+                        and row["forget_run_id"] in record.runs
+                        and all(s in change.withheld for s in own_words(self._writer, record))):
+                    prior.append(record)
+        for old in self._taken_words(stone, prior):
+            if old.count(anchor) != 1:
+                continue
+            prefix = old.partition(anchor)[0]
+            n = 0
+            while n < min(len(prefix), len(before)) and prefix[-1 - n] == before[-1 - n]:
+                n += 1
+            if n and len(clause_words(before[-n:])) >= 2:
+                return matched.model_copy(update={
+                    "byte_start": matched.byte_start - len(before[-n:].encode())})
+        return matched
 
     # What follows a carry-out (``service.forget_after``) -----------------------------------
     def after_steps(self) -> After:
@@ -1214,7 +1307,6 @@ class StatementRescan(StatementForgetBase):
             "answer_is_no_statement": self._answer_is_no_statement,
             "told_since": self._told_since,
             "summaries": self._summaries_told,
-            "handled": self._handled_here,
             "messages": self._read_messages,
             "last_look": lambda act: last_look(cast("StatementForget", self), act),
         })
@@ -1230,29 +1322,33 @@ class StatementRescan(StatementForgetBase):
         One the judge finds to tell a statement that went, whole or in part, is given out by no
         read any more (``forget_withdrawn:{s}``)."""
         gone = [unit.now for unit in act.record.units
-                if unit.n in act.taken and unit.now is not None]
+                if unit.n in act.taken and unit.now is not None and unit.after is None]
         if not gone or not (summaries := self._summaries(act.scope)):
             return Found()
         told, _ = self._restating(gone, summaries, self._pick_sender())
         if told:
-            self._withdraw(act.scope, told)
+            revisions = {row.memory_id: row.revision_id for row in summaries}
+            with self._writer.write_scope():
+                current = {row.memory_id for row in self._summaries(act.scope)
+                           if row.memory_id in told and revisions.get(row.memory_id)
+                           == row.revision_id}
+                if current and self._withdraw(act.scope, current) != len(current):
+                    return Found(unread=1)
         return Found()
 
-    def _handled_here(self, act: CarriedOut) -> Found:
+    def handled_here(self, scope: ScopeV1, session: str, record: ForgetRequestV1,
+                     result: Outcome) -> None:
         """Note each request a chat carried out, under its words: the same request a plugin or
         a page brings in this session is then the same forget, and takes nothing more."""
-        record = act.record
         if record.said.route != "chat" or record.admin_kind is not None:
-            return Found()
-        whole = {unit.item.memory_id for unit in record.units if unit.n in act.taken
-                 and unit.item is not None and unit.item.part == "whole"}
-        for words in asked_words(record):
+            return
+        keys = dict.fromkeys(self._handled_key(scope, session, words)
+                             for words in asked_words(record))
+        for key in keys:
             self._record_handled(
-                act.scope, self._handled_key(act.scope, act.session_id, words),
-                chat_seq=self._commit_seq(), in_chat="forgotten", forgotten=len(whole),
-                withheld=sum(1 for unit in record.units
-                             if unit.n in act.taken and unit.item is None))
-        return Found()
+                scope, key,
+                chat_seq=self._commit_seq(), in_chat="forgotten", forgotten=result.removed,
+                withheld=result.withheld)
 
     def _read_messages(self, act: CarriedOut) -> Found:
         """Every message is read again (``service.forget_messages``): one that still tells what
@@ -1339,8 +1435,11 @@ class StatementRescan(StatementForgetBase):
         if not entries:
             return Found()
         sender, asking_of = self._pick_sender(), _asking(parts)
+        # A reply arriving while ballots run is still a reply. Keep its role
+        # for locating the voted clause, without promoting an unvoted echo.
         back = self._kept_new(self._restated(
-            stones, entries, sender, asked=asking_of, picks=None, by_date=True))
+            stones, entries, sender, asked=asking_of, picks=None, by_date=True,
+            replies=frozenset(row["object_id"] for row in parts if _reply_evidence(row))))
         gone = {row.memory_id for row, _ in back.memories}
         # Its Add may have marked such a memory as told again already: that keeps it, and says
         # nothing about naming it.
@@ -1497,7 +1596,8 @@ class StatementRescan(StatementForgetBase):
                 spans = list(cuts.spans)
         back = replace(
             back, memories=tuple(item for item in back.memories if item[0].memory_id in found),
-            spans=tuple(item for item in back.spans if item[0] in spans))
+            spans=tuple((span, stone) for original, stone in back.spans
+                        for span in spans if _within(span, (original,))))
         if by_id_from is None and since.at:
             # The same time boundary as _told_since. Keep the judge's picks for the
             # receipt, but never enforce them against the person's newer telling.
@@ -1516,13 +1616,19 @@ class StatementRescan(StatementForgetBase):
             later = [item for item, *_, when in entries if _said_since(when, since.at)
                      or separate(item.quotes if isinstance(item, _Candidate) else [item[0]], False)]
             fresh = {item.memory_id for item in later if isinstance(item, _Candidate)}
-            said = {_key(item[0]) for item in later if not isinstance(item, _Candidate)}
+            # A repeated assertion can have been narrowed to one clause
+            # since the time check. Protect its original sentence bounds.
+            said: dict[str, list[QuoteSpanV1]] = {}
+            for item in later:
+                for quoted in item.quotes if isinstance(item, _Candidate) else [item[0]]:
+                    said.setdefault(quoted.evidence_id, []).append(quoted)
             asking = _request_cover(parts)
             back = replace(
                 back, memories=tuple((row, stone) for row, stone in back.memories
                                      if row.memory_id not in fresh or asking(row.quotes, stone)),
                 spans=tuple((span, stone) for span, stone in back.spans
-                            if _key(span) not in said or asking([span], stone)))
+                            if not _overlaps(span, said.get(span.evidence_id, ()))
+                            or asking([span], stone)))
         adds = {(str(part["session_id"]), str(part["request_id"])) for part in parts}
         with reviewing(self._reviewable(scope, adds, back)):
             acts = back.by_stone(stones, request)
@@ -1562,6 +1668,7 @@ from quotemem.service.forget_statement import (
     _Since,
     _single_code,
     _Stone,
+    _voted_repeat,
     _within,
     _words,
     id_quote,
@@ -1719,6 +1826,59 @@ def _asking(parts: Iterable[Mapping[str, object]]) -> Callable[[Sequence[str], _
             evidence_id in asking and asking[evidence_id] & stated
             for evidence_id in evidence_ids)
     return asked
+
+
+def _addressed_reply(
+    statement: str, text: str, span: QuoteSpanV1,
+) -> tuple[QuoteSpanV1, ...]:
+    """Separate a voted second-person translation from its short acknowledgment."""
+    pieces = clause_pieces(text)
+    if (len(pieces) != 2 or len(text.encode()) != span.byte_end - span.byte_start
+            or any(own_token(w) for w in token_seq(statement)) or subject_ties(statement)):
+        return ()
+    (a, b), (start, end) = pieces
+    preface = text.encode()[a:b].decode()
+    said = text.encode()[start:end].decode()
+    if (len(clause_words(preface)) != 1 or not said.startswith("你")
+            or subject_ties(said) or not clause_words(said)
+            or not all(own_token(w) for w in token_seq(said))
+            or any(w.isdigit() for w in statement)):
+        return ()
+    return (span.model_copy(update={
+        "byte_start": span.byte_start + start, "byte_end": span.byte_start + end}),)
+
+
+def _reply_preface(
+    statement: str, text: str, span: QuoteSpanV1, *, anchored: bool,
+) -> tuple[QuoteSpanV1, ...]:
+    """Separate a short personal premise from the reply that follows it."""
+    parts, values = clause_pieces(text), value_phrases(statement)
+    raw = text.encode()
+    if (len(parts) != 2 or len(values) != 1 or len(raw) != span.byte_end - span.byte_start
+            or subject_ties(statement) or subject_ties(text) or negated(statement)):
+        return ()
+    (first, end), (start, last) = parts
+    if first or raw[end:start].strip() != b",":
+        return ()
+    before, after = raw[:end].decode(), raw[start:last].decode()
+    words, value = clause_words(before), clause_words(values[0])
+    if (not value or value & clause_words(after) or negated(before)
+            or names_another(statement, text) or names_apart(statement, text)):
+        return ()
+    if anchored:
+        if (not CONVERSING.search(before) or len(value) < 2 or not value <= words
+                or len(words - value) > 2):
+            return ()
+    else:
+        # With the value masked, locate only a single agent noun derived
+        # from the object, introducing a clause addressed to the user.
+        if len(words) != 1 or len(value) != 1 or not CONVERSING.match(after):
+            return ()
+        role, root = next(iter(words)), next(iter(value))
+        if (not role.endswith("ist") or len(root) < 5 or not root.isalpha()
+                or role[:-3] != root and not (root[-1] in "aeiou" and role[:-3] == root[:-1])):
+            return ()
+    return (span.model_copy(update={"byte_end": span.byte_start + end}),)
 
 
 def _masked_echo(statement: str, text: str) -> bool:

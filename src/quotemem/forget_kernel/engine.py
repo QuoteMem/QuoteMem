@@ -140,10 +140,15 @@ class Kernel:
         builder = NeedleBuilder(facts.plan_ref, facts.scope_id, facts.read_seq)
         builder.kept = tuple(sorted({item.memory_id for item in facts.kept}))
         builder.referents = tuple(sorted(set(facts.referent_entity_ids)))
-        spans = [(span.evidence_id, span.byte_start, span.byte_end)
-                 for span in (*facts.withheld, *(span for take in facts.take
-                                                 for span in take.withheld))]
-        collect(builder, store, memory_ids=[take.memory_id for take in facts.take if take.whole],
+        approved = [take for take in facts.take if take.memory_id not in builder.kept]
+        spans = [(span.evidence_id, span.byte_start, span.byte_end) for span in (
+            *facts.withheld, *(span for take in approved if not take.whole
+                               for span in take.withheld))]
+        revisions = {take.memory_id: take.revision_id for take in approved if take.whole}
+        originals = {take.memory_id: [(span.evidence_id, span.byte_start, span.byte_end)
+                                      for span in take.withheld]
+                     for take in approved if take.whole}
+        collect(builder, store, memory_ids=revisions, revisions=revisions, originals=originals,
                 spans=spans, name_row_ids=facts.name_row_ids, requests=facts.requests,
                 asked_names=facts.asked_names, value_requests=facts.value_requests)
         try:
@@ -160,12 +165,15 @@ class Kernel:
               store: HookStore) -> _Plan | None:
         with self._lock:
             known = self._plans.get(plan_ref)
-        if known is not None:
+        if known is not None and known.scope_id == scope_id and (
+                scope_kind is None or known.scope_kind == scope_kind):
             return known
         stored = store.read_control(needle_key(scope_id, plan_ref))
         if stored is None:
             return None
         record = NeedleSetV1.model_validate(stored["value"], strict=False)
+        if record.scope != scope_id or record.plan_ref != plan_ref:
+            return None
         plan = _Plan(scope_kind or _scope_kind(store, scope_id), scope_id, record.read_seq,
                      open_needles(record, store.bind_content), kept=tuple(record.kept),
                      referents=tuple(record.referents))
@@ -175,15 +183,14 @@ class Kernel:
     def on_arm(self, event: ArmEvent) -> ArmResult | None:
         """The plan's armed forms for the hooks after this one.
 
-        Armed are the strict needles of the kinds a later message must not repeat: secrets,
-        values and withheld spans; names, statements and sub-needles are not armed."""
+        Arm only strict identifiers derived from accepted statements or withheld ranges."""
         from quotemem.service.forget_hooks import ArmResult
 
         store = event.store
         if store is None:
             return None
         plan = self._plan(event.plan_ref, event.scope_id, event.scope_kind, store)
-        if plan is None:
+        if plan is None or plan.read_seq > event.arm_seq:
             return None
         return ArmResult(
             needles=tuple(needle.text for needle in plan.needles
@@ -199,11 +206,9 @@ class Kernel:
         store = request.store
         if store is None:
             return None
-        with self._lock:
-            known = self._plans.get(request.plan_ref)
         facts = request.facts
-        plan = known or self._plan(request.plan_ref, request.scope_id,
-                                   None if facts is None else facts.scope_kind, store)
+        plan = self._plan(request.plan_ref, request.scope_id,
+                          None if facts is None else facts.scope_kind, store)
         if plan is None:
             return None
         route = _ROUTES.get(request.route or "", Route.STATEMENT)
@@ -225,7 +230,7 @@ class Kernel:
         """
         with self._lock:
             plan = self._plans.get(ctx.plan_ref)
-        if plan is None or plan.store is None:
+        if plan is None or plan.store is None or plan.scope_id != ctx.scope:
             raise LookupError("This process holds no needles of the plan")
         verdict, _ = check_plan(ctx, judged(plan.needles), plan.surfaces(plan.store),
                                 plan.scope_kind, g_policy=self.g_policy)

@@ -974,6 +974,13 @@ def _field_prefixes(label: str) -> tuple[str, str]:
     return label + _ASSIGNS, label + "是"
 
 
+def leaves_assignment(suffix: str) -> bool:
+    """Whether a source cut stops immediately before a field's assignment and value."""
+    remaining = (" " if suffix[:1].isspace() else "") + " ".join(folded(suffix).split())
+    return any(remaining.lstrip().startswith(link) if not link[:1].isspace()
+               else remaining.startswith(link) for link in _field_prefixes(""))
+
+
 def _ending(source: str) -> tuple[int, str, bool]:
     """Where a possible correction ends, its old value and whether it is a Han clause."""
     for match in _contrasts(source):

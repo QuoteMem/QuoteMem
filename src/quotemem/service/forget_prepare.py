@@ -122,7 +122,7 @@ from quotemem.forget.past import PastSupport, PastValue, project_past_support
 from quotemem.forget.plan import VALUE
 from quotemem.forget.request_record import CUT, REWORD, ParsedRequest, SaidV1
 from quotemem.forget.rules import asks_topic, limits_apart, limits_within
-from quotemem.forget.seams import Outcome, Proposal
+from quotemem.forget.seams import Classification, Outcome, Proposal
 from quotemem.forget.units import Offer, name_group, rested_no_more
 from quotemem.forget_kernel.protect import kept_name_protection
 from quotemem.ingestion.boundary import AddRequestV1
@@ -196,7 +196,7 @@ from quotemem.store.forget_run import (
 from quotemem.store.memory_commit import readability
 
 if TYPE_CHECKING:
-    pass
+    from quotemem.service.forget_statement import StatementForget
 
 MAX_REPEATS: Final = 32
 """How often one direct request id starts over within the day its ended records are kept."""
@@ -665,6 +665,7 @@ class StatementPrepare(StatementForgetBase):
                 candidates=[], decision=None))
         pick = pick_targets(request.statement, self._pick_statements(scope, candidates),
                             self._sender(), rounds=_rounds)
+        evidence = classifications(pick, candidates)
         roles = list(pick.roles)
         doubted = not_the_fact(pick, candidates)
         itself = the_fact_itself(pick, candidates)
@@ -677,6 +678,7 @@ class StatementPrepare(StatementForgetBase):
             extra_pick = pick_targets(request.statement, self._pick_statements(scope, extra),
                                       self._sender(), rounds=_rounds)
             partial_rows.update(_part_scope(extra_pick, extra))
+            evidence += classifications(extra_pick, extra)
             roles += extra_pick.roles
             doubted |= not_the_fact(extra_pick, extra)
             itself |= the_fact_itself(extra_pick, extra)
@@ -692,6 +694,7 @@ class StatementPrepare(StatementForgetBase):
             linked = [*_linked(pick, candidates), *(candidates[i].memory_id for i in chosen)]
             return self._settled(scope, grant, request, record, _Proposed(
                 rows=tuple(dict.fromkeys(linked)), same_fact=tuple(dict.fromkeys(linked)),
+                classifications=evidence,
                 doubted=frozenset(doubted), itself=frozenset(itself),
                 statement=original, handled=request.request_key,
                 read_seq=self._commit_seq() if read_seq is None else read_seq,
@@ -1709,8 +1712,9 @@ class StatementPrepare(StatementForgetBase):
         named = [row.memory_id for row in (
             *previous, *targets.values(), *base_targets.values(), *people_rows, *due_rows,
             *named_rows, *partial_rows.values(), *limited_rows.values(), *past_rows)]
+        current = self._memories(scope) if plain(topic) else []
         asked_rows = [row.memory_id for row in topic_rows(
-            read_on, (*first[3], *later[3]), self._memories(scope))
+            read_on, (*first[3], *later[3]), current)
             if changed is None or row.memory_id in changed] if plain(topic) else []
         told_places = tuple(
             entry.span for entry in judged
@@ -1725,7 +1729,11 @@ class StatementPrepare(StatementForgetBase):
                 span for span in spans if span not in told_places and span not in review
                 and not _within(span, request_spans)),
             same_fact=tuple(dict.fromkeys((*linked, *targets))),
+            classifications=tuple(slot for ballot, page in read_on
+                                  for slot in classifications(ballot, page)) + (
+                sentence_classifications((*first[3], *later[3]), current, 0)),
             naming=bool(asks), whole=whole, statement=statement, phrase=phrase,
+            query=query, after=after,
             handled=handled, read_seq=read_seq, erase_epoch=erase_epoch, calls=calls,
             embedded=embedded, earlier=earlier, asked=frozenset(asked_names),
             bound_people=frozenset(resolved), held_due=frozenset(due), nickname=nick,
@@ -1843,6 +1851,11 @@ class StatementPrepare(StatementForgetBase):
             scope, request.statement if reading is None else reading.sentence.text,
             request.statement)
         there = somebody_there(request, self._clock())
+        known = {plan.query: plan.phrase} if plan.phrase and plan.query else {}
+        reviewed = tuple(map(_judged_span, plan.judged))
+        owner = cast("StatementForget", self)
+        core = core.continuing(plan.after, lambda scope, targets: owner.nearby(
+            scope, targets, known=known, after=plan.after, reviewed=reviewed))
         outcome = core.settle(
             scope, grant, record, Proposal(
                 rows=tuple(rows.values()),
@@ -1864,7 +1877,8 @@ class StatementPrepare(StatementForgetBase):
                 listed=listed,
                 same_fact=tuple(mid for mid in plan.same_fact if mid in rows),
                 naming=plan.naming or reading is not None and reading.kind == NAME_READ_KIND,
-                part=tuple(sorted(plan.doubted)),
+                part=tuple(sorted(plan.doubted)), classifications=plan.classifications,
+                split=reading is not None and reading.split,
                 itself=tuple(sorted(plan.itself - plan.doubted)),
                 kind=None if reading is None or reading.split else reading.kind,
                 selects=reading is not None and reading.whole and bool(reading.scope)
@@ -1951,13 +1965,9 @@ class StatementPrepare(StatementForgetBase):
     ) -> list[ForgetStatementSpanV1]:
         """The sentences the pick read, each marked by whether the confirmation withholds it,
         then every other sentence it withholds."""
-        def place(row: ForgetStatementSpanV1) -> QuoteSpanV1:
-            return QuoteSpanV1(evidence_id=row.evidence_id, byte_start=row.byte_start,
-                               byte_end=row.byte_end)
-
-        read = {_key(span): span for span in map(place, plan.judged)}
+        read = {_key(span) for span in map(_judged_span, plan.judged)}
         others = [span for span in spans if _key(span) not in read]
-        return [*(row.model_copy(update={"target": _within(place(row), spans)})
+        return [*(row.model_copy(update={"target": _within(_judged_span(row), spans)})
                   for row in plan.judged),
                 *(ForgetStatementSpanV1(
                     evidence_id=span.evidence_id, byte_start=span.byte_start,
@@ -2011,7 +2021,7 @@ class StatementPrepare(StatementForgetBase):
         bundles = [row.memory_id for row in read if row.bundled and row.memory_id in first]
         after = {row.memory_id: row.after for row in shown if row.after is not None}
         own = [span for row in going for span in row.quotes]
-        spans = [span for span in core.shown_sources(scope, record) if not _within(span, own)]
+        spans = list(core.shown_sources(scope, record, beside=own))
         if reservation and reservation.turn and not reservation.from_add:
             # The plugin can reach this preview after Add stored the turn but before it
             # linked the request. Bind the same evidence the confirmation will withhold.
@@ -2139,7 +2149,7 @@ class StatementPrepare(StatementForgetBase):
                 cache[scope.scope_id, str(binding)] = tuple(wordings)
                 while len(cache) > PHRASE_CACHE:
                     cache.pop(next(iter(cache)))
-            return accepted if series is None else Selection(series, going, 0).offer(
+            return accepted if series is None else Selection(series, going, 0, record).offer(
                 scope, grant, accepted)
 
         return _StatementDraft((), publish)
@@ -3119,7 +3129,9 @@ from quotemem.service.forget_statement import (
     _value_shown,
     _with_names,
     _within,
+    classifications,
     not_the_fact,
+    sentence_classifications,
     the_fact_itself,
     topic_pages,
     topic_rows,
@@ -3128,6 +3140,11 @@ from quotemem.service.forget_statement import (
 _TELLING: frozenset[Role] = frozenset[Role]({*_PARTS, IDENTITY})
 """The roles of a candidate that names or states what the request is about: the memories a
 rewording uses to identify the forgotten values."""
+
+
+def _judged_span(row: ForgetStatementSpanV1) -> QuoteSpanV1:
+    return QuoteSpanV1(evidence_id=row.evidence_id, byte_start=row.byte_start,
+                       byte_end=row.byte_end)
 
 
 def _residual_detail(detail: DetailRequest | None) -> bool:
@@ -3209,6 +3226,8 @@ class _Proposed:
     naming: bool = False
     whole: bool = False
     phrase: _Phrase | None = None
+    query: str = field(default="", repr=False)
+    after: int | None = None
     embedded: int = 0
     earlier: ForgetStatementEarlierV1 | None = None
     read: tuple[ForgetStatementCandidateV1, ...] = ()
@@ -3226,6 +3245,7 @@ class _Proposed:
     """More places tell it than one plan holds: the confirmation says incomplete."""
     unseen: tuple[QuoteSpanV1, ...] = ()
     """Sentences no reader saw, and where the memories no reader saw are told."""
+    classifications: tuple[Classification, ...] = ()
     doubted: frozenset[str] = frozenset()
     """Memories the pick read and did not call the asked fact itself."""
     itself: frozenset[str] = frozenset()

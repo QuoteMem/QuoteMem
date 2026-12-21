@@ -53,11 +53,12 @@ from quotemem.service.forget_outcome import (
     refused_outcome,
 )
 from quotemem.service.forget_parts import applying_parts
-from quotemem.service.forget_preview import ShownRow
+from quotemem.service.forget_preview import ShownRow, selected_sources, within_sources
 from quotemem.service.forget_sequence import armed_run
+from quotemem.store.consent import PlanExceeds
 from quotemem.store.entity_ops import requoted_from
 from quotemem.store.erasure_gate import Withheld, gate_for
-from quotemem.store.forget_run import ForgetOutcome, PlanExceeds
+from quotemem.store.forget_run import ForgetOutcome
 
 if TYPE_CHECKING:
     from quotemem.service.forget import ForgetService
@@ -277,9 +278,14 @@ class GroupedForget:
             raise QuoteMemError("operation_conflict", "Prepare the rewording again")
         # A surviving support group for one cut can itself go with another.
         # Compute the combined cut with every selected head absent as a keeper.
-        _, cuts = service._owner.preview_plan(
-            scope, ids, allowed=frozenset(), listed=frozenset(ids),
-            restating=[span for step in steps for span in step.restating])
+        repeats = [span for step in steps for span in step.restating]
+        _, proposed = service._owner.preview_plan(
+            scope, ids, allowed=frozenset(), listed=frozenset(ids), restating=repeats)
+        by_item: dict[str, tuple[QuoteSpanV1, ...]] = {}
+        cuts = selected_sources(self.writer, service._owner, scope, ids, proposed,
+                                repeats=repeats, edits=request.reword, by_item=by_item)
+        for step in steps:
+            step.restating = list(within_sources(step.restating, cuts))
         confirmation = MemoryManyConfirmV1(
             schema_version=1, user_id=request.user_id, request_id=request.request_id,
             client_session_id=request.client_session_id, memory_ids=request.memory_ids,
@@ -293,15 +299,16 @@ class GroupedForget:
             if service._marks(scope) != marks or service._now() >= record.expires:
                 raise QuoteMemError("operation_conflict", "Prepare the selection again")
             preview = self._preview(scope, confirmation.spans)
-            shown = [ShownRow(mid, heads[mid].revision_id, heads[mid].statement)
-                     for mid in ids]
+            shown = [ShownRow(
+                mid, heads[mid].revision_id, heads[mid].statement,
+                sources=by_item.get(mid, ()))
+                for mid in ids]
             shown += starmap(ShownRow, service._owner.refuted(scope, ids))
             shown += [ShownRow(row.memory_id, row.revision_id, row.statement, row.after)
                       for row in chosen]
             request_record = self.series.previews.show(
                 scope, grant, key=confirmation.selection, rows=shown, expires=record.expires,
-                sources=[*confirmation.spans,
-                         *(span for step in steps for span in step.restating)])
+                sources=tuple(span for step in steps for span in step.restating), exact=True)
             self.series._save(key, 0, record, _Selection(
                 confirmation=confirmation, epoch=marks[1], steps=steps,
                 request=request_record))
@@ -558,8 +565,9 @@ class GroupedForget:
         if revision != target.expected_revision_id and not self._own_requotes(
                 target, revision, workers):
             raise QuoteMemError("operation_conflict", "An accepted memory changed")
-        current = self.service._statement_forget()._unwithheld(step.restating)
         given = self.series.previews.consent(scope, record)
+        current = self.service._statement_forget()._unwithheld(
+            within_sources(step.restating, given.sources))
         wordings = self.service._statement_forget().memory_wordings(
             scope, target.intent_key, target.reword, accepted_at=started)
         intent = self.service._owner.prepare(

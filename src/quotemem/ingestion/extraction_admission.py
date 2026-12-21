@@ -117,6 +117,7 @@ from quotemem.core.forget_match import (
     command_body,
     direct_user_tie,
     negated,
+    opposite,
     other_script,
     subject_description,
     tied_name,
@@ -135,7 +136,12 @@ from quotemem.core.forget_reword import (
 )
 from quotemem.core.forgotten_names import gives_name, kind_of, tie_of
 from quotemem.core.identity import canonical_json
-from quotemem.core.judge_structure import repeated_predicate, replaced_ranges
+from quotemem.core.judge_structure import (
+    content_words,
+    ended_parts,
+    repeated_predicate,
+    replaced_ranges,
+)
 from quotemem.core.name_check import (
     CONTEXT_AFTER,
     CONTEXT_BEFORE,
@@ -1486,6 +1492,11 @@ _ASKING: Final = re.compile(
     r"question(?:s|ed)?)\b|问|想知道|询问|好奇", re.IGNORECASE)
 
 
+def _reports_question(text: str) -> bool:
+    """Whether the text reports asking or wondering about something."""
+    return _ASKING.search(text) is not None
+
+
 def is_question(text: str) -> bool:
     """Whether a quoted sentence is a question: it ends with a question mark, opens as an
     English question (an interrogative or an auxiliary before its subject) or ends as a
@@ -2264,10 +2275,10 @@ def _unanswered(groups: Sequence[_Group], context: ExtractionContext) -> bool:
                for group in groups for q in group.quotes)
 
 
-def _needs_target(
-    group: _Group, claim: frozenset[str], readings: Mapping[str, tuple[SentenceParse, ...]],
-) -> bool:
-    """Does this group give any word of the claim only inside the target of a request?"""
+def _outside_target(
+    group: _Group, statement: str, readings: Mapping[str, tuple[SentenceParse, ...]],
+) -> list[str]:
+    """Return the group's independent evidence, or none if the claim needs the target."""
     targets: list[str] = []
     outside: list[str] = []
     for quote in group.quotes:
@@ -2281,13 +2292,133 @@ def _needs_target(
                     targets.append(text[max(start, low):min(end, high)])
                     start = high
         outside.append(text[start:end])
-    return bool(targets and (claim & clause_words(" ".join(targets))) -
-                clause_words(" ".join(outside)))
+    if not targets:
+        return outside
+    rest = clause_words(" ".join(outside))
+    if not rest and len(group.quotes) == 1 and token_seq(group.quotes[0].text) == token_seq(
+            statement):
+        # As in _support_ranges, the user's own assertion is evidence for
+        # exactly itself. Preserve it for the forget votes. A paraphrase or
+        # a changed polarity has no such proof.
+        return [group.quotes[0].text]
+    if not rest or (clause_words(statement) & clause_words(" ".join(targets))) - rest:
+        return []
+    return outside
+
+
+def _current_assertion(
+    claim: str, prior: str, requested: frozenset[str], evidence: Sequence[str],
+) -> str:
+    """Scope a historical aside to the prior value when checking the new assertion.
+
+    Only the polarity check sees this projection. The judge and forget votes
+    must still see the complete proposed revision, including any unresolved
+    reference to the previous value.
+    """
+    before, _, rest = fold(claim).partition("(")
+    aside, end, after = rest.partition(")")
+    marker, _, value = aside.strip().partition(" ")
+    if (not end or "(" in aside or ")" in after or not ended_parts(marker)
+            or not token_contained(value, prior) or not clause_words(value) <= requested
+            or negated(claim) or negated(prior) or ended_parts(prior)):
+        return claim
+    current = before.rstrip() + " " + after.lstrip()
+    if ended_parts(current):
+        return claim
+    old = content_words(value)
+    held = content_words(prior)
+    field = content_words(before)
+    new = content_words(current) - field
+    if (not field or not old or not new or old & field or held != field | old
+            or new & held):
+        return claim
+    if any(not negated(piece) and not ended_parts(piece) and not is_question(piece)
+           and (field | new <= content_words(piece) or (
+               other_script(before, piece) and all(token_contained(w, piece) for w in new)))
+           for piece in evidence):
+        return current
+    return claim
+
+
+def _separate_change(
+    body: str, evidence: Sequence[str], requests: Sequence[str], context: ExtractionContext,
+) -> bool:
+    """Check a separately quoted replacement against the current fact it changes.
+
+    A destination or other shared detail can come from the existing fact. A
+    switch may also name its starting point. A partially asked denial stays
+    whole for the forget votes, since cutting one member changes its meaning.
+    """
+    if len(evidence) != 1 or _reports_question(body):
+        return False
+    source, = evidence
+    if negated(source) or ended_parts(source) or is_question(source):
+        return False
+    current = body
+    denied = denied_list(body)
+    displaced = ended_parts(body, displaced=True) if denied is None else []
+    if denied is not None:
+        if denied.end != len(body) or not denied.asked_of(requests):
+            return False
+        current = without_denied(body, denied)
+    elif displaced:
+        ranges = replaced_ranges(body)
+        if len(ranges) != 1 or len(displaced) != 1 or negated(body):
+            return False
+        start, end = ranges[0]
+        current = body[:start] + body[end:]
+    if negated(current) or ended_parts(current) or len(clauses(current, min_terms=0)) != 1:
+        return False
+    stated = clause_words(source)
+    fresh = clause_words(current)
+    shared = (clause_words(body) - stated) & clause_words(" ".join(requests))
+    if not shared or not fresh & stated or (denied is not None and not fresh <= stated):
+        return False
+    targets = [clause_words(request) for request in requests]
+    for memory in context.memories:
+        if memory.of_handle is not None:
+            continue
+        prior = memory.version.snapshot.statement
+        held = clause_words(prior)
+        if not shared <= held or not any(held <= target for target in targets):
+            continue
+        if denied is not None and not held - shared <= fresh:
+            continue
+        if displaced and not token_contained(displaced[0], prior):
+            continue
+        if (held - fresh and fresh - held and fresh - held <= stated
+                and not negated(prior) and not ended_parts(prior)
+                and content_words(current) - content_words(prior)):
+            return True
+    return False
+
+
+def _claim_supported(claim: str, evidence: Sequence[str], requested: frozenset[str]) -> bool:
+    """A request cannot supply a denial, a change of state or a report of itself."""
+    words = clause_words(claim)
+    if not words:
+        return True
+    if _reports_question(claim) and not any(map(_reports_question, evidence)):
+        return False
+    text = "; ".join(evidence)
+    translated = other_script(claim, text)
+    if not translated and words <= requested:
+        return False
+    # An ending can be expressed as a negation or a change of state. Bind it
+    # to the same assertion: a denial elsewhere in the quote proves nothing.
+    if not (negated(claim) or ended_parts(claim)):
+        return translated or not opposite(claim, text)
+    subject = {word for word in words if not negated(word)}
+    shared = subject & clause_words(text)
+    if not translated and (not shared or subject & requested):
+        return False
+    return any((negated(piece) or ended_parts(piece))
+               and (translated or shared <= clause_words(piece)) for piece in evidence)
 
 
 def _independent_claim(
-    fact: FactV12, original: Sequence[_Group], kept: Sequence[_Group], parsed: _Ranges,
-    readings: Mapping[str, tuple[SentenceParse, ...]],
+    fact: FactV12, original: Sequence[_Group], support: Sequence[str], parsed: _Ranges,
+    context: ExtractionContext,
 ) -> tuple[FactV12, bool] | None:
     """Keep what the person told in a sentence of its own without the instruction beside it.
 
@@ -2301,45 +2432,50 @@ def _independent_claim(
     Returns:
         The fact and whether the support judge must read it; None when no clean cut exists.
     """
-    cited = [q.text for g in original for q in g.quotes if _parse_requested(q, parsed)]
-    if not cited and not any(sentence.asked for rows in readings.values() for sentence in rows):
+    sources = {q.source.source_id: q.source.text for group in original for q in group.quotes
+               if q.source.attribution.authenticated_self}
+    requests = [text[low:high] for key, text in sources.items()
+                for low, high in parsed.get(key, ())]
+    if not requests:
         return fact, False
+    cited = any(_parse_requested(q, parsed) for g in original for q in g.quotes)
     body = fact.statement.rstrip(".。")
     claims = clauses(body, min_terms=0)
-    quotes = " ".join(q.text for g in kept for q in g.quotes)
+    quotes = " ".join(support)
     words = clause_words(quotes)
     told = [clause_words(claim) for claim in claims]
-    if all(found <= words for found in told):
-        return fact, False
-    if not cited:
-        # An independent support group is enough. A quote may start before the
-        # target or stop inside it, and another fact can cite the same sentence.
-        words_needed = clause_words(body)
-        if all(_needs_target(group, words_needed, readings) for group in kept):
-            return None
-        return fact, False
-    asked = clause_words(" ".join(cited)) - words
-    gone = {index for index, found in enumerate(told) if found & asked and not found & words}
-    if len(told) > 1 and not gone and 2 * len(told[-1] & words) < len(told[-1]):
+    asked = clause_words(" ".join(requests)) - words
+    gone = {index for index, found in enumerate(told)
+            if cited and found & asked and not found & words}
+    if cited and len(told) > 1 and not gone and 2 * len(told[-1] & words) < len(told[-1]):
         gone.add(len(told) - 1)
-    if len(told) > 1 and (fact.naming or 0 in gone):
+    if gone and (fact.naming or 0 in gone or denied_list(body) is not None):
         return None
+    evidence = [piece for text in support for start, stop in request_sentences(text)
+                for piece in clauses(text[start:stop], min_terms=0)]
+    prior = context.memory(fact.revises[0]) if cited and len(fact.revises) == 1 else None
+    separate = (not cited and any(found & asked for found in told)
+                and _separate_change(body, evidence, requests, context))
     kept_text, end = "", 0
     for index, claim in enumerate(claims):
         start, end = end, body.index(claim, end) + len(claim)
         if index not in gone:
+            if prior is not None and prior.of_handle is None:
+                claim = _current_assertion(claim, prior.version.snapshot.statement, asked, evidence)
+            if not separate and not _claim_supported(claim, evidence, asked):
+                return None
             kept_text += body[start:end]
-    if negated(kept_text) and not negated(quotes) and clause_words(kept_text) & asked:
-        # "Don't keep that inference" denies nothing about the user. A denial only the
-        # instruction gives, in words only it says, is the instruction again.
-        return None
-    if len(told) < 2:
-        return fact, False
+    targets = [text[low:high] for key, text in sources.items()
+               for row in context.request_parses.get(key, ()) for low, high in row.asked]
+    excluded = asked | (clause_words(" ".join(targets)) - words)
     return fact.model_copy(update={
         "statement": kept_text + fact.statement[len(body):],
         "keywords": [word for word in fact.keywords
-                     if token_contained(word, kept_text) or token_contained(word, quotes)],
-    }), any(not found <= words for index, found in enumerate(told) if index not in gone)
+                     if not clause_words(word) & excluded and (not gone or
+                         token_contained(word, kept_text) or token_contained(word, quotes))],
+    }), not separate and any(
+        (cited and len(told) > 1 and not found <= words) or bool(found & asked)
+        for index, found in enumerate(told) if index not in gone)
 
 
 def _asserted_support(group: _Group, parsed: _Ranges) -> _Group:
@@ -2778,7 +2914,7 @@ def _question_grounded(
     searchable as the assistant's, but never stands as the user's statement. A tool result or
     a document still grounds what it reports beside the user's question (an example:
     "周五有什么安排？" and the calendar's "Friday 15:00 dentist appointment")."""
-    if (not refers_to_user(fact) or _ASKING.search(fact.statement)
+    if (not refers_to_user(fact) or _reports_question(fact.statement)
             or _ASSISTANT_SUBJECT.match(fact.statement)):
         return groups
     kept: list[_Group] = []
@@ -4549,7 +4685,21 @@ def admit(
                     refuse(position, "no_valid_group")
                 continue
             if grounded and ranges:
-                claim = _independent_claim(fact, groups, grounded, ranges, context.request_parses)
+                # A different support group may still stand on its own.
+                support: list[str] = []
+                independent: list[_Group] = []
+                for group in grounded:
+                    if outside := _outside_target(group, fact.statement, context.request_parses):
+                        independent.append(group)
+                        support.extend(outside)
+                    else:
+                        notes.groups.append(GroupNoteV1(position=position, group=group.index,
+                                                        rule="quote_request"))
+                grounded = independent
+                if not grounded:
+                    refuse(position, "no_valid_group")
+                    continue
+                claim = _independent_claim(fact, groups, support, ranges, context)
                 if claim is None or (claim[1] and not question_support_rule):
                     # What the person told is not saved, and the Add says so. Its sentence
                     # stays readable. Only the agent policy sends a claim to the judge.

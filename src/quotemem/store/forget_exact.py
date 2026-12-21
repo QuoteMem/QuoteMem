@@ -10,6 +10,7 @@ from quotemem.core.query import ScopeV1
 from quotemem.forget_kernel.fence import PlanReads, unchanged_since
 from quotemem.store.forget_ledger import WriterChanges
 from quotemem.store.forget_owner_base import ForgetOwnerBase
+from quotemem.store.withheld_bytes import original_row
 
 
 class OwnerExact(ForgetOwnerBase):
@@ -48,6 +49,14 @@ class OwnerExact(ForgetOwnerBase):
             return False
         writer = self._writer
         with writer.write_scope():
+            # A whole-part selection depended on every other claim sharing
+            # that part. Removing one can expand this plan's mask even
+            # when the other forget left every shared byte readable.
+            for span in spans:
+                row = original_row(writer, writer.get_row("evidence", span.evidence_id))
+                if (row is not None and span.byte_start == row["byte_start"]
+                        and span.byte_end == row["byte_end"]):
+                    evidence.add(span.evidence_id)
             change = unchanged_since(
                 WriterChanges(writer, scope.scope_kind), scope.scope_id, PlanReads(
                     memories=frozenset(memories), evidence=frozenset(evidence),

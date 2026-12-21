@@ -323,6 +323,8 @@ class KeptValues:
     """
 
     every: ScopeMarks
+    chat: tuple[str, str] | None = None
+    """The command Add of an in-chat sweep. Its own words cannot authorize a split value."""
 
     def __call__(self, texts: Sequence[str]) -> set[str]:
         """The values ``texts`` read alone hold: registered long values by their own
@@ -357,9 +359,10 @@ class KeptValues:
 
     def located(self, message_key: MessageKey, message: Message,
                 spans: Iterable[tuple[int, int]], *, withheld: bool = False,
-                hits: Sequence[tuple[int, int, str]] | None = None) -> set[str]:
-        """The values that stand in one message read as one text where they overlap one of
-        the character ``spans``, each whole (`hits`, or those given). Without
+                hits: Sequence[tuple[int, int, str]] | None = None,
+                require_coverage: bool = False) -> set[str]:
+        """Read each whole value crossing a span for discovery. For a final sweep require
+        full coverage by the union of the character ``spans`` in one message. Without
         ``withheld``, an occurrence all of whose characters the message withholds already
         counts no more."""
         wanted = merge_spans(spans)
@@ -367,8 +370,37 @@ class KeptValues:
             return set()
         return {value for start, end, value in (
                     self.hits(message_key, message) if hits is None else hits)
-                if any(start < high and low < end for low, high in wanted)
+                if any((low <= start and end <= high if require_coverage
+                        else start < high and low < end) for low, high in wanted)
                 and (withheld or not message.withheld(start, end))}
+
+    def split_values(self, key: MessageKey, message: Message,
+                     spans: Sequence[tuple[int, int]]) -> set[str]:
+        """A withheld sentence may end at a storage boundary inside a labeled value.
+        Recover only the registered occurrence that the detector identifies in both the
+        intact message and that sentence's own context. Never infer a value by prefix."""
+        if self.chat is None or key[:2] == self.chat:
+            return set()
+        starts = set(message.starts)
+        cuts = [(lo, hi) for lo, hi in spans if hi in starts and hi < message.known]
+        if not cuts:
+            return set()
+        text = message.text
+        registered = located(self.every, None, key, text, message.known)
+        found: set[str] = set()
+        for start, end, value in registered:
+            for low, high in cuts:
+                if not (low < start < high < end <= message.known
+                        and any(c.isalnum() for c in text[low:start])
+                        and message.withheld(low, high)):
+                    continue
+                context = text[low:end]
+                if (any((start, end, value) == (a, b, v)
+                        for _, v, a, b in span_entries(text, secret_spans(text)))
+                        and any((start - low, end - low, value) == (a, b, v)
+                                for _, v, a, b in span_entries(context, secret_spans(context)))):
+                    found.add(value)
+        return found
 
 
 @dataclass(frozen=True)

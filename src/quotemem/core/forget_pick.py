@@ -397,6 +397,8 @@ class ForgetPickV1:
     """Those of ``also`` that no such reading called a part of it."""
     beside: int = 0
     """How many such readings were asked."""
+    primary: tuple[tuple[tuple[str, int], ...], ...] = ()
+    """Each row's primary classifications before whole-subject folding or extra readings."""
 
     @property
     def calls(self) -> int:
@@ -659,6 +661,7 @@ def pick_targets(
     pick = _picked(target, statements, send, heard=heard, rounds=rounds, minimal=minimal,
                    whole=whole, also=also if widely else None)
     return replace(pick, some_part=tuple(i for i, votes in enumerate(heard) if votes[PART]),
+                   primary=tuple(tuple(sorted(votes.items())) for votes in heard),
                    also=tuple(sorted(also)),
                    also_itself=tuple(i for i in sorted(also) if PART not in also[i]),
                    beside=_NAMING_READINGS if widely else 0)

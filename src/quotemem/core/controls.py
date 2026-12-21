@@ -406,6 +406,7 @@ class ForgetAddRequestV1(StrictModel):
         forgotten: The memories removed for it.
         withheld: The sentences restating the fact withheld for it besides the forgotten
             memories' own quotes.
+        withheld_spans: Total withheld ranges for the public receipt when it differs.
         bundled: Its forgotten memories that bundled an unrelated fact.
         earlier: The plugin's forget by statement had forgotten it before the Add read it.
         lost: Opaque ids of other memories the request removed or hid.
@@ -419,6 +420,7 @@ class ForgetAddRequestV1(StrictModel):
     detail: ContentDigest | None = Field(default=None, exclude_if=lambda value: value is None)
     forgotten: NonNegativeInt = 0
     withheld: NonNegativeInt = 0
+    withheld_spans: NonNegativeInt | None = Field(default=None, exclude_if=lambda v: v is None)
     bundled: NonNegativeInt = 0
     earlier: bool = False
     lost: Annotated[list[Annotated[ULID, OpaqueIdSpec("local")]], Field(

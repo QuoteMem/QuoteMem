@@ -1,14 +1,14 @@
 """The rules of a forget that stored rows alone decide, in one place for every route.
 
 A vote reads one memory beside the request's words. Some things it cannot see: who else bears
-a name, what a dry plan would bring back, what the same message tells as true, what an earlier
-reading already refused, whether the pick read a memory as more than was asked. Each of these
+a name, what a dry plan would bring back, what the same message tells as true, or which words
+are outside the request. Each of these
 is one named rule here: a function of the rows, their links, the request's record and the votes
 it holds. No rule reads a word list and none calls a model.
 
 ``ForgetCore`` calls ``judge`` once the candidates and their votes are known and writes the
-result into the votes (``bound_votes``) before the table sees them, so what a rule holds back
-no vote releases. A later reading of the same request (an answer in other words) passes its
+result into the votes (``bound_votes``) before the table sees them. The original ballot resolves
+inferred extents. A later reading of the same request (an answer in other words) passes its
 votes through the same two functions.
 
 A verdict says of one row:
@@ -179,6 +179,8 @@ class Verdict:
     """The person is shown it also when every vote refused it."""
     aside: bool = False
     """The old half it tells beside its own ("now, not seat 2490") is not held."""
+    inferred: bool = False
+    """An extent awaiting the original whole ballot, without an independent limit."""
 
 
 type Rule = Callable[[Facts], Iterable[Verdict]]
@@ -672,25 +674,6 @@ def told_in_the_same_message(facts: Facts) -> Iterator[Verdict]:
             yield Verdict(TOLD_BESIDE, key, keep=True, current=True)
 
 
-def refused_stays_refused(facts: Facts) -> Iterator[Verdict]:
-    """Rule 4. A row every vote refused is taken by no later reading.
-
-    An answer in other words is read by one more vote over the lines shown. A row the first
-    reading refused in each of its units is not what the person was asked about: that vote
-    cannot bring it back. One of two things the words do not tell apart is the person's to
-    name (rule 7), so there the votes refuse nothing.
-    """
-    alike = _alike(facts)
-    read = facts.earlier or {(unit.n, unit.row): unit.votes for unit in facts.units}
-    answers: dict[str, list[tuple[EffectAnswer, ...]]] = {}
-    for (_, row), mine in read.items():
-        answers.setdefault(row, []).append(mine)
-    for row, votes in answers.items():
-        if row not in alike and all(
-                mine and all(vote == VOTE_NOT_ASKED for vote in mine) for mine in votes):
-            yield Verdict("refused_stays_refused", row, keep=True)
-
-
 _ENTITY, _NAMES, _TIE, _ATTRIBUTE, _VALUE, _FACT = get_args(ReadKind)
 _DETAIL_KINDS: Final[frozenset[ReadKind]] = frozenset((_NAMES, _ATTRIBUTE, _VALUE))
 """The kinds of request that ask for a detail of a memory, never for the memory."""
@@ -1048,28 +1031,15 @@ def _refused_beside(facts: Facts) -> set[str]:
     return held
 
 
-def a_part_is_not_the_whole(facts: Facts) -> Iterator[Verdict]:
-    """Rule 5. A memory that tells more than was asked never goes whole by votes.
+def scope_boundaries(facts: Facts) -> Iterator[Verdict]:
+    """Identify limits on the scope of a proposed change.
 
-    A vote sees the whole memory or nothing of it, so asked for the hall it calls the memory
-    of the lessons there asked. Held are the rows the pick did not call the asked fact itself,
-    every row of a request that keeps something, what no pick read unless one whole fact is
-    asked, and in a request for a name, a value or an attribute the rows that have a smaller
-    change. A gap in the quote or two values never put to separate votes can show the same
-    doubt (`_unsettled_detail`). With a smaller change found, that change is the unit.
-    With none, the row is in doubt and the words it rests on stay with it. Where
-    the votes show that several memories were asked (`several_asked`), they decide, and where
-    the request selects memories ("all events from December"): a limit the readers agree on
-    stood inside a whole object in 26 of 33 recorded readings for a month, and in 1 other. Of
-    1,018 rows every recorded vote asked for, this holds 55. A lone member of a topic is among
-    them: one memory does not show that a topic was meant. A memory whose every value the
-    request lists, or that the asking words say completely, tells nothing more than was asked,
-    and one that tells only the old half which is cut from another goes with it
-    (`_old_half_alone`). A lone member of somebody asked
-    for as a whole is no doubt either: the store says whose it is.
+    Clarifications, explicit exceptions, prior versions and overlapping
+    citations survive a later reading. An inferred extent only marks the
+    row for review until its own original ballot can be checked.
     """
     for row in sorted(facts.protected.intersection(unit.row for unit in facts.units)):
-        yield Verdict("a_part_is_not_the_whole", row, whole=True)
+        yield Verdict("scope_boundaries", row, whole=True)
     # A prior with its own number says more than the spelling that replaced it.
     if facts.kind in _DETAIL_KINDS:
         spellings = {unit.row: unit.n for unit in facts.units
@@ -1077,13 +1047,13 @@ def a_part_is_not_the_whole(facts: Facts) -> Iterator[Verdict]:
         for unit in facts.units:
             if _whole(unit) and unit.followed_by and unit.followed_by in spellings and (
                     unit.n != spellings[unit.followed_by]):
-                yield Verdict("a_part_is_not_the_whole", unit.row, whole=True)
+                yield Verdict("scope_boundaries", unit.row, whole=True)
     keeps = facts.keeps or bool(facts.record.limits)
     partial = _partly_named(facts)
     if not keeps and facts.selects:
         for row in sorted((_refused_beside(facts) | partial) - facts.told - facts.listed
                           - facts.selected):
-            yield Verdict("a_part_is_not_the_whole", row, whole=True)
+            yield Verdict("scope_boundaries", row, whole=True)
         return
     divided = {unit.row for unit in facts.units if not _whole(unit)}
     several = not keeps and several_asked(
@@ -1097,7 +1067,7 @@ def a_part_is_not_the_whole(facts: Facts) -> Iterator[Verdict]:
     if several:
         apart = _apart_from_bearer(facts)
         for row in sorted(apart):
-            yield Verdict("a_part_is_not_the_whole", row, whole=True)
+            yield Verdict("scope_boundaries", row, whole=True, inferred=True)
         part -= apart
         if not part:
             return
@@ -1117,7 +1087,8 @@ def a_part_is_not_the_whole(facts: Facts) -> Iterator[Verdict]:
         # A second vote on the very same undivided statements cannot
         # separate a repeated fact from what stands beside it.
         repeated = facts.kind == _FACT and row in unsettled
-        yield Verdict("a_part_is_not_the_whole", row, whole=not repeated)
+        yield Verdict("scope_boundaries", row, whole=not repeated,
+                      inferred=not (keeps or repeated))
     # A row in doubt, by the pick or by the votes alone, keeps the words it rests on until the
     # person has answered: without them it would still tell what was asked. A name goes wherever
     # it stands, and a row every vote refused holds nothing.
@@ -1133,7 +1104,7 @@ def a_part_is_not_the_whole(facts: Facts) -> Iterator[Verdict]:
                 and quote.byte_start < span.byte_end
                 for span in unit.sources for quote in quotes) or unit.now and any(
                 token_contained(unit.now, facts.rows[row].statement) for row in doubted)):
-            yield Verdict("a_part_is_not_the_whole", unit.row, keep=True)
+            yield Verdict("scope_boundaries", unit.row, keep=True)
 
 
 def another_person_is_told_of_too(facts: Facts) -> Iterator[Verdict]:
@@ -1329,8 +1300,7 @@ RULES: Final[tuple[Rule, ...]] = (
     nothing_comes_back,
     what_it_contradicts_is_settled,
     told_in_the_same_message,
-    refused_stays_refused,
-    a_part_is_not_the_whole,
+    scope_boundaries,
     another_person_is_told_of_too,
     an_old_one_needs_a_successor,
     two_things_one_request,
@@ -1397,7 +1367,7 @@ def bound_votes(units: Sequence[UnitV1], votes: Votes, verdicts: Sequence[Verdic
                 if VOTE_NOT_ASKED not in bound.get(key, ()) or len(set(bound[key])) > 1:
                     bound[key] = (VOTE_NOT_ASKED,)
             elif VOTE_ASKED in bound.get(key, ()):
-                agreed = (verdict.rule == "a_part_is_not_the_whole"
+                agreed = (verdict.rule == "scope_boundaries"
                           and MORE_THAN_ASKED in unit.votes
                           and len(requested.get(unit.row, ())) == 1)
                 bound[key] = (*bound[key], MORE_THAN_ASKED if verdict.whole

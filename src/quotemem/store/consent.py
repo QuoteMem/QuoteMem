@@ -11,7 +11,7 @@ Before a transaction is written, the Writer computes the readable entries it wou
 - a statement changes only for a reworded item, and only to the wording the list fixes;
 - an earlier version leaves the history only for an item of its memory;
 - a name disappears only when an item gave it;
-- a message loses only the bytes the list names and those its whole items quote;
+- a message loses only the projected bytes of this admission's fence;
 - nothing appears that a person could not read before, but a reworded item's new wording.
 
 A forget whose whole plan would change anything else is refused before its fence is installed
@@ -20,9 +20,8 @@ commits (`ReadableGuard.prepared`): a commit that leaves the list is refused who
 forget ends there. A forget that brings no consent changes nothing a person can read; one that an
 older version began is finished within the memories its fence names (`unlisted`).
 
-Other producers are reported, never refused: each has its own proofs. An Add takes no memory
-and withholds bytes only in messages delivered since the scope's last settled Add
-(`add_breaches`). The rules read rows and ids; none reads text.
+An Add withholds only the projected bytes of messages delivered since the scope's last settled Add
+(`add_breaches`). No message or statement content enters a refusal report.
 """
 
 from __future__ import annotations
@@ -39,6 +38,8 @@ from quotemem.core.forget_consent import ConsentV1
 from quotemem.core.forget_receipts import ForgetChangedV1
 from quotemem.core.forget_state import ErasureFenceV1
 from quotemem.core.statement import statement_digest
+from quotemem.store.forget_guard import active_bounds, within_image
+from quotemem.store.guard_add import within_mask
 from quotemem.store.readable_effect import (
     EVIDENCE,
     READABLE_KINDS,
@@ -205,7 +206,8 @@ def unlisted(
 
 def changed(diffs: Sequence[EntryDiff]) -> ForgetChangedV1:
     """What a forget changes for a reader, as its receipt keeps it."""
-    memories = {diff.key[0]: diff.after for diff in diffs if diff.kind is EntryKind.MEMORY}
+    memories = {diff.key[0]: diff.after for diff in diffs if diff.kind is EntryKind.MEMORY
+                and (diff.after is None or diff.before is None or diff.before[1] != diff.after[1])}
     return ForgetChangedV1(
         taken=tuple(sorted(key for key, after in memories.items() if after is None)),
         reworded=tuple(sorted(key for key, after in memories.items() if after is not None)),
@@ -281,8 +283,14 @@ class ReadableGuard:
         Raises:
             PlanExceeds: ``consent_exceeded``; nothing was written.
         """
-        diffs, before = self.footprint(writer, scope, written, deleted, now=now)
+        gone = frozenset(deleted)
+        diffs, before = self.footprint(writer, scope, written, gone, now=now)
         self._hold(fence.worker_run_id, diffs, fence, before, planned=True)
+        if fence.consent is None and any(
+                key[0] in READABLE_KINDS for key in (*written, *gone)):
+            raise PlanExceeds("consent_exceeded", "A physical change needs a selection")
+        if not within_image(writer, before, written, gone, fence):
+            raise PlanExceeds("consent_exceeded", "The proposed rows exceed this selection")
         return diffs
 
     def _hold(
@@ -297,10 +305,9 @@ class ReadableGuard:
             # is past its plan: it finishes within what its fence names.
             found = diffs if planned else unlisted(diffs, fence, before)
         else:
-            found = breaches(diffs, fence.consent, [
-                span for memory_id in fence.consent.whole()
-                for version in before.chain(memory_id) for span in version.quote_spans],
-                underway=not planned, before=before)
+            bounds = active_bounds(fence, fence.consent)
+            # Even a history whose head is no longer listed needs an active item.
+            found = breaches(diffs, bounds, underway=not planned)
         self._report("forget", run_id, found)
         if planned or self.refuses_commits:
             _refuse(found)
@@ -308,6 +315,7 @@ class ReadableGuard:
     def prepared(
         self, writer: Writer, ticket: WriteTicket, written: Mapping[RowKey, Row],
         deleted: Iterable[RowKey], *, now: int,
+        add_masks: Mapping[str, Ranges] | None = None,
     ) -> None:
         """Compare one prepared transaction of a scoped owner with what it may change.
 
@@ -323,19 +331,33 @@ class ReadableGuard:
             # Only the bytes an Add withholds are in question, so only those are compared.
             written, deleted = {
                 key: row for key, row in written.items() if key[0] == EVIDENCE}, ()
+        gone = frozenset(deleted)
         diffs, before = self.footprint(
             writer, (cast("ScopeKind", ticket.scope_kind), cast(str, ticket.scope_id)),
-            written, deleted, now=now)
-        if not diffs:
+            written, gone, now=now)
+        if not diffs and not gone and not any(k in READABLE_KINDS for k, _ in written):
             return
         if adds:
-            self._report("add", run["object_id"], add_breaches(diffs, {
+            found = add_breaches(diffs, {
                 diff.key[0]: _fresh(writer, before, diff.key[0], cast(str, ticket.scope_id))
-                for diff in diffs if diff.kind is EntryKind.EVIDENCE}))
+                for diff in diffs if diff.kind is EntryKind.EVIDENCE})
+            self._report("add", run["object_id"], found)
+            for (_, part), after in written.items():
+                prior = before.rows.get(EVIDENCE, part)
+                if prior is None or (prior["withheld_spans"] == after["withheld_spans"]
+                                     and prior["text"] == after["text"]):
+                    continue
+                bounds = () if add_masks is None else add_masks.get(part, ())
+                if (not _fresh(writer, before, part, cast(str, ticket.scope_id))
+                        or not within_mask(prior, after, bounds)):
+                    raise PlanExceeds("consent_exceeded", "Add withholding exceeds its bounds")
             return
-        self._hold(run["object_id"], diffs, _fence(
-            writer, cast(str, ticket.scope_id), run["object_id"]), before,
-            planned=False)
+        fence = _fence(writer, cast(str, ticket.scope_id), run["object_id"])
+        self._hold(run["object_id"], diffs, fence, before, planned=False)
+        if fence is None and any(key[0] in READABLE_KINDS for key in (*written, *gone)):
+            raise PlanExceeds("consent_exceeded", "The forget has no admitted selection")
+        if fence is not None and not within_image(writer, before, written, gone, fence):
+            raise PlanExceeds("consent_exceeded", "The staged rows exceed this selection")
 
     def check_plain(self, writer: Writer, rows: Iterable[tuple[str, Row]]) -> None:
         """Refuse a plain batch (``Writer.plan_rows``) that changes what a person reads: it
@@ -350,10 +372,14 @@ class ReadableGuard:
             if kind not in READABLE_KINDS:
                 continue
             key = (kind, cast(str, row["object_id"]))
-            if kind != EVIDENCE or self.footprint(
-                    writer, (row["scope_kind"], row["scope_id"]), {key: row}, (), now=0)[0]:
-                raise QuoteMemError("invalid_write_mode",
-                                    "A readable row changes only in a checked transaction")
+            if kind == EVIDENCE:
+                diffs, before = self.footprint(
+                    writer, (row["scope_kind"], row["scope_id"]), {key: row}, (), now=0)
+                prior = before.rows.get(*key)
+                if not diffs and (prior is None or within_mask(prior, row, ())):
+                    continue
+            raise QuoteMemError("invalid_write_mode",
+                                "A readable row changes only in a checked transaction")
 
     def _report(self, producer: str, run_id: str, found: Sequence[EntryDiff]) -> None:
         if found:

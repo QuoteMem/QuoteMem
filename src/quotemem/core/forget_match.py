@@ -147,11 +147,11 @@ def word_ties(text: str) -> Iterator[frozenset[str]]:
     for word in _LATIN_WORD.findall(text.lower().replace("'s", " ")):
         if word in TIES:
             yield TIES[word]
-    rest = text
-    for word in _HAN_TIES:
-        if word in rest:
-            yield TIES[word]
-            rest = rest.replace(word, " ")
+    if not text.isascii() and _HAN_CHAR.search(text):
+        for word in _HAN_TIES:
+            if word in text:
+                yield TIES[word]
+                text = text.replace(word, " ")
 
 
 def ties(text: str) -> frozenset[str]:
@@ -180,10 +180,16 @@ def _terms(text: str) -> frozenset[str]:
     return (support_words(text) | content_terms(text)) - _NOT_TERMS
 
 
-def _pieces(text: str) -> list[str]:
-    """A text's clauses: split at clause marks and conjunctions, those carrying a term."""
-    return [piece for piece in (part.strip() for part in _PIECE.split(text))
-            if piece and _terms(piece)] or [text]
+def _pieces(text: str) -> Iterator[tuple[str, frozenset[str]]]:
+    """Yield each clause with the terms that qualified it, or the unsplit fallback."""
+    found = False
+    for part in _PIECE.split(text):
+        piece = part.strip()
+        if piece and (terms := _terms(piece)):
+            found = True
+            yield piece, terms
+    if not found:
+        yield text, _terms(text)
 
 
 def _claim(words: str, text: str) -> list[str]:
@@ -191,15 +197,14 @@ def _claim(words: str, text: str) -> list[str]:
     with them, at least ``CLAIM_SHARE`` of the words' terms; every clause of a text in
     another script, which no term test can place; none otherwise (no veto)."""
     asked = _terms(words)
-    pieces = _pieces(text)
     if not asked:
         return []
-    scored = [(len(asked & _terms(piece)), piece) for piece in pieces]
+    scored = [(len(asked & terms), piece) for piece, terms in _pieces(text)]
     top = max(score for score, _ in scored)
     if top and top >= CLAIM_SHARE * len(asked):
         return [piece for score, piece in scored if score == top]
     other_script = bool(_CJK.search(words)) != bool(_CJK.search(text))
-    return pieces if other_script else []
+    return [piece for _, piece in scored] if other_script else []
 
 
 def _named(words: str, text: str) -> bool:
@@ -259,10 +264,14 @@ def opposite(words: str, text: str) -> bool:
     of its second, so it is."""
     fact = asked_fact(words)
     claim = _claim(fact, text)
-    whole = bool(claim) and all(negated(piece) != negated(fact) for piece in claim)
+    if not claim:
+        return False
+    negative = negated(fact)
+    if any(negated(piece) == negative for piece in claim):
+        return False
     parts = clauses(fact)
-    if not whole or len(parts) < 2:
-        return whole
+    if len(parts) < 2:
+        return True
     if stated := _stated(parts, text):
         return all(all(negated(piece) != negated(part) for piece in pieces)
                    for part, pieces in stated)
@@ -276,7 +285,7 @@ def _stated(parts: Sequence[str], text: str) -> list[tuple[str, list[str]]]:
     neither), and a clause of the text holds that share of all its stems; the clauses
     holding the most carry it. Stems (``support_words``) read "drinks" and "drink" alike."""
     stems = [support_words(part) - _NOT_TERMS for part in parts]
-    pieces = [(piece, support_words(piece) - _NOT_TERMS) for piece in _pieces(text)]
+    pieces = [(piece, support_words(piece) - _NOT_TERMS) for piece, _ in _pieces(text)]
     held = frozenset[str]().union(*(words for _, words in pieces))
     found: list[tuple[str, list[str]]] = []
     for index, part in enumerate(parts):

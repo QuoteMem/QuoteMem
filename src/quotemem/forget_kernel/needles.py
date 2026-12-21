@@ -438,12 +438,19 @@ def _taken_part(builder: NeedleBuilder, store: KernelStore, span: SpanRef) -> se
     """Collect a span's values with currency bounds established in the full Evidence part."""
     source_ref, start, end = span
     (row,) = store.get_rows(RowKind.EVIDENCE, [source_ref]) or [None]
-    if row is None or not row.get("text"):
+    if (row is None or row.get("scope_id") != builder.scope or not row.get("text")
+            or row.get("state") != ReadableEvidenceState.ACTIVE):
         return set()
     part_start = int(row["byte_start"])
     text = _readable_part(row)
     part = slice(start - part_start, end - part_start)
     raw = text.encode(_UTF8)
+    if not part_start <= start < end <= part_start + len(raw):
+        return set()
+    try:
+        raw[part].decode(_UTF8)
+    except UnicodeDecodeError:
+        return set()
     masked = bytearray(raw)
     clipped = False
     byte_end = previous_char_end = 0
@@ -595,13 +602,16 @@ def _add_short_codes(builder: NeedleBuilder, store: KernelStore, requests: Seque
 
 
 def collect(builder: NeedleBuilder, store: KernelStore, *, memory_ids: Iterable[str] = (),
+            revisions: Mapping[str, str | None] | None = None,
+            originals: Mapping[str, Sequence[SpanRef]] | None = None,
             spans: Iterable[SpanRef] = (), name_row_ids: Iterable[str] = (),
             secrets_text: Iterable[tuple[str, str]] = (),
             requests: Sequence[str] = (), asked_names: Iterable[str] = (),
             value_requests: Sequence[str] = ()) -> NeedleBuilder:
     """Read a plan's needles from the store at its read point.
 
-    ``memory_ids``: the taken memories (their current statement and every quote span);
+    ``memory_ids``: the taken memories and ``revisions`` their expected heads. A quote can
+    support several assertions. Use its approved ``originals`` only at the selected head.
     ``spans``: the withheld spans; ``name_row_ids``: the name rows of the taken entities;
     ``secrets_text``: ``(registry ref, value)`` of registered secret values; ``requests``:
     the user's request texts, whose numbers a taken text holds are strict (`NeedleBuilder.ask`);
@@ -610,9 +620,17 @@ def collect(builder: NeedleBuilder, store: KernelStore, *, memory_ids: Iterable[
     asked text for short values grounded in taken Evidence.
     """
     taken = sorted(set(memory_ids))
-    items = [row for row in store.get_rows(RowKind.ITEM, taken) if row is not None]
+    items = [row for row in store.get_rows(RowKind.ITEM, taken)
+             if row is not None and row.get("scope_id") == builder.scope and (
+                 revisions is None or
+                 revisions.get(row["object_id"]) == row["current_revision_id"])]
     heads = store.get_rows(RowKind.REVISION, [str(row["current_revision_id"]) for row in items])
-    value_spans: list[SpanRef] = []
+    unique = dict.fromkeys(spans)
+    if originals is not None:
+        for row in items:
+            unique.update(dict.fromkeys(originals.get(row["object_id"], ())))
+    value_spans = list(unique)
+    values = {ref: _taken_part(builder, store, ref) for ref in value_spans}
     for head in heads:
         if head is None:
             continue
@@ -632,17 +650,20 @@ def collect(builder: NeedleBuilder, store: KernelStore, *, memory_ids: Iterable[
                     builder.add_short_code(digits, str(head["object_id"]))
         cited: set[str] = set()
         for quote in cast("list[Mapping[str, Any]]", snapshot.get("quote_spans") or []):
-            ref = (str(quote["evidence_id"]), int(quote["byte_start"]), int(quote["byte_end"]))
-            if value_requests:
-                value_spans.append(ref)
-            cited.update(_taken_part(builder, store, ref))
+            # A standalone audit by ID checks that revision's own citations.
+            # A live plan supplies its approved intervals, even if empty.
+            if originals is None and revisions is None:
+                span = str(quote["evidence_id"]), int(quote["byte_start"]), int(quote["byte_end"])
+                if span not in values:
+                    values[span] = _taken_part(builder, store, span)
+                    value_spans.append(span)
+            for (source, start, end), found in values.items():
+                if source == quote["evidence_id"] and (
+                        quote["byte_start"] <= start and end <= quote["byte_end"]):
+                    cited.update(found)
         if statement:
             for value in short_values(snapshot, by_statement=bool(requests), cited=cited):
                 builder.add(value, NeedleKind.VALUE, str(head["object_id"]), strict=True)
-    for ref in spans:
-        if value_requests:
-            value_spans.append(ref)
-        _taken_part(builder, store, ref)
     for row in store.get_rows(RowKind.ENTITY_NAME, sorted(set(name_row_ids))):
         if row is not None:
             builder.add(str(row["name"]), NeedleKind.NAME, str(row["object_id"]))

@@ -27,6 +27,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_consent import PART_WHOLE
 from quotemem.core.forget_state import MAX_RESTATING_SPANS
 from quotemem.forget.request_record import AdminFacts
+from quotemem.forget.units import subtract_spans
 from quotemem.service.forget_core import Carry
 
 if TYPE_CHECKING:
@@ -103,7 +104,7 @@ def enforce(
     restored: dict[str, None] = {}
     named: dict[str, None] = {}
     withheld: list[QuoteSpanV1] = []
-    still: list[QuoteSpanV1] = []
+    nominated: list[QuoteSpanV1] = []
     receipts: list[str] = []
     bound = tuple(sorted(set(adds)))
     for entry in found:
@@ -122,18 +123,23 @@ def enforce(
                                            if entry.tombstone_id else (),
                                            request=entry.request),
                           seed=entry.seed, enforces=entry.at)
+            nominated.extend(page)
             if outcome is None:
-                still += page
                 continue
             taken.update(dict.fromkeys(
                 row.memory_id for row in outcome.done if row.change == PART_WHOLE))
             restored.update(dict.fromkeys(
                 row.memory_id for row in outcome.done if row.change != PART_WHOLE))
-            withheld += page if outcome.receipts else ()
+            if outcome.changed is not None:
+                withheld.extend(outcome.changed.withheld)
+            elif outcome.receipts and outcome.state == "forgotten":
+                # Legacy owners report only whole-page success. Partial
+                # receipts without committed intervals close no ranges.
+                withheld.extend(page)
             receipts += outcome.receipts
     return Enforced(tuple(taken), tuple(withheld), tuple(
         key for key in named if key not in taken and key not in restored), calls,
-        tuple(still), tuple(receipts), tuple(restored))
+        subtract_spans(nominated, withheld), tuple(receipts), tuple(restored))
 
 
 def act(core: ForgetCore, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str,

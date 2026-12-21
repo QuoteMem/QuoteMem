@@ -6,6 +6,8 @@ import unicodedata
 from collections.abc import Callable, Mapping, Sequence, Set
 
 from quotemem.core.entities import QuoteSpanV1
+from quotemem.core.forget_detail import detail_question, detail_values, quote_ranges
+from quotemem.core.forget_match import direct_user_tie
 from quotemem.core.forget_reword import listed_values, shows, thing_named
 from quotemem.core.privacy import (
     clause_pieces,
@@ -17,7 +19,7 @@ from quotemem.core.privacy import (
 )
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.shared_clause import own_stretches
-from quotemem.core.statement import token_seq, token_spans
+from quotemem.core.statement import token_contained, token_seq, token_spans
 from quotemem.forget.effect import Effect
 from quotemem.forget.last_offer import leaves_statement
 from quotemem.forget.request_record import CUT, UnitV1
@@ -241,6 +243,27 @@ def _continued(
     return found
 
 
+def _shared_ranges(
+    span: QuoteSpanV1, text: str, row: CandidateRow,
+) -> list[tuple[int, int]]:
+    """Locate the refused assertion only inside the bytes both citations use."""
+    raw = text.encode()
+    shared: list[tuple[int, int]] = []
+    for quote in row.quotes:
+        if quote.evidence_id != span.evidence_id:
+            continue
+        low = max(span.byte_start, quote.byte_start) - span.byte_start
+        high = min(span.byte_end, quote.byte_end) - span.byte_start
+        if low >= high:
+            continue
+        common = raw[low:high].decode()
+        if common in row.statement and token_contained(common, row.statement):
+            shared.append((low, high))
+        else:
+            shared.extend((low + a, low + b) for a, b in own_stretches(common, row.statement))
+    return shared
+
+
 def _clause_ranges(
     text: str, span: QuoteSpanV1, owners: Sequence[UnitV1], own: Sequence[CandidateRow],
     rows: Mapping[str, CandidateRow], refused_rows: Set[str], additional: bool,
@@ -269,9 +292,9 @@ def _clause_ranges(
                    if any(a <= lo and hi <= b for a, b in aligned)]
     # A word also said by a refused memory on these same bytes is
     # not the going memory's alone. Read that part independently.
-    shared = [(a, b) for key in refused_rows if span in rows[key].quotes
-              and rows[key].readable and all(r.memory_id != key for r in own)
-              for a, b in own_stretches(text, rows[key].statement)
+    shared = [(a, b) for key in refused_rows
+              if rows[key].readable and all(r.memory_id != key for r in own)
+              for a, b in _shared_ranges(span, text, rows[key])
               if any(a < hi and lo < b for lo, hi in aligned)]
     return clauses, aligned, shared
 
@@ -296,12 +319,114 @@ def _name_places(
     return tuple(sorted(places, key=lambda part: part.byte_start))
 
 
+def _spoken_pieces(
+    span: QuoteSpanV1, text: str, pieces: Sequence[tuple[QuoteSpanV1, str]],
+    aligned: Sequence[tuple[int, int]], shared: Sequence[tuple[int, int]],
+    ranges: Sequence[tuple[int, int]], own: Sequence[CandidateRow],
+    spellings: Sequence[QuoteSpanV1], asked: frozenset[str],
+) -> tuple[set[QuoteSpanV1], set[QuoteSpanV1], list[tuple[QuoteSpanV1, str]]]:
+    """Set aside disputed bytes intact for their own ballot."""
+    disputed = set(part for part, _ in pieces if any(
+        span.byte_start + a < part.byte_end and part.byte_start < span.byte_start + b
+        for a, b in shared))
+    spoken = set(part for part, _ in pieces if part not in disputed and any(
+        span.byte_start + a <= part.byte_start and part.byte_end <= span.byte_start + b
+        for a, b in aligned))
+    others = shown_terms("\n".join(text.encode()[a:b].decode() for a, b in shared))
+    # A pair of characters on both sides of a cut is said by neither side.
+    apart = shown_terms(text) - shown_terms("\n".join(body for _, body in pieces))
+    spoken.difference_update(_turned(
+        [(part, body) for part, body in pieces if part in spoken], own))
+    partial = set(spoken)
+    spoken.intersection_update(_telling(
+        spoken, pieces, ranges, asked, others | apart, own))
+    partial.difference_update(spoken)
+    spoken.update(part for part, _ in pieces if part in spellings and part not in disputed)
+    # A boundary inside a clause can leave a connective on the
+    # unaligned side. Keep it outside the new vote.
+    edges = {span.byte_start + edge for pair in aligned for edge in pair}
+    # An unspaced name may start with a token carrying no independent fact.
+    # A separate connective outside a shared name can still be trimmed.
+    bearing = [
+        _bearing(part, body) if part not in spoken
+        and (part not in disputed or len(body.split()) > 1)
+        and (part.byte_start in edges or part.byte_end in edges) else (part, body)
+        for part, body in pieces]
+    partial.update(new for (old, _), (new, _) in zip(pieces, bearing, strict=True)
+                   if old in partial)
+    return spoken, partial, bearing
+
+
+def shared_bearer(removed: CandidateRow, kept: CandidateRow, request: str) -> bool:
+    """Whether the attribute's only citation is the subject of a longer retained fact.
+
+    Compare original rows before the write. Callers must establish the whole-memory
+    agreement and the separate refusal of the other fact from the request's votes.
+    """
+    if (removed.memory_id == kept.memory_id or not removed.entity_id
+            or removed.entity_id != kept.entity_id or any(
+                not r.readable or r.maybe or len(r.quotes) != 1 or len(r.quote_texts) != 1
+                for r in (removed, kept))):
+        return False
+    span, text = removed.quotes[0], removed.quote_texts[0]
+    quote, body = kept.quotes[0], kept.quote_texts[0]
+    if (span.evidence_id != quote.evidence_id or span.byte_start != quote.byte_start
+            or span.byte_end >= quote.byte_end
+            or len(text.encode()) != span.byte_end - span.byte_start
+            or len(body.encode()) != quote.byte_end - quote.byte_start
+            or not body.startswith(text) or not token_contained(text, body)
+            or _unspoken(text, [removed])):
+        return False
+    detail = detail_question(request)
+    if (not detail or not detail.thing
+            or direct_user_tie(text + " ") != frozenset({detail.thing})
+            or not clause_words(token_seq(text)[-1])):
+        return False
+    values = detail_values(removed.statement, detail)
+    if (len(values) != 1
+            or fact_terms(removed.statement) != fact_terms(text) | fact_terms(values[0])):
+        return False
+    # A shared subject cannot vouch for another telling of the requested value.
+    return (fact_terms(text) < fact_terms(kept.statement)
+            and all(not detail_values(words, detail) and not quote_ranges(words, values, detail)
+                    for words in (kept.statement, body)))
+
+
+def _retained_assertion(
+    span: QuoteSpanV1, text: str, removed: CandidateRow, rows: Mapping[str, CandidateRow],
+    refused_rows: Set[str], request: str,
+) -> bool:
+    """A clipped source can identify a kept fact or just its bearer."""
+    terms = fact_terms(text)
+    going = fact_terms(removed.statement)
+    if not (terms & going and going - terms):
+        return False
+    clauses = clause_pieces(text)
+    if len(clauses) != 1 or _unspoken(text, [removed]):
+        return False
+    for key in refused_rows:
+        row = rows[key]
+        if key == removed.memory_id or not row.readable or not cites_cut((span,), row.quotes):
+            continue
+        if terms <= going:
+            if (removed.quotes == (span,) and removed.quote_texts == (text,)
+                    and shared_bearer(removed, row, request)):
+                return True
+        elif (terms == fact_terms(row.statement)
+                and _order(text, text) == _order(row.statement, row.statement)
+                and clauses[0] in _shared_ranges(span, text, row)):
+            return True
+    return False
+
+
 def source_clauses(
     units: Sequence[UnitV1], numbers: Set[int], rows: Mapping[str, CandidateRow],
     *, request: str, selected: Set[str], refused_rows: Set[str], unchecked: set[str],
     read: Callable[[Sequence[QuoteSpanV1]], Sequence[tuple[QuoteSpanV1, str]]],
     asked: Callable[[Sequence[Effect]], frozenset[str]], phrases: Sequence[str] = (),
     agreed_rows: Set[str] = frozenset(), names_asked: bool = False,
+    positive: dict[tuple[int, str], list[QuoteSpanV1]] | None = None,
+    questions: dict[QuoteSpanV1, Effect] | None = None,
 ) -> tuple[UnitV1, ...]:
     """A memory vote does not authorize taking a second clause in its source.
 
@@ -322,7 +447,7 @@ def source_clauses(
     texts = dict(read(touched))
     known = {name for row in rows.values() for name in row.names}
     grouped = {u.n for u in active if u.item is not None}
-    shown: dict[QuoteSpanV1, Effect] = {}
+    shown: dict[QuoteSpanV1, Effect] = {} if questions is None else questions
     # The vote on extra words is shared, but a possible change may
     # authorize its own words only under its own number.
     plans: dict[_Choice, list[QuoteSpanV1]] = {}
@@ -364,33 +489,11 @@ def source_clauses(
         spoken: set[QuoteSpanV1] = set()
         partial: set[QuoteSpanV1] = set()
         if not additional and not any(part in refused for part, _ in pieces):
-            spoken.update(part for part, _ in pieces if any(
-                span.byte_start + a <= part.byte_start and part.byte_end <= span.byte_start + b
-                for a, b in aligned) and not any(
-                span.byte_start + a <= part.byte_start and part.byte_end <= span.byte_start + b
-                for a, b in shared))
-            others = shown_terms("\n".join(text.encode()[a:b].decode() for a, b in shared))
-            # A pair of characters on both sides of a cut is said by neither side.
-            apart = shown_terms(text) - shown_terms("\n".join(body for _, body in pieces))
-            spoken.difference_update(_turned(
-                [(part, body) for part, body in pieces if part in spoken], own))
-            partial.update(spoken)
-            spoken.intersection_update(_telling(
-                spoken, pieces, ranges, fact_terms(request), others | apart, own))
-            partial.difference_update(spoken)
-            spoken.update(part for part, _ in pieces if part in spellings)
-            # A boundary inside a clause can leave a connective on the
-            # unaligned side. Keep it outside the new vote.
-            edges = {span.byte_start + edge for pair in aligned for edge in pair}
-            bearing = [_bearing(part, body) if part not in spoken and (
-                part.byte_start in edges or part.byte_end in edges) else (part, body)
-                for part, body in pieces]
-            partial.update(new for (old, _), (new, _) in zip(pieces, bearing, strict=True)
-                           if old in partial)
-            pieces = bearing
-        if not additional and not gaps and len(pieces) <= 1:
+            spoken, partial, pieces = _spoken_pieces(
+                span, text, pieces, aligned, shared, ranges, own, spellings, fact_terms(request))
+        if not additional and not gaps and not shared and len(pieces) <= 1:
             continue
-        if quoted and not joined and all(
+        if quoted and not joined and not shared and all(
             row.memory_id in selected and text == row.statement
             for row in own
         ):
@@ -438,6 +541,11 @@ def source_clauses(
     def closed(unit: UnitV1) -> UnitV1:
         if unit not in active or not any((unit.n, s) in plans for s in unit.sources):
             return unit
+        if positive is not None:
+            # Only reviewed clauses carry proof. The fallback below for an
+            # untouched footprint must never certify its leftover gaps.
+            positive.setdefault((unit.n, unit.row), []).extend(
+                p for s in unit.sources for p in allowed.get((unit.n, s), ()))
         parts = tuple(dict.fromkeys(
             p for s in unit.sources for p in allowed.get((unit.n, s), [s])))
         if parts == unit.sources:
@@ -445,7 +553,13 @@ def source_clauses(
         if not parts and unit.after is None and unit.item is not None and unit.row in agreed_rows:
             clauses = [shown[p].memory_id for s in unit.sources
                        for p in plans.get((unit.n, s), ()) if p in shown]
-            if unchecked.isdisjoint(clauses):
+            # A unanimous refusal of every piece of a distinct, retained
+            # assertion leaves nothing to mask. Keep actual ballot gaps.
+            if unchecked.isdisjoint(clauses) and not (unit.row in rows and all(
+                    all(p in shown for p in plans[unit.n, s])
+                    and _retained_assertion(
+                        s, texts[s], rows[unit.row], rows, refused_rows, request)
+                    for s in unit.sources)):
                 unchecked.update(clauses[:1])
             return unit.model_copy(update={"sources": (), "exact_sources": True})
         if not parts and (unit.item is None or unit.after is not None or not any(

@@ -355,6 +355,7 @@ class _Addresses:
     written: dict[str, str]
     aliases: set[frozenset[str]]
     replies: list[str]
+    reciprocal_opening: bool
 
     def same_listener(self, first: str, second: str) -> bool:
         """Require a direct alias or a short form with no competing reference.
@@ -372,11 +373,13 @@ class _Addresses:
 
 def _addresses(
     messages: Sequence[MessageRecord], labels: LabelView, read: Readability,
+    *, speaker: str | None = None,
 ) -> _Addresses | None:
     """Whom the two voices of one request address in a plain two-voice exchange.
 
     The request must be nothing but two alternating voices, the authenticated user and
-    the assistant slot, without labels, metadata speakers or withheld text.
+    the assistant slot, without labels or withheld text. Only a matching
+    explicit second speaker may be present.
     Count only opening addresses. Keep replies for checking whether the listener
     also uses an addressed name elsewhere in the conversation.
     """
@@ -386,6 +389,7 @@ def _addresses(
     written: dict[str, str] = {}
     texts: list[str] = []
     replies: list[str] = []
+    openers: list[str] = []
     previous: str | None = None
     for message in messages:
         head = _head(message.parts)
@@ -394,8 +398,12 @@ def _addresses(
         role = head.role
         text = read.render_masked(message.parts).text
         if (role not in addressed or role == previous or labels.turns(message.key)
-                or head.speaker_entity is not None or head.source_participant is not None
+                or head.source_participant is not None
                 or WITHHELD_MARKER in text):
+            return None
+        if head.speaker_entity is not None and (
+                role != MESSAGE_ROLE_ASSISTANT or speaker is None
+                or name_norm(head.speaker_entity) != speaker):
             return None
         previous = role
         texts.append(text)
@@ -403,10 +411,13 @@ def _addresses(
             replies.append(text)
         if name := _addressee(text):
             addressed[role][name_norm(name)] += 1
+            if len(texts) <= 2:
+                openers.append(fold(assertion_tokens(text[:64])[0].text))
             if role == MESSAGE_ROLE_USER:
                 written.setdefault(name_norm(name), name)
     return _Addresses(addressed[MESSAGE_ROLE_USER], addressed[MESSAGE_ROLE_ASSISTANT],
-                      written, addressed_aliases(texts, written), replies)
+                      written, addressed_aliases(texts, written), replies,
+                      len(texts) >= 4 and len(openers) == 2 and openers[0] == openers[1])
 
 
 def _counterpart(
@@ -423,7 +434,15 @@ def _counterpart(
     mine, theirs = addresses.mine, addresses.theirs
     repeated = [{name for name, count in counts.items() if count >= 2}
                 for counts in (mine, theirs)]
-    known = [name for name in mine if name not in theirs and met(name)]
+    # A previous meeting cannot resolve two competing voices in today's replies.
+    if not mine.keys().isdisjoint(theirs):
+        return None
+    callers = repeated[1] or theirs.keys()
+    if len(callers) > 1:
+        longest = max(callers, key=len)
+        if any(len(name) < 2 or not longest.startswith(name) for name in callers):
+            return None
+    known = [name for name in mine if met(name)]
     if len(known) > 1:
         return None
     # A single known listener needs no second introduction. When several
@@ -431,10 +450,15 @@ def _counterpart(
     if known and all(addresses.same_listener(known[0], name)
                      for name in repeated[0] or mine.keys()):
         return known[0]
-    if not all(len(group) == 1 for group in repeated) or not repeated[0].isdisjoint(repeated[1]):
+    # Matching opening addresses locate both roles. Require a further address
+    # in another exchange and no competing name on either side.
+    if (addresses.reciprocal_opening and len(mine) == len(theirs) == 1
+            and any(repeated) and not all(repeated)):
+        return next(iter(mine))
+    if not all(len(group) == 1 for group in repeated):
         return None
     (listener,), (speaker,) = repeated
-    if not mine.keys().isdisjoint(theirs) or any(map(occupied, mine)):
+    if any(map(occupied, mine)):
         return listener
     earlier = meetings.get((speaker, listener), set()) & mine.keys()
     matches = [name for name in earlier if addresses.same_listener(name, listener)]
@@ -461,6 +485,29 @@ def _named(
             continue
         found[message.key] = (head, head.speaker_entity)
     return found
+
+
+def _complete_speakers(
+    messages: Sequence[MessageRecord], labels: LabelView, read: Readability,
+    named: dict[MessageKey, tuple[EvidenceRecord, str]],
+) -> None:
+    """Fill only unnamed replies supported by the caller and reciprocal addresses."""
+    names = {name_norm(name) for _, name in named.values()}
+    if len(names) != 1:
+        return
+    (norm,) = names
+    missing = [(message.key, head) for message in messages if message.key not in named
+               and (head := _head(message.parts)) is not None
+               and head.role == MESSAGE_ROLE_ASSISTANT and head.speaker_entity is None]
+    if not missing:
+        return
+    found = _addresses(messages, labels, read, speaker=norm)
+    if (found is None or set(found.mine) != {norm} or len(found.theirs) != 1
+            or norm in found.theirs):
+        return
+    _, name = next(iter(named.values()))
+    for key, head in missing:
+        named[key] = (head, name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,7 +549,9 @@ def dialogue_labels(
 
     A caller may name that person itself: an assistant-slot message whose metadata
     carries a ``speaker`` and no participant tuple had a name but no participant either,
-    so it gets the same implicit label under the name the caller gave.
+    so it gets the same implicit label under the name the caller gave. Fill a
+    missing label only if both voices address each other unambiguously and
+    every supplied name agrees with the user's address.
 
     It settles nothing in an AI agent's session (``agent_provenance.session_host``),
     where the assistant is never a second person, and nothing while a stored entity
@@ -544,7 +593,9 @@ def dialogue_labels(
         if session_host(session_id) is not None:
             continue
         named = _named(members, labels)
-        if not named:
+        if named:
+            _complete_speakers(members, labels, read, named)
+        else:
             found = _addresses(members, labels, read)
             if found is None:
                 continue

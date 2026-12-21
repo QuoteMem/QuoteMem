@@ -113,13 +113,14 @@ from quotemem.store.entities import register_schemas
 from quotemem.store.failures import constraint_violation
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.forget_values import values_key
+from quotemem.store.guard_add import valid_ranges, within_mask
 from quotemem.store.hb_runtime import HBRuntime
 from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows
 from quotemem.store.metadata import StrictModel
 from quotemem.store.pending_recall import (
     PendingRecallReferenceRegistry,
 )
-from quotemem.store.readable_effect import READABLE_KINDS
+from quotemem.store.readable_effect import READABLE_KINDS, remaining
 from quotemem.store.reference_context import (
     contextual_references,
 )
@@ -160,6 +161,7 @@ from quotemem.store.sealed_rows import (
 )
 from quotemem.store.withheld_bytes import (
     WithheldSeal,
+    merged_ranges,
     restore,
     sealed_of,
     sealed_tombstone,
@@ -312,6 +314,8 @@ class RowWrite:
 
     kind: str
     row: StrictModel
+    add_mask: tuple[tuple[int, int], ...] = ()
+    """Original message byte bounds for a fresh Add's withholding, never persisted."""
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True, eq=False)
@@ -2581,8 +2585,21 @@ class Writer:
         from quotemem.service.forget_answers import somebody_there
         from quotemem.store.input_fence import require_input_mutation_allowed
 
+        masks: dict[str, tuple[tuple[int, int], ...]] = {}
+        if ticket.scope_id is not None and any(row.withheld_spans for row in evidence):
+            from quotemem.ingestion.late_message import forgotten_ranges
+
+            # An Add overtaken before embedding can arrive with prefilled parts.
+            # Derive their bounds from the received source, never the supplied mask.
+            owner = self.get_row("run", ticket.run_id or "")
+            if owner is None:
+                raise QuoteMemError("binding_mismatch", "An Add needs its reception Run")
+            projected = forgotten_ranges(self, ticket.scope_id, request, owner["created_at"])
+            for row in evidence:
+                if row.withheld_spans:
+                    masks[row.object_id] = tuple(projected.ranges.get(row.ordinal, ()))
         if (HOOKS.commit_filters or HOOKS.commit_fields) and ticket.scope_id is not None:
-            evidence = _hooked_evidence(self, ticket.scope_id, evidence, ticket.run_id)
+            evidence = _hooked_evidence(self, ticket.scope_id, evidence, ticket.run_id, masks)
         prepared = self._prepare_add_commit(
             ticket,
             request,
@@ -2700,7 +2717,13 @@ class Writer:
                 received = (reception.received_at if reception.received_at is not None
                             else cast(int | None, run.get("created_at")))
                 source_rows = self._withhold_forgotten_values(
-                    port, ticket, received, source_rows)
+                    port, ticket, received, source_rows, masks)
+            for part, row in zip(prepared.parts, source_rows, strict=True):
+                if row.withheld_spans or row.text != part.text:
+                    prior: dict[str, Any] = {"text": part.text, "byte_start": part.byte_start,
+                                             "withheld_spans": []}
+                    if not within_mask(prior, row.model_dump(), masks.get(row.object_id, ())):
+                        raise QuoteMemError("consent_exceeded", "Unbound Add withholding")
             recent = dict(value.recent)
             if prepared.overflow is not None:
                 reference = self.put_artifact(
@@ -2825,6 +2848,7 @@ class Writer:
     def _withhold_forgotten_values(
         self, port: ForgottenValues, ticket: WriteTicket, received_at: int | None,
         rows: Sequence[EvidenceRowV1],
+        masks: dict[str, tuple[tuple[int, int], ...]] | None = None,
     ) -> list[EvidenceRowV1]:
         """``rows`` (one Add's Evidence, being ordered) with every occurrence of a marked
         value the Add said before its mark withheld beside what each part withholds already
@@ -2839,9 +2863,16 @@ class Writer:
         result: list[EvidenceRowV1] = []
         for row in rows:
             found = ranges.get(row.object_id)
+            if found and masks is not None:
+                masks[row.object_id] = (*masks.get(row.object_id, ()),
+                                        *sorted(valid_ranges(row.model_dump(), found)))
             written = None if not found else withheld_row(
                 row.model_dump(mode="json"), found, reason="forgotten_value",
                 run_id=cast(str, ticket.run_id), seal=self.withheld_seal)
+            if found and any(remaining(found, merged_ranges(written or row.model_dump()))):
+                # An independent kept-secret mark cannot be discarded to fit
+                # the range budget or turned into permission to hide a gap.
+                raise QuoteMemError("budget_exceeded", "The Add cannot seal every marked value")
             result.append(row if written is None else EvidenceRowV1.model_validate(written))
         return result
 
@@ -7061,6 +7092,20 @@ class Writer:
             before: set[tuple[Any, ...]] = set() if old is None else {
                 (span["byte_start"], span["byte_end"], span["reason"], span["run_id"])
                 for span in old["withheld_spans"]}
+            # A commit filter can identify a value inside a range the
+            # forget already sealed. Keep the scrub trigger for that run
+            # without applying an input filter to the stored text.
+            if old is not None and committer and HOOKS.commit_filters:
+                new = [(s["byte_start"], s["byte_end"]) for s in row["withheld_spans"]
+                       if s["reason"] == "forgotten" and s["run_id"] == committer
+                       and (s["byte_start"], s["byte_end"], s["reason"], committer) not in before]
+                if new:
+                    ref = _row_ref(write)
+                    request = _filter_input(self, row["scope_id"], [cast(EvidenceRowV1, write.row)],
+                                            [ref], committer)
+                    if any(a <= start < end <= b for start, end in commit_filtered(
+                            request).get(ref, ()) for a, b in new):
+                        found.add(committer)
             # A forget's own run (its forgotten_value spans) is queued too though it holds no
             # records: one empty check, kept on purpose as the safe side.
             found.update(
@@ -8337,9 +8382,16 @@ class Writer:
 
         for kind, row in removed:
             check_deletion(kind, row, latest=latest)
-        self.readable_guard().prepared(
-            self, ticket, {key: row.model_dump(mode="json") for key, row in written.items()
-                           if key[0] in READABLE_KINDS}, gone, now=updated_at)
+        guard = self.readable_guard()
+        readable: dict[tuple[str, str], Mapping[str, Any]] = {
+            key: row.model_dump(mode="json") for key, row in written.items()
+            if key[0] in READABLE_KINDS}
+        masks = {cast(EvidenceRowV1, item.row).object_id: item.add_mask
+                 for item in rows if item.kind == "evidence" and item.add_mask}
+        if masks:
+            guard.prepared(self, ticket, readable, gone, now=updated_at, add_masks=masks)
+        else:
+            guard.prepared(self, ticket, readable, gone, now=updated_at)
         anchored = self._anchored_entities(parsed, removed, latest)
         plan = self._materialize_plan(parsed)
         if journal_rows:
@@ -9991,16 +10043,13 @@ def _filtered[R: StrictModel](writer: Writer, row: R, ranges: Sequence[tuple[int
                               run_id: str) -> R:
     """``row``, an Evidence part, with the message bytes ``ranges`` give inside it withheld as
     ``restated_forgotten`` under ``run_id`` beside its own withheld ranges, filled and sealed
-    (``memory_commit.withheld_row``); a range outside the part is cut to it."""
+    (``memory_commit.withheld_row``); a range outside the part is dropped."""
     from quotemem.store.memory_commit import withheld_row
 
     data = row.model_dump()
-    start, end = int(data["byte_start"]), int(data["byte_end"])
-    inside = [(max(low, start), min(high, end)) for low, high in ranges
-              if min(high, end) > max(low, start)]
-    if data["state"] != "active" or not inside:
+    if data["state"] != "active" or not ranges:
         return row
-    written = withheld_row(data, inside, reason="restated_forgotten", run_id=run_id,
+    written = withheld_row(data, ranges, reason="restated_forgotten", run_id=run_id,
                            seal=writer.withheld_seal)
     return row if written is None else type(row).model_validate(written)
 
@@ -10063,7 +10112,9 @@ def _hooked_rows(writer: Writer, scope_id: str, rows: Sequence[RowWrite],
     ``run_id`` (`_filtered`), and the builders' field values. A withholding the row's model
     refuses stops the write; a builder's refused values are dropped."""
     out = list(rows)
-    if HOOKS.commit_filters:
+    # Apply input filters at reception only. A transaction later changing a
+    # stored row must supply its own bounds and cannot rescan unrelated text.
+    if HOOKS.commit_filters and received_at is not None:
         index = [i for i, item in enumerate(out) if item.kind == "evidence"]
         if index:
             if run_id is None:
@@ -10073,20 +10124,30 @@ def _hooked_rows(writer: Writer, scope_id: str, rows: Sequence[RowWrite],
             evidence = [cast(EvidenceRowV1, out[i].row) for i in index]
             request = _filter_input(writer, scope_id, evidence, refs, run_id, received_at)
             found = commit_filtered(request)
-            if received_at is not None and any(
+            if any(
                 row.role == MESSAGE_ROLE_TOOL and row.trust_tier == UNTRUSTED for row in evidence
             ):
                 from quotemem.store.forgotten_needles import tool_repetitions
 
                 tools = [msg for msg in request.messages if msg.role == MESSAGE_ROLE_TOOL]
-                found.update(tool_repetitions(writer, scope_id, tools))
+                for key, hits in tool_repetitions(writer, scope_id, tools).items():
+                    found[key] = tuple(sorted(set(found.get(key, ())).union(hits)))
             for i, ref in zip(index, refs, strict=True):
                 if ref in found:
+                    # An approved message interval may cross a part boundary.
+                    # Keep only the intersection with this named part.
+                    part = cast(EvidenceRowV1, out[i].row)
+                    inside = [(max(low, part.byte_start), min(high, part.byte_end))
+                              for low, high in found[ref]]
+                    allowed = tuple(sorted(valid_ranges(part.model_dump(), inside)))
                     out[i] = RowWrite(out[i].kind,
-                                      _filtered(writer, out[i].row, found[ref], run_id))
+                                      _filtered(writer, part, allowed, run_id), allowed)
     if HOOKS.commit_fields:
         built = commit_fields(_fields_input(writer, scope_id, out))
         for i, item in enumerate(out):
+            if item.kind == "evidence":
+                # A field builder has no authority to edit reception or its mask.
+                continue
             values = built.get(_row_ref(item))
             if not values:
                 continue
@@ -10098,13 +10159,19 @@ def _hooked_rows(writer: Writer, scope_id: str, rows: Sequence[RowWrite],
 
 
 def _hooked_evidence(writer: Writer, scope_id: str, evidence: Sequence[EvidenceRowV1],
-                     run_id: str | None) -> list[EvidenceRowV1]:
+                     run_id: str | None,
+                     masks: dict[str, tuple[tuple[int, int], ...]]) -> list[EvidenceRowV1]:
     """An Add's ``evidence`` after the commit hooks (`_hooked_rows`). The rows are not
     stamped yet (their ``ingested_at`` is the reception's placeholder), so the filters read
     the time they are ordered as their receipt."""
-    return [cast(EvidenceRowV1, item.row) for item in _hooked_rows(
+    rows = _hooked_rows(
         writer, scope_id, [RowWrite("evidence", row) for row in evidence], run_id,
-        time.time_ns() // 1_000_000)]
+        time.time_ns() // 1_000_000)
+    for item in rows:
+        if item.add_mask:
+            key = cast(EvidenceRowV1, item.row).object_id
+            masks[key] = (*masks.get(key, ()), *item.add_mask)
+    return [cast(EvidenceRowV1, item.row) for item in rows]
 
 
 _log = logging.getLogger(__name__)

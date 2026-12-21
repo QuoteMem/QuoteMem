@@ -47,6 +47,10 @@ def taken_facts(
     for unit in units:
         if unit.n not in taken or unit.item is None or unit.now is None:
             continue
+        # A spelling-only answer retains the complete statement. Its original
+        # intervals are checked independently of the statements that went.
+        if unit.after == unit.now:
+            continue
         key = f"{unit.item.memory_id}:{unit.item.part}"
         if key in rows:
             continue

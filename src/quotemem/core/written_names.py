@@ -156,9 +156,14 @@ def _gendered(first: str, second: str) -> bool:
             and {first[-1], second[-1]} in ({"o", "a"}, {"a", "e"}))
 
 
+def is_name_word(word: str) -> bool:
+    """Whether a folded Latin word can be a name, including a familiar given name."""
+    return _LATIN.match(word) is not None and word not in COMMON_WORDS
+
+
 def possible_typo(word: str) -> bool:
     """A folded Latin word outside the common word and given name sets."""
-    return _LATIN.match(word) is not None and word not in COMMON_WORDS and word not in GIVEN_NAMES
+    return is_name_word(word) and word not in GIVEN_NAMES
 
 
 def near_spelling(token: str, name: str) -> bool:
@@ -278,7 +283,7 @@ def name_words(text: str) -> tuple[str, ...]:
     for word in _runs(text):
         folded = fold(word)
         if (not word[:1].isupper() or (len(word) > 1 and word.isupper())
-                or _LATIN.match(folded) is None or folded in COMMON_WORDS):
+                or not is_name_word(folded)):
             continue
         found.append(word)
     return tuple(found)

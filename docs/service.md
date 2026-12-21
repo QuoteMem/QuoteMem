@@ -4,18 +4,20 @@ This page covers installing the Python package, running `quotemem serve` and its
 
 ## Start fresh
 
-**0.6.1 starts with an empty folder. Import your conversations.**
+**From 0.6.1 or 0.6.2, keep your folder.** 0.6.4 opens their data folder as
+it is. Stop the service, update QuoteMem and start it again.
 
-This applies to every earlier release, 0.6.0 included. Before you start
-0.6.1, quit connected agents and stop the old service. Keep the old data folder
+**From 0.6.0 or an earlier release, start with an empty folder. Import your
+conversations.** Before you start the new release, quit connected agents and
+stop the old service. Keep the old data folder
 separate. If you use the default location, move the folder aside while the
 service is stopped. If you set `QUOTEMEM_DATA_DIR` or pass `--data-dir`,
 choose a new, empty directory. See [Configuration](configuration.md)
 for the default location.
 
-If 0.6.1 finds an old store, it stops with a message and leaves your memories
-as they are. `export`, `rebuild` and `compact` refuse it too. The release that
-made the store can still open it.
+If QuoteMem finds a store from 0.6.0 or earlier, it stops with a message and
+leaves your memories as they are. `export`, `rebuild` and `compact` refuse it
+too. The release that made the store can still open it.
 
 After setup, [import past conversations](#import-past-conversations) from
 Claude Code, Codex or Cursor. Import reads the original chat files. It

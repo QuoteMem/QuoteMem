@@ -825,8 +825,46 @@ def member_constraints(
     return MemberConstraintsV1(atomicity)
 
 
-_NAMES_REPLACED: Final = re.compile(r",\s+(?:and\s+|but\s+)?not\s+\S", re.IGNORECASE)
+_NAMES_REPLACED: Final = re.compile(r",\s+(?:and\s+|but\s+)?not\s+(?=\S)", re.IGNORECASE)
 """A statement that names the value it replaces: "<subject> is <new>, not <old>"."""
+
+
+def _named_replacement(statement: str) -> tuple[str, str] | None:
+    """Split the explicit contrast that can authorize a correction on its own."""
+    match = _NAMES_REPLACED.search(statement)
+    if match is None:
+        return None
+    return statement[:match.start()], statement[match.end():]
+
+
+def correction_parts(statement: str) -> tuple[str, str]:
+    """Separate the asserted value from the value explicitly denied by a correction.
+
+    Args:
+        statement: A proposed or previously stored statement.
+
+    Returns:
+        The main assertion and the replaced text, empty without a contrast.
+    """
+    return _named_replacement(statement) or _replacement(statement) or (statement, "")
+
+
+def same_field(current: Sequence[str], prior: Sequence[str]) -> bool:
+    """Compare ordered field labels, allowing an earlier value marked as past.
+
+    Args:
+        current: The label tokens before the proposed identifier.
+        prior: The corresponding tokens on the nominated head.
+
+    Returns:
+        Whether the labels match exactly or differ only by a past marker
+        that also declares the earlier value ended.
+    """
+    if current == prior:
+        return True
+    return (bool(current) and len(prior) == len(current) + 1
+            and list(current) == [word for word in prior
+                                  if word not in _PAST_MARKERS or word not in _ENDING_WORDS])
 
 
 def explicit_correction(statement: str, corrects_text: str | None) -> bool:
@@ -853,7 +891,7 @@ def explicit_correction(statement: str, corrects_text: str | None) -> bool:
         # False
         ```
     """
-    return corrects_text is not None or _NAMES_REPLACED.search(statement) is not None
+    return corrects_text is not None or _named_replacement(statement) is not None
 
 
 def settle_relation(relation: str, *, denied: bool, naming_head: bool, names: bool) -> str:

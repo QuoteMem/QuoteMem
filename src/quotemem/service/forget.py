@@ -18,6 +18,7 @@ there what it takes of the kept secrets, ``quotemem.agent.admin``).
 from __future__ import annotations
 
 import time
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -53,9 +54,9 @@ from quotemem.api.memory_many import (
     OfferedEditV1,
     SelectedMemoryV1,
 )
-from quotemem.core import privacy_epoch
+from quotemem.core import forget_thinking, privacy_epoch
 from quotemem.core.bootstrap import InitializedWorkspace
-from quotemem.core.entities import USER, QuoteSpanV1
+from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget import ForgetReceiptV3
 from quotemem.core.forget_consent import PART_WHOLE, ItemRef
@@ -71,9 +72,13 @@ from quotemem.core.identity import (
     new_ulid,
     scope_id,
 )
+from quotemem.core.privacy import clause_pieces
 from quotemem.core.query import ScopeV1
+from quotemem.core.recall_agent import request_sentences
+from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT
 from quotemem.decide.typed_call import Send
 from quotemem.forget.effect import judge
+from quotemem.forget.guard import bound_spans
 from quotemem.forget.parse import (
     command_range,
     issued_request,
@@ -88,7 +93,7 @@ from quotemem.forget.request_record import (
     SaidV1,
 )
 from quotemem.forget.rules import limits_apart, limits_within
-from quotemem.forget.units import CandidateRow
+from quotemem.forget.units import CandidateRow, subtract_spans
 from quotemem.forget_kernel.api import PublicRemainKind, Surface
 from quotemem.forget_kernel.surfaces import one_reading
 from quotemem.ingestion.authorization import check_add_grant
@@ -105,6 +110,7 @@ from quotemem.service.forget_answers import (
 )
 from quotemem.service.forget_choice import ForgetChoices
 from quotemem.service.forget_core import At, store_core
+from quotemem.service.forget_evidence import original_evidence, quote_texts, readable_pieces
 from quotemem.service.forget_hooks import (
     REQUEST_FOUND,
     REQUEST_NOT_FOUND,
@@ -133,7 +139,14 @@ from quotemem.service.forget_outcome import (
     refused_outcome,
 )
 from quotemem.service.forget_parts import applying_parts, cut_offers
-from quotemem.service.forget_preview import Previews, ShownRow
+from quotemem.service.forget_preview import (
+    Previews,
+    ShownRow,
+    selected_sources,
+    translated_echo,
+    voted_clause,
+    within_sources,
+)
 from quotemem.service.forget_reach import shadow_candidates
 from quotemem.service.forget_receipt import project_add_forget_receipt, project_statement_replay
 from quotemem.service.forget_resume import restore_statement_resume
@@ -166,7 +179,9 @@ from quotemem.service.request_key import (
     turn_context,
 )
 from quotemem.store.add_outcome import read_admitted_add
+from quotemem.store.consent import PlanExceeds
 from quotemem.store.erasure_gate import gate_for, hold_generation
+from quotemem.store.forget_admission import names_replaced, names_value, naming_parts
 from quotemem.store.forget_ledger import (
     NOTHING_MATCHED,
     TERMINAL,
@@ -177,8 +192,14 @@ from quotemem.store.forget_ledger import (
     LedgerError,
     ledger_of,
 )
-from quotemem.store.forget_request import ForgetRequests, request_id, request_key, requests_of
-from quotemem.store.forget_run import ForgetOutcome, ForgetOwner, PlanExceeds, workspace_embedding
+from quotemem.store.forget_request import (
+    ForgetRequests,
+    echo_sources,
+    request_id,
+    request_key,
+    requests_of,
+)
+from quotemem.store.forget_run import ForgetOutcome, ForgetOwner, workspace_embedding
 from quotemem.store.indexed import MAX_PAGE_SIZE
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.records_scrub import queue_queries
@@ -187,6 +208,63 @@ from quotemem.store.writer import Writer
 type ChatWatch = Callable[[str, str, str], AbstractContextManager[object]]
 """What runs around one in-chat forget run that asks to forget something, given the Add's
 user, session and request ids."""
+
+
+def _replaced_source(
+    writer: Writer, scope: ScopeV1, statement: str, span: QuoteSpanV1,
+) -> bool:
+    """Recover the speaker of a nominated contrast from the enclosing sentence."""
+    with writer.write_scope():
+        row = original_evidence(writer, span.evidence_id)
+    if row is None or (row["scope_kind"], row["scope_id"]) != (scope.scope_kind, scope.scope_id):
+        return False
+    for base, piece in readable_pieces(row):
+        if not base <= span.byte_start < span.byte_end <= base + len(piece.encode()):
+            continue
+        for start, end in request_sentences(piece):
+            text = piece[start:end]
+            offset = base + len(piece[:start].encode())
+            if not offset <= span.byte_start < span.byte_end <= offset + len(text.encode()):
+                continue
+            if not names_replaced(text, statement, unsure=False):
+                return False
+            for low, high in clause_pieces(text):
+                clause = text.encode()[low:high].decode()
+                for a, b in naming_parts(clause, [statement], strict=True):
+                    if offset + low + len(clause[:a].encode()) != span.byte_start:
+                        continue
+                    # A nominated clause can end just before the sentence's final mark.
+                    stop = offset + low + len(clause[:b].encode())
+                    if stop >= span.byte_end and all(
+                            unicodedata.category(c).startswith("P") for c in
+                            text.encode()[span.byte_end - offset:stop - offset].decode()):
+                        return True
+    return False
+
+
+def _repeat_sources(
+    statement: str, text: str, span: QuoteSpanV1, *, voted: bool,
+    writer: Writer, scope: ScopeV1,
+) -> tuple[QuoteSpanV1, ...]:
+    """Bind a nominated echo to the assertion or the unique value it repeats.
+
+    A vote for a mixed sentence cannot select its other clauses. An explicit
+    replacement names only the prior value, even when the entire clause was found.
+    """
+    if not text or len(text.encode()) != span.byte_end - span.byte_start:
+        return ()
+    if aligned := bound_spans(statement, text, span):
+        return aligned
+    replaced = names_replaced(text, statement, unsure=False) or (
+        names_value(text, [statement]) and _replaced_source(writer, scope, statement, span))
+    if not voted and not replaced:
+        return ()
+    if voted and not replaced and len(clause_pieces(text)) == 1:
+        return (span,)
+    bound = echo_sources(statement, text, span)
+    if not bound and voted and not replaced:
+        return voted_clause(statement, text, span)
+    return bound
 
 
 def read_answer[Key: str](
@@ -327,6 +405,9 @@ class ForgetService:
         self._core = store_core(
             self._writer, self._owner, self._records, judge=judge, reach=shadow_candidates,
             clock=self._now, after=lambda act: self._statement_forget().after_steps()(act),
+            nearby=lambda scope, targets: self._statement_forget().nearby(scope, targets),
+            handled=lambda scope, session, record, result: self._statement_forget().handled_here(
+                scope, session, record, result),
             about=lambda scope, ids, asked: self._statement_forget().who_about(
                 scope, ids, asked),
             clauses=lambda scope, asked, said: self._statement_forget().own_clauses(
@@ -348,11 +429,13 @@ class ForgetService:
         """The core's pick over nominated sentences, with the statement planner's judge."""
         return self._statement_forget().sentence_pick()(statements, spans, rows, picked=picked)
 
+    @forget_thinking.explicit_call
     def prepare_many(self, request: MemoryManyPrepareV1) -> MemoryManyPreparedV1:
         """Prepare the ordered direct selection in one authenticated scope."""
         with self._writer.reading_revisions(), _read_once():
             return self.grouped.prepare(request)
 
+    @forget_thinking.explicit_call
     def forget_many(self, request: MemoryManyConfirmV1) -> MemoryManyResponseV1:
         """Check every pinned revision before admitting the series."""
         return self.grouped.confirm(request)
@@ -392,6 +475,7 @@ class ForgetService:
             for row in self._writer.indexed_reader().scope_fences(scope.scope_id)
         )
 
+    @forget_thinking.explicit_call
     def prepare_memory_forget(
         self, request: MemoryForgetPrepareRequestV1,
     ) -> MemoryForgetPreparedV2:
@@ -424,7 +508,7 @@ class ForgetService:
 
     def _draft_memory(
         self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetPrepareRequestV1,
-        *, commands: Sequence[QuoteSpanV1] = (), selection: Set[str] = frozenset(),
+        *, selection: Set[str] = frozenset(), unresolved: list[QuoteSpanV1] | None = None,
     ) -> tuple[MemoryForgetPreparedV2, tuple[QuoteSpanV1, ...], tuple[ItemRef, ...]]:
         """Read one selected head for a single or grouped preview, the sentences that repeat it
         and the other memories that tell it. Issue no write intent."""
@@ -454,6 +538,59 @@ class ForgetService:
         wordings: tuple[ForgetRewordV1, ...] = ()
         spans: Sequence[QuoteSpanV1] = () if sentences is None else sentences.spans
         if sentences is not None:
+            # The selection proves one statement. Echo nominations need an occurrence of
+            # that assertion or an independent judgment of that sentence against it.
+            snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
+            statement = snapshot.statement
+            repeats = list(sentences.copies)
+            originals: list[QuoteSpanV1] = []
+            voted = [(entry.span, entry.text.encode()) for entry in sentences.judged
+                     if entry.voted and entry.target and entry.asked == frozenset((0,))
+                     and entry.excluded is None]
+            for span, text in zip(spans, quote_texts(writer, spans), strict=True):
+                approved = any(
+                    span.evidence_id == vote.evidence_id and vote.byte_start <= span.byte_start
+                    and span.byte_end <= vote.byte_end
+                    and raw[span.byte_start - vote.byte_start:
+                            span.byte_end - vote.byte_start] == text.encode()
+                    for vote, raw in voted)
+                bound = _repeat_sources(statement, text, span, voted=approved,
+                                        writer=writer, scope=scope)
+                if not bound:
+                    bound = translated_echo(
+                        writer, snapshot, span, text, voted=approved,
+                        replaced=partial(_replaced_source, writer, scope, span=span))
+                    if bound:
+                        originals.append(bound[0])
+                if unresolved is not None and not bound and not approved:
+                    # The sentence was nominated as an echo. A missing vote
+                    # leaves it readable, even if the post-check misses it.
+                    with writer.write_scope():
+                        source = original_evidence(writer, span.evidence_id)
+                    if source and source["role"] == MESSAGE_ROLE_ASSISTANT:
+                        unresolved.append(span)
+                repeats.extend(bound)
+            if told and not originals and len(snapshot.quote_spans) == 1:
+                reader = self._statement_forget()
+                kept = reader._heads(scope, told)  # pyright: ignore[reportPrivateUsage]
+                for survivor in kept.values():
+                    if (survivor.anchors != snapshot.anchors or len(survivor.quote_spans) != 1
+                            or not names_replaced(survivor.statement, statement, unsure=False)):
+                        continue
+                    cite, = survivor.quote_spans
+                    said, = quote_texts(writer, [cite])
+                    aligned = translated_echo(
+                        writer, snapshot, cite, said, voted=False,
+                        replaced=partial(names_replaced, said, unsure=False))
+                    if aligned:
+                        # The kept row attests only the first speaker's original
+                        # predicate. Never include the survivor's citation here.
+                        originals.append(aligned[0])
+                        repeats.append(aligned[0])
+                        break
+            spans = selected_sources(writer, self._owner, scope, {mid}, [*spans, *originals],
+                                     repeats=repeats)
+            sentences = replace(sentences, spans=tuple(spans))
             statements = self._statement_forget()
             offers = statements.memory_edits(scope, mid, told, selection)
             edits = [OfferedEditV1(
@@ -480,7 +617,7 @@ class ForgetService:
             mentions = [SelectedMemoryV1(memory_id=row.memory_id, revision_id=row.revision_id,
                                          statement=row.statement)
                         for row in heads if row.memory_id in fixed]
-        restating = tuple(dict.fromkeys((*spans, *commands)))
+        restating = tuple(dict.fromkeys(spans))
         expires = self._now() + INTENT_TTL_MS
         if forget_hooks.wants_facts():
             forget_hooks.prepared(prepare_facts(
@@ -519,17 +656,28 @@ class ForgetService:
         key = self._selection_key(grant, request)
         found = self._records.load(
             scope, request_id(self._writer, scope, key, key, ParsedRequest()))
-        if found is None or request.local_only:
+        if found is None:
             return ()
+        return tuple(span for unit in found.units for span in unit.sources)
+
+    def _selection_cuts(
+        self, scope: ScopeV1, request: MemoryForgetPrepareRequestV1,
+        repeats: Sequence[QuoteSpanV1],
+    ) -> tuple[QuoteSpanV1, ...]:
+        """Freeze the selection's entire mask once, before showing its preview."""
         _, cuts = self._owner.preview_plan(
             scope, [request.memory_id], allowed=frozenset(), listed=frozenset({request.memory_id}),
-            restating=[span for unit in found.units if unit.item is None for span in unit.sources])
-        return cuts
+            restating=repeats)
+        return selected_sources(self._writer, self._owner, scope, {request.memory_id}, cuts,
+                                repeats=repeats, edits=request.reword)
 
     def _prepare_memory(
         self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetPrepareRequestV1,
     ) -> MemoryForgetPreparedV2:
-        prepared, sources, tells = self._draft_memory(scope, grant, request)
+        unresolved: list[QuoteSpanV1] = []
+        prepared, sources, tells = self._draft_memory(
+            scope, grant, request, unresolved=unresolved)
+        cuts = self._selection_cuts(scope, request, sources)
         key = self._selection_key(grant, prepared.confirmation)
         with self._writer.write_scope():
             head = self._writer.get_row("revision", request.expected_revision_id)
@@ -537,12 +685,21 @@ class ForgetService:
                 raise QuoteMemError("operation_conflict", "The selected version is gone")
             # What it corrected goes with it: the wrong fact never shows again.
             shown = [ShownRow(request.memory_id, request.expected_revision_id,
-                              head["snapshot"]["statement"]),
+                              head["snapshot"]["statement"], sources=subtract_spans(cuts, sources)),
                      *starmap(ShownRow, self._owner.refuted(scope, [request.memory_id]))]
             shown += [ShownRow(row.memory_id, row.revision_id, row.statement, row.after)
                       for row in prepared.edits if row.memory_id in request.reword]
+            # Remember an unaligned, sole citation for the receipt only. It
+            # cannot be recovered from the consumed head on a retry.
+            unseen: tuple[QuoteSpanV1, ...] = ()
+            if self._owner.checks_result() and not request.local_only:
+                cover, shared = self._statement_forget().memory_cover(scope, request.memory_id)
+                if not shared and len(cover) == 1 and subtract_spans(cover, cuts) == cover:
+                    unseen = cover
+                unseen = tuple(dict.fromkeys((*unseen, *subtract_spans(unresolved, cuts))))
             Previews(self._writer, self._now).show(
-                scope, grant, key=key, rows=shown, sources=sources, tells=tells,
+                scope, grant, key=key, rows=shown, sources=within_sources(sources, cuts),
+                tells=tells, exact=True, unseen=unseen,
                 expires=prepared.expires_at)
         return prepared
 
@@ -592,7 +749,9 @@ class ForgetService:
                 scope, request.intent_key, request.reword) if request.reword else ()
             prepared = self._owner.prepare(
                 scope, grant, session_id=request.client_session_id, memory_id=request.memory_id,
-                expected_revision_id=request.expected_revision_id, restating=consent.sources,
+                expected_revision_id=request.expected_revision_id,
+                restating=within_sources(consent.sources, (
+                    span for unit in found.units if unit.item is None for span in unit.sources)),
                 support_only=True, allowed=[], listed=sorted(consent.whole()),
                 local_only=request.local_only, consent=consent, rewordings=wordings)
             return prepared.intent_key, record, found.mentions
@@ -645,7 +804,7 @@ class ForgetService:
         self, scope: ScopeV1, request: MemoryForgetRequestV1, before: Before,
         losses: set[str], kept_values: tuple[forget_hooks.SpanRef, ...],
         corrections: tuple[forget_hooks.RemainRef, ...] = (),
-        tells: Sequence[ItemRef] = (),
+        tells: Sequence[ItemRef] = (), unseen: Sequence[QuoteSpanV1] = (),
     ) -> Outcome:
         """Run the by-ID veto and independent outcome judge on the final readable state.
         Each memory of ``tells`` that can still be read is named as what still tells it."""
@@ -679,11 +838,17 @@ class ForgetService:
                 self._writer, scope, before.wish, before.rows, applied=True, clock=self._now,
                 remains=(*veto.remains, *corrections,
                          *(forget_hooks.RemainRef(
+                             Surface.EVIDENCE.value, q.evidence_id,
+                             PublicRemainKind.UNCHECKED.value)
+                           for q, text in zip(unseen, quote_texts(self._writer, unseen),
+                                              strict=True) if text.strip()),
+                         *(forget_hooks.RemainRef(
                     Surface.MEMORY_HEAD.value, key, PublicRemainKind.BUNDLED.value)
                     for key in sorted(losses))),
                 announced=announced, blocked=not veto.clear,
                 linked=[(key, head.statement) for key, head in told.items()])
 
+    @forget_thinking.explicit_call
     def forget_memory(
         self, request: MemoryForgetRequestV1,
     ) -> MemoryForgetResponseV2 | MemoryForgetResponseV3:
@@ -722,10 +887,11 @@ class ForgetService:
                     records.end(scope, record, "done", (1,), outcome.receipt_ref)
                     before, losses, kept_values = self._sweep_memory(
                         scope, request, before, started, outcome, cover, shared, admitted=intent)
+                settled = records.load(scope, record)
                 result = self._judge_memory(
                     scope, request, before, losses, kept_values,
                     self._statement_forget().ended_remains(scope, ended) if ended else (),
-                    tells)
+                    tells, settled.unseen if settled else ())
         except (Refusal, PlanExceeds) as refused:
             # A hook refused the forget, or the store found it would change more than the
             # person chose: a final incomplete answer of what it refused, with no receipt
@@ -760,6 +926,7 @@ class ForgetService:
             controller_run_id=outcome.controller_run_id, receipt_ref=receipt_ref,
             receipt=outcome.receipt, scope_state=scope_state, remains=remains, local=state)
 
+    @forget_thinking.explicit_call
     def forget_deleted(self, user_id: str, memory_id: str, revision_id: str,
                        session_id: str, *, page: Sequence[str] = ()) -> None:
         """Forget one memory of a user being deleted (``agent.admin``'s ``delete_user``) by the
@@ -800,6 +967,7 @@ class ForgetService:
             intent=prepared.intent_key)
         records.end(scope, record, "done", (1,), result.receipt_ref)
 
+    @forget_thinking.explicit_call
     def prepare_choice_forget(
         self, request: MemoryForgetStatementPrepareRequestV1,
     ) -> MemoryForgetStatementPreparedV1:
@@ -830,6 +998,7 @@ class ForgetService:
                 "operation_conflict", "The forget request is unavailable",
             ) from error
 
+    @forget_thinking.explicit_call
     def prepare_statement_forget(
         self, request: MemoryForgetStatementPrepareRequestV1,
     ) -> MemoryForgetStatementPreparedV1 | MemoryManyPreparedV1:
@@ -974,6 +1143,7 @@ class ForgetService:
             scope, grant, SaidV1(route="plugin", role="user", evidence=evidence, issued=issued),
             text, _places(reading), session=session, turn=turn)
 
+    @forget_thinking.in_chat_call
     def open_chat_requests(
         self, request: AddRequestV1, asked: Sequence[AskedWords],
     ) -> dict[str, str]:
@@ -1011,6 +1181,7 @@ class ForgetService:
                     at=At(request.session_id, answer_turn or turn, answer_turn is not None))
         return found
 
+    @forget_thinking.in_chat_call
     def asking_turn(self, request: AddRequestV1) -> str | None:
         """The turn of the person who can answer what this Add asks; None: nobody is there."""
         scope, _ = self._scope(request.user_id)
@@ -1194,6 +1365,7 @@ class ForgetService:
         finally:
             queue_queries(self._writer, scope.scope_id, now=self._now())
 
+    @forget_thinking.in_chat_call
     def forget_in_chat(
         self, *, user_id: str, session_id: str, statements: Sequence[str],
         request_id: str | None = None, whole: Set[str] = frozenset(),
@@ -1287,6 +1459,7 @@ class ForgetService:
             forgotten=sum(bool(row.memory_id) for row in done), changed=0, marked=0,
             withdrawn=0, calls=0, withheld=sum(not row.memory_id for row in done))
 
+    @forget_thinking.in_chat_call
     def forget_add_request(self, request: AddRequestV1) -> ChatForgetOutcome | None:
         """Carry out the settled requests of a completed Add using its own authorization.
 
@@ -1429,6 +1602,7 @@ class ForgetService:
             text, _places(row.reading)))
         return self.open_chat_requests(request, [asked])[asked.words]
 
+    @forget_thinking.in_chat_call
     def add_request_forgets(self, request: AddRequestV1) -> list[dict[str, object]] | None:
         """Report retained effects for the exact Add turn without sending provider inputs.
 
@@ -1542,6 +1716,7 @@ class ForgetService:
             raise QuoteMemError("operation_conflict", str(error)) from error
         return list(ordered.values())
 
+    @forget_thinking.in_chat_call
     def read_forget_requests(
         self, request: MemoryForgetReadRequestV1,
     ) -> MemoryForgetReadResponseV1:
@@ -1639,6 +1814,7 @@ class ForgetService:
                     status="choose", choices=choices, choose_ref=ref, requests=[])
         return response
 
+    @forget_thinking.in_chat_call
     def chat_requests(self, *, user_id: str, texts: Sequence[str]) -> tuple[str, ...] | None:
         """What an Add's user messages ask to forget, as the request parse reads them (the
         parse its admission read, `forget_hooks.chat_requested`); None without a reading."""
@@ -1646,6 +1822,7 @@ class ForgetService:
         return forget_hooks.chat_requested(scope.scope_id, texts,
                                            WriterStore(self._writer, self._now))
 
+    @forget_thinking.in_chat_call
     def recorded_add_forgets(self, request: AddRequestV1) -> list[ChatForgetRequest] | None:
         """Read a completed native Add's saved results without asking its parser again."""
         scope, _ = self._scope(request.user_id)
@@ -1656,6 +1833,7 @@ class ForgetService:
                 return None
             return self._statement_forget().recorded_add_forgets(scope, request)
 
+    @forget_thinking.in_chat_call
     def add_forgets(
         self, *, user_id: str, request_id: str, statements: Sequence[str],
     ) -> tuple[list[ChatForgetRequest], int]:
@@ -1666,6 +1844,7 @@ class ForgetService:
         scope, _ = self._scope(user_id)
         return self._statement_forget().add_forgets(scope, request_id, statements)
 
+    @forget_thinking.explicit_call
     def forget_statement(
         self, request: MemoryForgetStatementRequestV1, *, recheck: bool = False,
     ) -> MemoryForgetStatementResponseV1:

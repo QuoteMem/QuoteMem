@@ -26,7 +26,8 @@ from quotemem.core.privacy import clause_pieces
 from quotemem.core.query import ScopeV1
 from quotemem.core.recall_agent import content_terms, request_sentences
 from quotemem.core.statement import name_norm, token_contained, token_seq, token_spans
-from quotemem.forget.request_record import UnitV1
+from quotemem.forget.request_record import ForgetRequestV1, UnitV1, rows_refused
+from quotemem.forget.source_clauses import shared_bearer
 from quotemem.forget.units import CandidateRow
 from quotemem.forget_kernel.api import Surface
 from quotemem.forget_kernel.surfaces import BARRIER, StoreSurfaces
@@ -34,6 +35,7 @@ from quotemem.service.forget_evidence import quote_texts
 from quotemem.service.forget_hooks import Refusal, RemainRef
 from quotemem.service.forget_parts import BoundWish, bound_wish, read_sources
 from quotemem.service.forget_sequence import WriterStore, commit_seq
+from quotemem.store.erasure_gate import gate_for
 from quotemem.store.forget_run import asks_everything, naming_only
 from quotemem.store.session_labels import stored_labels
 from quotemem.store.writer import Writer
@@ -49,6 +51,29 @@ class SharedCitation:
     event: str
     role: QuoteSpanV1
     name: str = field(repr=False)
+
+
+def subject_only(
+    scope: ScopeV1, heads: Heads, record: ForgetRequestV1 | None, taken: Set[str],
+) -> frozenset[tuple[str, str]]:
+    """Bind a subject-only citation to the exact revision before its removal."""
+    if record is None or not (words := record.words):
+        return frozenset()
+    removed = {u.row for u in record.units if u.item and u.item.part == WHOLE
+               and u.row in taken and u.asked and not u.protected
+               and u.exact_sources and not u.sources}
+    if not removed:
+        return frozenset()
+    refused = rows_refused(record.units, taken)
+    kept = {u.row for u in record.units if u.item and u.item.part == WHOLE
+            and u.row in refused}
+    if not kept:
+        return frozenset()
+    rows = heads(scope, sorted(removed | kept))
+    return frozenset(
+        (key, rows[key].revision_id) for key in removed if key in rows
+        and any(shared_bearer(rows[key], rows[other], words)
+                for other in kept if other in rows))
 
 
 def shared_citations(
@@ -443,8 +468,16 @@ def _read(
     Early parts and Search have their own readers. Never query a provider.
     """
     store = WriterStore(writer, clock, scope)
-    surfaces = StoreSurfaces(store, early_parts=store.early_texts, search_probe=store.search_probe,
-                             skip_missing=True)
+    search = store.search_probe
+
+    def probe(key: str, values: Sequence[str]) -> Iterable[tuple[str, str]]:
+        if search is None:
+            return ()
+        with gate_for(writer).verifying(scope.scope_id):
+            return tuple(search(key, values))
+
+    surfaces = StoreSurfaces(store, early_parts=store.early_texts,
+                             search_probe=probe if search is not None else None, skip_missing=True)
     readings: list[Reading] = []
     supports = {part.quote.evidence_id for row in rows for part in row.parts if part.quote}
     attributed = source_readings(rows)

@@ -37,7 +37,10 @@ def history_wordings(writer: Writer, scope_id: str,
         for span in row.get("withheld_spans") or ():
             if span["run_id"] in runs[row["object_id"]]:
                 phrase = raw[span["byte_start"] - base:span["byte_end"] - base].decode()
-                phrases.add(phrase.strip())
+                # Splitting a shared citation can leave a separator in a
+                # range of its own. It is not a value to remove on other turns.
+                if token_seq(phrase):
+                    phrases.add(phrase.strip())
     return phrases
 
 
@@ -92,14 +95,14 @@ def history_forms(stones: Iterable[Mapping[str, Any]],
     from quotemem.core.forget_reword import value_pattern
 
     values = _values(stones)
-    forms = [value_pattern(value) for value in values if value.strip()]
+    forms = [value_pattern(value) for value in values if token_seq(value)]
     # Do not enlarge an existing mask to cover the rest of a sentence.
     extra: set[str] = set()
     for phrase in wordings:
         if phrase and not any(form.search(phrase) for form in forms):
             extra.add(phrase)
         extra.update(_quoted_values(phrase))
-    forms.extend(value_pattern(value) for value in extra - values if value.strip())
+    forms.extend(value_pattern(value) for value in extra - values if token_seq(value))
     return forms
 
 

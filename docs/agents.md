@@ -93,9 +93,11 @@ only for a service URL on this computer (`QUOTEMEM_URL` unset, or
 
 ### Starting 0.6.1 after an earlier release
 
-Stop the old service, quit connected tools and set the old data folder
-aside. Start 0.6.1 with an empty data folder. Replacing the program leaves
-existing data in place. See [Start fresh](service.md#start-fresh) before
+From 0.6.1 or 0.6.2, stop the service, replace the program and restart the
+agent: the new release opens the same data folder as it is. From 0.6.0 or
+earlier, stop the old service, quit connected tools and set the old data
+folder aside. Start the new release with an empty data folder. Replacing the
+program leaves existing data in place. See [Start fresh](service.md#start-fresh) before
 opening the new app. After setup, restart the agent so it loads the new
 plugin. Use [import](service.md#import-past-conversations) for saved chats.
 

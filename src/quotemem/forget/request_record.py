@@ -129,6 +129,34 @@ class _Frozen(StrictModel):
     model_config = ConfigDict(frozen=True)
 
 
+_Ballots = Annotated[tuple[EffectAnswer, ...], BeforeValidator(_array), Field(max_length=8)]
+
+
+class PartBindingV1(_Frozen):
+    """Coordinates of one phrase in a translated head and in its sole citation."""
+
+    bounds: _Range
+    quote: QuoteSpanV1
+
+
+class BasisV1(_Frozen):
+    """Original judgments for this revision and effect, discarded with the live request."""
+
+    context: _Ballots
+    effect: _Ballots
+    remainder: _Ballots
+    # Primary same-fact, part, identity, unrelated and total slots. A side nomination
+    # can locate a detail but contributes no vote.
+    roles: Annotated[tuple[int, int, int, int, int], BeforeValidator(_array)]
+    nominated: bool
+    split: bool
+    blocked: bool
+    tied: bool
+    majority: bool = Field(default=False, exclude_if=lambda value: not value)
+    resolution: Literal["smaller", "whole"] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+
+
 class UnitV1(_Frozen):
     """One numbered change of one memory, closed once judged.
 
@@ -159,6 +187,12 @@ class UnitV1(_Frozen):
         default=None, exclude_if=_absent)
     details: Annotated[tuple[_Range, ...], BeforeValidator(_array),
                        Field(max_length=16, exclude_if=_absent)] = ()
+    bindings: Annotated[tuple[PartBindingV1, ...], BeforeValidator(_array),
+                        Field(max_length=16, exclude_if=_absent)] = ()
+    spelling: Annotated[HexDigest, OpaqueIdSpec("digest")] | None = Field(
+        default=None, exclude_if=_absent)
+    """The exact unrecorded spelling offered by itself, never a whole-memory grant."""
+    basis: BasisV1 | None = Field(default=None, exclude_if=_absent)
     protected: bool = Field(default=False, exclude_if=lambda value: not value)
     """This change would take something that must stay, even after an answer."""
     remainder_unchecked: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -191,7 +225,21 @@ class UnitV1(_Frozen):
 
     @property
     def asked(self) -> bool:
-        """Every vote, and at least one, called it asked."""
+        """Use the settled majority only on a covered, independently judged effect."""
+        if self.basis and self.basis.resolution:
+            proof = self.basis
+            if (self.protected or self.choosable or proof.blocked or not self.item
+                    or len(proof.context) != 4 or proof.context.count(ASKED) != 2
+                    or self.votes != proof.effect):
+                return False
+            if proof.resolution == WHOLE:
+                return self.change == WHOLE and proof.context == self.votes
+            return (self.change == CUT and proof.tied and len(self.details) == 1
+                    and bool(self.sources) and ASKED in self.votes)
+        if (self.basis is not None and self.basis.majority and not self.choosable
+                and not self.protected
+                and len(self.votes) == 4 and self.votes == self.basis.effect):
+            return self.votes.count(ASKED) >= 3
         return bool(self.votes) and all(vote == ASKED for vote in self.votes)
 
 
@@ -319,6 +367,13 @@ class LeftV1(_Frozen):
 
     memory_id: _Local | None = Field(default=None, exclude_if=_absent)
     evidence_id: _Local | None = Field(default=None, exclude_if=_absent)
+    tied: bool = Field(default=False, exclude_if=lambda value: not value)
+    protected: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @property
+    def kind(self) -> Literal["tied", "protected", "readable"]:
+        """Keep the reason available after the ballots and text have expired."""
+        return "tied" if self.tied else "protected" if self.protected else "readable"
 
     @model_validator(mode="after")
     def names_one(self) -> Self:
@@ -337,9 +392,12 @@ class ForgetRequestV1(_Frozen):
         session: The keyed digest of the conversation its question is shown in.
         turn: The keyed digest of the turn it was said in, also before the turn is stored.
         named / whole: As `ParsedRequest` has them: the words its tombstones go under.
-        asked / limits / selects / told: Where the request stands in the message. ``asked``
-            outlives the end: a tagged turn may be stored after its forget, and is then withheld
-            by these positions, never by searching for words.
+        asked / limits / selects / told: Where the request stands in the message.
+        command_ranges: The part of ``asked`` this request may mask. Absent on an older
+            request, or when the two are equal. An empty tuple permits no command mask.
+            These positions outlive the request for a tagged turn stored after its forget.
+        command_offset: Where the complete read starts in its stored message, in bytes.
+            Zero for a whole message, None if the read could not be placed uniquely.
         mentions: Rows that still tell the thing and are not taken: ids without any text, so an
             ended record keeps them and a resend names the same rows.
         taken: The numbers carried out.
@@ -375,6 +433,10 @@ class ForgetRequestV1(_Frozen):
     words: SealedText | None = Field(default=None, repr=False)
     asked: Annotated[tuple[_Range, ...], BeforeValidator(_array),
                      Field(max_length=MAX_RANGES, exclude_if=_absent)] = ()
+    command_ranges: Annotated[tuple[_Range, ...], BeforeValidator(_array),
+                              Field(max_length=MAX_RANGES)] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+    command_offset: NonNegativeInt | None = Field(default=0, exclude_if=lambda value: value == 0)
     limits: Annotated[tuple[_Range, ...], BeforeValidator(_array),
                       Field(max_length=MAX_RANGES, exclude_if=_absent)] = ()
     selects: Annotated[tuple[_Range, ...], BeforeValidator(_array),
@@ -427,6 +489,10 @@ class ForgetRequestV1(_Frozen):
         if person != (self.said.role != ADMIN) or (
                 self.said.role == ADMIN) != (self.said.route == ADMIN):
             raise ValueError("The role and the route say the same of who asked")
+        if self.command_ranges is not None and (not person or any(
+                not any(a <= start < end <= b for a, b in self.asked)
+                for start, end in self.command_ranges)):
+            raise ValueError("A command mask must lie inside the person's request")
         live = self.state in LIVE
         if live and person and self.words is None:
             raise ValueError("A person's request keeps the person's words")
@@ -454,6 +520,11 @@ class ForgetRequestV1(_Frozen):
                 n for line in self.question.shown for n in line} <= {n for n, _ in keys}:
             raise ValueError("A line stands for numbers of its record")
         return self
+
+    def in_message(self, ranges: Sequence[_Range]) -> tuple[_Range, ...]:
+        """Place request-relative ranges on the stored turn. Answers have their own turn."""
+        base = self.command_offset
+        return () if base is None else tuple((a + base, b + base) for a, b in ranges)
 
     @property
     def live(self) -> bool:
@@ -486,10 +557,9 @@ class AdminFacts(_Frozen):
     - ``conversation``: a memory with no readable group outside that conversation;
     - ``enforce``: a memory whose first version and every cited part are younger than the
       tombstone it restates, and bytes of the named Adds alone;
-    - ``replay``: a memory that says a replayed tombstone's statement, or every cited part of
-      which comes from the named older Adds, for a tombstone that exists or a seed the journal
-      supplies (``seeded``);
-    - ``value``: a memory one of whose versions quotes one of the named spans.
+    - ``replay``: a memory that says a replayed tombstone's statement, or one from the
+      named older Adds that says the exact statement the journal supplies (``seeded``);
+    - ``value``: the active value mark belongs to the current assertion or its aligned quotes.
     """
 
     memory_ids: Annotated[tuple[_Local, ...], BeforeValidator(_array)] = ()
@@ -503,6 +573,8 @@ class AdminFacts(_Frozen):
     another request took what they asked for: what is younger than it counts as told since."""
     seeded: bool = False
     """A replay whose tombstone the journal supplies and this store does not hold yet."""
+    seeded_digest: HexDigest | None = None
+    """The replayed assertion's digest. An Add identity alone cannot name an assertion."""
 
 
 class ConsentRefused(QuoteMemError):
@@ -679,7 +751,7 @@ def allowed(record: ForgetRequestV1,
 
     An administration's record allows the units the store computed. Else the person picked
     every one of the numbers from the shown question, or every vote called every row of every
-    one of them asked; a choosable unit (`UnitV1.choosable`) only after the person answered.
+    one of them asked. A choosable unit needs an answer selecting that number.
     Nothing else allows anything, and no number is allowed in part.
 
     Raises:
@@ -695,7 +767,6 @@ def allowed(record: ForgetRequestV1,
         return ADMIN, units
     if record.answer is not None and set(wanted) <= set(record.answer.numbers):
         return BY_ANSWER, units
-    if all(unit.asked for unit in units) and (
-            record.answer is not None or not any(unit.choosable for unit in units)):
+    if all(unit.asked and not unit.choosable for unit in units):
         return BY_VOTES, units
     raise ConsentRefused("Not every vote called this asked, and nobody picked it")

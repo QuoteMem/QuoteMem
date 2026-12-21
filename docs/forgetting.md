@@ -279,6 +279,27 @@ and, if set, `$QUOTEMEM_STATE_DIR/forgotten`
 transcript and a provider's records can still contain copies. Use an encrypted disk when
 you need to protect the local data folder and its backups.
 
+## Four-reader ties
+
+For a linked memory in a broad request, three of four votes normally
+authorize whole removal. When two readers choose the whole memory, the
+default is to take a smaller supported edit and report what remains.
+The edit needs a vote for the detail and a precise match in its source.
+If no such edit is available, the disputed memory stays. An independently
+approved source passage still has its own decision.
+
+For controlled comparisons, set these environment variables on the service
+before starting it. The release defaults require no configuration.
+
+| Variable | Default | Options |
+| --- | --- | --- |
+| `QUOTEMEM_FORGET_TIE` | `smaller` | `smaller` takes the supported detail, `whole` permits whole removal, `none` grants no change from the tie alone. |
+| `QUOTEMEM_FORGET_WHOLE_THRESHOLD` | `3` | `2` makes two votes sufficient for whole removal, so the tie setting has no effect. |
+
+Unknown values fall back to each setting's default. These options leave
+existing protections, limits and source checks in force. A prepared request
+retains its decision through confirmation.
+
 ## Limits
 
 **Look in Memories after a forget.** Rarely, it can take a fact you did not

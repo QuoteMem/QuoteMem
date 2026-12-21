@@ -229,13 +229,14 @@ def whole(source: Source, handle: str) -> Parts:
     return Parts(source.memory_id, source.revision_id, source.bearer, text, (part,), (part.id,))
 
 
-def _content(text: str) -> bool:
+def has_content(text: str) -> bool:
+    """Whether a source fragment contains more than punctuation and spacing."""
     return any(not c.isspace() and not unicodedata.category(c).startswith("P") for c in text)
 
 
 def _unique(text: str, phrase: str) -> int | None:
     start = text.find(phrase)
-    if start < 0 or not _content(phrase) or text.find(phrase, start + 1) >= 0:
+    if start < 0 or not has_content(phrase) or text.find(phrase, start + 1) >= 0:
         return None
     return start
 
@@ -297,7 +298,7 @@ def _ground(source: Source, reading: ReadingV1, *, quoted: bool = True) -> Parts
             i == len(reading.parts) - 1
             and not piece.required
             and piece.kind == VALUE
-            and not _content(piece.text)
+            and not has_content(piece.text)
             and piece.text == piece.quoted
             and piece.text == statement[cursor:]
             and piece.q < len(source.quotes)
@@ -314,7 +315,7 @@ def _ground(source: Source, reading: ReadingV1, *, quoted: bool = True) -> Parts
         ):
             return None
         start = _unique(statement, piece.text)
-        if start is None or start < cursor or _content(statement[cursor:start]):
+        if start is None or start < cursor or has_content(statement[cursor:start]):
             return None
         if _unique(piece.text, piece.value) is None:
             return None
@@ -341,7 +342,7 @@ def _ground(source: Source, reading: ReadingV1, *, quoted: bool = True) -> Parts
         )
         if piece.required:
             required.append(part_id)
-    if _content(statement[cursor:]):
+    if has_content(statement[cursor:]):
         return None
     return Parts(
         source.memory_id,
@@ -398,7 +399,7 @@ def _aligned_purchase(source: Source, row: ReadingV1) -> tuple[Part, ...]:
     else:
         action = verb.text.removesuffix(item.text)
         left, _, right = action.partition(cost.text)
-        if not _content(left) or not _content(right):
+        if not has_content(left) or not has_content(right):
             return ()
     if not source.statement.startswith(actor.text + day.text + action + item.text):
         return ()
@@ -433,7 +434,7 @@ def _aligned_place(source: Source, row: ReadingV1) -> tuple[Part, ...]:
             return ()
         action = left.text[1 + len(city.text):]
     prefix = left.text[0] + city.text
-    if (not _content(action) or not source.statement.startswith(actor.text + prefix + action)
+    if (not has_content(action) or not source.statement.startswith(actor.text + prefix + action)
             or not left.text[0].isalpha() or left.text[0].isascii()):
         return ()
     location = city.model_copy(update=dict(text=prefix, quoted=prefix, value=city.text,
@@ -477,7 +478,7 @@ def unplaced(source: Source, handle: str, reading: ReadingV1) -> Parts | None:
     parts: list[Part] = []
     required: list[str] = []
     for i, piece in enumerate(reading.parts):
-        if not _content(piece.text) or not _content(piece.quoted):
+        if not has_content(piece.text) or not has_content(piece.quoted):
             return None
         value = piece.value or piece.text
         quoted_value = piece.quoted_value or piece.quoted
@@ -535,7 +536,7 @@ def _phrases(source: Source, reading: ReadingV1) -> tuple[Part, ...]:
         ):
             return ()
         if start is None or span is None:
-            if _content(piece.text):
+            if has_content(piece.text):
                 return ()
             continue
         offset = len(statement[:start].encode())

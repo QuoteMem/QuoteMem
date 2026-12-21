@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Literal, cast
 
+from quotemem.core import forget_thinking
 from quotemem.core.early_check import letter_scripts
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_forms import (
@@ -70,7 +71,7 @@ def translated_forms(
         reasoning_effort=binding.reasoning_effort, thinking="disabled",
     )
     try:
-        output = provider.infer(request).output
+        output = provider.infer(forget_thinking.apply(request)).output
     except QuoteMemError as error:
         if error.code not in {"provider_unavailable", "schema_invalid"}:
             raise

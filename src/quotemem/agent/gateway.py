@@ -2994,6 +2994,13 @@ class AgentGateway:
                 raise QuoteMemError("service_unhealthy", "The kept values cannot be read")
             spans = [QuoteSpanV1.model_validate(span)
                      for span in cast(list[object], fields.get("spans") or [])]
+            # A stale or mismatched revision is not a loss caused by this
+            # confirmation, even when settlement follows an unsuccessful call.
+            if targets:
+                heads = await asyncio.to_thread(store.memory_heads, user,
+                                                [memory for memory, _ in targets])
+                targets = [(memory, revision) for memory, revision in targets
+                           if heads.get(memory) == revision]
             values = await asyncio.to_thread(store.secret_values, user,
                                              [revision for _, revision in targets], spans, kept)
             preread: dict[str, list[object]] = {}
@@ -3033,9 +3040,7 @@ class AgentGateway:
 
     async def _also_forgotten(self, user: str | None,
                               document: dict[str, Any]) -> dict[str, Any]:
-        """A forget prepare's answer with the other memories its confirmation would forget
-        because they hold a kept value it removes, or one that holds or lies inside one,
-        each ``via: value``."""
+        """List the other memories holding a removed value or an explicit alias."""
         store, sweeps = self.store, self.sweeps
         confirmation = _object(document.get("confirmation"))
         if store is None or sweeps is None or user is None or confirmation is None:
@@ -3089,7 +3094,7 @@ class AgentGateway:
         if sweeps is None or user is None or sweep_id is None:
             return document
         try:
-            marked = await asyncio.to_thread(sweeps.mark, sweep_id)
+            marked = await asyncio.to_thread(sweeps.mark_committed, sweep_id)
         except Exception as error:  # noqa: BLE001 - marked again at the next start
             write_line({"event": "secret_sweep_failed", "error": type(error).__name__})
             return {**document, "secrets": {"swept": False, "pending": True}}

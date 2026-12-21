@@ -29,6 +29,7 @@ from quotemem.api.moment_reads import LiveMoments, Locator, Moment, MomentPlan, 
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_reword import member_removed
 from quotemem.core.query import ScopeV1
+from quotemem.core.readability import Readability
 from quotemem.core.recall_agent import SHADOW_PURPOSE
 from quotemem.core.recall_snapshot import RecallSnapshot
 from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
@@ -39,7 +40,6 @@ from quotemem.store.writer import Writer
 
 _ATTEMPTS: Final = 3
 _ACTIVE: Final = "active"
-_INDEXED: Final = "indexed"
 _TOOL_KIND: Final = "tool_result"
 _CORRECTION: Final = "supersedes"
 MAX_SHADOW_DIGESTS: Final = 4096
@@ -168,20 +168,30 @@ class SubjectReads:
         namers: dict[str, set[str]] = {USER: set()}
         keys: dict[str, set[str]] = {USER: set()}
         moments: dict[str, Moment] = {}
+        read = Readability(scope.scope_kind, scope.scope_id, now, root.get_source)
         for memory in listed:
             snapshot = memory.document.snapshot
             memory_id = memory.document.memory_id
+            # Listing omits an entire quote group when a sibling's forget
+            # cuts through it. For this same visible revision, recover only
+            # the coordinates of its still readable passages on this pin.
+            spans = snapshot.quote_spans
+            stored = cache.memory(scope.scope_id).document(memory_id)
+            if (stored and len(stored.snapshot.quote_spans) > len(spans)
+                    and stored.row.current_revision_id == memory.document.row.current_revision_id):
+                head = stored.snapshot
+                used = {i for g in read.sources(head) for i in head.support_groups[g]}
+                spans = [head.quote_spans[i] for i in sorted(used)]
             quoted: set[str] = set()
             locators: set[Locator] = set()
             effect = effects.get(memory_id)
             cut_parts: set[str] = ({part.evidence_id for part in plan.confirmation.spans}
                        if plan and effect and effect.effect == PlanEffect.REQUOTED else set())
-            for span in snapshot.quote_spans:
+            for span in spans:
                 if span.evidence_id in cut_parts:
                     continue
                 source = root.get_source(span.evidence_id)
-                if source is None or (source.scope_kind, source.scope_id) != (
-                        scope.scope_kind, scope.scope_id):
+                if source is None or not read.p_src(source):
                     continue
                 if source.role == MESSAGE_ROLE_TOOL or source.kind == _TOOL_KIND:
                     # Even mixed support must never let a tool supply an anchor.
@@ -189,14 +199,14 @@ class SubjectReads:
                     quoted.clear()
                     break
                 key = message_key(source.session_id, source.request_id, source.ordinal)
-                quoted.add(key)
-                if source.state != _ACTIVE or source.route_state != _INDEXED or (
-                        source.expires_at is not None and source.expires_at <= now):
-                    continue
                 passage = Locator(key, span.byte_start, span.byte_end)
-                locators.update(passage.excluding((part.byte_start, part.byte_end) for part in (
-                    *source.withheld_spans, *(cut for cut in planned
-                                              if cut.evidence_id == span.evidence_id))))
+                pieces = passage.excluding(sorted(
+                    [(part.byte_start, part.byte_end) for part in source.withheld_spans]
+                    + [(cut.byte_start, cut.byte_end) for cut in planned
+                       if cut.evidence_id == span.evidence_id]))
+                if pieces:
+                    quoted.add(key)
+                    locators.update(pieces)
             if not quoted:
                 continue
             anchors = {*(snapshot.anchors or (USER,)), *snapshot.about_entity_ids}
@@ -206,7 +216,7 @@ class SubjectReads:
                 continue
             cut = plan and not planned and any(
                 part.evidence_id == span.evidence_id and part.byte_start < span.byte_end
-                and span.byte_start < part.byte_end for span in snapshot.quote_spans
+                and span.byte_start < part.byte_end for span in spans
                 for part in plan.confirmation.spans)
             if effect and effect.effect == PlanEffect.REWORDED and effect.statement:
                 removed = member_removed(snapshot.statement, effect.statement)

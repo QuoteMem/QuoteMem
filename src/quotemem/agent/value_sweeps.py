@@ -15,8 +15,7 @@ machine every step of which is persisted, so a restart changes no outcome:
    memory it only hides from reads gives none, whether the words of a forget request hide
    it or a word the forget withholds in a sentence it quotes; a short value counts only
    where it stands with its label, ``value_port.KeptValues``)
-   are closed (``exact_values.closure``: every alias of each, and every registered long value
-   that holds one or lies inside one) and marked in the registry, and the marks are
+   are closed over their registered aliases and marked in the registry. The marks are
    published to the store's commits (``value_port.MarkedValues``) under the Writer mutex, at
    the mark's time. From then on every commit of user text checks them
    (``core.forgotten_values``).
@@ -195,7 +194,7 @@ class ValueSweeps:
         thread that takes it (the event loop included) never waits for a sweep."""
         self._running: set[str] = set()
         """The users whose sweep step runs now (`run_due`)."""
-        self._hidden: dict[str | None, tuple[int, int, SecretMatcher | None]] = {}
+        self._hidden: dict[str | None, tuple[int, int, SecretMatcher | None, int | None]] = {}
         self._watching: dict[str, float] = {}
         """The planned sweeps whose forget runs now, and since when (monotonic)."""
         self._unplanned: dict[tuple[str, str, str], float] = {}
@@ -229,7 +228,9 @@ class ValueSweeps:
     def _closed(self, registry: SecretRegistry, user_id: str, values: Iterable[str],
                 ) -> set[str]:
         known = registry.user_values(user_id)
-        return closure(values, known.values.keys(), known.groups, is_short)
+        # An explicit alias identifies the same value. Substring overlap with another
+        # registered value cannot extend the scope of the forget.
+        return closure(values, (), known.groups, is_short)
 
     def scope_marks(self, user_id: str, *, digests: Iterable[str] | None = None,
                     mark_ms: int | None = None) -> ScopeMarks:
@@ -297,6 +298,9 @@ class ValueSweeps:
         wanted = set(values)
         if registry is None or not (wanted or preread):
             return None
+        if source == "route":
+            preread = {"memories": dict(preread or {}),
+                       "sentences": self.store.sentences_read(user_id)}
         sweep_id = uuid.uuid4().hex
         self._watching[sweep_id] = time.monotonic()
         registry.sweep_put(SweepRow(
@@ -338,10 +342,17 @@ class ValueSweeps:
             return False
         return row is not None and row.state not in {"planned", "abandoned"}
 
+    def mark_committed(self, sweep_id: str) -> bool:
+        """Publish only the committed subset of a proposed route sweep, including on replay."""
+        registry, row = self._registry(), self._row(sweep_id)
+        if registry is None or row is None or row.state != "planned":
+            return row is not None and row.state not in {"planned", "abandoned"}
+        return self.mark(sweep_id, self._lost_values(registry, row))
+
     def mark(self, sweep_id: str, taken: Iterable[str] | None = None) -> bool:
-        """Mark what a planned sweep's forget took (``taken``, clear values; None: what the
-        plan read) and publish the marks under the Writer mutex; False when nothing was
-        taken (the sweep is abandoned)."""
+        """Publish an explicit set of values under the Writer mutex. None confirms every
+        named digest directly. A forget route must first project its actual losses through
+        `mark_committed`; a chat supplies its own measured losses."""
         self._watching.pop(sweep_id, None)
         registry, row = self._registry(), self._row(sweep_id)
         if registry is None or row is None or row.state != "planned":
@@ -362,7 +373,8 @@ class ValueSweeps:
         def publish() -> None:
             # Under the Writer mutex: every commit that began before has ended, and every
             # later one reads this mark (``core.forgotten_values``).
-            mark_ms = self.clock_ms()
+            # Delayed settlement or restart cannot move the cutoff past a later Add.
+            mark_ms = row.created_ms
             stamped.append(mark_ms)
             registry.mark(row.user_id, digests, mark_ms=mark_ms)
             registry.sweep_put(_with(row, state="marked", digests=tuple(digests),
@@ -441,6 +453,13 @@ class ValueSweeps:
         registry, row = self._registry(), self._row(sweep_id)
         if registry is None or row is None or row.state != "planned" or row.preread is None:
             return
+        self.mark(sweep_id, self._lost_values(registry, row, find))
+
+    def _lost_values(self, registry: SecretRegistry, row: SweepRow,
+                     find: KeptValues | None = None) -> set[str]:
+        """Only actual losses can seed a sweep, also after interruption or partial success."""
+        if row.preread is None:
+            return set()
         find = find or self.finder(row.user_id)
         values = registry.user_values(row.user_id)
         by_digest = {kept.digest: value for value, kept in values.values.items()}
@@ -448,21 +467,27 @@ class ValueSweeps:
         read = {memory: (str(entry[0]), [str(digest) for digest in entry[1]])
                 for memory, entry in memories.items()}
         before = {str(memory) for memory in cast(list[object], row.preread.get("withdrawn", []))}
-        withdrawn = self.store.withdrawn_memories(row.user_id) - before
+        withdrawn = (self.store.withdrawn_memories(row.user_id) - before
+                     if row.source == "chat" else set[str]())
         heads = self.store.memory_heads(row.user_id, sorted(read))
         sentences = row.preread.get("sentences")
+        if (find is not None and row.source == "chat" and "session_id" in row.add_ids
+                and "request_id" in row.add_ids):
+            chat = (row.add_ids["session_id"], row.add_ids["request_id"])
+            find = KeptValues(find.every, chat)
         taken: set[str] = (
             self.store.sentence_values(row.user_id, cast(dict[str, Any], sentences), find)
             if isinstance(sentences, dict) and find is not None else set())
         for memory, (revision, digests) in read.items():
             head = heads.get(memory)
             held = {by_digest[digest] for digest in digests if digest in by_digest}
-            if memory in withdrawn or head is None:
+            if memory in withdrawn or memory in heads and head is None:
                 taken |= held
-            elif head != revision:
-                taken |= held if find is None else held - self.store.memory_values(
-                    row.user_id, head, find)
-        self.mark(sweep_id, taken)
+            elif head is not None and head != revision and find is not None:
+                taken |= held - self.store.memory_values(row.user_id, head, find)
+        if row.source == "route":
+            return {value for value in taken if registry.key.digest(value) in row.digests}
+        return taken
 
     # Running ---------------------------------------------------------------------------
     def due(self) -> list[SweepRow]:
@@ -506,17 +531,8 @@ class ValueSweeps:
         return self.resumed
 
     def _resolve_route(self, row: SweepRow) -> None:
-        """A confirmed forget planned before a restart: marked when a target it read is
-        ended now, else abandoned."""
-        targets = [str(memory) for memory in (row.preread or {})]
-        if not targets:
-            self.abandon(row.sweep_id)
-            return
-        heads = self.store.memory_heads(row.user_id, targets)
-        if any(heads.get(memory) is None for memory in targets):
-            self.mark(row.sweep_id)
-        else:
-            self.abandon(row.sweep_id)
+        """Reconstruct the same per-target loss as a live confirmation."""
+        self.mark_committed(row.sweep_id)
 
     def run(self, row: SweepRow) -> SweepRow:
         """One step of a marked sweep: remove, look again, and record the result."""
@@ -693,21 +709,26 @@ class ValueSweeps:
     def hidden_values(self, user_id: str | None) -> SecretMatcher | None:
         """A matcher of every value whose sweep has not finished, and of every long value a
         forget marked in the last days, that reads hide while the switch is on (None
-        without any; ``user_id`` None: of every user). A ``planned`` sweep's values count
-        from the moment it is written, before its forget runs: between the forget's commit
-        and its mark a read already hides what the forget takes (`_planned_digests`). A
+        without any; ``user_id`` None: of every user). Between the forget's commit and its
+        mark a read already hides actual losses (`_lost_values`). A
         short value is hidden only while its sweep runs: ordinary words hold it too. Cached
-        until the registry changes, at most a minute."""
+        until the registry changes, or the store commits during a planned sweep, at most
+        a minute."""
         registry = self._registry()
         if registry is None:
             return None
         now = self.clock_ms()
         cached = self._hidden.get(user_id)
-        if cached is not None and cached[0] == registry.generation and now - cached[1] < 60_000:
+        if (cached is not None and cached[0] == registry.generation
+                and now - cached[1] < 60_000
+                and (cached[3] is None or cached[3] == self.store.change_seq())):
             return cached[2]
         generation = registry.generation
+        # Before the mark, the store may commit a change without advancing the registry.
+        planned = registry.sweeps(states={"planned"}, user_id=user_id)
+        seq = self.store.change_seq() if planned else None
         found = self._hidden_matcher(registry, user_id)
-        self._hidden[user_id] = (generation, now, found)
+        self._hidden[user_id] = (generation, now, found, seq)
         return found
 
     def _hidden_matcher(self, registry: SecretRegistry, user_id: str | None,
@@ -717,10 +738,12 @@ class ValueSweeps:
         planned: dict[str, set[str]] = {}
         for row in open_rows:
             if row.state == "planned":
-                planned.setdefault(row.user_id, set()).update(_planned_digests(row))
+                lost = self._lost_values(registry, row)
+                planned.setdefault(row.user_id, set()).update(self._digests(registry, lost))
         if not marks and not planned:
             return None
-        running = {(row.user_id, digest) for row in open_rows for digest in row.digests} | {
+        running = {(row.user_id, digest) for row in open_rows if row.state != "planned"
+                   for digest in row.digests} | {
             (user, digest) for user, found in planned.items() for digest in found}
         exact: list[str] = []
         digests: dict[str, bool] = {}
@@ -743,21 +766,6 @@ class ValueSweeps:
             return None
         return SecretMatcher(registry.key, digests, ExactValues.of(exact) or None, detect=False,
                              pieces=(*pieces, CutValues(tuple(exact), SHOWN_RUN)))
-
-
-def _planned_digests(row: SweepRow) -> set[str]:
-    """The digests of the values a ``planned`` sweep's forget may take: those it read of its
-    targets (``digests``) and, for a forget asked in chat, those of every memory it read
-    before it ran (``preread``)."""
-    found = set(row.digests)
-    memories = (row.preread or {}).get("memories", {})
-    if isinstance(memories, dict):
-        for entry in cast(dict[str, object], memories).values():
-            if isinstance(entry, list | tuple) and len(cast(Sequence[object], entry)) == 2:
-                values = cast(Sequence[object], entry)[1]
-                if isinstance(values, list | tuple):
-                    found.update(str(digest) for digest in cast(Sequence[object], values))
-    return found
 
 
 def _hidden(text: str, marks: ScopeMarks, matcher: SecretMatcher) -> str:

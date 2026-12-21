@@ -104,6 +104,9 @@ class TxnRows:
     the logical rows. ``Writer.commit_reseals`` stores them."""
     _names_apart: bool | None = field(default=None, init=False, repr=False)
     """`names_apart`, once asked."""
+    add_masks: dict[str, tuple[tuple[int, int], ...]] = field(
+        default_factory=dict[str, tuple[tuple[int, int], ...]], init=False)
+    """Approved byte ranges for Add withholding, independent of the final rows."""
 
     def get(self, kind: str, object_id: str) -> Row | None:
         """Return a row as the transaction leaves it: written, deleted (None) or stored."""
@@ -256,8 +259,9 @@ class TxnRows:
         """The transaction's post-images as Writer row writes, in write order."""
         from quotemem.store.writer import RowWrite
 
-        return [RowWrite(kind, DOMAIN_ADAPTERS[kind].validate_python(row))
-                for (kind, _identity), row in self.written.items()]
+        return [RowWrite(kind, DOMAIN_ADAPTERS[kind].validate_python(row),
+                         self.add_masks.get(identity, ()) if kind == "evidence" else ())
+                for (kind, identity), row in self.written.items()]
 
     def row_deletes(self) -> list[RowDelete]:
         """The transaction's deletes as Writer row deletes."""
@@ -368,45 +372,43 @@ def audit_entity_names(writer: Writer, *, collect: ColdRevisions | None = None) 
         QuoteMemError: ``parity_mismatch`` when a stored name differs from the
             derivation, one is missing or one is extra; fail closed.
     """
-    # Each active memory's head is found in one scan of the revisions rather than
-    # by a point read per memory, which re-decoded and re-cached every head
-    # snapshot one statement at a time.
-    heads: dict[str, list[dict[str, Any]]] = {}
-    active = 0
+    # Keep only the owner fields needed for names. An empty list marks a
+    # head already seen, so a duplicate cannot cover for a missing head.
+    heads: dict[str, list[tuple[str, str, str]]] = {}
     for item in writer.iter_rows("item"):
         if item["lifecycle_state"] == _ACTIVE:
-            heads.setdefault(item["current_revision_id"], []).append(item)
-            active += 1
-    found: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            heads.setdefault(item["current_revision_id"], []).append((
+                item["object_id"], item["scope_kind"], item["scope_id"],
+            ))
+    expected: set[tuple[Any, ...]] = set()
     for revision in writer.indexed_reader().cold_revisions():
         if collect is not None:
             collect.record(revision)
-        owners = heads.get(revision["object_id"], ())
-        if owners:
-            # Only the fields the derivation reads are kept, not the vector.
-            snapshot = revision["snapshot"]
-            head = {"object_id": revision["object_id"], "snapshot": {
-                "statement": snapshot["statement"],
-                "naming": snapshot["naming"] if snapshot["statement"] else (),
-            }}
-            found.extend((owner, head) for owner in owners)
-    if len(found) != active:
-        raise QuoteMemError("parity_mismatch", "An Item lost its head revision")
-    expected: set[tuple[Any, ...]] = set()
-    for item, head in found:
-        snapshot = head["snapshot"]
-        if not snapshot["statement"]:
+        owners = heads.get(revision["object_id"])
+        if owners is None:
             continue
-        for index, annotation in enumerate(snapshot["naming"]):
-            expected.add(_name_key({
-                "naming_revision_id": head["object_id"], "annotation_index": index,
-                "entity_id": annotation["entity_id"], "name": annotation["name"],
-                "name_norm": name_norm(annotation["name"]), "name_kind": annotation["name_kind"],
-                "naming_memory_id": item["object_id"], "scope_kind": item["scope_kind"],
-                "scope_id": item["scope_id"],
-            }))
-    stored = [_name_key(row) for row in writer.iter_rows("entity_name")]
-    if len(set(stored)) != len(stored) or set(stored) != expected:
+        if not owners:
+            raise QuoteMemError("parity_mismatch", "An Item head revision was repeated")
+        snapshot = revision["snapshot"]
+        if snapshot["statement"]:
+            for index, annotation in enumerate(snapshot["naming"]):
+                for memory_id, kind, scope_id in owners:
+                    expected.add(_name_key({
+                        "naming_revision_id": revision["object_id"], "annotation_index": index,
+                        "entity_id": annotation["entity_id"], "name": annotation["name"],
+                        "name_norm": name_norm(annotation["name"]),
+                        "name_kind": annotation["name_kind"], "naming_memory_id": memory_id,
+                        "scope_kind": kind, "scope_id": scope_id,
+                    }))
+        owners.clear()
+    if any(heads.values()):
+        raise QuoteMemError("parity_mismatch", "An Item lost its head revision")
+    for row in writer.iter_rows("entity_name"):
+        key = _name_key(row)
+        if key not in expected:
+            raise QuoteMemError("parity_mismatch", "Unexpected or duplicate stored entity name")
+        expected.remove(key)
+    if expected:
         raise QuoteMemError("parity_mismatch", "Stored entity names differ from their derivation")
     if collect is not None:
         collect.complete = True

@@ -1232,6 +1232,7 @@ def recall_pure(
     withdrawn: Collection[str] = (),
     lexical_only: bool = False,
     hidden: Hidden | None = None,
+    remainders: bool = False,
 ) -> tuple[ReturnedItemV1, ...]:
     """Rank a frozen query on a read-only snapshot with an explicit v4 policy.
 
@@ -1273,6 +1274,8 @@ def recall_pure(
         hidden: What an accepted forget of the scope withholds until its erasure ends
             (`Hidden`); None when nothing is withheld, the read then ranking exactly as
             without it.
+        remainders: Include current masked parts for a plain read whose delivery
+            rechecks the same masks and whose agent filter approves those parts.
 
     Returns:
         Bound locators in authoritative delivery order, with six-decimal scores.
@@ -1293,6 +1296,17 @@ def recall_pure(
         knowledge=knowledge,
         lexical_only=lexical_only,
     )
+    # A partial source's original terms and vector cover withheld bytes. Use only
+    # the masked documents prepared at this pin, including for BM25 and echoes.
+    extra = tuple(doc for doc in prepared.remainders if not hidden(doc)) if (
+        remainders and mode == "plain" and hidden is not None
+    ) else ()
+    if extra:
+        prepared = replace(
+            prepared, evidence=(*prepared.evidence, *extra),
+            evidence_statistics=prepared.evidence_statistics.changed(
+                (), (doc.sparse for doc in extra)),
+        )
     parameters = policy.parameters
     excluded = {(entry.kind, entry.object_id) for entry in (*query.exclude, *query.session_lru)}
     # What an accepted forget withholds never enters a channel, the re-rank pool or a
@@ -1318,6 +1332,7 @@ def recall_pure(
             | {("evidence", evidence_id) for evidence_id in prepared.others_evidence},
         )
         sources = {row.object_id: row for row in root.source_corpus(prepared.scope_id)}
+        sources.update((doc.row.object_id, doc.row) for doc in extra)
 
         def fold(member: _Scored) -> frozenset[str]:
             document = member.document.value

@@ -134,12 +134,10 @@ def _naming_only(statement: str, names: Sequence[str]) -> bool:
         "s", "is", "was", "are", "were", "has", "have", "had", "been", "now", "also", "currently",
         "still",
     })
-    nominal = not prefix or prefix == ("the", "user") or (
+    nominal = not prefix or (
         len(prefix) == 2 and prefix[0] in {"a", "an", "the"}
     ) or (len(prefix) == 3 and prefix[:2] == ("the", "user"))
-    if not nominal:
-        return False
-    return all(token in _NAMING_TAIL or token in name_tokens for token in tokens[first:])
+    return nominal and all(word in _NAMING_TAIL or word in name_tokens for word in tokens[first:])
 
 
 def normalize_alias_fact(
@@ -166,7 +164,7 @@ def normalize_alias_fact(
         return None
     all_known = [*(name for values in names.values() for name in values),
                  *(item.name for item in fact.naming)]
-    candidates: dict[tuple[str, str], tuple[str, str, str]] = {}
+    candidates: dict[tuple[str, str, str], tuple[str, str, str]] = {}
     for source, quote_start, quote_end in quoted:
         for start, end, sentence in _sentences(source.text, all_known):
             overlap_start, overlap_end = max(start, quote_start), min(end, quote_end)
@@ -193,9 +191,10 @@ def normalize_alias_fact(
             ):
                 continue
             subject = clause["subject"].strip()
+            subject_tokens = token_seq(subject)
             matches = [
                 (handle, name) for handle, values in names.items() for name in values
-                if token_contained(name, subject)
+                if (tokens := token_seq(name)) and subject_tokens[-len(tokens):] == tokens
             ]
             handles = {handle for handle, _ in matches}
             if len(handles) != 1:
@@ -206,15 +205,12 @@ def normalize_alias_fact(
             known = [name for item_handle, name in matches if item_handle == handle]
             # Only a closed possessive relationship may precede a known name;
             # a name inside a relational subject does not identify that subject.
-            subject_tokens = token_seq(subject)
             subject_name = max(known, key=len)
             name_tokens = token_seq(subject_name)
             prefix = subject_tokens[:-len(name_tokens)]
-            if subject_tokens[-len(name_tokens):] != name_tokens or (
-                prefix and not (
-                    prefix[-1] in _RELATIONS
-                    and tuple(prefix[:-1]) in {("my",), ("our",), ("the", "user", "s")}
-                )
+            if prefix and not (
+                prefix[-1] in _RELATIONS
+                and tuple(prefix[:-1]) in {("my",), ("our",), ("the", "user", "s")}
             ):
                 continue
             all_names = [alias, *names[handle], *(item.name for item in fact.naming)]
@@ -231,7 +227,14 @@ def normalize_alias_fact(
                 word[:1].isupper() for word in alias.split() if word not in {"de", "van", "von"}
             ):
                 continue
-            if handle == "user" and name_norm(subject_name) in {"i", "my"}:
+            if prefix:
+                # A relationship can distinguish two bearers of the same name.
+                # Keep it only when it belongs to the located naming quote.
+                if not token_contained(subject, source.text[overlap_start:overlap_end]):
+                    continue
+                subject_name = (f"The user's {prefix[-1]} {subject_name}"
+                                if prefix[0] == "my" else subject)
+            elif handle == "user" and name_norm(subject_name) in {"i", "my"}:
                 subject_name = "The user"
             tail = clause["tail"] or ""
             marker_words = token_seq(marker)
@@ -257,7 +260,9 @@ def normalize_alias_fact(
             statement = f"{subject_name} {predicate} {alias}{tail}"
             if not statement.endswith("."):
                 statement += "."
-            if (fact.kind == "state"
+            keeps_subject = (not prefix or token_contained(subject_name, fact.statement)
+                             or token_contained(subject, fact.statement))
+            if (keeps_subject and fact.kind == "state"
                     and not _RENAME.search(fact.statement)
                     and not has_qualification(fact.statement) and fact.naming) and all(
                 item.name_kind == "alias" and name_norm(item.name) == name_norm(alias)
@@ -266,7 +271,9 @@ def normalize_alias_fact(
                 predicate + " " + alias + tail, fact.statement,
             ):
                 statement = fact.statement
-            candidates[(handle, name_norm(alias))] = (handle, alias, statement)
+            candidates[(handle, name_norm(subject_name), name_norm(alias))] = (
+                handle, alias, statement,
+            )
     if len(candidates) != 1:
         return None
     handle, alias, statement = next(iter(candidates.values()))

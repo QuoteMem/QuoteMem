@@ -517,8 +517,18 @@ def _unreviewed(
         early.missed(key, seq, lambda evidence_id: (
             row := root.get_source(evidence_id)) is not None and any(
                 span.reason == "restated_forgotten" for span in row.withheld_spans), now_ms)
+    return _above_prefix(writer, root, key, early=early, seq=seq)
+
+
+def _above_prefix(
+    writer: Writer | ExistingStore, root: RecallSnapshot, key: str, *,
+    early: EarlyParts | None = None, seq: int = 0, required: bool = False,
+) -> _Unreviewed:
+    """For a completed-only read, no prefix means no released parts yet."""
     prefix = writer.get_control(f"completed_prefix:{key}")
     if prefix is None:
+        if required:
+            return _Unreviewed(frozenset(row.object_id for row in root.scope_sources(key)))
         return _Unreviewed()
     reviewed = int(prefix["value"]["accepted_prefix_commit_seq"])
     waiting = [row for row in root.scope_sources(key) if row.ingested_commit_seq > reviewed]
@@ -535,7 +545,7 @@ def _prefix_version(writer: Writer, scope: ScopeV1) -> int:
 
 def _joined(
     hidden: Hidden | None, parts: frozenset[str],
-    *, exclude_untrusted: bool = False,
+    *, exclude_untrusted: bool = False, exclude_quoting: bool = False,
 ) -> Hidden | None:
     """Exclude Evidence that still awaits review."""
     if not parts and not exclude_untrusted:
@@ -547,6 +557,10 @@ def _joined(
             if item.trust_tier == UNTRUSTED:
                 return True
         if isinstance(document, EvidenceDocument) and document.row.object_id in parts:
+            return True
+        if exclude_quoting and isinstance(document, MemoryDocument) and any(
+            span.evidence_id in parts for span in document.snapshot.quote_spans
+        ):
             return True
         return hidden is not None and hidden(document)
 
@@ -681,6 +695,7 @@ def scope_hiding(
     writer: Writer | ExistingStore, root: RecallSnapshot, scope: ScopeV1, *, now: int,
     digest: Callable[[str], str] | None, shown: RecallSnapshot | None = None,
     reviewed_only: bool = False, bind: Callable[[str, Any], str] | None = None,
+    settled_only: bool = False,
 ) -> Hiding:
     """What Search hides for the scope's user now: the one place its hiding rules are gathered.
 
@@ -698,14 +713,19 @@ def scope_hiding(
         bind: Content binding of a stopped store. A live Writer supplies its own.
         reviewed_only: Hide a part that waits for its review also where no early check runs
             (``QUOTEMEM_EARLY_SEARCH=0``), where a Search may show it.
+        settled_only: Require completed Adds even before a first forget. Exclude
+            pending parts and memories quoting them regardless of early clearance.
     """
     held = withheld_in(writer, scope.scope_id)
     agent = None if digest is None else AgentContext()
-    early = None if agent is None else known_early(writer)
-    unreviewed = _Unreviewed() if agent is None or (early is None and not reviewed_only) else (
-        _unreviewed(writer, root, scope, early, now))
+    if settled_only:
+        unreviewed = _above_prefix(writer, root, scope.scope_id, required=True)
+    else:
+        early = None if agent is None else known_early(writer)
+        unreviewed = _Unreviewed() if agent is None or (early is None and not reviewed_only) else (
+            _unreviewed(writer, root, scope, early, now))
     return Hiding(agent, held, unreviewed,
-                  _joined(_hidden(held), unreviewed.parts),
+                  _joined(_hidden(held), unreviewed.parts, exclude_quoting=settled_only),
                   withdrawn_memories(writer, scope.scope_id))
 
 
@@ -1234,7 +1254,7 @@ class SearchUseCase:
         projections = delivery_projections(
             shown, scope=scope, returned=returned, mode=mode, at_time=context.query_time,
             speakers=speakers, as_of=as_of,
-            remainders=agent is not None and self._interactive is not None,
+            remainders=agent is not None,
             join_parts=self._interactive is not None,
         )
         result = render_projections(

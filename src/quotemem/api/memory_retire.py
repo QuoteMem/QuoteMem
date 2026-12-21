@@ -15,9 +15,8 @@ so the successor's words are withheld there too and the old memory comes back
 ended without a surviving successor (``quotemem.agent.journal``), and the rebuild ends
 the memories of the new store that quote them through this module:
 
-- `memories_quoting` finds the active memories of one scope most of whose quoted
-  bytes lie in the named ranges: words of the ended memory, not a memory that
-  merely shares a few of them;
+- `memories_quoting` finds the active memories of one scope whose quoted bytes
+  all lie in the named ranges of the ended memory;
 - `memories_held` finds the active memories of one scope that quote only named ranges,
   each named with the digest of the memory's statement: the memories an old store held
   when it was exported, which a rebuild's safety pass keeps;
@@ -94,7 +93,7 @@ class RetirementProof:
             inside += _covered(start, end, (
                 (part.byte_start, part.byte_end) for part in self.ranges
                 if (part.session_id, part.request_id, part.ordinal) == message))
-        return inside * 2 > quoted
+        return quoted > 0 and inside == quoted
 
 
 def _pages(writer: Writer, query: IndexedQuery) -> Iterable[dict[str, Any]]:
@@ -125,7 +124,7 @@ def _active_heads(
 def memories_quoting(
     writer: Writer, scope: ScopeV1, ranges: Sequence[QuotedRange],
 ) -> list[RetirementProof]:
-    """The active memories of ``scope`` more than half of whose quoted bytes lie in ``ranges``.
+    """The active memories of ``scope`` whose quoted bytes all lie in ``ranges``.
 
     The caller holds the Writer mutex and has checked its grant. The named
     requests' Evidence parts and the scope's memories are read page by page, and each

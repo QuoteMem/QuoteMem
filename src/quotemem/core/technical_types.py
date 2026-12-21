@@ -124,5 +124,5 @@ ReadAbout = Literal[UserReadSubject, "other", "unclear"]
 """What the request parse reads of a request: what kind of thing it asks and whose it is."""
 ReadSource = Literal["message", "previous"]
 """Where a request's words are quoted: the message, or the user's message before it."""
-ReadHolding = Literal["facts", "name"]
-"""What a store holds under a request's words: facts of who bears them, or their name alone."""
+ReadHolding = Literal["facts", "name", "claim"]
+"""What a store holds under a request's words: facts of a bearer, a name, or a statement."""

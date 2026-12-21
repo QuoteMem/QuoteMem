@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Annotated, cast
 
 from pydantic import BeforeValidator, ConfigDict, Field
@@ -9,6 +10,24 @@ from pydantic import BeforeValidator, ConfigDict, Field
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.identity import ULID, ArtifactId
 from quotemem.store.metadata import OpaqueIdSpec, RefSpec, StrictModel
+
+
+def sentence_count(spans: Iterable[QuoteSpanV1]) -> int:
+    """How many sentences ``spans`` are, each counted once: spans of one message whose byte
+    ranges overlap are one sentence (two targets quoting one sentence, or a quote inside a
+    sentence the plan lists), so a sentence several forgets withhold is counted once."""
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    for span in spans:
+        ranges.setdefault(span.evidence_id, []).append((span.byte_start, span.byte_end))
+    count = 0
+    for found in ranges.values():
+        end: int | None = None
+        for low, high in sorted(found):
+            if end is None or low >= end:
+                count, end = count + 1, high
+            else:
+                end = max(end, high)
+    return count
 
 
 def _array(value: object) -> object:

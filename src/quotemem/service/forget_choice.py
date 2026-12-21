@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence, Set
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from quotemem.api.memory_forget import (
     PART_IS_DONE,
@@ -356,7 +356,7 @@ class ForgetChoices:
                              "message": part_question(message.content, [], part_only=True,
                                                       answered=True),
                              "remains": [ForgetRemainV1(
-                                 surface=Surface.MEMORY_HEAD.value, row_ref=mid, kind="readable",
+                                 surface=Surface.MEMORY_HEAD.value, row_ref=mid, kind="protected",
                              ).model_dump(mode="json") for mid in held]}], True
             return [], False
         if (record.principal_id != grant.principal_id or record.said.route != "chat"
@@ -366,7 +366,9 @@ class ForgetChoices:
         if answer.again and record.waits(self.now()):
             current = self.records.load(scope, record.id)
             if current and (choices := project(current, self.rows, scope)):
-                return [_question_row(message.content, record.question.ref, choices)], True
+                question = _question_row(message.content, record.question.ref, choices)
+                tied = any(unit.basis and unit.basis.tied for unit in current.units)
+                return [_with_tie(question, tied=tied)], True
         if not answer.numbers and record.state == KEPT:
             return [], not answer.other
         if not answer.numbers and not record.taken:
@@ -376,16 +378,21 @@ class ForgetChoices:
         # "Forgotten" is said of memories: a picked line can be words of a message alone.
         changed = record.changed
         words = complete and changed is not None and changed.words_only
-        return [{"request": message.content, "status": NOTHING_MATCHED if words
-                 else "forgotten" if complete else "incomplete",
-                 **({"message": WORDS_WITHHELD} if words else {}),
-                 "forgotten": record.forgotten, "withheld_spans":
-                 len(changed.withheld) if words and changed is not None else 0,
-                 "earlier": False, "bundled": 0, **({"remains": [ForgetRemainV1(
-                     surface=(Surface.EVIDENCE if row.evidence_id else Surface.MEMORY_HEAD).value,
-                     row_ref=str(row.evidence_id or row.memory_id), kind="readable",
-                 ).model_dump(mode="json") for row in record.left]} if record.left else {}),
-                 }], not answer.other
+        forgotten = len(changed.taken) if changed is not None else record.forgotten
+        receipt: dict[str, object] = {
+            "request": message.content,
+            "status": NOTHING_MATCHED if words else "forgotten" if complete else "incomplete",
+            "forgotten": forgotten, "withheld_spans": record.reply_sentences,
+            "earlier": False, "bundled": 0,
+        }
+        if words:
+            receipt["message"] = WORDS_WITHHELD
+        if record.left:
+            receipt["remains"] = [ForgetRemainV1(
+                surface=(Surface.EVIDENCE if row.evidence_id else Surface.MEMORY_HEAD).value,
+                row_ref=str(row.evidence_id or row.memory_id), kind=row.kind,
+            ).model_dump(mode="json") for row in record.left]
+        return [_with_tie(receipt)], not answer.other
 
     def ask_chat(self, request: AddRequestV1, rows: list[dict[str, object]],
                  ) -> list[dict[str, object]]:
@@ -395,10 +402,10 @@ class ForgetChoices:
         is all the person reads.
         """
         said = [message.content for message in request.messages if message.may_ask]
-        rows = [row if row.get("status") != "which_one" or row.get("message") else {
+        rows = [_with_tie(row if row.get("status") != "which_one" or row.get("message") else {
             **row, "message": part_question(
                 said[0] if len(said) == 1 else str(row.get("request") or ""), [],
-                part_only=True)} for row in rows]
+                part_only=True)}) for row in rows]
         if not rows or any(row.get("choose_ref") for row in rows):
             return rows
         scope, grant = self.authorize(request.user_id)
@@ -430,16 +437,31 @@ class ForgetChoices:
                 continue
             # The lines are the question: no sentence beside them asks for something else. One
             # says what the request has changed before it: "nothing" doesn't bring that back.
-            rows[index] = {**{key: value for key, value in row.items() if key != "message"},
-                           **({"message": PART_IS_DONE} if record.taken else
-                              {"message": PART_WAITS} if any(
-                                  line != about for line, about in zip(
-                                      found.question.shown, displayed(found.question.shown),
-                                      strict=True)) else {}),
-                           "status": "choose", "choose_ref": found.question.ref,
-                           "choices": [line.model_dump(mode="json") for line in choices]}
+            rows[index] = _with_tie({
+                **{key: value for key, value in row.items() if key != "message"},
+                **({"message": PART_IS_DONE} if record.taken else
+                   {"message": PART_WAITS} if any(
+                       line != about for line, about in zip(
+                           found.question.shown, displayed(found.question.shown),
+                           strict=True)) else {}),
+                "status": "choose", "choose_ref": found.question.ref,
+                "choices": [line.model_dump(mode="json") for line in choices]},
+                tied=any(unit.basis and unit.basis.tied for unit in record.units))
             break
         return rows
+
+
+def _with_tie(row: dict[str, object], *, tied: bool = False) -> dict[str, object]:
+    """Explain the disputed portion without exposing the memory's text."""
+    remains = cast(Sequence[Mapping[str, object]], row.get("remains") or ())
+    if not tied and not any(item.get("kind") == "tied" for item in remains):
+        return row
+    notice = "The votes were tied. I kept the disputed details."
+    if prior := row.get("message"):
+        if str(prior).startswith(notice):
+            return row
+        notice = f"{notice} {prior}"
+    return {**row, "message": notice}
 
 
 def _question_row(text: str, ref: str, choices: Sequence[ForgetChoiceV1]) -> dict[str, object]:

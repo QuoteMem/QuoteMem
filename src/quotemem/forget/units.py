@@ -81,6 +81,7 @@ from quotemem.forget.request_record import (
     SENTENCE_ONLY,
     Change,
     EffectAnswer,
+    PartBindingV1,
     UnitV1,
 )
 
@@ -219,6 +220,8 @@ class _Number:
     units: dict[str, tuple[ItemRef, Change, str | None, str | None, str,
                            tuple[QuoteSpanV1, ...]]]
     details: tuple[tuple[int, int], ...] = ()
+    bindings: dict[str, tuple[PartBindingV1, ...]] = field(
+        default_factory=dict[str, tuple[PartBindingV1, ...]])
 
 
 def _within(span: QuoteSpanV1, text: str, low: int, high: int) -> QuoteSpanV1 | None:
@@ -257,11 +260,13 @@ def rested_no_more(
     chef), so two rewordings of one sentence never take each other's support. All of those
     parts go only when the plan names no bytes there.
     """
-    left = _less(row.quotes, (span for group in support for span in group))
-    return _less(left, _less(left, told)) or left
+    left = subtract_spans(row.quotes, (span for group in support for span in group))
+    return subtract_spans(left, subtract_spans(left, told)) or left
 
 
-def _less(spans: Iterable[QuoteSpanV1], kept: Iterable[QuoteSpanV1]) -> tuple[QuoteSpanV1, ...]:
+def subtract_spans(
+    spans: Iterable[QuoteSpanV1], kept: Iterable[QuoteSpanV1],
+) -> tuple[QuoteSpanV1, ...]:
     """The parts of ``spans`` that lie outside every kept span."""
     left = list(_merged(spans))
     for hold in kept:
@@ -298,9 +303,9 @@ def plan_without(
     """
     if not stay.keys() & plan_names(footprint).keys():
         return footprint
-    kept = _less((quote for other in stay.values() for quote in other.quotes), row.quotes)
+    kept = subtract_spans((quote for other in stay.values() for quote in other.quotes), row.quotes)
     return replace(
-        footprint, sources=_less(footprint.sources, kept),
+        footprint, sources=subtract_spans(footprint.sources, kept),
         taken=tuple(item for item in footprint.taken if item[0] not in stay),
         appears=tuple(item for item in footprint.appears if item[0] not in stay),
         contradicts=tuple(item for item in footprint.contradicts if item[0] not in stay),
@@ -311,13 +316,13 @@ def plan_without(
 
 def cites_cut(sources: Sequence[QuoteSpanV1], quotes: Sequence[QuoteSpanV1]) -> bool:
     """Does the union of these quotes cover a complete span taken by the edit?"""
-    return any(not _less((span,), quotes) for span in sources)
+    return any(not subtract_spans((span,), quotes) for span in sources)
 
 
 def cited_inside(sources: Sequence[QuoteSpanV1], quotes: Sequence[QuoteSpanV1],
                  ) -> tuple[QuoteSpanV1, ...]:
     """Read contiguous citations as one only within the removed evidence."""
-    return _merged(span for span in quotes if not _less((span,), sources))
+    return _merged(span for span in quotes if not subtract_spans((span,), sources))
 
 
 def _meets(span: QuoteSpanV1, others: Iterable[QuoteSpanV1]) -> bool:
@@ -548,7 +553,7 @@ def denied_values(
             for memory, gone, kept in pairs.get(mid, ()):
                 if kept in token_seq(part[0]) and gone in token_seq(part[1]):
                     matches = standing([(span, text)], [gone])
-                    more.setdefault(memory, []).extend(_less(matches, held))
+                    more.setdefault(memory, []).extend(subtract_spans(matches, held))
     return tuple(unit.model_copy(update={"sources": tuple(dict.fromkeys(
         (*unit.sources, *more[unit.row])))}) if unit.change == PART_WHOLE and unit.row in more
         else unit for unit in units)
@@ -642,16 +647,16 @@ class _Builder:
         self._whole[row.memory_id] = number
         footprint = self._footprints.get(row.memory_id)
         theirs = self._theirs(row)
-        own = _less((*row.quotes, *row.earlier_quotes), theirs)
+        own = subtract_spans((*row.quotes, *row.earlier_quotes), theirs)
         if footprint is not None:
             # What the plan takes with this row is voted by itself and brings its own bytes: a
             # sentence only such a row quotes is none of this one's, whatever the votes say.
             beside = self._beside(row, footprint)
-            plan = _less(footprint.sources, (*theirs, *_less((
+            plan = subtract_spans(footprint.sources, (*theirs, *subtract_spans((
                 span for memory_id in beside if (other := self._rows.get(memory_id)) is not None
                 for span in (*other.quotes, *other.earlier_quotes)), own)))
             if {memory_id for memory_id, _ in footprint.taken} <= {row.memory_id, *beside} and (
-                    _less(own, plan) != own):
+                    subtract_spans(own, plan) != own):
                 # The owner's plan of this change leaves a memory that stays its own clause of a
                 # sentence both quote. A consented source is withheld as named, so the unit
                 # names those bytes and never the whole quote.
@@ -659,13 +664,13 @@ class _Builder:
             else:
                 # The plan also takes a memory this unit leaves: what it withholds for that one
                 # is none of this unit's bytes.
-                own = (*own, *_less(plan, (
+                own = (*own, *subtract_spans(plan, (
                     span for other in self._rows.values()
                     if other.memory_id not in {row.memory_id, *beside} for span in other.quotes)))
         # A previous version that has its own vote owns its separate sentences. Taking
         # the head cannot also take them when the votes leave that version alone.
         if row.earlier and replaced_part(row.statement) is None:
-            own = _less(own, _less(row.earlier_quotes, row.quotes))
+            own = subtract_spans(own, subtract_spans(row.earlier_quotes, row.quotes))
         self._add(number, row, PART_WHOLE, None, (*own, *more))
         # Without a correction the statement it corrected would come back as if it had
         # never been wrong, so both go.
@@ -715,8 +720,8 @@ class _Builder:
 
     def _versions(self, number: _Number, row: CandidateRow,
                   words: Iterable[QuoteSpanV1]) -> None:
-        self._add(number, row, PART_VERSIONS, None, _less(
-            (*words, *row.earlier_quotes), _less(row.quotes, words)),
+        self._add(number, row, PART_VERSIONS, None, subtract_spans(
+            (*words, *row.earlier_quotes), subtract_spans(row.quotes, words)),
             now="\n".join(statement for _, statement in row.earlier) or None)
 
     def _older(self, row: CandidateRow, value: str | None) -> tuple[CandidateRow, ...]:
@@ -769,8 +774,8 @@ class _Builder:
             # Rewording a memory also closes its earlier versions, so their words go too.
             number = self._number(row, DROP_ASIDE)
             self._kept[row.memory_id], self._aside[row.memory_id] = told[0], number
-            self._add(number, row, DROP_ASIDE, told[0], _less(
-                (*words, *row.earlier_quotes), _less(row.quotes, words)))
+            self._add(number, row, DROP_ASIDE, told[0], subtract_spans(
+                (*words, *row.earlier_quotes), subtract_spans(row.quotes, words)))
         elif row.earlier:
             number = self._number(row, PART_VERSIONS)
             self._versions(number, row, words)
@@ -839,9 +844,20 @@ class _Builder:
                     continue
                 # A rewording closes the earlier versions, so their words go with a detail too.
                 self._add(number, row, offer.change, offer.after, told if (
-                    offer.change != CUT) else _less(
-                    (*told, *row.earlier_quotes), _less(row.quotes, told)))
+                    offer.change != CUT) else subtract_spans(
+                    (*told, *row.earlier_quotes), subtract_spans(row.quotes, told)))
                 number.details = offer.details
+                split = offer.assignment
+                if (offer.change == CUT and split and split.memory_id == row.memory_id
+                        and split.revision_id == row.revision_id
+                        and split.statement == row.statement
+                        and len(row.quotes) == 1 and split.sources == tuple(_quoted(row))
+                        and len(split.parts) <= 16 and all(p.quote for p in split.parts)
+                        and all(p.id not in split.required for p in split.parts
+                                if (p.start, p.end) in offer.details)):
+                    number.bindings[row.memory_id] = tuple(
+                        PartBindingV1(bounds=(p.start, p.end), quote=p.quote)
+                        for p in split.parts if p.quote is not None)
 
     def _told(self, row: CandidateRow, offer: Offer) -> tuple[QuoteSpanV1, ...] | None:
         """The quoted bytes that tell what a proposed text leaves out, as the row and its
@@ -914,7 +930,7 @@ class _Builder:
                    statement_digest=digest, sources=sources,
                    followed_by=(None if item.memory_id in self._ended
                                 else self._after.get(item.memory_id)),
-                   details=number.details)
+                   details=number.details, bindings=number.bindings.get(item.memory_id, ()))
             for n, number in enumerate(ordered, 1)
             for item, change, now, after, digest, sources in number.units.values())
 
@@ -1390,7 +1406,7 @@ def _clauses_telling(span: QuoteSpanV1, text: str, gone: Set[str],
     for low, high in clause_pieces(text):
         if not any(start < high and low < end for start, end in ended):
             continue
-        for part in _less([span.model_copy(update={
+        for part in subtract_spans([span.model_copy(update={
                 "byte_start": span.byte_start + low, "byte_end": span.byte_start + high})], held):
             if content_terms(raw[part.byte_start - span.byte_start:
                                  part.byte_end - span.byte_start].decode()) & gone:
@@ -1399,7 +1415,7 @@ def _clauses_telling(span: QuoteSpanV1, text: str, gone: Set[str],
 
 def rests_on(row: CandidateRow, support: Iterable[Iterable[QuoteSpanV1]]) -> bool:
     """Whether a planner's support lies in what the memory itself quotes, now or before."""
-    return not _less((span for group in support for span in group),
+    return not subtract_spans((span for group in support for span in group),
                      (*row.quotes, *row.earlier_quotes))
 
 
@@ -1409,7 +1425,7 @@ def support_left(row: CandidateRow, unit: UnitV1) -> tuple[tuple[QuoteSpanV1, ..
     texts = {span.evidence_id: (span, text) for span, text in _quoted(row)}
     found: list[tuple[QuoteSpanV1, ...]] = []
     for group in groups:
-        left = tuple(span for span in _less((row.quotes[at] for at in group), unit.sources)
+        left = tuple(span for span in subtract_spans((row.quotes[at] for at in group), unit.sources)
                      if _tells(span, texts))
         if left and left not in found:
             found.append(left)

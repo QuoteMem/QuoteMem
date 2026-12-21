@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.forget_consent import AdminKind, ConsentV1, ItemRef
-from quotemem.core.forget_receipts import ForgetChangedV1
+from quotemem.core.forget_receipts import ForgetChangedV1, sentence_count
 from quotemem.core.technical_types import ReadKind
 from quotemem.forget.request_record import (
     AdminFacts,
@@ -170,6 +170,17 @@ class Carried:
 
 
 @dataclass(frozen=True, slots=True)
+class Classification:
+    """An original candidate slot before the picker combines roles."""
+
+    memory_id: str
+    revision_id: str
+    roles: tuple[tuple[str, int], ...]
+    calls: int
+    nominated: bool
+
+
+@dataclass(frozen=True, slots=True)
 class Proposal:
     """What any planner suggests for one request. It may be wrong in every field: the core
     turns it into units, votes on them and admits only what the record consents to."""
@@ -205,7 +216,7 @@ class Proposal:
     part: tuple[str, ...] = ()
     """Every memory id the pick read and did not call the asked fact itself: a part of it or
     unrelated, also one the planner does not propose. None of them goes whole by votes unless
-    several are asked (``forget.rules.a_part_is_not_the_whole``)."""
+    several are asked (``forget.rules.scope_boundaries``)."""
     itself: tuple[str, ...] = ()
     """The memory ids most readings called the asked fact itself and none a part of it. Only
     there does what is left without a refused detail take the whole (``units.votes_of``)."""
@@ -229,6 +240,9 @@ class Proposal:
     """The request asks for all of somebody or something. Only then a memory told of the one it
     names says so to the votes: measured live, a name beside a row made both votes call the
     whole memory asked for where only the name, or an event with that person, was."""
+
+    classifications: tuple[Classification, ...] = ()
+    split: bool = False
 
     def listed_in(self, rows: Container[str]) -> set[str]:
         """The listed memories that are candidates."""
@@ -277,8 +291,25 @@ class Outcome:
     """It took words of messages and no memory, nor an earlier version of one."""
     consumed: bool = True
     """False when an answer turn was no answer: the message is read as ordinary talk."""
+    changed: ForgetChangedV1 | None = None
+    """Net reader-visible changes of this request, including its earlier controllers."""
     replayed_sentences: int = 0
     """The sentence count from an ended reply. Its units are gone and no work is repeated."""
+
+    @property
+    def removed(self) -> int:
+        """Previously visible memories actually removed, counted once per request."""
+        if self.changed is not None:
+            return len(self.changed.taken)
+        return len({row.memory_id for row in self.done if row.memory_id and row.after is None})
+
+    @property
+    def withheld(self) -> int:
+        """A message-only chat counts its sentences separately from its command.
+        The stored change includes every newly hidden range, including the command."""
+        if self.changed is not None and not self.changed.words_only:
+            return sentence_count(self.changed.withheld)
+        return self.replayed_sentences + sum(not row.memory_id for row in self.done)
 
 
 class Core(Protocol):

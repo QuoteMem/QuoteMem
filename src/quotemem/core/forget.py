@@ -20,7 +20,7 @@ MAX_FORGET_SOURCES = 2_000
 
 
 MAX_REMAINS: Final = 256
-RemainKind = Literal["unchecked", "restated", "readable", "protected", "bundled", "changed"]
+RemainKind = Literal["unchecked", "restated", "readable", "protected", "bundled", "changed", "tied"]
 
 
 class ForgetRemainV1(StrictModel):

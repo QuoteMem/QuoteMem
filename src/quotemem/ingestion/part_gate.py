@@ -6,7 +6,7 @@ import secrets
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from quotemem.core.early_check import letter_scripts
 from quotemem.core.entities import USER
@@ -19,6 +19,8 @@ from quotemem.core.privacy import clause_words
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.statement import own_token, token_seq, token_spans
 from quotemem.core.written_names import name_words, unaccented
+from quotemem.forget_kernel.views import hanfold_text
+from quotemem.ingestion.temporal_lexicon import WEEKDAYS
 from quotemem.store.forget_admission import after_action
 
 if TYPE_CHECKING:
@@ -39,6 +41,18 @@ def _index(key: bytes, part: Part) -> RoleIndex:
     return RoleIndex(phrases=phrases, stems=stems)
 
 
+def _calendar_days() -> dict[str, int]:
+    """Find bare days shared by the calendar's previous and following week forms."""
+    days = {(phrase[1:], reading): day for phrase, (reading, day) in WEEKDAYS.items()
+            if len(phrase) >= 3 and all(map(own_token, phrase))}
+    return {text: day for (text, reading), day in days.items()
+            if reading == "previous_week" and days.get((text, "following_week")) == day}
+
+
+_DAYS: Final = _calendar_days()
+_DAY_WIDTHS: Final = sorted({len(day) for day in _DAYS})
+
+
 def _slot(key: bytes, words: list[str], start: int, end: int) -> Slot | None:
     value = words[start:end]
     text = "".join(value)
@@ -48,10 +62,17 @@ def _slot(key: bytes, words: list[str], start: int, end: int) -> Slot | None:
                     script=form_digest(key, []), spellings=[form_digest(key, [str(int(text))])])
     if len(scripts) != 1 or scripts.total() != len(text):
         return None
-    # Nearby Latin spellings of the same place must stay unresolved.
-    folded = unaccented(text)
-    variants = {folded}
-    if len(value) == 1 and not own_token(text):
+    if (day := _DAYS.get(text)) is not None:
+        return Slot(start=start, end=end, context=form_digest(key, words[:start] + words[end:]),
+                    script=form_digest(key, [*scripts, "weekday"]),
+                    spellings=[form_digest(key, [str(day)])])
+    # Nearby spellings of a place or a final priced item stay unresolved.
+    # Older sealed slots contain only the spelling as originally indexed.
+    original = unaccented(text)
+    folded = hanfold_text(text) if own_token(text) else original
+    variants = {original, folded}
+    if (len(value) == 1 and not own_token(text)) or (
+            end == len(words) and own_token(text) and any(w.isdecimal() for w in words[:start])):
         if len(folded) > 64:
             return None
         variants.update(folded[:i] + folded[i + 1:] for i in range(len(folded)))
@@ -75,6 +96,30 @@ def _amount(statement: str) -> set[int]:
     return found
 
 
+def _priced_object(words: list[str], amount: set[int], part: Part) -> int | None:
+    """Locate an object bundled with both predicates around a single price.
+
+    Require the same light particle closing each predicate, an independently
+    grounded price and a complete final object. A verb change or a partial
+    overlap with the old object must not establish a new transaction.
+    """
+    if not amount or part.kind != RELATION or part.text != part.quoted:
+        return None
+    start, end = min(amount), max(amount) + 1
+    relation = token_seq(part.text)
+    if (start < 2 or end >= len(words) or len(relation) < len(words) - start + 2
+            or words[-len(relation):] != relation or not own_token(words[start - 1])):
+        return None
+    particle = words[start - 1]
+    if clause_words(particle) or words[end:].count(particle) != 1:
+        return None
+    boundary = words.index(particle, end) + 1
+    if (boundary - end >= 2 and len(words) - boundary >= 2
+            and all(map(own_token, words[end:])) and clause_words("".join(words[end:boundary]))):
+        return boundary
+    return None
+
+
 def _slots(key: bytes, row: Parts, taken: list[Part]) -> Iterator[Slot]:
     """Recognize a substitution inside a grounded time, place or priced item.
 
@@ -88,6 +133,25 @@ def _slots(key: bytes, row: Parts, taken: list[Part]) -> Iterator[Slot]:
     priced = len(list(currency_anchors(row.statement))) == 1
     amount = _amount(row.statement) if priced else set[int]()
     seen: set[tuple[int, int]] = set()
+    if amount and any(_amount(part.text) for part in taken if part.kind != RELATION):
+        for relation in row.gate_parts or row.parts:
+            if relation.kind != RELATION:
+                continue
+            # An initial calendar adjunct can be included in the
+            # predicate. Only another calendar day may replace it.
+            at = len(token_seq(raw[:relation.start].decode()))
+            limit = min(len(token_seq(relation.text)), min(amount) - at)
+            for width in _DAY_WIDTHS:
+                if width < limit and "".join(words[at:at + width]) in _DAYS:
+                    slot = _slot(key, words, at, at + width)
+                    if slot is not None:
+                        seen.add((at, at + width))
+                        yield slot
+                    break
+            start = _priced_object(words, amount, relation)
+            if start is not None and (slot := _slot(key, words, start, len(words))):
+                seen.add((start, len(words)))
+                yield slot
     for part in taken:
         if part.kind == RELATION or (not priced and part.kind not in {TIME, PLACE}):
             continue
@@ -203,6 +267,34 @@ class _Reading:
                 or next(self.spans(part), None) is not None)
 
 
+def mapped_tokens(tokens: list[tuple[str, int, int]]) -> list[tuple[str, int, int]]:
+    """Simplify Han tokens while preserving the original character coordinates."""
+    return [(hanfold_text(word) if own_token(word) else word, low, high)
+            for word, low, high in tokens]
+
+
+def _translations(gate: GateRecord, forms: FormIndexV1,
+                  read: _Reading) -> list[tuple[int, int]]:
+    """Bind a translated object to a dictionary cue or the separate sealed predicate."""
+    tokens = read.tokens
+    hits = list(forms.match_tokens(tokens, bound=gate.whole))
+    if not hits and (forms.values or forms.bound_values):
+        mapped = mapped_tokens(tokens)
+        if mapped != tokens:
+            hits = list(forms.match_tokens(mapped, bound=gate.whole))
+        if not hits and gate.whole:
+            # A change of language can cover just the object. Require
+            # the actual bearer and predicate before it, in this clause.
+            starts = {lo: i for i, (_, lo, _) in enumerate(tokens)}
+            subjects = {hi for _, hi in read.spans(gate.bearer)}
+            predicates = {hi for lo, hi in read.spans(gate.relation)
+                          if starts[lo] and tokens[starts[lo] - 1][2] in subjects}
+            for start, end in forms.objects(mapped):
+                if start and tokens[start - 1][2] in predicates:
+                    hits.append((mapped[start][1], mapped[end - 1][2]))
+    return hits
+
+
 def _decide(gate: GateRecord, forms: FormIndexV1, piece: str, offset: int,
             others: set[tuple[int, int]]) -> Iterator[Decision]:
     span = offset, offset + len(piece)
@@ -218,7 +310,7 @@ def _decide(gate: GateRecord, forms: FormIndexV1, piece: str, offset: int,
             return
     if gate.retained and not all(read.matches(part) for part in gate.retained):
         return
-    translated = list(forms.matches(piece, bound=gate.whole))
+    translated = _translations(gate, forms, read)
     if gate.whole and not translated and read.substituted(gate.slots):
         # Every other word is the sealed assertion's own, the relation
         # included, even where a reading put the replaced detail inside it.
@@ -310,7 +402,8 @@ def different_action(forms: FormIndexV1, statement: str, member: str) -> bool:
             or len(list(request_sentences(member))) != 1):
         return False
     tokens = token_spans(member[len(subject):], original=True)
-    if len(tokens) < 2 or any(forms.match_tokens(tokens, bound=True)):
+    if (len(tokens) < 2 or any(forms.match_tokens(tokens, bound=True))
+            or any(forms.match_tokens(mapped_tokens(tokens), bound=True))):
         return False
     action = tokens[0][0]
     if action in token_seq(statement):

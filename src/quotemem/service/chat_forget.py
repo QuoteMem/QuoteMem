@@ -521,7 +521,9 @@ class ChatForget:
         for row in found:
             report: dict[str, object] = {
                 "request": row.statement, "status": row.status, "forgotten": row.forgotten,
-                "withheld_spans": row.withheld, "bundled": row.bundled, "earlier": row.earlier,
+                "withheld_spans": (row.withheld if row.withheld_spans is None
+                                   else row.withheld_spans),
+                "bundled": row.bundled, "earlier": row.earlier,
             }
             if row.status == "which_one" and row.detail:
                 report["part_only"] = True

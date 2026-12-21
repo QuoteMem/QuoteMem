@@ -395,6 +395,11 @@ def after(statement: Told, at: int) -> bool:
     return statement.received > at and statement.dated > at
 
 
+def discourse_word(word: str) -> bool:
+    """Whether one word is a discourse marker in a retelling."""
+    return word.casefold() in _DISCOURSE
+
+
 def _terms(text: str) -> frozenset[str]:
     """A text's `content_terms`, a plural or third-person ``s`` dropped from a Latin word
     ("drinks", "lives"), so the user's "I drink" meets the statement's "drinks"."""

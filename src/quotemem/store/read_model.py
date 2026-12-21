@@ -11,7 +11,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from operator import attrgetter
 from pathlib import Path
@@ -3922,7 +3922,7 @@ class StoreReadModel:
                 ))
         sources: list[SourceRowV2] = []
         epoch = writer.storage_epoch
-        bindings = writer.binding_memo() if evidence_token is not None else None
+        leaves = CarriedRows()
         for raw in writer.iter_rows("evidence"):
             evidence = EvidenceRowV1.model_validate(raw)
             if (
@@ -3932,11 +3932,17 @@ class StoreReadModel:
                 raise QuoteMemError(
                     "service_unhealthy", "Cold source projection crosses workspace binding"
                 )
-            if bindings is not None and evidence_token is not None and is_active_evidence(evidence):
-                # The retained boot scan already decoded the complete stored row. Its
-                # row-state digest can serve the first freeze while the row stays current.
-                memoize_evidence_binding(writer, bindings, evidence_token, evidence)
-            sources.append(_source_projection(evidence, writer))
+            source = _source_projection(evidence, writer)
+            if evidence_token is not None and is_active_evidence(evidence):
+                # Bind the stored row and the restored projection independently.
+                # Share the vector encoding for this row only, then carry just
+                # the projection leaf into the root built from these same objects.
+                with vector_encodings():
+                    memoize_evidence_binding(
+                        writer, writer.binding_memo(), evidence_token, evidence,
+                    )
+                    leaves.leaf(source.object_id, source)
+            sources.append(source)
             writer.cover_evidence(epoch, raw)
         audited = self._audited
         if audited is None or not audited.current(writer):
@@ -3944,20 +3950,21 @@ class StoreReadModel:
             for raw in writer.indexed_reader().cold_revisions():
                 audited.record(raw)
         projected = cold_projections(writer.iter_rows, audited)
-        return RecallSnapshot.rebuild(
-            generation=writer.get_counter("commit_seq"),
-            scopes=scopes,
-            embedding_space=embedding["value"]["embedding_space"],
-            embedding_token=embedding_state_token(ControlRowV1.model_validate(embedding)),
-            recall_policy=RecallPolicySelection.from_snapshot(
-                reference, normalized.config_digest, normalized, integrity_digest(normalized)
-            ),
-            sources=sources,
-            memories=projected.memories,
-            entities=projected.entities,
-            names=projected.names,
-            held=projected.held,
-        )
+        with carried_rows(leaves) if evidence_token is not None else nullcontext():
+            return RecallSnapshot.rebuild(
+                generation=writer.get_counter("commit_seq"),
+                scopes=scopes,
+                embedding_space=embedding["value"]["embedding_space"],
+                embedding_token=embedding_state_token(ControlRowV1.model_validate(embedding)),
+                recall_policy=RecallPolicySelection.from_snapshot(
+                    reference, normalized.config_digest, normalized, integrity_digest(normalized)
+                ),
+                sources=sources,
+                memories=projected.memories,
+                entities=projected.entities,
+                names=projected.names,
+                held=projected.held,
+            )
 
     @property
     def current(self) -> SnapshotMetadata:

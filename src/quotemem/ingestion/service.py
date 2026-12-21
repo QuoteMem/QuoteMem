@@ -1005,9 +1005,10 @@ class AddService:
         ranges = [[(max(low, part.byte_start), min(high, part.byte_end))
                    for low, high in hidden.get(part.ordinal, ())
                    if low < part.byte_end and high > part.byte_start] for part in parts]
-        for part, spans in zip(parts, ranges, strict=True):
-            if len(spans) > MAX_WITHHELD_SPANS:
-                spans[:] = [(part.byte_start, part.byte_end)]
+        for spans in ranges:
+            # The embedder and the stored row must use identical masks. A gap
+            # between two proved occurrences stays readable even at capacity.
+            del spans[MAX_WITHHELD_SPANS:]
         texts: list[str] = []
         for part, spans in zip(parts, ranges, strict=True):
             text = remainder_text(part.text, part.byte_start, spans) if spans else part.text

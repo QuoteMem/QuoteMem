@@ -57,7 +57,7 @@ from quotemem.core.forget_match import (
 )
 from quotemem.core.forget_outcome import INCOMPLETE, VERIFIED, Requested, stored_status
 from quotemem.core.forget_pick import MAX_FORGET_CANDIDATES, MAX_FORGET_STATEMENT_CHARS, tells_once
-from quotemem.core.forget_receipts import ErasureReceiptResultIndexV1
+from quotemem.core.forget_receipts import ErasureReceiptResultIndexV1, sentence_count
 from quotemem.core.forget_reword import (
     Projection,
     code_forms,
@@ -97,6 +97,7 @@ from quotemem.core.statement import (
 )
 from quotemem.core.vector_score import cosine
 from quotemem.core.written_names import latin_words, name_words, near_either, near_spelling
+from quotemem.forget.guard import same_statement
 from quotemem.forget.request_record import ForgetRequestV1
 from quotemem.forget.rules import rows_refused, shows_asked
 from quotemem.forget.substitute import deletes_span
@@ -149,11 +150,13 @@ from quotemem.service.forget_outcome import (
     references,
     shared_citations,
     still_joined,
+    subject_only,
 )
 from quotemem.service.forget_parts import applying_parts
-from quotemem.service.forget_preview import Previews, ShownRow
+from quotemem.service.forget_preview import Previews, ShownRow, row_sources, within_sources
 from quotemem.service.forget_sequence import WriterStore, apply_plan, arm_in_turn
 from quotemem.service.forget_who import names_kept
+from quotemem.store.consent import PlanExceeds
 from quotemem.store.entity_ops import TxnRows
 from quotemem.store.erasure_gate import gate_for
 from quotemem.store.forget_admission import (
@@ -219,24 +222,6 @@ def _applied_all(outcomes: Sequence[ForgetStatementOutcomeV1]) -> bool:
     """Worker acknowledgements only. An empty batch is not a write."""
     return bool(outcomes) and all(
         row.outcome in ("verified", "forgotten_earlier") for row in outcomes)
-
-
-def _sentences(spans: Iterable[QuoteSpanV1]) -> int:
-    """How many sentences ``spans`` are, each counted once: spans of one message whose byte
-    ranges overlap are one sentence (two targets quoting one sentence, or a quote inside a
-    sentence the plan lists), so a sentence several forgets withhold is counted once."""
-    ranges: dict[str, list[tuple[int, int]]] = {}
-    for span in spans:
-        ranges.setdefault(span.evidence_id, []).append((span.byte_start, span.byte_end))
-    count = 0
-    for found in ranges.values():
-        end: int | None = None
-        for low, high in sorted(found):
-            if end is None or low >= end:
-                count, end = count + 1, high
-            else:
-                end = max(end, high)
-    return count
 
 
 class StatementConfirm(StatementForgetBase):
@@ -545,6 +530,7 @@ class StatementConfirm(StatementForgetBase):
         # Cross-check a linked assertion even when its own citation is
         # disjoint. A masked post-cut question cannot settle a conflict
         # between two renderings of the same source.
+        citations: dict[str, set[str]] = {}
         if before.by_id:
             scalar = {row.statement for target in before.wish.targets if target.whole
                       for row in before.rows if any(p.id in target.part_ids for p in row.parts)
@@ -558,6 +544,7 @@ class StatementConfirm(StatementForgetBase):
                                        PublicRemainKind.UNCHECKED.value)])
                     continue
                 evidence = set(record_row["source_evidence_ids"])
+                citations[original.object_id] = evidence
                 for key, head in heads.items():
                     if key in others and any(
                             row.statement == original.statement and row.bearer == original.entity_id
@@ -604,7 +591,14 @@ class StatementConfirm(StatementForgetBase):
             pending: dict[str, list[_ReceiptSource]] = {}
             for span, text in sentences:
                 if _key(span) not in judged and mentions(text):
-                    pending.setdefault(text, []).append(span)
+                    # The erased version's own sentence is still readable.
+                    # Report that residue directly without resending it.
+                    if (span.evidence_id in citations.get(stone.object_id, set())
+                            and stone.entity_id == USER and same_statement(statement, text)):
+                        applied([RemainRef(Surface.EVIDENCE.value, span.evidence_id,
+                                           PublicRemainKind.READABLE.value)])
+                    else:
+                        pending.setdefault(text, []).append(span)
             # A kept quote such as "they loved it" can still be rendered as a
             # statement naming the forgotten activity. Check that wording too.
             for key, head in heads.items():
@@ -1245,19 +1239,27 @@ class StatementConfirm(StatementForgetBase):
     def _withhold_plan(
         self, scope: ScopeV1, request: MemoryForgetStatementRequestV1, record: _PlanRecord | None,
     ) -> Iterator[tuple[list[str], frozenset[str]]]:
-        """A plan also withholds the memories its prepare showed going with its targets
-        and the old wording of those it rewords, and nothing every vote said was not asked."""
+        """Hold only the accepted numbers. A reach or a linked row is never a selection."""
         pending = [target.memory_id for target in request.targets
                    if self._state(scope, target)[0] == "pending"]
         beside = self._beside(scope, request, record)
-        named = sorted(beside | {plan.memory_id for plan in record.rewordings}) if (
-            record is not None and record.held) else []
         voted = None if record is None or record.request is None else Previews(
             self._writer, self._clock).voted(scope, record.request)
-        kept = () if voted is None else sorted(rows_refused(voted.units, {*pending, *named}))
-        with self._owner.withhold(
-                scope, pending, request.spans, kept=kept,
-                allowed=frozenset() if record is None else record.allowed, also=named):
+        if voted is not None:
+            if voted.answer is not None:
+                chosen = voted.answer.numbers
+            elif voted.question is not None and voted.question.preview:
+                chosen = tuple(n for line in voted.question.shown for n in line)
+            else:
+                chosen = tuple(unit.n for unit in voted.units if unit.asked and not unit.choosable)
+            hold = self._owner.withhold_changes(scope, voted, chosen)
+        else:
+            cuts = list(request.spans)
+            for row in self._rows(scope, pending):
+                cuts.extend(row_sources(self._writer, row.statement, row.quotes))
+            bounds = self._owner.surviving_sources(scope, cuts, set(pending), set())
+            hold = self._owner.withhold(scope, pending, bounds)
+        with hold:
             yield pending, beside
 
     @contextmanager
@@ -1602,14 +1604,19 @@ class StatementConfirm(StatementForgetBase):
             # The prepare settled the request's own record: its shown line is the list.
             previews.accept(scope, record.request, str(request.plan_binding))
             return record.request
-        worded = {wording.memory_id: wording.statement for wording in wordings}
-        whole = {target.memory_id for target in request.targets}
-        whole |= self._beside(scope, request, record)
-        rows = self._rows(scope, sorted(whole | worded.keys()))
+        whole = {target.memory_id for target in request.targets
+                 if self._state(scope, target)[0] == "pending"}
+        worded = {wording.memory_id: wording for wording in wordings}
+        rows = [ShownRow(row.memory_id, row.revision_id, row.statement,
+                         None if row.memory_id in whole else worded[row.memory_id].statement)
+                for row in self._rows(scope, sorted(whole | worded.keys()))
+                if row.memory_id in whole or (
+                    statement_digest(row.statement) == worded[row.memory_id].base_digest)]
+        if not rows and not spans:
+            return ""
         shown = previews.show(
             scope, grant, key=str(request.plan_binding), expires=request.expires_at,
-            rows=[ShownRow(row.memory_id, row.revision_id, row.statement,
-                           worded.get(row.memory_id)) for row in rows], sources=spans)
+            rows=rows, sources=spans)
         previews.accept(scope, shown, str(request.plan_binding))
         return shown
 
@@ -1626,7 +1633,22 @@ class StatementConfirm(StatementForgetBase):
         with self._writer.write_scope():
             messages = {span.evidence_id for unit in beside if unit.item is None
                         for span in unit.sources if self._unheld(span, whole=True)}
-        return [*(RemainRef(Surface.MEMORY_HEAD.value, key, PublicRemainKind.READABLE.value)
+        unchecked: list[RemainRef] = []
+        if record and self._core and (live := previews.voted(scope, record)):
+            core = self._core
+            if self.source_before is not None:
+                from quotemem.service.forget_statement import StatementForget
+
+                earlier = cast(StatementForget, self).within(scope, self.source_before)
+                core = earlier._core or core
+            found = core.remaining(
+                scope, live, live.answer.numbers if live.answer else live.taken)
+            memories.update(row.memory_id for row in found.left if row.memory_id)
+            messages.update(row.message for row in found.left if row.message)
+            if found.unread:
+                unchecked.append(RemainRef("evidence", "evidence", "unchecked", found.unread))
+        return [*unchecked,
+                *(RemainRef(Surface.MEMORY_HEAD.value, key, PublicRemainKind.READABLE.value)
                   for key in sorted(memories)),
                 *(RemainRef(Surface.EVIDENCE.value, key, PublicRemainKind.READABLE.value)
                   for key in sorted(messages))]
@@ -1650,10 +1672,15 @@ class StatementConfirm(StatementForgetBase):
         if seed is None and self._core is not None:
             seed = self._core.asked_seed(scope, consent.request.rsplit(":", 1)[1])
         seed = seed or self._seed(scope, "", spans, None)
-        intent = self._owner.prepare_spans(
-            scope, grant, session_id=request.client_session_id, spans=spans, seed=seed,
-            rewordings=rewordings, requests=_REQUESTS.get(), naming=naming,
-            consent=consent).intent_key
+        try:
+            intent = self._owner.prepare_spans(
+                scope, grant, session_id=request.client_session_id, spans=spans, seed=seed,
+                rewordings=rewordings, requests=_REQUESTS.get(), naming=naming,
+                consent=consent).intent_key
+        except PlanExceeds:
+            # The store refused the edit before admission. Leave its support intact and
+            # run the usual read-back to report what remains alongside earlier changes.
+            return _LEFT
         return self._forget_spans(scope, grant, request.client_session_id, spans, intent=intent)
 
     def _confirm_report(
@@ -1822,8 +1849,12 @@ class StatementConfirm(StatementForgetBase):
         judged = self._judged_record(scope, record)
         links = shared_citations(
             scope, self._candidate_rows.heads, judged.units, set(planned)) if judged else ()
+        subjects = subject_only(scope, self._candidate_rows.heads, judged, set(planned))
         agreed = self._agreed(scope, grant, request, record, wordings, request.spans) if (
             has_pending or carry) else ""
+        if not agreed and (has_pending or carry):
+            return StatementConfirmed((_LEFT,), status=INCOMPLETE, remains=(
+                RemainRef("plan", "plan", PublicRemainKind.UNCHECKED.value),))
 
         lists: list[ConsentV1] = []
 
@@ -1855,10 +1886,12 @@ class StatementConfirm(StatementForgetBase):
         # What the forgets may withhold, read before they run: the targets' quotes, the plan's
         # sentences and the prepared claim's late ones (``carry``) that no forget has withheld
         # yet (`_unwithheld`); the answer counts those withheld after, each sentence once
-        # (`_sentences`).
+        # (`sentence_count`).
         unwithheld = self._unwithheld([
             *(quote for head in planned_heads.values() for quote in head.quote_spans),
             *request.spans, *carry])
+        with self._writer.write_scope():
+            intact = [span for span in unwithheld if self._unheld(span, whole=True)]
         # A memory drawn from an agreed sentence since the prepare is on the list with it.
         late = [] if not agreed else [ForgetStatementTargetV1(
             memory_id=row.memory_id, expected_revision_id=row.revision_id,
@@ -1871,6 +1904,8 @@ class StatementConfirm(StatementForgetBase):
         beside = sorted(self._beside(scope, request, record) - planned)
         # The message that asks is stored already when its Add carries out the plan.
         own = self._unwithheld(previews.own_words(scope, agreed)) if agreed else []
+        if agreed and carry:
+            carry = list(within_sources(carry, listing().sources))
         # All targets go in one forget, so a death leaves all of them or none.
         targets = [*request.targets, *late]
         before_death, edited, held_back = self._earlier_attempts(scope, request)
@@ -1974,7 +2009,14 @@ class StatementConfirm(StatementForgetBase):
         restated += len(swept) + sum(span in request.spans for span in held_back)
         # Each sentence once, however many forgets withheld it: a receipt counts its own
         # forget's spans, so two targets quoting one sentence both count it.
-        withheld = _sentences([*self._withheld_now(unwithheld), *swept, *held_back])
+        # A precise mask can remove a predicate without its sentence's
+        # other words. Count that sentence once, without promising those
+        # remaining bytes as withheld to any consent or repeat check.
+        with self._writer.write_scope():
+            touched = [span for span in intact if self._unheld(span)
+                       and not self._unheld(span, whole=True)]
+        withheld = sentence_count(
+            [*self._withheld_now(unwithheld), *touched, *swept, *held_back])
         if record is not None and record.held:
             # Follow current links from the plan's pinned IDs, even when the sets are empty.
             apart = self._held_due(scope, (), record.bound_people, recorded=record.held_due)[
@@ -2103,6 +2145,7 @@ class StatementConfirm(StatementForgetBase):
             whole_quotes = {
                 row.quotes[at].evidence_id for row in planned_rows
                 if row.memory_id not in request.bundled and row.memory_id not in now
+                and (row.memory_id, row.revision_id) not in subjects
                 for group in row.groups or (tuple(range(len(row.quotes))),)
                 if group and all(self._unheld(row.quotes[at], whole=True) for at in group)
                 for at in group}
