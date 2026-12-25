@@ -723,7 +723,8 @@ async function refusedStart() {
     auto.resetAutostartMemo();
     return auto.ensureService(settings, { env, log: memoryLog(lines), ...options });
   };
-  assert.deepEqual([again().state, auto.startFailure(env) === null], ['started', true]);
+  assert.equal(auto.startFailure(env), null);
+  assert.equal(again().state, 'started');
   await waitFor(() => auto.startFailure(env) !== null && !auto.serviceState(env).running, LAUNCH_MS, 'the refused start');
   return { box, env, lines, again };
 }
@@ -1224,7 +1225,13 @@ test('a start that lost its lock, or could not record itself, stops the process 
   // What the start ran had exited at once, and Windows gave its pid to another
   // program before the start was stopped: that program is not the service, so it runs on.
   auto.resetAutostartMemo();
-  const reused = auto.ensureService(settings, { env, spawnFn: () => { const c = sleeper(['an', 'editor']); fs.writeFileSync(lockFile, JSON.stringify(taken)); return c; } });
+  const reused = auto.ensureService(settings, { env, spawnFn: () => {
+    const c = sleeper(['an', 'editor']);
+    // That program has run for a while: Linux shows no command line while one is only starting.
+    for (const end = Date.now() + 3000; !windows && !auto.commandLineOf(c.pid) && Date.now() < end;);
+    fs.writeFileSync(lockFile, JSON.stringify(taken));
+    return c;
+  } });
   assert.equal(reused.state, 'starting');
   await sleep(1000);
   assert.equal(ended(sleepers[1]), false, 'a program that took the pid is not stopped');
